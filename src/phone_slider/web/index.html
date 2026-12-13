@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <meta name="theme-color" content="#0f1115">
+  <title>Phone Slider</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="title-wrap">
+      <span id="status-dot" class="status-dot connecting" aria-hidden="true"></span>
+      <h1 id="remote-title">Remote</h1>
+    </div>
+    <span id="swipe-hint" class="swipe-hint" hidden>Swipe ◀ / ▶</span>
+  </header>
+
+  <main id="controls" class="controls" aria-live="polite"></main>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

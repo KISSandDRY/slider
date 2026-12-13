@@ -1,0 +1,88 @@
+"""Tests for configuration parsing, profiles, and validation."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from phone_slider.config import (  # noqa: E402
+    PROFILES,
+    ActionConfig,
+    ConfigError,
+    RemoteConfig,
+    build_config,
+)
+
+
+class ConfigTests(unittest.TestCase):
+    def test_builtin_profiles_are_valid(self) -> None:
+        for name in PROFILES:
+            cfg = RemoteConfig(profile=name)
+            self.assertGreater(len(cfg.actions), 0)
+            public = cfg.to_public_dict()
+            self.assertEqual(public["profile"], name)
+            self.assertNotIn("token", public)
+
+    def test_invalid_port_raises(self) -> None:
+        with self.assertRaises(ConfigError):
+            RemoteConfig(port=70000)
+
+    def test_invalid_token_raises(self) -> None:
+        with self.assertRaises(ConfigError):
+            RemoteConfig(token="bad/token")
+
+    def test_duplicate_action_id_raises(self) -> None:
+        a1 = ActionConfig("dup", "A", ("left",))
+        a2 = ActionConfig("dup", "B", ("right",))
+        with self.assertRaises(ConfigError):
+            RemoteConfig(actions=(a1, a2))
+
+    def test_load_toml_and_cli_overrides(self) -> None:
+        toml_content = """
+title = "Custom TOML"
+port = 5050
+lock_ip = false
+swipe_left_action = "go"
+
+[[actions]]
+id = "go"
+label = "Go"
+keys = ["ctrl", "f5"]
+color = "#112233"
+size = "large"
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "remote.toml"
+            path.write_text(toml_content, encoding="utf-8")
+
+            cfg = build_config(config_path=path, port=6060)
+            self.assertEqual(cfg.title, "Custom TOML")
+            self.assertEqual(cfg.port, 6060)
+            self.assertFalse(cfg.lock_ip)
+            self.assertEqual(cfg.swipe_left_action, "go")
+            self.assertEqual(cfg.actions[0].keys, ("ctrl", "f5"))
+
+    def test_load_json_config(self) -> None:
+        json_content = """
+{
+  "title": "JSON Remote",
+  "actions": [
+    {"id": "ok", "label": "OK", "keys": "enter"}
+  ]
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "remote.json"
+            path.write_text(json_content, encoding="utf-8")
+
+            cfg = build_config(config_path=path)
+            self.assertEqual(cfg.title, "JSON Remote")
+            self.assertEqual(cfg.actions[0].keys, ("enter",))
+
+
+if __name__ == "__main__":
+    unittest.main()

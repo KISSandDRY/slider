@@ -1,0 +1,189 @@
+"""Pure-Python Win32 SendInput backend (no external dependencies required on Windows)."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+import ctypes
+import sys
+from typing import Any
+
+from .base import BackendError, InputBackend, normalize_combo
+
+INPUT_KEYBOARD = 1
+KEYEVENTF_EXTENDEDKEY = 0x0001
+KEYEVENTF_KEYUP = 0x0002
+MAPVK_VK_TO_VSC = 0
+
+EXTENDED_VKS = frozenset({
+    0x21,  # VK_PRIOR (Page Up)
+    0x22,  # VK_NEXT (Page Down)
+    0x23,  # VK_END
+    0x24,  # VK_HOME
+    0x25,  # VK_LEFT
+    0x26,  # VK_UP
+    0x27,  # VK_RIGHT
+    0x28,  # VK_DOWN
+    0x5B,  # VK_LWIN
+    0xAD,  # VK_VOLUME_MUTE
+    0xAE,  # VK_VOLUME_DOWN
+    0xAF,  # VK_VOLUME_UP
+    0xB0,  # VK_MEDIA_NEXT_TRACK
+    0xB1,  # VK_MEDIA_PREV_TRACK
+    0xB3,  # VK_MEDIA_PLAY_PAUSE
+})
+
+WIN32_VK_CODES: dict[str, int] = {
+    "backspace": 0x08,
+    "tab": 0x09,
+    "enter": 0x0D,
+    "shift": 0x10,
+    "ctrl": 0x11,
+    "alt": 0x12,
+    "escape": 0x1B,
+    "space": 0x20,
+    "page_up": 0x21,
+    "page_down": 0x22,
+    "end": 0x23,
+    "home": 0x24,
+    "left": 0x25,
+    "up": 0x26,
+    "right": 0x27,
+    "down": 0x28,
+    "super": 0x5B,
+    "mute": 0xAD,
+    "volume_down": 0xAE,
+    "volume_up": 0xAF,
+    "media_next": 0xB0,
+    "media_prev": 0xB1,
+    "media_play_pause": 0xB3,
+    **{f"f{i}": 0x6F + i for i in range(1, 13)},
+    **{chr(c): c for c in range(ord("0"), ord("9") + 1)},
+    **{chr(c).lower(): c for c in range(ord("A"), ord("Z") + 1)},
+}
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", ctypes.c_int32),
+        ("dy", ctypes.c_int32),
+        ("mouseData", ctypes.c_uint32),
+        ("dwFlags", ctypes.c_uint32),
+        ("time", ctypes.c_uint32),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", ctypes.c_uint16),
+        ("wScan", ctypes.c_uint16),
+        ("dwFlags", ctypes.c_uint32),
+        ("time", ctypes.c_uint32),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", ctypes.c_uint32),
+        ("wParamL", ctypes.c_uint16),
+        ("wParamH", ctypes.c_uint16),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [
+        ("mi", MOUSEINPUT),
+        ("ki", KEYBDINPUT),
+        ("hi", HARDWAREINPUT),
+    ]
+
+
+class INPUT(ctypes.Structure):
+    _anonymous_ = ("_input",)
+    _fields_ = [
+        ("type", ctypes.c_uint32),
+        ("_input", _INPUT_UNION),
+    ]
+
+
+def resolve_vk(key: str) -> int:
+    """Resolve a canonical key name to a Win32 Virtual-Key code."""
+    try:
+        return WIN32_VK_CODES[key]
+    except KeyError as exc:
+        raise BackendError(f"Unsupported key for Windows SendInput backend: {key!r}") from exc
+
+
+def build_key_events(
+    keys: Sequence[str],
+    *,
+    scancode_lookup: Callable[[int], int] | None = None,
+) -> list[INPUT]:
+    """Build Win32 INPUT press/release structs for a key or combination."""
+    normalized = normalize_combo(keys)
+    vks = [resolve_vk(k) for k in normalized]
+
+    events: list[INPUT] = []
+
+    def _append_event(vk: int, key_up: bool) -> None:
+        flags = KEYEVENTF_KEYUP if key_up else 0
+        if vk in EXTENDED_VKS:
+            flags |= KEYEVENTF_EXTENDEDKEY
+        scan = scancode_lookup(vk) if scancode_lookup is not None else 0
+        events.append(
+            INPUT(
+                type=INPUT_KEYBOARD,
+                ki=KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags, time=0, dwExtraInfo=0),
+            )
+        )
+
+    for vk in vks:
+        _append_event(vk, key_up=False)
+    for vk in reversed(vks):
+        _append_event(vk, key_up=True)
+    return events
+
+
+class WindowsSendInputBackend(InputBackend):
+    """Windows input backend using ``user32.SendInput`` via ``ctypes``."""
+
+    name = "windows"
+
+    def __init__(self, user32: Any | None = None) -> None:
+        self._user32 = user32
+
+    def start(self) -> None:
+        if self._user32 is None:
+            if sys.platform != "win32":
+                raise BackendError("Windows SendInput backend can only run on Windows.")
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.SendInput.argtypes = (
+                ctypes.c_uint,
+                ctypes.POINTER(INPUT),
+                ctypes.c_int,
+            )
+            user32.SendInput.restype = ctypes.c_uint
+            user32.MapVirtualKeyW.argtypes = (ctypes.c_uint, ctypes.c_uint)
+            user32.MapVirtualKeyW.restype = ctypes.c_uint
+            self._user32 = user32
+
+    def _lookup_scancode(self, vk: int) -> int:
+        if self._user32 is None:
+            return 0
+        return int(self._user32.MapVirtualKeyW(vk, MAPVK_VK_TO_VSC))
+
+    def press_keys(self, keys: Sequence[str]) -> None:
+        if self._user32 is None:
+            self.start()
+        assert self._user32 is not None
+
+        events = build_key_events(keys, scancode_lookup=self._lookup_scancode)
+        array_type = INPUT * len(events)
+        payload = array_type(*events)
+        sent = self._user32.SendInput(len(events), payload, ctypes.sizeof(INPUT))
+        if sent != len(events):
+            err = ctypes.get_last_error() if sys.platform == "win32" else 0
+            raise BackendError(
+                f"SendInput dispatched {sent}/{len(events)} events (WinError={err})."
+            )

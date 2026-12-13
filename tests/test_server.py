@@ -1,0 +1,117 @@
+"""Integration tests for the HTTP server, authorization, and API endpoints."""
+
+from __future__ import annotations
+
+import http.client
+import json
+from pathlib import Path
+import sys
+import threading
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from phone_slider.backends.base import BackendError  # noqa: E402
+from phone_slider.backends.mock import MockBackend  # noqa: E402
+from phone_slider.config import RemoteConfig  # noqa: E402
+from phone_slider.server import create_server  # noqa: E402
+
+
+class _FailingBackend(MockBackend):
+    def press_keys(self, keys: list[str]) -> None:  # type: ignore[override]
+        raise BackendError("Simulated failure")
+
+
+class ServerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.token = "test-secret-token"
+        self.backend = MockBackend()
+        self.config = RemoteConfig(
+            host="127.0.0.1",
+            port=0,
+            token=self.token,
+            profile="presentation",
+            lock_ip=True,
+        )
+        self.server = create_server(self.config, self.backend)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+    def _request(self, method: str, path: str) -> tuple[int, dict[str, str], bytes]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+        try:
+            conn.request(method, path)
+            resp = conn.getresponse()
+            body = resp.read()
+            headers = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, headers, body
+        finally:
+            conn.close()
+
+    def test_unauthorized_requests_are_rejected(self) -> None:
+        for path in ("/", "/wrong", f"/prefix{self.token}", f"/{self.token}extra"):
+            status, _, _ = self._request("GET", path)
+            self.assertEqual(status, 403, f"Expected 403 for {path}")
+
+    def test_ui_redirect_and_assets(self) -> None:
+        status, headers, _ = self._request("GET", f"/{self.token}")
+        self.assertEqual(status, 302)
+        self.assertEqual(headers["location"], f"/{self.token}/")
+
+        status, headers, body = self._request("GET", f"/{self.token}/")
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", headers["content-type"])
+        self.assertIn(b"app.js", body)
+
+        status, _, css = self._request("GET", f"/{self.token}/style.css")
+        self.assertEqual(status, 200)
+        self.assertIn(b".btn", css)
+
+        status, _, js = self._request("GET", f"/{self.token}/app.js")
+        self.assertEqual(status, 200)
+        self.assertIn(b"/api/trigger/", js)
+
+    def test_api_config_health_and_trigger(self) -> None:
+        status, _, raw = self._request("GET", f"/{self.token}/api/config")
+        self.assertEqual(status, 200)
+        payload = json.loads(raw)
+        self.assertEqual(payload["profile"], "presentation")
+        self.assertNotIn(self.token, raw.decode())
+
+        status, _, raw = self._request("GET", f"/{self.token}/api/health")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw), {"ok": True, "backend": "mock"})
+
+        status, _, raw = self._request("POST", f"/{self.token}/api/trigger/next")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw), {"ok": True, "action": "next"})
+
+        status, _, _ = self._request("POST", f"/{self.token}/prev")
+        self.assertEqual(status, 204)
+
+        self.assertEqual(self.backend.history, [["right"], ["left"]])
+
+    def test_unknown_action_returns_404(self) -> None:
+        status, _, _ = self._request("POST", f"/{self.token}/api/trigger/nonexistent")
+        self.assertEqual(status, 404)
+
+    def test_ip_lock_blocks_second_ip(self) -> None:
+        self.assertTrue(self.server.state.authorize(self.token, "192.168.1.10"))
+        self.assertTrue(self.server.state.authorize(self.token, "192.168.1.10"))
+        self.assertFalse(self.server.state.authorize(self.token, "192.168.1.20"))
+
+    def test_backend_error_returns_500(self) -> None:
+        self.server.state.backend = _FailingBackend()
+        status, _, raw = self._request("POST", f"/{self.token}/api/trigger/next")
+        self.assertEqual(status, 500)
+        self.assertIn("Simulated failure", json.loads(raw)["error"])
+
+
+if __name__ == "__main__":
+    unittest.main()

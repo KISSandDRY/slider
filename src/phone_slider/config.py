@@ -1,0 +1,290 @@
+"""Configuration models, built-in remote profiles, and TOML/JSON loading."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+from pathlib import Path
+import re
+import secrets
+import tomllib
+from typing import Any
+
+DEFAULT_HOST = "0.0.0.0"
+DEFAULT_PORT = 41458
+VALID_ACTION_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
+VALID_SIZES = frozenset({"large", "normal", "compact"})
+
+
+class ConfigError(ValueError):
+    """Raised when configuration values or files are invalid."""
+
+
+@dataclass(frozen=True, slots=True)
+class ActionConfig:
+    """Single remote-control button mapped to a key or key combination."""
+
+    id: str
+    label: str
+    keys: tuple[str, ...]
+    color: str = "#263238"
+    size: str = "normal"
+    icon: str = ""
+
+    def __post_init__(self) -> None:
+        if not VALID_ACTION_ID_RE.match(self.id):
+            raise ConfigError(
+                f"Invalid action id {self.id!r}: must match {VALID_ACTION_ID_RE.pattern}"
+            )
+        if not self.label.strip():
+            raise ConfigError(f"Action {self.id!r} must have a non-empty label.")
+        if not self.keys or any(not k.strip() for k in self.keys):
+            raise ConfigError(f"Action {self.id!r} must specify at least one key.")
+        if self.size not in VALID_SIZES:
+            raise ConfigError(
+                f"Invalid size {self.size!r} for action {self.id!r}; "
+                f"expected one of {sorted(VALID_SIZES)}."
+            )
+
+    def to_public_dict(self) -> dict[str, Any]:
+        """Serialize safe action metadata for the web UI."""
+        return {
+            "id": self.id,
+            "label": self.label,
+            "color": self.color,
+            "size": self.size,
+            "icon": self.icon,
+            "keys": list(self.keys),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ProfileDefinition:
+    """Built-in remote layout profile."""
+
+    title: str
+    actions: tuple[ActionConfig, ...]
+    swipe_left_action: str | None = None
+    swipe_right_action: str | None = None
+
+
+PROFILES: dict[str, ProfileDefinition] = {
+    "presentation": ProfileDefinition(
+        title="Presentation Remote",
+        actions=(
+            ActionConfig("prev", "Prev", ("left",), color="#1565c0", size="large", icon="◀"),
+            ActionConfig("next", "Next", ("right",), color="#2e7d32", size="large", icon="▶"),
+            ActionConfig("start", "Start", ("f5",), color="#37474f", size="compact", icon="▶"),
+            ActionConfig("blank", "Black", ("b",), color="#424242", size="compact", icon="■"),
+            ActionConfig("exit", "Esc", ("escape",), color="#b71c1c", size="compact", icon="✕"),
+        ),
+        swipe_left_action="next",
+        swipe_right_action="prev",
+    ),
+    "simple": ProfileDefinition(
+        title="Presentation Remote",
+        actions=(
+            ActionConfig("prev", "Left", ("left",), color="#1565c0", size="large", icon="◀"),
+            ActionConfig("next", "Right", ("right",), color="#2e7d32", size="large", icon="▶"),
+        ),
+        swipe_left_action="next",
+        swipe_right_action="prev",
+    ),
+    "media": ProfileDefinition(
+        title="Media Remote",
+        actions=(
+            ActionConfig("media_prev", "Prev", ("media_prev",), color="#37474f", size="normal", icon="⏮"),
+            ActionConfig("play_pause", "Play / Pause", ("media_play_pause",), color="#2e7d32", size="large", icon="⏯"),
+            ActionConfig("media_next", "Next", ("media_next",), color="#37474f", size="normal", icon="⏭"),
+            ActionConfig("vol_down", "Vol -", ("volume_down",), color="#1565c0", size="compact", icon="🔉"),
+            ActionConfig("mute", "Mute", ("mute",), color="#b71c1c", size="compact", icon="🔇"),
+            ActionConfig("vol_up", "Vol +", ("volume_up",), color="#1565c0", size="compact", icon="🔊"),
+        ),
+    ),
+    "navigation": ProfileDefinition(
+        title="Navigation Remote",
+        actions=(
+            ActionConfig("up", "Up", ("up",), color="#37474f", size="normal", icon="▲"),
+            ActionConfig("left", "Left", ("left",), color="#1565c0", size="normal", icon="◀"),
+            ActionConfig("enter", "Enter", ("enter",), color="#2e7d32", size="normal", icon="↵"),
+            ActionConfig("right", "Right", ("right",), color="#1565c0", size="normal", icon="▶"),
+            ActionConfig("down", "Down", ("down",), color="#37474f", size="normal", icon="▼"),
+            ActionConfig("space", "Space", ("space",), color="#455a64", size="compact", icon="␣"),
+            ActionConfig("back", "Esc", ("escape",), color="#b71c1c", size="compact", icon="✕"),
+        ),
+    ),
+}
+
+
+@dataclass(slots=True)
+class RemoteConfig:
+    """Complete runtime configuration for Phone Slider."""
+
+    host: str = DEFAULT_HOST
+    port: int = DEFAULT_PORT
+    token: str = field(default_factory=lambda: secrets.token_urlsafe(16))
+    lock_ip: bool = True
+    title: str = "Presentation Remote"
+    profile: str = "presentation"
+    backend: str = "auto"
+    auto_ydotoold: bool = True
+    actions: tuple[ActionConfig, ...] = ()
+    swipe_left_action: str | None = None
+    swipe_right_action: str | None = None
+
+    def __post_init__(self) -> None:
+        if not (0 <= self.port <= 65535):
+            raise ConfigError(f"Port must be between 0 and 65535, got {self.port}.")
+        if not self.token or any(c.isspace() or c in "/?#&" for c in self.token):
+            raise ConfigError("Token must be a non-empty URL-safe string without '/', '?', '#', or whitespace.")
+        if not self.actions:
+            profile_def = get_profile(self.profile)
+            self.actions = profile_def.actions
+            if not self.title:
+                self.title = profile_def.title
+            if self.swipe_left_action is None:
+                self.swipe_left_action = profile_def.swipe_left_action
+            if self.swipe_right_action is None:
+                self.swipe_right_action = profile_def.swipe_right_action
+
+        seen: set[str] = set()
+        for action in self.actions:
+            if action.id in seen:
+                raise ConfigError(f"Duplicate action id: {action.id!r}")
+            seen.add(action.id)
+
+        if self.swipe_left_action and self.swipe_left_action not in seen:
+            raise ConfigError(f"Unknown swipe_left_action: {self.swipe_left_action!r}")
+        if self.swipe_right_action and self.swipe_right_action not in seen:
+            raise ConfigError(f"Unknown swipe_right_action: {self.swipe_right_action!r}")
+
+    def action_map(self) -> dict[str, ActionConfig]:
+        """Return a mapping of action id -> ActionConfig."""
+        return {action.id: action for action in self.actions}
+
+    def to_public_dict(self) -> dict[str, Any]:
+        """Serialize UI-facing configuration (never exposing the auth token)."""
+        return {
+            "title": self.title,
+            "profile": self.profile,
+            "actions": [action.to_public_dict() for action in self.actions],
+            "swipe": {
+                "left": self.swipe_left_action,
+                "right": self.swipe_right_action,
+            },
+        }
+
+
+def get_profile(name: str) -> ProfileDefinition:
+    """Look up a built-in profile by name."""
+    try:
+        return PROFILES[name]
+    except KeyError as exc:
+        available = ", ".join(sorted(PROFILES))
+        raise ConfigError(f"Unknown profile {name!r}. Available profiles: {available}.") from exc
+
+
+def _parse_actions(raw_actions: Any) -> tuple[ActionConfig, ...]:
+    if not isinstance(raw_actions, list) or not raw_actions:
+        raise ConfigError("'actions' must be a non-empty list of action tables.")
+    parsed: list[ActionConfig] = []
+    for index, item in enumerate(raw_actions):
+        if not isinstance(item, dict):
+            raise ConfigError(f"Action at index {index} must be a mapping/table.")
+        raw_keys = item.get("keys")
+        if isinstance(raw_keys, str):
+            keys = (raw_keys.strip().lower(),)
+        elif isinstance(raw_keys, list):
+            keys = tuple(str(k).strip().lower() for k in raw_keys)
+        else:
+            raise ConfigError(f"Action {item.get('id', index)!r} must define 'keys' as a list or string.")
+        parsed.append(
+            ActionConfig(
+                id=str(item.get("id", "")),
+                label=str(item.get("label", "")),
+                keys=keys,
+                color=str(item.get("color", "#263238")),
+                size=str(item.get("size", "normal")),
+                icon=str(item.get("icon", "")),
+            )
+        )
+    return tuple(parsed)
+
+
+def load_config_file(path: str | Path) -> dict[str, Any]:
+    """Load a TOML or JSON config file into a normalized dictionary."""
+    file_path = Path(path)
+    if not file_path.is_file():
+        raise ConfigError(f"Config file not found: {file_path}")
+
+    suffix = file_path.suffix.lower()
+    raw_bytes = file_path.read_bytes()
+    try:
+        if suffix == ".toml":
+            data = tomllib.loads(raw_bytes.decode("utf-8"))
+        elif suffix == ".json":
+            data = json.loads(raw_bytes.decode("utf-8"))
+        else:
+            raise ConfigError(
+                f"Unsupported config format {suffix!r}; expected '.toml' or '.json'."
+            )
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError, json.JSONDecodeError) as exc:
+        raise ConfigError(f"Failed to parse config file {file_path}: {exc}") from exc
+
+    if not isinstance(data, dict):
+        raise ConfigError("Config root must be a table/object.")
+    return data
+
+
+def build_config(
+    *,
+    config_path: str | Path | None = None,
+    host: str | None = None,
+    port: int | None = None,
+    token: str | None = None,
+    lock_ip: bool | None = None,
+    title: str | None = None,
+    profile: str | None = None,
+    backend: str | None = None,
+    auto_ydotoold: bool | None = None,
+) -> RemoteConfig:
+    """Build a validated RemoteConfig from defaults, optional file, and CLI overrides."""
+    raw: dict[str, Any] = {}
+    if config_path is not None:
+        raw = load_config_file(config_path)
+
+    selected_profile = profile or str(raw.get("profile", "presentation"))
+    profile_def = get_profile(selected_profile)
+
+    actions: tuple[ActionConfig, ...] = ()
+    if "actions" in raw:
+        actions = _parse_actions(raw["actions"])
+    else:
+        actions = profile_def.actions
+
+    resolved_title = (
+        title
+        if title is not None
+        else str(raw.get("title", profile_def.title))
+    )
+
+    swipe_left = raw.get("swipe_left_action", profile_def.swipe_left_action if "actions" not in raw else None)
+    swipe_right = raw.get("swipe_right_action", profile_def.swipe_right_action if "actions" not in raw else None)
+
+    return RemoteConfig(
+        host=host if host is not None else str(raw.get("host", DEFAULT_HOST)),
+        port=port if port is not None else int(raw.get("port", DEFAULT_PORT)),
+        token=token if token is not None else str(raw.get("token", secrets.token_urlsafe(16))),
+        lock_ip=lock_ip if lock_ip is not None else bool(raw.get("lock_ip", True)),
+        title=resolved_title,
+        profile=selected_profile,
+        backend=backend if backend is not None else str(raw.get("backend", "auto")),
+        auto_ydotoold=(
+            auto_ydotoold
+            if auto_ydotoold is not None
+            else bool(raw.get("auto_ydotoold", True))
+        ),
+        actions=actions,
+        swipe_left_action=swipe_left,
+        swipe_right_action=swipe_right,
+    )
