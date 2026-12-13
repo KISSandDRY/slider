@@ -158,6 +158,8 @@ def run_doctor(*, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> int:
     else:
         print(f"Firewall:        {advice.manager} ({advice.state})")
         print(advice.message)
+    print("-" * 48)
+    print("Diagnostics complete (no server started). Run without --doctor to start and display the URL + QR code.")
     return 0
 
 
