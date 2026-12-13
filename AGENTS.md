@@ -8,9 +8,11 @@ This document describes the architecture, invariants, and coding standards for *
 main.py                         # Root wrapper adding src/ to sys.path -> phone_slider.cli.main
 pyproject.toml                  # PEP 621/735 package & dependency metadata, GPL-3.0-or-later, zero runtime deps
 src/phone_slider/
+├── _priv.py                    # Shared privilege-elevation helpers (root/Admin/Polkit/pkexec/sudo)
 ├── cli.py                      # Argparse CLI, logging setup, --doctor diagnostics, lifecycle
 ├── config.py                   # ActionConfig/RemoteConfig, built-in profiles, TOML/JSON loader
 ├── firewall.py                 # Cross-distro Linux & Windows firewall advisor + TemporaryFirewallPort
+├── hotspot.py                  # Temporary Wi-Fi hotspot w/ internet passthrough & capability checks
 ├── network.py                  # Default interface/LAN IP detection (/proc/net/route + fallbacks) & QR
 ├── qr.py                       # Pure-Python ISO/IEC 18004 QR encoder (Versions 1-9, Unicode/ASCII)
 ├── server.py                   # ThreadingHTTPServer, constant-time auth, IP lock, API & web assets

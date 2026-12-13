@@ -75,6 +75,9 @@ python main.py --backend mock -v
 # Check environment, display server, input backend, and firewall status
 python main.py --doctor
 
+# Bypass campus/institute Wi-Fi isolation with a temporary hotspot + internet passthrough
+python main.py --hotspot
+
 # Write detailed debug logs to a file
 python main.py --log-level debug --log-file phone-slider.log
 ```
@@ -111,6 +114,18 @@ keys = ["shift", "f5"]
 color = "#37474f"
 size = "compact"
 ```
+
+## Institutional / Isolated Wi-Fi (`--hotspot`)
+
+Campus, corporate, and conference Wi-Fi networks often enable **AP/Client Isolation**, blocking direct connections between your phone and laptop on the same Wi-Fi.
+
+1. **Best-effort Laptop Hotspot (`--hotspot`):**
+   - **Linux:** Uses NetworkManager (`nmcli`). If you have Ethernet/USB tethering + Wi-Fi, it creates a shared Wi-Fi hotspot with NAT internet passthrough. If you are on single-radio Wi-Fi and your card supports `AP + managed` concurrency (checked by `--doctor`), it creates a temporary virtual AP interface (`ps-ap0`) on the active Wi-Fi channel and cleans it up on exit.
+   - **Windows 10/11:** Uses Windows Mobile Hotspot via PowerShell WinRT (`NetworkOperatorTetheringManager`) when supported by your Wi-Fi driver and system policy.
+   - Prints a scannable **Wi-Fi QR code** (`WIFI:...`) before the remote URL QR code.
+2. **Hardware/Policy Caveat & 100% Reliable Fallback:**
+   - Single-radio `AP + managed` concurrency is hardware- and channel-dependent (some adapters and 5 GHz DFS channels reject concurrent AP mode).
+   - If `--hotspot` is unsupported on your adapter/network, the simplest universal fallback (zero admin rights, works on every OS) is to turn on your **phone's Wi-Fi hotspot** (or USB tethering) and connect your laptop to it.
 
 ## Platform Notes
 
@@ -169,9 +184,11 @@ phone_slider/
 ├── main.py                     # Direct launcher wrapper
 ├── pyproject.toml              # Package metadata & CLI script entry
 ├── src/phone_slider/
+│   ├── _priv.py                # Shared privilege-elevation helpers
 │   ├── cli.py                  # Argument parsing & lifecycle management
 │   ├── config.py               # Profiles, validation, TOML/JSON loader
 │   ├── firewall.py             # Cross-distro Linux & Windows firewall advisor
+│   ├── hotspot.py              # Temporary Wi-Fi hotspot & AP+STA capability checks
 │   ├── network.py              # Offline-safe LAN IP & QR helpers
 │   ├── qr.py                   # Built-in pure-Python QR code encoder
 │   ├── server.py               # ThreadingHTTPServer & auth/API routing

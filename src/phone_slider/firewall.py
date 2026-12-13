@@ -9,14 +9,13 @@ import re
 import shutil
 import subprocess
 import sys
-from typing import Callable, Literal
+from typing import Callable
 
+from ._priv import CommandRunner, PrivilegeMode, run_privileged_command, select_privilege_mode
 from .network import detect_linux_default_interface, is_loopback_host
 
 logger = logging.getLogger(__name__)
 
-CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
-PrivilegeMode = Literal["direct", "native_polkit", "pkexec", "sudo"]
 VALID_ZONE_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,64}$")
 
 
@@ -294,17 +293,6 @@ def detect_firewall_advice(
     return None
 
 
-def _is_windows_admin() -> bool:
-    if sys.platform != "win32":
-        return False
-    try:
-        import ctypes
-
-        return bool(ctypes.windll.shell32.IsUserAnAdmin())
-    except Exception:
-        return False
-
-
 class TemporaryFirewallPort:
     """Manages opening a temporary firewall port for the server lifetime and removing it on exit."""
 
@@ -334,36 +322,15 @@ class TemporaryFirewallPort:
         self._opened = False
         self._priv_mode: PrivilegeMode | None = None
 
-    def _effective_is_root(self) -> bool:
-        if self._is_root is not None:
-            return self._is_root
-        if self._platform == "win32":
-            return _is_windows_admin()
-        return hasattr(os, "geteuid") and os.geteuid() == 0
-
-    def _effective_has_gui(self) -> bool:
-        if self._has_gui is not None:
-            return self._has_gui
-        return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
-
-    def _effective_has_tty(self) -> bool:
-        if self._has_tty is not None:
-            return self._has_tty
-        return sys.stdin.isatty()
-
     def _select_privilege_mode(self, *, uses_native_polkit: bool) -> PrivilegeMode | None:
-        if self._effective_is_root():
-            return "direct"
-        if self._platform == "win32":
-            return None
-        has_gui = self._effective_has_gui()
-        if uses_native_polkit and has_gui:
-            return "native_polkit"
-        if has_gui and self._which("pkexec"):
-            return "pkexec"
-        if self._effective_has_tty() and self._which("sudo"):
-            return "sudo"
-        return None
+        return select_privilege_mode(
+            platform=self._platform,
+            which=self._which,
+            uses_native_polkit=uses_native_polkit,
+            is_root_override=self._is_root,
+            has_gui_override=self._has_gui,
+            has_tty_override=self._has_tty,
+        )
 
     def _run_privileged(
         self,
@@ -372,24 +339,13 @@ class TemporaryFirewallPort:
         *,
         gui_timeout: float,
     ) -> subprocess.CompletedProcess[str]:
-        cmd = list(base_cmd)
-        if mode == "pkexec":
-            pkexec = self._which("pkexec")
-            if pkexec:
-                cmd = [pkexec, *cmd]
-        elif mode == "sudo":
-            sudo = self._which("sudo")
-            if sudo:
-                cmd = [sudo, *cmd]
-
-        interactive_tty = mode == "sudo"
-        timeout = None if interactive_tty else (15.0 if mode == "direct" else gui_timeout)
-        kwargs: dict[str, object] = {"timeout": timeout, "check": False}
-        if not interactive_tty:
-            kwargs["stdin"] = subprocess.DEVNULL
-            kwargs["capture_output"] = True
-            kwargs["text"] = True
-        return self._run(cmd, **kwargs)
+        return run_privileged_command(
+            base_cmd,
+            mode,
+            which=self._which,
+            run=self._run,
+            gui_timeout=gui_timeout,
+        )
 
     def detect(self) -> FirewallAdvice | None:
         """Detect the active firewall advice once and cache it."""

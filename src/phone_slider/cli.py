@@ -18,6 +18,7 @@ from .backends import AVAILABLE_BACKENDS, BackendError, create_backend, detect_b
 from .backends.linux_ydotool import candidate_ydotool_sockets, is_unix_socket_alive
 from .config import DEFAULT_HOST, DEFAULT_PORT, PROFILES, ConfigError, build_config
 from .firewall import TemporaryFirewallPort, detect_firewall_advice
+from .hotspot import HotspotSession, detect_hotspot_capability, format_wifi_qr_payload
 from .network import detect_local_ip, render_terminal_qr
 from .server import create_server
 
@@ -85,6 +86,26 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-firewall-check",
         action="store_true",
         help="Skip automatic firewall port opening and firewall checks on startup.",
+    )
+    parser.add_argument(
+        "--hotspot",
+        action="store_true",
+        help="Start a temporary Wi-Fi hotspot with internet passthrough (bypasses campus/AP isolation) and stop it on exit.",
+    )
+    parser.add_argument(
+        "--hotspot-ssid",
+        default=None,
+        help="Custom Wi-Fi SSID when using --hotspot on Linux (default: PhoneSlider-XXXX).",
+    )
+    parser.add_argument(
+        "--hotspot-password",
+        default=None,
+        help="Custom WPA2 passphrase (>=8 chars) when using --hotspot on Linux (default: random).",
+    )
+    parser.add_argument(
+        "--hotspot-ifname",
+        default=None,
+        help="Wi-Fi interface name (e.g. wlan0) for --hotspot on Linux.",
     )
     parser.add_argument(
         "--log-level",
@@ -158,6 +179,9 @@ def run_doctor(*, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> int:
     else:
         print(f"Firewall:        {advice.manager} ({advice.state})")
         print(advice.message)
+
+    hs_cap = detect_hotspot_capability()
+    print(f"Hotspot:         {hs_cap.mode} ({hs_cap.summary})")
     print("-" * 48)
     print("Diagnostics complete (no server started). Run without --doctor to start and display the URL + QR code.")
     return 0
@@ -224,9 +248,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     actual_port = server.server_address[1]
     display_ip = detect_local_ip() if config.host in ("0.0.0.0", "::", "") else config.host
-    url = f"http://{display_ip}:{actual_port}/{config.token}/"
+    fw_iface: str | None = None
 
     fw_session: TemporaryFirewallPort | None = None
+    hotspot_session: HotspotSession | None = None
 
     def _handle_sigterm(signum: int, frame: object) -> None:
         logger.info("Received SIGTERM; shutting down")
@@ -234,8 +259,41 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     previous_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
     try:
+        if args.hotspot:
+            print("[HOTSPOT] Starting temporary Wi-Fi hotspot with internet passthrough...")
+            candidate_hs = HotspotSession(
+                ssid=args.hotspot_ssid,
+                password=args.hotspot_password,
+                ifname=args.hotspot_ifname,
+            )
+            hs_res = candidate_hs.start()
+            if hs_res.started:
+                hotspot_session = candidate_hs
+                if hs_res.ap_ip:
+                    display_ip = hs_res.ap_ip
+                if hs_res.ap_iface:
+                    fw_iface = hs_res.ap_iface
+                print(
+                    f"[HOTSPOT] Active SSID: {hs_res.ssid!r} | Password: {hs_res.password!r} | AP IP: {display_ip}"
+                )
+                if not args.no_qr and hs_res.ssid:
+                    wifi_qr = render_terminal_qr(format_wifi_qr_payload(hs_res.ssid, hs_res.password))
+                    if wifi_qr:
+                        print("\n1) Scan to join Wi-Fi hotspot:")
+                        print(wifi_qr)
+            else:
+                print(f"[HOTSPOT] Could not start hotspot ({hs_res.reason}).")
+                if hs_res.fallback_advice:
+                    print(f"[HOTSPOT] Tip: {hs_res.fallback_advice}")
+
+        url = f"http://{display_ip}:{actual_port}/{config.token}/"
+
         if not args.no_firewall_check:
-            candidate_fw = TemporaryFirewallPort(config.host, actual_port)
+            candidate_fw = TemporaryFirewallPort(
+                config.host,
+                actual_port,
+                default_iface=fw_iface,
+            )
             advice = candidate_fw.detect()
             if advice is not None:
                 print(
@@ -267,7 +325,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not args.no_qr:
             qr = render_terminal_qr(url)
             if qr:
-                print("\nScan QR code:")
+                step_label = "2) Scan to open remote:" if hotspot_session else "Scan QR code:"
+                print(f"\n{step_label}")
                 print(qr)
 
         print("\nWaiting for connection... Press Ctrl+C to stop.", flush=True)
@@ -283,5 +342,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"[FIREWALL] Note: could not auto-remove temporary port {actual_port}; "
                 "it will clear on firewall reload/reboot."
             )
+        if hotspot_session is not None and not hotspot_session.stop():
+            print("[HOTSPOT] Note: could not automatically tear down the temporary hotspot.")
 
     return 0

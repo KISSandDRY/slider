@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 STATIC_MIME_TYPES: dict[str, str] = {
     "style.css": "text/css; charset=utf-8",
     "app.js": "application/javascript; charset=utf-8",
+    "favicon.svg": "image/svg+xml; charset=utf-8",
 }
 
 
@@ -49,6 +50,7 @@ class ServerState:
             "index.html": _load_web_asset("index.html"),
             "style.css": _load_web_asset("style.css"),
             "app.js": _load_web_asset("app.js"),
+            "favicon.svg": _load_web_asset("favicon.svg"),
         }
 
     def authorize(self, token_segment: str, client_ip: str) -> bool:
@@ -141,7 +143,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header(
                 "Content-Security-Policy",
-                "default-src 'self'; style-src 'self'; script-src 'self'; object-src 'none'; frame-ancestors 'none'",
+                "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'",
             )
             self.end_headers()
             if send_body:
@@ -162,6 +164,13 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         )
 
     def _handle_get_or_head(self, *, send_body: bool) -> None:
+        raw_path = urlsplit(self.path).path
+        if raw_path == "/favicon.ico":
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+
         subpath = self._parse_authorized_subpath()
         if subpath is None:
             self._send_forbidden(send_body=send_body)

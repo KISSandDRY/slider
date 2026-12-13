@@ -84,6 +84,15 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"/api/trigger/", js)
 
+        status, headers, svg = self._request("GET", f"/{self.token}/favicon.svg")
+        self.assertEqual(status, 200)
+        self.assertIn("image/svg+xml", headers["content-type"])
+        self.assertIn(b"<svg", svg)
+
+        status, _, ico = self._request("GET", "/favicon.ico")
+        self.assertEqual(status, 204)
+        self.assertEqual(ico, b"")
+
     def test_api_config_health_and_trigger(self) -> None:
         status, _, raw = self._request("GET", f"/{self.token}/api/config")
         self.assertEqual(status, 200)
