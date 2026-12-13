@@ -18,19 +18,10 @@ def is_loopback_host(host: str) -> bool:
     return host in ("127.0.0.1", "::1", "localhost")
 
 
-def _detect_linux_route_ip() -> str | None:
-    """Read the Linux default-route interface IP via /proc/net/route + ioctl.
-
-    Avoids calling ``socket.connect()`` on an external IP, which prevents
-    outbound application firewalls (e.g. OpenSnitch) from prompting on startup.
-    """
+def detect_linux_default_interface() -> str | None:
+    """Return the Linux default-route network interface name from /proc/net/route."""
     route_file = Path("/proc/net/route")
     if not route_file.is_file():
-        return None
-
-    try:
-        import fcntl
-    except ImportError:
         return None
 
     try:
@@ -49,17 +40,36 @@ def _detect_linux_route_ip() -> str | None:
             continue
         # RTF_UP (0x1) | RTF_GATEWAY (0x2) with default destination 0.0.0.0
         if destination == "00000000" and (flags & 0x3) == 0x3:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            try:
-                ifreq = struct.pack("256s", iface[:15].encode("ascii", errors="ignore"))
-                res = fcntl.ioctl(sock.fileno(), SIOCGIFADDR, ifreq)
-                ip = socket.inet_ntoa(res[20:24])
-                if ip and not ip.startswith("127."):
-                    return ip
-            except OSError:
-                continue
-            finally:
-                sock.close()
+            return iface
+    return None
+
+
+def _detect_linux_route_ip() -> str | None:
+    """Read the Linux default-route interface IP via /proc/net/route + ioctl.
+
+    Avoids calling ``socket.connect()`` on an external IP, which prevents
+    outbound application firewalls (e.g. OpenSnitch) from prompting on startup.
+    """
+    iface = detect_linux_default_interface()
+    if not iface:
+        return None
+
+    try:
+        import fcntl
+    except ImportError:
+        return None
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        ifreq = struct.pack("256s", iface[:15].encode("ascii", errors="ignore"))
+        res = fcntl.ioctl(sock.fileno(), SIOCGIFADDR, ifreq)
+        ip = socket.inet_ntoa(res[20:24])
+        if ip and not ip.startswith("127."):
+            return ip
+    except OSError:
+        return None
+    finally:
+        sock.close()
     return None
 
 

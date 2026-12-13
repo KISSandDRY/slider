@@ -23,6 +23,39 @@ class FirewallTests(unittest.TestCase):
 
         def fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
             invoked.append(cmd)
+            if cmd[0].endswith("systemctl"):
+                return SimpleNamespace(
+                    returncode=0 if cmd[-1] == "firewalld" else 3,
+                    stdout="",
+                    stderr="",
+                )
+            if "GENERAL.CON-UUID" in cmd:
+                return SimpleNamespace(returncode=0, stdout="uuid-123\n", stderr="")
+            if "connection.zone" in cmd:
+                return SimpleNamespace(returncode=0, stdout="home\n", stderr="")
+            return SimpleNamespace(returncode=1, stdout="", stderr="")
+
+        advice = detect_firewall_advice(
+            "0.0.0.0",
+            41458,
+            platform="linux",
+            which=lambda name: f"/usr/bin/{name}",
+            run=fake_run,
+            default_iface="wlan0",
+        )
+        self.assertIsNotNone(advice)
+        assert advice is not None
+        self.assertEqual(advice.manager, "firewalld")
+        self.assertEqual(advice.state, "active")
+        self.assertIn("(zone: home)", advice.message)
+        self.assertIn("--zone=home --add-port=41458/tcp", advice.message)
+        self.assertIn("--zone=home --remove-port=41458/tcp", advice.message)
+        self.assertNotIn("--permanent", advice.message)
+        # Must never run `firewall-cmd` (which could trigger a Polkit password prompt).
+        self.assertTrue(all("firewall-cmd" not in cmd[0] for cmd in invoked))
+
+    def test_firewalld_without_nm_zone_mentions_zone_flag(self) -> None:
+        def fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
             return SimpleNamespace(
                 returncode=0 if cmd[-1] == "firewalld" else 3,
                 stdout="",
@@ -33,18 +66,14 @@ class FirewallTests(unittest.TestCase):
             "0.0.0.0",
             41458,
             platform="linux",
-            which=lambda name: f"/usr/bin/{name}",
+            which=lambda name: f"/usr/bin/{name}" if name != "nmcli" else None,
             run=fake_run,
+            default_iface="wlan0",
         )
         self.assertIsNotNone(advice)
         assert advice is not None
-        self.assertEqual(advice.manager, "firewalld")
-        self.assertEqual(advice.state, "active")
-        self.assertIn("--add-port=41458/tcp", advice.message)
-        self.assertIn("--remove-port=41458/tcp", advice.message)
-        self.assertNotIn("--permanent", advice.message)
-        # Must never run `firewall-cmd` (which could trigger a Polkit password prompt).
-        self.assertTrue(all("firewall-cmd" not in cmd[0] for cmd in invoked))
+        self.assertIn("sudo firewall-cmd --add-port=41458/tcp", advice.message)
+        self.assertIn("--zone=<zone>", advice.message)
 
     def test_ufw_active_and_already_allowed_when_root(self) -> None:
         def fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:

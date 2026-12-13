@@ -109,11 +109,11 @@ size = "compact"
   Phone Slider automatically detects which Linux firewall service is active on startup (disable with `--no-firewall-check`) and prints **temporary, session-only** commands so you never leave ports permanently open:
   - **`firewalld`** (Fedora, Arch, RHEL):
     ```bash
-    # Temporary (automatically cleared on reload/reboot):
-    sudo firewall-cmd --add-port=41458/tcp
+    # Temporary (automatically cleared on reload/reboot; pass --zone=<zone> e.g. --zone=home if not in default zone):
+    sudo firewall-cmd --zone=home --add-port=41458/tcp
 
     # Or remove immediately after your presentation:
-    sudo firewall-cmd --remove-port=41458/tcp
+    sudo firewall-cmd --zone=home --remove-port=41458/tcp
     ```
   - **`ufw`** (Ubuntu, Debian, Mint):
     ```bash

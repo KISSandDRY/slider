@@ -10,9 +10,10 @@ import subprocess
 import sys
 from typing import Callable
 
-from .network import is_loopback_host
+from .network import detect_linux_default_interface, is_loopback_host
 
 CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
+VALID_ZONE_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,64}$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,14 +46,63 @@ def _is_systemd_service_active(
         return False
 
 
+def _detect_nm_zone(
+    *,
+    iface: str | None,
+    which: Callable[[str], str | None],
+    run: CommandRunner,
+) -> str | None:
+    """Query NetworkManager for the active connection's firewalld zone without Polkit."""
+    nmcli = which("nmcli")
+    if not nmcli or not iface:
+        return None
+    try:
+        uuid_res = run(
+            [nmcli, "-g", "GENERAL.CON-UUID", "dev", "show", iface],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        con_uuid = uuid_res.stdout.strip()
+        if uuid_res.returncode != 0 or not con_uuid or con_uuid == "--":
+            return None
+
+        zone_res = run(
+            [nmcli, "-g", "connection.zone", "con", "show", "uuid", con_uuid],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        zone = zone_res.stdout.strip()
+        if zone_res.returncode == 0 and VALID_ZONE_RE.match(zone):
+            return zone
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None
+
+
 def _check_firewalld(
     port: int,
     *,
     which: Callable[[str], str | None],
     run: CommandRunner,
+    default_iface: str | None = None,
 ) -> FirewallAdvice | None:
     if not which("firewall-cmd") or not _is_systemd_service_active("firewalld", which=which, run=run):
         return None
+
+    zone = _detect_nm_zone(iface=default_iface, which=which, run=run)
+    zone_flag = f"--zone={zone} " if zone else ""
+    zone_label = f" (zone: {zone})" if zone else ""
+    zone_note = (
+        ""
+        if zone
+        else "\n  (If your Wi-Fi uses a non-default zone like 'home', add '--zone=<zone>')"
+    )
 
     # Do not invoke `firewall-cmd --query-port` automatically: on systems where
     # Polkit gates firewalld queries, a background/timed-out check pops up an
@@ -61,11 +111,11 @@ def _check_firewalld(
         manager="firewalld",
         state="active",
         message=(
-            f"[TIP] firewalld is active; if your phone cannot connect on TCP port {port}:\n"
+            f"[TIP] firewalld is active{zone_label}; if your phone cannot connect on TCP port {port}:\n"
             f"  Allow temporarily for this session (no permanent rule):\n"
-            f"    sudo firewall-cmd --add-port={port}/tcp\n"
+            f"    sudo firewall-cmd {zone_flag}--add-port={port}/tcp\n"
             f"  Remove early when finished (otherwise resets on reload/reboot):\n"
-            f"    sudo firewall-cmd --remove-port={port}/tcp"
+            f"    sudo firewall-cmd {zone_flag}--remove-port={port}/tcp{zone_note}"
         ),
     )
 
@@ -168,6 +218,7 @@ def detect_firewall_advice(
     platform: str | None = None,
     which: Callable[[str], str | None] = shutil.which,
     run: CommandRunner = subprocess.run,
+    default_iface: str | None = None,
 ) -> FirewallAdvice | None:
     """Detect the active firewall and return temporary allow/cleanup guidance if needed."""
     if is_loopback_host(host) or port <= 0:
@@ -175,7 +226,11 @@ def detect_firewall_advice(
 
     plat = platform if platform is not None else sys.platform
     if plat.startswith("linux"):
-        for detector in _LINUX_DETECTORS:
+        iface = default_iface if default_iface is not None else detect_linux_default_interface()
+        advice = _check_firewalld(port, which=which, run=run, default_iface=iface)
+        if advice is not None:
+            return advice
+        for detector in _LINUX_DETECTORS[1:]:
             advice = detector(port, which=which, run=run)
             if advice is not None:
                 return advice
