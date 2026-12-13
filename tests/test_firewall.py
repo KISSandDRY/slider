@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from pathlib import Path
-import subprocess
 import sys
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -18,69 +18,14 @@ class FirewallTests(unittest.TestCase):
         self.assertIsNone(detect_firewall_advice("127.0.0.1", 41458, platform="linux"))
         self.assertIsNone(detect_firewall_advice("localhost", 41458, platform="win32"))
 
-    def test_firewalld_blocked_warns_without_permanent_flag(self) -> None:
+    def test_firewalld_active_gives_temp_tip_without_invoking_firewall_cmd(self) -> None:
+        invoked: list[list[str]] = []
+
         def fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
-            if "is-active" in cmd:
-                return SimpleNamespace(returncode=0 if cmd[-1] == "firewalld" else 3, stdout="", stderr="")
-            return SimpleNamespace(returncode=1, stdout="no\n", stderr="")
-
-        advice = detect_firewall_advice(
-            "0.0.0.0",
-            41458,
-            platform="linux",
-            which=lambda name: f"/usr/bin/{name}",
-            run=fake_run,
-        )
-        self.assertIsNotNone(advice)
-        assert advice is not None
-        self.assertEqual(advice.manager, "firewalld")
-        self.assertEqual(advice.state, "blocked")
-        self.assertIn("--add-port=41458/tcp", advice.message)
-        self.assertIn("--remove-port=41458/tcp", advice.message)
-        self.assertNotIn("--permanent", advice.message)
-
-    def test_firewalld_open_returns_none(self) -> None:
-        def fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
-            if "is-active" in cmd:
-                return SimpleNamespace(returncode=0 if cmd[-1] == "firewalld" else 3, stdout="", stderr="")
-            return SimpleNamespace(returncode=0, stdout="yes\n", stderr="")
-
-        advice = detect_firewall_advice(
-            "0.0.0.0",
-            41458,
-            platform="linux",
-            which=lambda name: f"/usr/bin/{name}",
-            run=fake_run,
-        )
-        self.assertIsNone(advice)
-
-    def test_firewalld_query_timeout_still_gives_active_tip(self) -> None:
-        def fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
-            if "is-active" in cmd:
-                return SimpleNamespace(returncode=0 if cmd[-1] == "firewalld" else 3, stdout="", stderr="")
-            raise subprocess.TimeoutExpired(cmd=cmd, timeout=2.5)
-
-        advice = detect_firewall_advice(
-            "0.0.0.0",
-            41458,
-            platform="linux",
-            which=lambda name: f"/usr/bin/{name}",
-            run=fake_run,
-        )
-        self.assertIsNotNone(advice)
-        assert advice is not None
-        self.assertEqual(advice.manager, "firewalld")
-        self.assertEqual(advice.state, "active")
-        self.assertIn("--add-port=41458/tcp", advice.message)
-        self.assertNotIn("--permanent", advice.message)
-
-    def test_ufw_active_and_already_allowed(self) -> None:
-        def fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
-            if "is-active" in cmd:
-                return SimpleNamespace(returncode=0 if cmd[-1] == "ufw" else 3, stdout="", stderr="")
+            invoked.append(cmd)
             return SimpleNamespace(
-                returncode=0,
-                stdout="Status: active\n\nTo Action From\n-- ------ ----\n41458/tcp ALLOW Anywhere\n",
+                returncode=0 if cmd[-1] == "firewalld" else 3,
+                stdout="",
                 stderr="",
             )
 
@@ -91,46 +36,57 @@ class FirewallTests(unittest.TestCase):
             which=lambda name: f"/usr/bin/{name}",
             run=fake_run,
         )
-        self.assertIsNone(advice)
-
-    def test_firewalld_query_timeout_still_gives_active_tip(self) -> None:
-        def fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
-            if "is-active" in cmd:
-                return SimpleNamespace(returncode=0 if cmd[-1] == "firewalld" else 3, stdout="", stderr="")
-            raise subprocess.TimeoutExpired(cmd=cmd, timeout=2.5)
-
-        advice = detect_firewall_advice(
-            "0.0.0.0",
-            41458,
-            platform="linux",
-            which=lambda name: f"/usr/bin/{name}",
-            run=fake_run,
-        )
         self.assertIsNotNone(advice)
         assert advice is not None
         self.assertEqual(advice.manager, "firewalld")
         self.assertEqual(advice.state, "active")
         self.assertIn("--add-port=41458/tcp", advice.message)
+        self.assertIn("--remove-port=41458/tcp", advice.message)
         self.assertNotIn("--permanent", advice.message)
+        # Must never run `firewall-cmd` (which could trigger a Polkit password prompt).
+        self.assertTrue(all("firewall-cmd" not in cmd[0] for cmd in invoked))
 
-    def test_ufw_active_unreadable_status_gives_temp_tip(self) -> None:
+    def test_ufw_active_and_already_allowed_when_root(self) -> None:
         def fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
             if "is-active" in cmd:
                 return SimpleNamespace(returncode=0 if cmd[-1] == "ufw" else 3, stdout="", stderr="")
-            return SimpleNamespace(returncode=1, stdout="", stderr="ERROR: You need to be root")
+            return SimpleNamespace(
+                returncode=0,
+                stdout="Status: active\n\nTo Action From\n-- ------ ----\n41458/tcp ALLOW Anywhere\n",
+                stderr="",
+            )
 
-        advice = detect_firewall_advice(
-            "0.0.0.0",
-            41458,
-            platform="linux",
-            which=lambda name: f"/usr/bin/{name}",
-            run=fake_run,
-        )
+        with patch("phone_slider.firewall.os.geteuid", return_value=0, create=True):
+            advice = detect_firewall_advice(
+                "0.0.0.0",
+                41458,
+                platform="linux",
+                which=lambda name: f"/usr/bin/{name}",
+                run=fake_run,
+            )
+        self.assertIsNone(advice)
+
+    def test_ufw_active_non_root_gives_temp_tip_without_running_ufw(self) -> None:
+        invoked: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+            invoked.append(cmd)
+            return SimpleNamespace(returncode=0 if cmd[-1] == "ufw" else 3, stdout="", stderr="")
+
+        with patch("phone_slider.firewall.os.geteuid", return_value=1000, create=True):
+            advice = detect_firewall_advice(
+                "0.0.0.0",
+                41458,
+                platform="linux",
+                which=lambda name: f"/usr/bin/{name}",
+                run=fake_run,
+            )
         self.assertIsNotNone(advice)
         assert advice is not None
         self.assertEqual(advice.manager, "ufw")
         self.assertIn("sudo ufw allow 41458/tcp", advice.message)
         self.assertIn("sudo ufw delete allow 41458/tcp", advice.message)
+        self.assertTrue(all("ufw" not in cmd[0] for cmd in invoked))
 
     def test_nftables_and_iptables_detection(self) -> None:
         for svc in ("nftables", "iptables"):

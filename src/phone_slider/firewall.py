@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 import re
 import shutil
 import subprocess
@@ -50,35 +51,17 @@ def _check_firewalld(
     which: Callable[[str], str | None],
     run: CommandRunner,
 ) -> FirewallAdvice | None:
-    firewall_cmd = which("firewall-cmd")
-    if not firewall_cmd or not _is_systemd_service_active("firewalld", which=which, run=run):
-        return None
-    try:
-        query = run(
-            [firewall_cmd, f"--query-port={port}/tcp"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=2.5,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        query = None
-
-    if query is not None and query.returncode == 0:
+    if not which("firewall-cmd") or not _is_systemd_service_active("firewalld", which=which, run=run):
         return None
 
-    blocked = query is not None and query.returncode == 1
-    header = (
-        f"[WARNING] firewalld is active and TCP port {port} is blocked."
-        if blocked
-        else f"[TIP] firewalld is active; if your phone cannot connect on TCP port {port}:"
-    )
+    # Do not invoke `firewall-cmd --query-port` automatically: on systems where
+    # Polkit gates firewalld queries, a background/timed-out check pops up an
+    # unexpected password dialog and closes it mid-typing.
     return FirewallAdvice(
         manager="firewalld",
-        state="blocked" if blocked else "active",
+        state="active",
         message=(
-            f"{header}\n"
+            f"[TIP] firewalld is active; if your phone cannot connect on TCP port {port}:\n"
             f"  Allow temporarily for this session (no permanent rule):\n"
             f"    sudo firewall-cmd --add-port={port}/tcp\n"
             f"  Remove early when finished (otherwise resets on reload/reboot):\n"
@@ -97,25 +80,26 @@ def _check_ufw(
     if not ufw or not _is_systemd_service_active("ufw", which=which, run=run):
         return None
 
-    # `ufw status` typically requires root; if readable, avoid warning when already allowed.
-    try:
-        status = run(
-            [ufw, "status"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=3,
-            check=False,
-        )
-        if status.returncode == 0:
-            out = status.stdout
-            if "Status: inactive" in out:
-                return None
-            port_re = re.compile(rf"(?m)^\s*{port}(?:/tcp)?\b.*\bALLOW\b")
-            if port_re.search(out):
-                return None
-    except (OSError, subprocess.SubprocessError):
-        pass
+    # `ufw status` requires root; only invoke it when already running as root.
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        try:
+            status = run(
+                [ufw, "status"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if status.returncode == 0:
+                out = status.stdout
+                if "Status: inactive" in out:
+                    return None
+                port_re = re.compile(rf"(?m)^\s*{port}(?:/tcp)?\b.*\bALLOW\b")
+                if port_re.search(out):
+                    return None
+        except (OSError, subprocess.SubprocessError):
+            pass
 
     return FirewallAdvice(
         manager="ufw",
