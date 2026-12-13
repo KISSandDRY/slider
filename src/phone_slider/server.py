@@ -104,6 +104,9 @@ class PhoneSliderHTTPServer(ThreadingHTTPServer):
         self.state = state
         super().__init__(server_address, RemoteRequestHandler)
 
+    def handle_error(self, request: object, client_address: tuple[str, int] | object) -> None:
+        logger.debug("Unhandled socket error from %s", client_address, exc_info=True)
+
 
 class RemoteRequestHandler(BaseHTTPRequestHandler):
     """HTTP handler serving the remote UI and dispatching action triggers."""
@@ -126,29 +129,42 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         status: HTTPStatus,
         body: bytes,
         content_type: str,
+        *,
+        send_body: bool = True,
     ) -> None:
         try:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; style-src 'self'; script-src 'self'; object-src 'none'; frame-ancestors 'none'",
+            )
             self.end_headers()
-            self.wfile.write(body)
+            if send_body:
+                self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
             logger.debug("Client disconnected before response completed (%s)", self.client_address[0])
 
-    def _send_json(self, status: HTTPStatus, payload: dict[str, Any]) -> None:
+    def _send_json(self, status: HTTPStatus, payload: dict[str, Any], *, send_body: bool = True) -> None:
         encoded = json.dumps(payload).encode("utf-8")
-        self._send_bytes(status, encoded, "application/json; charset=utf-8")
+        self._send_bytes(status, encoded, "application/json; charset=utf-8", send_body=send_body)
 
-    def _send_forbidden(self) -> None:
-        self._send_bytes(HTTPStatus.FORBIDDEN, b"Forbidden", "text/plain; charset=utf-8")
+    def _send_forbidden(self, *, send_body: bool = True) -> None:
+        self._send_bytes(
+            HTTPStatus.FORBIDDEN,
+            b"Forbidden",
+            "text/plain; charset=utf-8",
+            send_body=send_body,
+        )
 
-    def do_GET(self) -> None:
+    def _handle_get_or_head(self, *, send_body: bool) -> None:
         subpath = self._parse_authorized_subpath()
         if subpath is None:
-            self._send_forbidden()
+            self._send_forbidden(send_body=send_body)
             return
 
         if not subpath:
@@ -156,12 +172,14 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 self.send_response(HTTPStatus.FOUND)
                 self.send_header("Location", f"/{self.server.state.config.token}/")
                 self.send_header("Cache-Control", "no-store")
+                self.send_header("Referrer-Policy", "no-referrer")
                 self.end_headers()
                 return
             self._send_bytes(
                 HTTPStatus.OK,
                 self.server.state._assets["index.html"],
                 "text/html; charset=utf-8",
+                send_body=send_body,
             )
             return
 
@@ -171,21 +189,29 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 HTTPStatus.OK,
                 self.server.state._assets[filename],
                 STATIC_MIME_TYPES[filename],
+                send_body=send_body,
             )
             return
 
         if subpath == ["api", "config"]:
-            self._send_json(HTTPStatus.OK, self.server.state.config.to_public_dict())
+            self._send_json(HTTPStatus.OK, self.server.state.config.to_public_dict(), send_body=send_body)
             return
 
         if subpath == ["api", "health"]:
             self._send_json(
                 HTTPStatus.OK,
                 {"ok": True, "backend": self.server.state.backend.name},
+                send_body=send_body,
             )
             return
 
-        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
+        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"}, send_body=send_body)
+
+    def do_GET(self) -> None:
+        self._handle_get_or_head(send_body=True)
+
+    def do_HEAD(self) -> None:
+        self._handle_get_or_head(send_body=False)
 
     def do_POST(self) -> None:
         subpath = self._parse_authorized_subpath()

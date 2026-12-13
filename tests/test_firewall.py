@@ -1,4 +1,4 @@
-"""Tests for cross-distro Linux and Windows firewall detection."""
+"""Tests for cross-distro Linux and Windows firewall detection and temporary port management."""
 
 from __future__ import annotations
 
@@ -10,7 +10,14 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider.firewall import detect_firewall_advice  # noqa: E402
+from phone_slider.firewall import TemporaryFirewallPort, detect_firewall_advice  # noqa: E402
+
+
+def _make_systemd_runner(active_unit: str | None) -> object:
+    def _status_lines(services: list[str]) -> str:
+        return "\n".join("active" if s == active_unit else "inactive" for s in services) + "\n"
+
+    return _status_lines
 
 
 class FirewallTests(unittest.TestCase):
@@ -24,11 +31,8 @@ class FirewallTests(unittest.TestCase):
         def fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
             invoked.append(cmd)
             if cmd[0].endswith("systemctl"):
-                return SimpleNamespace(
-                    returncode=0 if cmd[-1] == "firewalld" else 3,
-                    stdout="",
-                    stderr="",
-                )
+                lines = "\n".join("active" if s == "firewalld" else "inactive" for s in cmd[2:])
+                return SimpleNamespace(returncode=1, stdout=lines + "\n", stderr="")
             if "GENERAL.CON-UUID" in cmd:
                 return SimpleNamespace(returncode=0, stdout="uuid-123\n", stderr="")
             if "connection.zone" in cmd:
@@ -51,16 +55,12 @@ class FirewallTests(unittest.TestCase):
         self.assertIn("--zone=home --add-port=41458/tcp", advice.message)
         self.assertIn("--zone=home --remove-port=41458/tcp", advice.message)
         self.assertNotIn("--permanent", advice.message)
-        # Must never run `firewall-cmd` (which could trigger a Polkit password prompt).
         self.assertTrue(all("firewall-cmd" not in cmd[0] for cmd in invoked))
 
     def test_firewalld_without_nm_zone_mentions_zone_flag(self) -> None:
         def fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
-            return SimpleNamespace(
-                returncode=0 if cmd[-1] == "firewalld" else 3,
-                stdout="",
-                stderr="",
-            )
+            lines = "\n".join("active" if s == "firewalld" else "inactive" for s in cmd[2:])
+            return SimpleNamespace(returncode=1, stdout=lines + "\n", stderr="")
 
         advice = detect_firewall_advice(
             "0.0.0.0",
@@ -77,8 +77,9 @@ class FirewallTests(unittest.TestCase):
 
     def test_ufw_active_and_already_allowed_when_root(self) -> None:
         def fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
-            if "is-active" in cmd:
-                return SimpleNamespace(returncode=0 if cmd[-1] == "ufw" else 3, stdout="", stderr="")
+            if cmd[0].endswith("systemctl"):
+                lines = "\n".join("active" if s == "ufw" else "inactive" for s in cmd[2:])
+                return SimpleNamespace(returncode=1, stdout=lines + "\n", stderr="")
             return SimpleNamespace(
                 returncode=0,
                 stdout="Status: active\n\nTo Action From\n-- ------ ----\n41458/tcp ALLOW Anywhere\n",
@@ -100,7 +101,8 @@ class FirewallTests(unittest.TestCase):
 
         def fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
             invoked.append(cmd)
-            return SimpleNamespace(returncode=0 if cmd[-1] == "ufw" else 3, stdout="", stderr="")
+            lines = "\n".join("active" if s == "ufw" else "inactive" for s in cmd[2:])
+            return SimpleNamespace(returncode=1, stdout=lines + "\n", stderr="")
 
         with patch("phone_slider.firewall.os.geteuid", return_value=1000, create=True):
             advice = detect_firewall_advice(
@@ -120,11 +122,8 @@ class FirewallTests(unittest.TestCase):
     def test_nftables_and_iptables_detection(self) -> None:
         for svc in ("nftables", "iptables"):
             def fake_run(cmd: list[str], target: str = svc, **kwargs: object) -> SimpleNamespace:
-                return SimpleNamespace(
-                    returncode=0 if cmd[-1] == target else 3,
-                    stdout="",
-                    stderr="",
-                )
+                lines = "\n".join("active" if s == target else "inactive" for s in cmd[2:])
+                return SimpleNamespace(returncode=1, stdout=lines + "\n", stderr="")
 
             advice = detect_firewall_advice(
                 "0.0.0.0",
@@ -153,18 +152,15 @@ class TemporaryFirewallPortTests(unittest.TestCase):
         def fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
             calls.append(cmd)
             if cmd[0].endswith("systemctl"):
-                return SimpleNamespace(
-                    returncode=0 if cmd[-1] == "firewalld" else 3,
-                    stdout="",
-                    stderr="",
-                )
+                lines = "\n".join("active" if s == "firewalld" else "inactive" for s in cmd[2:])
+                return SimpleNamespace(returncode=1, stdout=lines + "\n", stderr="")
             if "GENERAL.CON-UUID" in cmd:
                 return SimpleNamespace(returncode=0, stdout="uuid-1\n", stderr="")
             if "connection.zone" in cmd:
                 return SimpleNamespace(returncode=0, stdout="home\n", stderr="")
             return SimpleNamespace(returncode=0, stdout="success\n", stderr="")
 
-        session = __import__("phone_slider.firewall", fromlist=["TemporaryFirewallPort"]).TemporaryFirewallPort(
+        session = TemporaryFirewallPort(
             "0.0.0.0",
             41458,
             platform="linux",
@@ -186,18 +182,13 @@ class TemporaryFirewallPortTests(unittest.TestCase):
     def test_cancelled_polkit_falls_back_to_cli_commands(self) -> None:
         def fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
             if cmd[0].endswith("systemctl"):
-                return SimpleNamespace(
-                    returncode=0 if cmd[-1] == "firewalld" else 3,
-                    stdout="",
-                    stderr="",
-                )
+                lines = "\n".join("active" if s == "firewalld" else "inactive" for s in cmd[2:])
+                return SimpleNamespace(returncode=1, stdout=lines + "\n", stderr="")
             if "GENERAL.CON-UUID" in cmd:
                 return SimpleNamespace(returncode=0, stdout="uuid-1\n", stderr="")
             if "connection.zone" in cmd:
                 return SimpleNamespace(returncode=0, stdout="home\n", stderr="")
             return SimpleNamespace(returncode=126, stdout="", stderr="Authorization failed")
-
-        from phone_slider.firewall import TemporaryFirewallPort
 
         session = TemporaryFirewallPort(
             "0.0.0.0",
@@ -219,9 +210,8 @@ class TemporaryFirewallPortTests(unittest.TestCase):
 
     def test_non_interactive_ufw_returns_fallback_advice(self) -> None:
         def fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
-            return SimpleNamespace(returncode=0 if cmd[-1] == "ufw" else 3, stdout="", stderr="")
-
-        from phone_slider.firewall import TemporaryFirewallPort
+            lines = "\n".join("active" if s == "ufw" else "inactive" for s in cmd[2:])
+            return SimpleNamespace(returncode=1, stdout=lines + "\n", stderr="")
 
         with patch("phone_slider.firewall.os.geteuid", return_value=1000, create=True):
             session = TemporaryFirewallPort(

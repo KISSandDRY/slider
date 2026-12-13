@@ -52,6 +52,10 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(ConfigError):
             RemoteConfig(actions=(a1, a2))
 
+    def test_unsafe_color_rejected(self) -> None:
+        with self.assertRaises(ConfigError):
+            ActionConfig("bad", "Bad", ("left",), color="red; background:url(x)")
+
     def test_load_toml_and_cli_overrides(self) -> None:
         toml_content = """
 title = "Custom TOML"

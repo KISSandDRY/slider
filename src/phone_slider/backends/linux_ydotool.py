@@ -153,6 +153,7 @@ class YdotoolBackend(InputBackend):
         self._startup_timeout = startup_timeout
         self._ydotool_bin: str | None = None
         self._socket_path: Path | None = None
+        self._ydotool_env: dict[str, str] | None = None
         self._daemon_proc: subprocess.Popen[bytes] | None = None
         self._temp_dir: tempfile.TemporaryDirectory[str] | None = None
         self._atexit_registered = False
@@ -171,7 +172,7 @@ class YdotoolBackend(InputBackend):
 
         for candidate in candidate_ydotool_sockets():
             if is_unix_socket_alive(candidate):
-                self._socket_path = candidate
+                self._set_socket(candidate)
                 logger.info("Connected to existing ydotoold socket at %s", candidate)
                 return
 
@@ -182,6 +183,12 @@ class YdotoolBackend(InputBackend):
             )
 
         self._start_managed_daemon()
+
+    def _set_socket(self, socket_path: Path) -> None:
+        self._socket_path = socket_path
+        env = os.environ.copy()
+        env["YDOTOOL_SOCKET"] = str(socket_path)
+        self._ydotool_env = env
 
     def _start_managed_daemon(self) -> None:
         ydotoold_bin = shutil.which("ydotoold")
@@ -203,18 +210,20 @@ class YdotoolBackend(InputBackend):
         )
         self._daemon_proc = proc
 
+        poll_delay = 0.01
         deadline = time.monotonic() + self._startup_timeout
         while time.monotonic() < deadline:
             if is_unix_socket_alive(socket_path):
-                self._socket_path = socket_path
+                self._set_socket(socket_path)
                 if not self._atexit_registered:
                     atexit.register(self.stop)
                     self._atexit_registered = True
-                logger.info("Managed ydotoold daemon is ready.")
+                logger.info("Managed ydotoold daemon is ready (pid=%s).", proc.pid)
                 return
             if proc.poll() is not None:
                 break
-            time.sleep(0.05)
+            time.sleep(poll_delay)
+            poll_delay = min(poll_delay * 2, 0.05)
 
         stderr_text = ""
         if proc.poll() is not None and proc.stderr is not None:
@@ -254,8 +263,8 @@ class YdotoolBackend(InputBackend):
             raise BackendError("Managed ydotoold daemon exited unexpectedly.")
 
         args = resolve_ydotool_keycodes(keys)
-        env = os.environ.copy()
-        if self._socket_path is not None:
-            env["YDOTOOL_SOCKET"] = str(self._socket_path)
-
-        run_input_command([self._ydotool_bin, "key", *args], tool_name="ydotool", env=env)
+        run_input_command(
+            [self._ydotool_bin, "key", *args],
+            tool_name="ydotool",
+            env=self._ydotool_env,
+        )

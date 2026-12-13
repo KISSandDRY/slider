@@ -13,6 +13,7 @@ from typing import Any
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 41458
 VALID_ACTION_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
+VALID_COLOR_RE = re.compile(r"^[a-zA-Z0-9#(),.% -]{1,40}$")
 VALID_SIZES = frozenset({"large", "normal", "compact"})
 
 
@@ -44,6 +45,10 @@ class ActionConfig:
             raise ConfigError(
                 f"Invalid size {self.size!r} for action {self.id!r}; "
                 f"expected one of {sorted(VALID_SIZES)}."
+            )
+        if not VALID_COLOR_RE.match(self.color):
+            raise ConfigError(
+                f"Invalid color {self.color!r} for action {self.id!r}."
             )
 
     def to_public_dict(self) -> dict[str, Any]:

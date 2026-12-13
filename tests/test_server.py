@@ -67,7 +67,14 @@ class ServerTests(unittest.TestCase):
         status, headers, body = self._request("GET", f"/{self.token}/")
         self.assertEqual(status, 200)
         self.assertIn("text/html", headers["content-type"])
+        self.assertEqual(headers["referrer-policy"], "no-referrer")
+        self.assertIn("default-src 'self'", headers["content-security-policy"])
         self.assertIn(b"app.js", body)
+
+        status, headers, head_body = self._request("HEAD", f"/{self.token}/")
+        self.assertEqual(status, 200)
+        self.assertEqual(head_body, b"")
+        self.assertEqual(headers["content-length"], str(len(body)))
 
         status, _, css = self._request("GET", f"/{self.token}/style.css")
         self.assertEqual(status, 200)

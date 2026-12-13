@@ -9,13 +9,14 @@ import re
 import shutil
 import subprocess
 import sys
-from typing import Callable
+from typing import Callable, Literal
 
 from .network import detect_linux_default_interface, is_loopback_host
 
 logger = logging.getLogger(__name__)
 
 CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
+PrivilegeMode = Literal["direct", "native_polkit", "pkexec", "sudo"]
 VALID_ZONE_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,64}$")
 
 
@@ -41,25 +42,36 @@ class FirewallOpenResult:
     fallback_message: str = ""
 
 
-def _is_systemd_service_active(
-    service: str,
+def _active_systemd_services(
+    services: tuple[str, ...],
     *,
     which: Callable[[str], str | None],
     run: CommandRunner,
-) -> bool:
+) -> set[str]:
+    """Query active states for multiple systemd units in a single subprocess call."""
+    if not services:
+        return set()
     systemctl = which("systemctl")
     if not systemctl:
-        return False
+        return set()
     try:
         res = run(
-            [systemctl, "is-active", "--quiet", service],
+            [systemctl, "is-active", *services],
             stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
             timeout=2,
             check=False,
         )
-        return res.returncode == 0
     except (OSError, subprocess.SubprocessError):
-        return False
+        return set()
+
+    lines = [line.strip() for line in res.stdout.splitlines()]
+    return {
+        svc
+        for svc, status in zip(services, lines)
+        if status in ("active", "activating")
+    }
 
 
 def _detect_nm_zone(
@@ -101,17 +113,14 @@ def _detect_nm_zone(
     return None
 
 
-def _check_firewalld(
+def _build_firewalld_advice(
     port: int,
+    firewall_cmd: str,
     *,
     which: Callable[[str], str | None],
     run: CommandRunner,
-    default_iface: str | None = None,
-) -> FirewallAdvice | None:
-    firewall_cmd = which("firewall-cmd")
-    if not firewall_cmd or not _is_systemd_service_active("firewalld", which=which, run=run):
-        return None
-
+    default_iface: str | None,
+) -> FirewallAdvice:
     zone = _detect_nm_zone(iface=default_iface, which=which, run=run)
     zone_args = (f"--zone={zone}",) if zone else ()
     zone_flag = f"--zone={zone} " if zone else ""
@@ -138,17 +147,12 @@ def _check_firewalld(
     )
 
 
-def _check_ufw(
+def _build_ufw_advice(
     port: int,
+    ufw: str,
     *,
-    which: Callable[[str], str | None],
     run: CommandRunner,
 ) -> FirewallAdvice | None:
-    ufw = which("ufw")
-    if not ufw or not _is_systemd_service_active("ufw", which=which, run=run):
-        return None
-
-    # `ufw status` requires root; only invoke it when already running as root.
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         try:
             status = run(
@@ -160,11 +164,9 @@ def _check_ufw(
                 check=False,
             )
             if status.returncode == 0:
-                out = status.stdout
-                if "Status: inactive" in out:
+                if "Status: inactive" in status.stdout:
                     return None
-                port_re = re.compile(rf"(?m)^\s*{port}(?:/tcp)?\b.*\bALLOW\b")
-                if port_re.search(out):
+                if re.search(rf"(?m)^\s*{port}(?:/tcp)?\b.*\bALLOW\b", status.stdout):
                     return None
         except (OSError, subprocess.SubprocessError):
             pass
@@ -184,14 +186,7 @@ def _check_ufw(
     )
 
 
-def _check_nftables(
-    port: int,
-    *,
-    which: Callable[[str], str | None],
-    run: CommandRunner,
-) -> FirewallAdvice | None:
-    if not which("nft") or not _is_systemd_service_active("nftables", which=which, run=run):
-        return None
+def _build_nftables_advice(port: int) -> FirewallAdvice:
     return FirewallAdvice(
         manager="nftables",
         state="active",
@@ -202,15 +197,7 @@ def _check_nftables(
     )
 
 
-def _check_iptables(
-    port: int,
-    *,
-    which: Callable[[str], str | None],
-    run: CommandRunner,
-) -> FirewallAdvice | None:
-    iptables = which("iptables")
-    if not iptables or not _is_systemd_service_active("iptables", which=which, run=run):
-        return None
+def _build_iptables_advice(port: int, iptables: str) -> FirewallAdvice:
     return FirewallAdvice(
         manager="iptables",
         state="active",
@@ -226,11 +213,39 @@ def _check_iptables(
     )
 
 
-_LINUX_DETECTORS = (
-    _check_firewalld,
-    _check_ufw,
-    _check_nftables,
-    _check_iptables,
+def _build_windows_advice(port: int, ps: str) -> FirewallAdvice:
+    rule_name = f"Phone Slider (TCP {port})"
+    return FirewallAdvice(
+        manager="windows",
+        state="active",
+        message=(
+            f"[TIP] On Windows, ensure your Wi-Fi is set to 'Private' and allow Python in "
+            f"Windows Defender Firewall (or add & remove a temporary rule for TCP {port}):\n"
+            f'  New-NetFirewallRule -DisplayName "{rule_name}" -Direction Inbound '
+            f"-Protocol TCP -LocalPort {port} -Action Allow -Profile Private\n"
+            f'  Remove-NetFirewallRule -DisplayName "{rule_name}"'
+        ),
+        open_cmd=(
+            ps,
+            "-NoProfile",
+            "-Command",
+            f"New-NetFirewallRule -DisplayName '{rule_name}' -Direction Inbound "
+            f"-Protocol TCP -LocalPort {port} -Action Allow -Profile Private",
+        ),
+        close_cmd=(
+            ps,
+            "-NoProfile",
+            "-Command",
+            f"Remove-NetFirewallRule -DisplayName '{rule_name}'",
+        ),
+    )
+
+
+_LINUX_SERVICE_BINS: tuple[tuple[str, str], ...] = (
+    ("firewalld", "firewall-cmd"),
+    ("ufw", "ufw"),
+    ("nftables", "nft"),
+    ("iptables", "iptables"),
 )
 
 
@@ -249,43 +264,32 @@ def detect_firewall_advice(
 
     plat = platform if platform is not None else sys.platform
     if plat.startswith("linux"):
-        iface = default_iface if default_iface is not None else detect_linux_default_interface()
-        advice = _check_firewalld(port, which=which, run=run, default_iface=iface)
-        if advice is not None:
-            return advice
-        for detector in _LINUX_DETECTORS[1:]:
-            advice = detector(port, which=which, run=run)
-            if advice is not None:
-                return advice
+        available_bins: dict[str, str] = {}
+        for service, binary_name in _LINUX_SERVICE_BINS:
+            resolved = which(binary_name)
+            if resolved:
+                available_bins[service] = resolved
+
+        active = _active_systemd_services(tuple(available_bins), which=which, run=run)
+        if "firewalld" in active:
+            iface = default_iface if default_iface is not None else detect_linux_default_interface()
+            return _build_firewalld_advice(
+                port,
+                available_bins["firewalld"],
+                which=which,
+                run=run,
+                default_iface=iface,
+            )
+        if "ufw" in active:
+            return _build_ufw_advice(port, available_bins["ufw"], run=run)
+        if "nftables" in active:
+            return _build_nftables_advice(port)
+        if "iptables" in active:
+            return _build_iptables_advice(port, available_bins["iptables"])
         return None
 
     if plat == "win32":
-        rule_name = f"Phone Slider (TCP {port})"
-        ps = which("powershell") or "powershell"
-        return FirewallAdvice(
-            manager="windows",
-            state="active",
-            message=(
-                f"[TIP] On Windows, ensure your Wi-Fi is set to 'Private' and allow Python in "
-                f"Windows Defender Firewall (or add & remove a temporary rule for TCP {port}):\n"
-                f'  New-NetFirewallRule -DisplayName "{rule_name}" -Direction Inbound '
-                f"-Protocol TCP -LocalPort {port} -Action Allow -Profile Private\n"
-                f'  Remove-NetFirewallRule -DisplayName "{rule_name}"'
-            ),
-            open_cmd=(
-                ps,
-                "-NoProfile",
-                "-Command",
-                f"New-NetFirewallRule -DisplayName '{rule_name}' -Direction Inbound "
-                f"-Protocol TCP -LocalPort {port} -Action Allow -Profile Private",
-            ),
-            close_cmd=(
-                ps,
-                "-NoProfile",
-                "-Command",
-                f"Remove-NetFirewallRule -DisplayName '{rule_name}'",
-            ),
-        )
+        return _build_windows_advice(port, which("powershell") or "powershell")
 
     return None
 
@@ -328,8 +332,7 @@ class TemporaryFirewallPort:
         self._has_tty = has_tty
         self._advice: FirewallAdvice | None = None
         self._opened = False
-        self._use_sudo_for_close = False
-        self._use_pkexec_for_close = False
+        self._priv_mode: PrivilegeMode | None = None
 
     def _effective_is_root(self) -> bool:
         if self._is_root is not None:
@@ -348,37 +351,45 @@ class TemporaryFirewallPort:
             return self._has_tty
         return sys.stdin.isatty()
 
-    def _prepare_privileged_cmd(
-        self,
-        base_cmd: tuple[str, ...],
-        *,
-        uses_native_polkit: bool,
-    ) -> tuple[list[str], bool, float | None, bool, bool] | None:
-        """Return (cmd, inherit_stdin, timeout, used_sudo, used_pkexec) or None if non-interactive."""
+    def _select_privilege_mode(self, *, uses_native_polkit: bool) -> PrivilegeMode | None:
         if self._effective_is_root():
-            return (list(base_cmd), False, 15.0, False, False)
-
+            return "direct"
         if self._platform == "win32":
             return None
-
         has_gui = self._effective_has_gui()
-        has_tty = self._effective_has_tty()
-
         if uses_native_polkit and has_gui:
-            # Allow ample time for user to enter password in the GUI Polkit agent.
-            return (list(base_cmd), False, 120.0, False, False)
+            return "native_polkit"
+        if has_gui and self._which("pkexec"):
+            return "pkexec"
+        if self._effective_has_tty() and self._which("sudo"):
+            return "sudo"
+        return None
 
-        if has_gui:
+    def _run_privileged(
+        self,
+        base_cmd: tuple[str, ...],
+        mode: PrivilegeMode,
+        *,
+        gui_timeout: float,
+    ) -> subprocess.CompletedProcess[str]:
+        cmd = list(base_cmd)
+        if mode == "pkexec":
             pkexec = self._which("pkexec")
             if pkexec:
-                return ([pkexec, *base_cmd], False, 120.0, False, True)
-
-        if has_tty:
+                cmd = [pkexec, *cmd]
+        elif mode == "sudo":
             sudo = self._which("sudo")
             if sudo:
-                return ([sudo, *base_cmd], True, None, True, False)
+                cmd = [sudo, *cmd]
 
-        return None
+        interactive_tty = mode == "sudo"
+        timeout = None if interactive_tty else (15.0 if mode == "direct" else gui_timeout)
+        kwargs: dict[str, object] = {"timeout": timeout, "check": False}
+        if not interactive_tty:
+            kwargs["stdin"] = subprocess.DEVNULL
+            kwargs["capture_output"] = True
+            kwargs["text"] = True
+        return self._run(cmd, **kwargs)
 
     def detect(self) -> FirewallAdvice | None:
         """Detect the active firewall advice once and cache it."""
@@ -398,21 +409,17 @@ class TemporaryFirewallPort:
         self._advice = resolved
         if resolved is None:
             return FirewallOpenResult(opened=True, manager=None)
-        advice = resolved
 
-        if not advice.open_cmd:
+        if not resolved.open_cmd:
             return FirewallOpenResult(
                 opened=False,
-                manager=advice.manager,
-                reason=f"Automatic rule updates are not supported for {advice.manager}",
-                fallback_message=advice.message,
+                manager=resolved.manager,
+                reason=f"Automatic rule updates are not supported for {resolved.manager}",
+                fallback_message=resolved.message,
             )
 
-        prepared = self._prepare_privileged_cmd(
-            advice.open_cmd,
-            uses_native_polkit=advice.uses_native_polkit,
-        )
-        if prepared is None:
+        mode = self._select_privilege_mode(uses_native_polkit=resolved.uses_native_polkit)
+        if mode is None:
             reason = (
                 "Administrator privileges required on Windows"
                 if self._platform == "win32"
@@ -420,78 +427,51 @@ class TemporaryFirewallPort:
             )
             return FirewallOpenResult(
                 opened=False,
-                manager=advice.manager,
+                manager=resolved.manager,
                 reason=reason,
-                fallback_message=advice.message,
+                fallback_message=resolved.message,
             )
 
-        cmd, inherit_stdin, timeout, used_sudo, used_pkexec = prepared
-        logger.debug("Opening temporary firewall port via: %s", cmd)
+        logger.debug("Opening temporary firewall port (%s, mode=%s)", resolved.manager, mode)
         try:
-            kwargs: dict[str, object] = {
-                "timeout": timeout,
-                "check": False,
-            }
-            if not inherit_stdin:
-                kwargs["stdin"] = subprocess.DEVNULL
-                kwargs["capture_output"] = True
-                kwargs["text"] = True
-            res = self._run(cmd, **kwargs)
+            res = self._run_privileged(resolved.open_cmd, mode, gui_timeout=120.0)
         except subprocess.TimeoutExpired:
             return FirewallOpenResult(
                 opened=False,
-                manager=advice.manager,
+                manager=resolved.manager,
                 reason="Authentication timed out",
-                fallback_message=advice.message,
+                fallback_message=resolved.message,
             )
         except (OSError, subprocess.SubprocessError) as exc:
             return FirewallOpenResult(
                 opened=False,
-                manager=advice.manager,
+                manager=resolved.manager,
                 reason=str(exc),
-                fallback_message=advice.message,
+                fallback_message=resolved.message,
             )
 
         if res.returncode != 0:
             err = (getattr(res, "stderr", "") or getattr(res, "stdout", "") or "").strip()
             return FirewallOpenResult(
                 opened=False,
-                manager=advice.manager,
+                manager=resolved.manager,
                 reason=err or f"Exited with status {res.returncode}",
-                fallback_message=advice.message,
+                fallback_message=resolved.message,
             )
 
         self._opened = True
-        self._use_sudo_for_close = used_sudo
-        self._use_pkexec_for_close = used_pkexec
-        return FirewallOpenResult(opened=True, manager=advice.manager)
+        self._priv_mode = mode
+        return FirewallOpenResult(opened=True, manager=resolved.manager)
 
     def close(self) -> bool:
         """Remove the temporary firewall rule if this session opened one."""
         if not self._opened or self._advice is None or not self._advice.close_cmd:
             return True
         self._opened = False
-
-        cmd = list(self._advice.close_cmd)
-        if self._use_pkexec_for_close:
-            pkexec = self._which("pkexec")
-            if pkexec:
-                cmd = [pkexec, *cmd]
-        elif self._use_sudo_for_close:
-            sudo = self._which("sudo")
-            if sudo:
-                cmd = [sudo, *cmd]
-
-        logger.debug("Removing temporary firewall port via: %s", cmd)
+        mode = self._priv_mode or "direct"
+        logger.debug("Removing temporary firewall port (%s, mode=%s)", self._advice.manager, mode)
         try:
-            res = self._run(
-                cmd,
-                stdin=subprocess.DEVNULL if not self._use_sudo_for_close else None,
-                capture_output=not self._use_sudo_for_close,
-                text=True,
-                timeout=30.0 if not self._use_sudo_for_close else None,
-                check=False,
-            )
+            res = self._run_privileged(self._advice.close_cmd, mode, gui_timeout=30.0)
             return res.returncode == 0
         except (OSError, subprocess.SubprocessError) as exc:
             logger.warning("Failed to remove temporary firewall port: %s", exc)

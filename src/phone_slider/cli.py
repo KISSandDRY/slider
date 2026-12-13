@@ -151,7 +151,8 @@ def run_doctor(*, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> int:
     has_qrencode = shutil.which("qrencode") is not None
     print(f"QR support:      qrcode={has_qrcode_pkg}, qrencode={has_qrencode}")
 
-    advice = detect_firewall_advice(host, port)
+    effective_port = port if port > 0 else DEFAULT_PORT
+    advice = detect_firewall_advice(host, effective_port)
     if advice is None:
         print("Firewall:        no blocking firewall detected (or port already open)")
     else:
@@ -225,44 +226,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     display_ip = detect_local_ip() if config.host in ("0.0.0.0", "::", "") else config.host
     url = f"http://{display_ip}:{actual_port}/{config.token}/"
 
-    print("=" * 56)
-    print(f"Phone Slider v{__version__} | Profile: {config.profile} | Backend: {backend.name}")
-    print("=" * 56)
-    print("Open this URL on your phone:")
-    print(f"  {url}")
-    if display_ip == "127.0.0.1" and config.host in ("0.0.0.0", "::", ""):
-        print("Note: Only loopback IP detected; connect to Wi-Fi/hotspot for phone access.")
-    if config.lock_ip:
-        print("Security: URL token + automatic lock to first connected IP.")
-    else:
-        print("Security: URL token only (--no-ip-lock enabled).")
-
-    if not args.no_qr:
-        qr = render_terminal_qr(url)
-        if qr:
-            print("\nScan QR code:")
-            print(qr)
-
     fw_session: TemporaryFirewallPort | None = None
-    if not args.no_firewall_check:
-        candidate_fw = TemporaryFirewallPort(config.host, actual_port)
-        advice = candidate_fw.detect()
-        if advice is not None:
-            print(
-                f"[FIREWALL] Detected {advice.manager}; requesting temporary access for TCP port {actual_port}..."
-            )
-            fw_result = candidate_fw.open(advice)
-            if fw_result.opened and fw_result.manager:
-                fw_session = candidate_fw
-                print(
-                    f"[FIREWALL] Temporarily opened TCP port {actual_port} ({fw_result.manager}); will remove on exit."
-                )
-            elif not fw_result.opened:
-                print(f"[FIREWALL] Could not auto-open port ({fw_result.reason}).")
-                if fw_result.fallback_message:
-                    print(fw_result.fallback_message)
-
-    print("\nWaiting for connection... Press Ctrl+C to stop.", flush=True)
 
     def _handle_sigterm(signum: int, frame: object) -> None:
         logger.info("Received SIGTERM; shutting down")
@@ -270,6 +234,43 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     previous_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
     try:
+        if not args.no_firewall_check:
+            candidate_fw = TemporaryFirewallPort(config.host, actual_port)
+            advice = candidate_fw.detect()
+            if advice is not None:
+                print(
+                    f"[FIREWALL] Detected {advice.manager}; requesting temporary access for TCP port {actual_port}..."
+                )
+                fw_result = candidate_fw.open(advice)
+                if fw_result.opened and fw_result.manager:
+                    fw_session = candidate_fw
+                    print(
+                        f"[FIREWALL] Temporarily opened TCP port {actual_port} ({fw_result.manager}); will remove on exit."
+                    )
+                elif not fw_result.opened:
+                    print(f"[FIREWALL] Could not auto-open port ({fw_result.reason}).")
+                    if fw_result.fallback_message:
+                        print(fw_result.fallback_message)
+
+        print("=" * 56)
+        print(f"Phone Slider v{__version__} | Profile: {config.profile} | Backend: {backend.name}")
+        print("=" * 56)
+        print("Open this URL on your phone:")
+        print(f"  {url}")
+        if display_ip == "127.0.0.1" and config.host in ("0.0.0.0", "::", ""):
+            print("Note: Only loopback IP detected; connect to Wi-Fi/hotspot for phone access.")
+        if config.lock_ip:
+            print("Security: URL token + automatic lock to first connected IP.")
+        else:
+            print("Security: URL token only (--no-ip-lock enabled).")
+
+        if not args.no_qr:
+            qr = render_terminal_qr(url)
+            if qr:
+                print("\nScan QR code:")
+                print(qr)
+
+        print("\nWaiting for connection... Press Ctrl+C to stop.", flush=True)
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nShutting down Phone Slider...")
