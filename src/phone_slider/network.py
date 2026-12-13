@@ -10,6 +10,8 @@ import struct
 import subprocess
 import sys
 
+from .qr import encode_qr_matrix, format_qr_terminal
+
 SIOCGIFADDR = 0x8915
 
 
@@ -104,8 +106,20 @@ def detect_local_ip() -> str:
     return "127.0.0.1"
 
 
-def render_terminal_qr(url: str) -> str | None:
-    """Render a terminal-friendly QR code using ``qrcode`` or ``qrencode`` if available."""
+def _supports_unicode_blocks() -> bool:
+    """Return True if stdout encoding supports Unicode half-block characters."""
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        "█▀▄".encode(encoding)
+        return True
+    except (LookupError, UnicodeEncodeError):
+        return False
+
+
+def render_terminal_qr(url: str, *, unicode_blocks: bool | None = None) -> str | None:
+    """Render a terminal-friendly QR code using ``qrcode``, built-in encoder, or ``qrencode``."""
+    use_unicode = _supports_unicode_blocks() if unicode_blocks is None else unicode_blocks
+
     try:
         import qrcode  # type: ignore[import-not-found]
     except ImportError:
@@ -116,14 +130,23 @@ def render_terminal_qr(url: str) -> str | None:
         qr.add_data(url)
         qr.make(fit=True)
         buf = io.StringIO()
-        qr.print_ascii(out=buf, invert=True)
-        return buf.getvalue().rstrip("\n")
+        if use_unicode:
+            qr.print_ascii(out=buf, invert=True)
+            return buf.getvalue().rstrip("\n")
+        return format_qr_terminal(qr.get_matrix(), border=1, unicode_blocks=False)
+
+    try:
+        matrix = encode_qr_matrix(url)
+        return format_qr_terminal(matrix, border=1, unicode_blocks=use_unicode)
+    except ValueError:
+        pass
 
     qrencode_bin = shutil.which("qrencode")
     if qrencode_bin:
         try:
+            fmt = "ANSIUTF8" if use_unicode else "ASCII"
             res = subprocess.run(
-                [qrencode_bin, "-t", "ANSIUTF8", "-m", "1", url],
+                [qrencode_bin, "-t", fmt, "-m", "1", url],
                 check=True,
                 capture_output=True,
                 text=True,

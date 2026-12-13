@@ -16,10 +16,19 @@ A lightweight, secure, cross-platform Wi-Fi remote control that turns your phone
 - **Security:**
   - Random per-session URL token verified with constant-time comparison (`secrets.compare_digest`).
   - Automatic first-device IP lock (optional `--no-ip-lock`).
-- **Terminal QR Code:**
-  - Automatically renders a scannable QR code if `qrcode` (Python) or `qrencode` (Linux CLI) is available.
+- **Terminal QR Code (Windows & Linux out of the box):**
+  - Built-in pure-Python QR encoder ([qr.py](src/phone_slider/qr.py)) works immediately on Windows PowerShell, Windows CMD (with automatic ASCII fallback for non-UTF-8 codepages), and Linux without extra packages — or uses optional `qrcode` / `qrencode` if installed.
 
-## Quick Start
+## Web UI Modes
+
+| `presentation` (default) | `simple` | `media` | `navigation` |
+| :---: | :---: | :---: | :---: |
+| ![Presentation Remote](docs/screenshots/presentation.png) | ![Simple Remote](docs/screenshots/simple.png) | ![Media Remote](docs/screenshots/media.png) | ![Navigation Remote](docs/screenshots/navigation.png) |
+| `python main.py` | `python main.py -p simple` | `python main.py -p media` | `python main.py -p navigation` |
+
+## Quick Start & Dependency Management
+
+This project uses modern `pyproject.toml` packaging (PEP 621 + PEP 735 `[dependency-groups]`) with **zero mandatory runtime dependencies**, so no `requirements.txt` is needed.
 
 Run directly from the repository (Python 3.11+):
 
@@ -27,17 +36,19 @@ Run directly from the repository (Python 3.11+):
 python main.py
 ```
 
-Or install as a package / CLI command:
+Or install as a package / CLI command (with `pip` or `uv`):
 
 ```bash
+# Editable install (core, zero external runtime deps)
 pip install -e .
-phone-slider
-```
 
-With optional QR code support on Windows/Linux:
-
-```bash
+# Optional: include third-party `qrcode` library (useful for very long URLs > 230 chars)
 pip install -e ".[qr]"
+
+# Optional: install dev tools (pytest, ruff) via PEP 735 dependency-groups (pip >= 25.1 or uv)
+pip install -e . --group dev
+# or with uv:
+uv sync --extra qr
 ```
 
 ## Usage Examples
@@ -162,6 +173,7 @@ phone_slider/
 │   ├── config.py               # Profiles, validation, TOML/JSON loader
 │   ├── firewall.py             # Cross-distro Linux & Windows firewall advisor
 │   ├── network.py              # Offline-safe LAN IP & QR helpers
+│   ├── qr.py                   # Built-in pure-Python QR code encoder
 │   ├── server.py               # ThreadingHTTPServer & auth/API routing
 │   ├── backends/               # Windows SendInput, Linux ydotool/xdotool/wtype, Mock
 │   └── web/                    # Mobile HTML/CSS/JS remote UI

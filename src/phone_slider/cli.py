@@ -149,7 +149,7 @@ def run_doctor(*, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> int:
 
     has_qrcode_pkg = importlib.util.find_spec("qrcode") is not None
     has_qrencode = shutil.which("qrencode") is not None
-    print(f"QR support:      qrcode={has_qrcode_pkg}, qrencode={has_qrencode}")
+    print(f"QR support:      built-in=True, qrcode={has_qrcode_pkg}, qrencode={has_qrencode}")
 
     effective_port = port if port > 0 else DEFAULT_PORT
     advice = detect_firewall_advice(host, effective_port)

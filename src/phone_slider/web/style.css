@@ -101,6 +101,21 @@ body {
   gap: var(--gap);
 }
 
+.controls[data-profile="navigation"] .section-normal {
+  flex: 1;
+  grid-template-columns: repeat(3, 1fr);
+  grid-template-areas:
+    ". up ."
+    "left enter right"
+    ". down .";
+}
+
+.controls[data-profile="navigation"] [data-action-id="up"] { grid-area: up; }
+.controls[data-profile="navigation"] [data-action-id="left"] { grid-area: left; }
+.controls[data-profile="navigation"] [data-action-id="enter"] { grid-area: enter; }
+.controls[data-profile="navigation"] [data-action-id="right"] { grid-area: right; }
+.controls[data-profile="navigation"] [data-action-id="down"] { grid-area: down; }
+
 .btn {
   border: none;
   border-radius: 18px;

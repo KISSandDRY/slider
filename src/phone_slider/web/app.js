@@ -94,10 +94,12 @@
     swipeHintEl.hidden = !(swipeConfig.left || swipeConfig.right);
 
     controlsEl.innerHTML = "";
+    controlsEl.dataset.profile = config.profile || "";
     const actions = Array.isArray(config.actions) ? config.actions : [];
 
     const large = actions.filter((a) => a.size === "large");
-    const others = actions.filter((a) => a.size !== "large");
+    const normal = actions.filter((a) => !a.size || a.size === "normal");
+    const compact = actions.filter((a) => a.size === "compact");
 
     if (large.length > 0) {
       const largeWrap = document.createElement("div");
@@ -106,11 +108,18 @@
       controlsEl.appendChild(largeWrap);
     }
 
-    if (others.length > 0) {
-      const gridWrap = document.createElement("div");
-      gridWrap.className = "section-grid";
-      others.forEach((a) => gridWrap.appendChild(makeButton(a)));
-      controlsEl.appendChild(gridWrap);
+    if (normal.length > 0) {
+      const normalWrap = document.createElement("div");
+      normalWrap.className = "section-grid section-normal";
+      normal.forEach((a) => normalWrap.appendChild(makeButton(a)));
+      controlsEl.appendChild(normalWrap);
+    }
+
+    if (compact.length > 0) {
+      const compactWrap = document.createElement("div");
+      compactWrap.className = "section-grid section-compact";
+      compact.forEach((a) => compactWrap.appendChild(makeButton(a)));
+      controlsEl.appendChild(compactWrap);
     }
   }
 

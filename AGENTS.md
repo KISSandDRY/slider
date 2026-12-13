@@ -6,12 +6,13 @@ This document describes the architecture, invariants, and coding standards for *
 
 ```text
 main.py                         # Root wrapper adding src/ to sys.path -> phone_slider.cli.main
-pyproject.toml                  # PEP 621 package metadata, GPL-3.0-or-later, zero runtime deps
+pyproject.toml                  # PEP 621/735 package & dependency metadata, GPL-3.0-or-later, zero runtime deps
 src/phone_slider/
 ├── cli.py                      # Argparse CLI, logging setup, --doctor diagnostics, lifecycle
 ├── config.py                   # ActionConfig/RemoteConfig, built-in profiles, TOML/JSON loader
 ├── firewall.py                 # Cross-distro Linux & Windows firewall advisor + TemporaryFirewallPort
 ├── network.py                  # Default interface/LAN IP detection (/proc/net/route + fallbacks) & QR
+├── qr.py                       # Pure-Python ISO/IEC 18004 QR encoder (Versions 1-9, Unicode/ASCII)
 ├── server.py                   # ThreadingHTTPServer, constant-time auth, IP lock, API & web assets
 ├── backends/
 │   ├── base.py                 # InputBackend ABC, BackendError, key normalization, run_input_command
@@ -27,7 +28,7 @@ tests/                          # Standard-library unittest suite (zero external
 
 ## Core Engineering Rules
 
-1. **Zero mandatory runtime dependencies:** Core functionality (HTTP server, Win32 `SendInput`, TOML/JSON config, Linux route/IP discovery, unit tests) must run using only the Python 3.11+ standard library. Optional packages (like `qrcode`) must degrade gracefully when absent.
+1. **Zero mandatory runtime dependencies (`pyproject.toml`):** Core functionality (HTTP server, Win32 `SendInput`, built-in QR code generation, TOML/JSON config, Linux route/IP discovery, unit tests) must run using only the Python 3.11+ standard library (`dependencies = []` in `pyproject.toml`). Declare optional user features under `[project.optional-dependencies]` and developer tooling under PEP 735 `[dependency-groups]` in `pyproject.toml` (avoid legacy `requirements.txt` duplication), ensuring optional packages degrade gracefully when absent.
 2. **DRY & shallow nesting:**
    - Share common command execution, key normalization, and key tables in `backends/base.py` instead of duplicating subprocess error handling across backends.
    - Keep functions single-purpose with early returns. Extract shared helpers rather than duplicating privilege-elevation or HTTP response logic.
