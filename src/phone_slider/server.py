@@ -11,6 +11,7 @@ import json
 import logging
 import secrets
 import threading
+import time
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -74,9 +75,19 @@ class ServerState:
     def get_action(self, action_id: str) -> ActionConfig | None:
         return self._actions_by_id.get(action_id)
 
-    def trigger_action(self, action: ActionConfig) -> None:
+    def trigger_action(self, action: ActionConfig, *, client_ip: str = "unknown") -> float:
+        start = time.perf_counter()
         with self._input_lock:
             self.backend.press_keys(action.keys)
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        logger.info(
+            "Action %r (%s) triggered by %s in %.1f ms",
+            action.id,
+            "+".join(action.keys),
+            client_ip,
+            elapsed_ms,
+        )
+        return elapsed_ms
 
 
 class PhoneSliderHTTPServer(ThreadingHTTPServer):
@@ -106,6 +117,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             return None
         client_ip = self.client_address[0]
         if not self.server.state.authorize(segments[0], client_ip):
+            logger.warning("Rejected unauthorized %s %s from %s", self.command, raw_path, client_ip)
             return None
         return segments[1:]
 
@@ -115,13 +127,16 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         body: bytes,
         content_type: str,
     ) -> None:
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            logger.debug("Client disconnected before response completed (%s)", self.client_address[0])
 
     def _send_json(self, status: HTTPStatus, payload: dict[str, Any]) -> None:
         encoded = json.dumps(payload).encode("utf-8")
@@ -199,7 +214,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            self.server.state.trigger_action(action)
+            self.server.state.trigger_action(action, client_ip=self.client_address[0])
         except BackendError as exc:
             logger.error("Backend error for action %s: %s", action_id, exc)
             self._send_json(

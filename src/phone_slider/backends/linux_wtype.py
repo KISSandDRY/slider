@@ -4,34 +4,15 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import shutil
-import subprocess
 
-from .base import MODIFIER_KEYS, BackendError, InputBackend, normalize_combo
-
-WTYPE_KEYS: dict[str, str] = {
-    "left": "Left",
-    "right": "Right",
-    "up": "Up",
-    "down": "Down",
-    "space": "space",
-    "enter": "Return",
-    "escape": "Escape",
-    "tab": "Tab",
-    "backspace": "BackSpace",
-    "home": "Home",
-    "end": "End",
-    "page_up": "Prior",
-    "page_down": "Next",
-    "media_play_pause": "XF86AudioPlay",
-    "media_next": "XF86AudioNext",
-    "media_prev": "XF86AudioPrev",
-    "volume_up": "XF86AudioRaiseVolume",
-    "volume_down": "XF86AudioLowerVolume",
-    "mute": "XF86AudioMute",
-    **{f"f{i}": f"F{i}" for i in range(1, 13)},
-    **{chr(c): chr(c) for c in range(ord("0"), ord("9") + 1)},
-    **{chr(c): chr(c) for c in range(ord("a"), ord("z") + 1)},
-}
+from .base import (
+    MODIFIER_KEYS,
+    X11_KEYSYMS,
+    BackendError,
+    InputBackend,
+    normalize_combo,
+    run_input_command,
+)
 
 WTYPE_MODIFIERS: dict[str, str] = {
     "ctrl": "ctrl",
@@ -54,7 +35,7 @@ def build_wtype_args(keys: Sequence[str]) -> list[str]:
         args.extend(["-M", WTYPE_MODIFIERS[mod]])
     for key in non_modifiers:
         try:
-            args.extend(["-k", WTYPE_KEYS[key]])
+            args.extend(["-k", X11_KEYSYMS[key]])
         except KeyError as exc:
             raise BackendError(f"Unsupported key for wtype backend: {key!r}") from exc
     for mod in reversed(modifiers):
@@ -83,16 +64,4 @@ class WtypeBackend(InputBackend):
         assert self._wtype_bin is not None
 
         args = build_wtype_args(keys)
-        try:
-            subprocess.run(
-                [self._wtype_bin, *args],
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=5.0,
-            )
-        except subprocess.CalledProcessError as exc:
-            err = (exc.stderr or exc.stdout or "").strip()
-            raise BackendError(f"wtype failed: {err or exc}") from exc
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise BackendError(f"Failed to execute wtype: {exc}") from exc
+        run_input_command([self._wtype_bin, *args], tool_name="wtype")

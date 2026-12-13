@@ -1,20 +1,28 @@
-"""Command-line interface and runtime orchestration for Phone Slider."""
+"""Command-line interface, diagnostics, and runtime orchestration for Phone Slider."""
 
 from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+import importlib.util
 import logging
+import os
+from pathlib import Path
+import platform
+import shutil
 import signal
 import sys
 import threading
 
 from . import __version__
-from .backends import AVAILABLE_BACKENDS, BackendError, create_backend
+from .backends import AVAILABLE_BACKENDS, BackendError, create_backend, detect_backend_name
+from .backends.linux_ydotool import candidate_ydotool_sockets, is_unix_socket_alive
 from .config import DEFAULT_HOST, DEFAULT_PORT, PROFILES, ConfigError, build_config
 from .firewall import detect_firewall_advice
 from .network import detect_local_ip, render_terminal_qr
 from .server import create_server
+
+logger = logging.getLogger(__name__)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -24,6 +32,11 @@ def build_parser() -> argparse.ArgumentParser:
         description="Turn your phone into a secure Wi-Fi remote control for presentations, media, and shortcuts.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument(
+        "--doctor",
+        action="store_true",
+        help="Run environment diagnostics (OS, display server, input backend, firewall, QR) and exit.",
+    )
     parser.add_argument("-c", "--config", help="Path to a custom TOML or JSON config file.")
     parser.add_argument(
         "-p",
@@ -72,31 +85,93 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-firewall-check",
         action="store_true",
-        help="Skip checking firewalld / Windows firewall status on startup.",
+        help="Skip checking firewall status on startup.",
+    )
+    parser.add_argument(
+        "--log-level",
+        choices=("debug", "info", "warning", "error"),
+        default=None,
+        help="Set logging verbosity (default: info).",
+    )
+    parser.add_argument(
+        "--log-file",
+        default=None,
+        help="Optional path to append structured diagnostic logs.",
     )
     parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
-        help="Enable debug logging.",
+        help="Shortcut for '--log-level debug'.",
     )
     return parser
 
 
-def _configure_logging(verbose: bool) -> None:
-    level = logging.DEBUG if verbose else logging.INFO
+def _configure_logging(*, level_name: str | None, verbose: bool, log_file: str | None) -> None:
+    resolved = "debug" if verbose else (level_name or "info")
+    level = getattr(logging, resolved.upper(), logging.INFO)
+    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    if log_file:
+        handlers.append(logging.FileHandler(log_file, encoding="utf-8"))
     logging.basicConfig(
         level=level,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         datefmt="%H:%M:%S",
+        handlers=handlers,
+        force=True,
     )
+
+
+def run_doctor(*, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> int:
+    """Print an environment & readiness diagnostic report."""
+    print(f"Phone Slider v{__version__} Diagnostics")
+    print("-" * 48)
+    print(f"Python:          {platform.python_version()} ({sys.executable})")
+    print(f"OS / Platform:   {platform.system()} {platform.release()} ({sys.platform})")
+    print(f"LAN IP:          {detect_local_ip()}")
+
+    try:
+        auto_backend = detect_backend_name()
+    except BackendError as exc:
+        auto_backend = f"unavailable ({exc})"
+    print(f"Auto backend:    {auto_backend}")
+
+    if sys.platform.startswith("linux"):
+        print(f"Session type:    {os.environ.get('XDG_SESSION_TYPE', '<unset>')}")
+        print(f"WAYLAND_DISPLAY: {os.environ.get('WAYLAND_DISPLAY', '<unset>')}")
+        print(f"DISPLAY:         {os.environ.get('DISPLAY', '<unset>')}")
+        for tool in ("ydotool", "ydotoold", "xdotool", "wtype"):
+            print(f"Tool {tool:10s}  {shutil.which(tool) or 'not found'}")
+        uinput = Path("/dev/uinput")
+        uinput_rw = uinput.exists() and os.access(uinput, os.R_OK | os.W_OK)
+        print(f"/dev/uinput:     {'accessible (rw)' if uinput_rw else 'missing or no rw permission'}")
+        live_sockets = [str(s) for s in candidate_ydotool_sockets() if is_unix_socket_alive(s)]
+        print(f"ydotoold socket: {', '.join(live_sockets) if live_sockets else 'none active (will auto-start)'}")
+
+    has_qrcode_pkg = importlib.util.find_spec("qrcode") is not None
+    has_qrencode = shutil.which("qrencode") is not None
+    print(f"QR support:      qrcode={has_qrcode_pkg}, qrencode={has_qrencode}")
+
+    advice = detect_firewall_advice(host, port)
+    if advice is None:
+        print("Firewall:        no blocking firewall detected (or port already open)")
+    else:
+        print(f"Firewall:        {advice.manager} ({advice.state})")
+        print(advice.message)
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint."""
     parser = build_parser()
     args = parser.parse_args(argv)
-    _configure_logging(args.verbose)
+    _configure_logging(level_name=args.log_level, verbose=args.verbose, log_file=args.log_file)
+
+    if args.doctor:
+        return run_doctor(
+            host=args.host or DEFAULT_HOST,
+            port=args.port if args.port is not None else DEFAULT_PORT,
+        )
 
     try:
         config = build_config(
@@ -111,13 +186,25 @@ def main(argv: Sequence[str] | None = None) -> int:
             auto_ydotoold=False if args.no_ydotoold else None,
         )
     except ConfigError as exc:
+        logger.error("Configuration error: %s", exc)
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
+
+    logger.debug(
+        "Starting with platform=%s session=%s profile=%s backend=%s host=%s port=%s",
+        sys.platform,
+        os.environ.get("XDG_SESSION_TYPE", ""),
+        config.profile,
+        config.backend,
+        config.host,
+        config.port,
+    )
 
     try:
         backend = create_backend(config.backend, auto_ydotoold=config.auto_ydotoold)
         backend.start()
     except BackendError as exc:
+        logger.error("Backend error: %s", exc)
         print(f"Backend error: {exc}", file=sys.stderr)
         return 1
 
@@ -129,6 +216,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     except OSError as exc:
         backend.stop()
+        logger.error("Server bind failed on %s:%s: %s", config.host, config.port, exc)
         print(f"Failed to bind server on {config.host}:{config.port}: {exc}", file=sys.stderr)
         return 1
 
@@ -141,6 +229,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     print("=" * 56)
     print("Open this URL on your phone:")
     print(f"  {url}")
+    if display_ip == "127.0.0.1" and config.host in ("0.0.0.0", "::", ""):
+        print("Note: Only loopback IP detected; connect to Wi-Fi/hotspot for phone access.")
     if config.lock_ip:
         print("Security: URL token + automatic lock to first connected IP.")
     else:
@@ -163,6 +253,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         threading.Thread(target=_print_firewall_notice, daemon=True).start()
 
     def _handle_sigterm(signum: int, frame: object) -> None:
+        logger.info("Received SIGTERM; shutting down")
         raise KeyboardInterrupt
 
     previous_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
@@ -172,7 +263,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("\nShutting down Phone Slider...")
     finally:
         signal.signal(signal.SIGTERM, previous_sigterm)
-        server.shutdown()
         server.server_close()
         backend.stop()
 

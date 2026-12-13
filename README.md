@@ -60,6 +60,12 @@ python main.py --config remote.toml
 
 # Dry-run without pressing real OS keys
 python main.py --backend mock -v
+
+# Check environment, display server, input backend, and firewall status
+python main.py --doctor
+
+# Write detailed debug logs to a file
+python main.py --log-level debug --log-file phone-slider.log
 ```
 
 ## Custom Config Example (`remote.toml`)

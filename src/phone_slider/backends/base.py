@@ -1,9 +1,14 @@
-"""Base abstractions and canonical key normalization for input backends."""
+"""Base abstractions, shared key tables, and command helpers for input backends."""
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+import logging
+import subprocess
+import time
+
+logger = logging.getLogger(__name__)
 
 KEY_ALIASES: dict[str, str] = {
     "esc": "escape",
@@ -28,6 +33,32 @@ KEY_ALIASES: dict[str, str] = {
 
 MODIFIER_KEYS = frozenset({"ctrl", "shift", "alt", "super"})
 
+# Shared X11/Wayland keysym names used by xdotool and wtype
+X11_KEYSYMS: dict[str, str] = {
+    "left": "Left",
+    "right": "Right",
+    "up": "Up",
+    "down": "Down",
+    "space": "space",
+    "enter": "Return",
+    "escape": "Escape",
+    "tab": "Tab",
+    "backspace": "BackSpace",
+    "home": "Home",
+    "end": "End",
+    "page_up": "Prior",
+    "page_down": "Next",
+    "media_play_pause": "XF86AudioPlay",
+    "media_next": "XF86AudioNext",
+    "media_prev": "XF86AudioPrev",
+    "volume_up": "XF86AudioRaiseVolume",
+    "volume_down": "XF86AudioLowerVolume",
+    "mute": "XF86AudioMute",
+    **{f"f{i}": f"F{i}" for i in range(1, 13)},
+    **{chr(c): chr(c) for c in range(ord("0"), ord("9") + 1)},
+    **{chr(c): chr(c) for c in range(ord("a"), ord("z") + 1)},
+}
+
 
 class BackendError(RuntimeError):
     """Raised when an input backend cannot initialize or dispatch a key event."""
@@ -47,6 +78,34 @@ def normalize_combo(keys: Sequence[str]) -> list[str]:
     if any(not k for k in normalized):
         raise BackendError(f"Key sequence contains empty key: {keys!r}")
     return normalized
+
+
+def run_input_command(
+    cmd: Sequence[str],
+    *,
+    tool_name: str,
+    env: Mapping[str, str] | None = None,
+    timeout: float = 5.0,
+) -> None:
+    """Execute an external input tool with uniform error handling and debug logging."""
+    start = time.perf_counter()
+    logger.debug("Running %s command: %s", tool_name, cmd)
+    try:
+        subprocess.run(
+            cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.CalledProcessError as exc:
+        err = (exc.stderr or exc.stdout or "").strip()
+        raise BackendError(f"{tool_name} failed: {err or exc}") from exc
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise BackendError(f"Failed to execute {tool_name}: {exc}") from exc
+    logger.debug("%s completed in %.1f ms", tool_name, (time.perf_counter() - start) * 1000.0)
 
 
 class InputBackend(ABC):

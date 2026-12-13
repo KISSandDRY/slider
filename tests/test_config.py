@@ -20,12 +20,23 @@ from phone_slider.config import (  # noqa: E402
 
 class ConfigTests(unittest.TestCase):
     def test_builtin_profiles_are_valid(self) -> None:
-        for name in PROFILES:
+        for name, profile_def in PROFILES.items():
             cfg = RemoteConfig(profile=name)
             self.assertGreater(len(cfg.actions), 0)
+            self.assertEqual(cfg.title, profile_def.title)
             public = cfg.to_public_dict()
             self.assertEqual(public["profile"], name)
             self.assertNotIn("token", public)
+
+    def test_boolean_port_rejected(self) -> None:
+        with self.assertRaises(ConfigError):
+            RemoteConfig(port=True)  # type: ignore[arg-type]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bad.json"
+            path.write_text('{"port": true}', encoding="utf-8")
+            with self.assertRaises(ConfigError):
+                build_config(config_path=path)
 
     def test_invalid_port_raises(self) -> None:
         with self.assertRaises(ConfigError):

@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 import ctypes
+import logging
 import sys
 from typing import Any
 
 from .base import BackendError, InputBackend, normalize_combo
+
+logger = logging.getLogger(__name__)
 
 INPUT_KEYBOARD = 1
 KEYEVENTF_EXTENDEDKEY = 0x0001
@@ -187,3 +190,4 @@ class WindowsSendInputBackend(InputBackend):
             raise BackendError(
                 f"SendInput dispatched {sent}/{len(events)} events (WinError={err})."
             )
+        logger.debug("SendInput dispatched %d events for keys=%s", sent, list(keys))

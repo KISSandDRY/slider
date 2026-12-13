@@ -10,6 +10,7 @@
   let swipeConfig = { left: null, right: null };
   let touchStartX = null;
   let touchStartY = null;
+  let lastSwipeAt = 0;
 
   function setStatus(state) {
     statusDot.className = `status-dot ${state}`;
@@ -77,7 +78,12 @@
     labelSpan.textContent = action.label;
     btn.appendChild(labelSpan);
 
-    btn.addEventListener("click", () => triggerAction(action.id, btn));
+    btn.addEventListener("click", () => {
+      if (Date.now() - lastSwipeAt < 350) {
+        return;
+      }
+      triggerAction(action.id, btn);
+    });
     return btn;
   }
 
@@ -108,6 +114,23 @@
     }
   }
 
+  async function requestWakeLock() {
+    if (navigator.wakeLock && typeof navigator.wakeLock.request === "function") {
+      try {
+        await navigator.wakeLock.request("screen");
+      } catch (_) {}
+    }
+  }
+
+  async function refreshHealth() {
+    try {
+      const resp = await fetch(`${basePath}/api/health`);
+      setStatus(resp.ok ? "connected" : "error");
+    } catch (_) {
+      setStatus("error");
+    }
+  }
+
   async function init() {
     try {
       const resp = await fetch(`${basePath}/api/config`);
@@ -122,10 +145,15 @@
       showToast(err.message || "Failed to connect");
     }
 
-    if (navigator.wakeLock && typeof navigator.wakeLock.request === "function") {
-      navigator.wakeLock.request("screen").catch(() => {});
-    }
+    requestWakeLock();
   }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      requestWakeLock();
+      refreshHealth();
+    }
+  });
 
   document.addEventListener(
     "touchstart",
@@ -152,6 +180,7 @@
       if (Math.abs(dx) > 65 && Math.abs(dx) > Math.abs(dy) * 1.6) {
         const targetAction = dx < 0 ? swipeConfig.left : swipeConfig.right;
         if (targetAction) {
+          lastSwipeAt = Date.now();
           const btn = controlsEl.querySelector(`[data-action-id="${CSS.escape(targetAction)}"]`);
           triggerAction(targetAction, btn);
         }

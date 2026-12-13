@@ -4,37 +4,21 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import shutil
-import subprocess
 
-from .base import BackendError, InputBackend, normalize_combo
+from .base import (
+    X11_KEYSYMS,
+    BackendError,
+    InputBackend,
+    normalize_combo,
+    run_input_command,
+)
 
 XDOTOOL_KEYS: dict[str, str] = {
-    "left": "Left",
-    "right": "Right",
-    "up": "Up",
-    "down": "Down",
-    "space": "space",
-    "enter": "Return",
-    "escape": "Escape",
-    "tab": "Tab",
-    "backspace": "BackSpace",
-    "home": "Home",
-    "end": "End",
-    "page_up": "Prior",
-    "page_down": "Next",
+    **X11_KEYSYMS,
     "ctrl": "ctrl",
     "shift": "shift",
     "alt": "alt",
     "super": "super",
-    "media_play_pause": "XF86AudioPlay",
-    "media_next": "XF86AudioNext",
-    "media_prev": "XF86AudioPrev",
-    "volume_up": "XF86AudioRaiseVolume",
-    "volume_down": "XF86AudioLowerVolume",
-    "mute": "XF86AudioMute",
-    **{f"f{i}": f"F{i}" for i in range(1, 13)},
-    **{chr(c): chr(c) for c in range(ord("0"), ord("9") + 1)},
-    **{chr(c): chr(c) for c in range(ord("a"), ord("z") + 1)},
 }
 
 
@@ -71,16 +55,4 @@ class XdotoolBackend(InputBackend):
         assert self._xdotool_bin is not None
 
         combo = format_xdotool_combo(keys)
-        try:
-            subprocess.run(
-                [self._xdotool_bin, "key", combo],
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=5.0,
-            )
-        except subprocess.CalledProcessError as exc:
-            err = (exc.stderr or exc.stdout or "").strip()
-            raise BackendError(f"xdotool failed: {err or exc}") from exc
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise BackendError(f"Failed to execute xdotool: {exc}") from exc
+        run_input_command([self._xdotool_bin, "key", combo], tool_name="xdotool")

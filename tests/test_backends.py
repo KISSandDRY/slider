@@ -5,13 +5,15 @@ from __future__ import annotations
 import ctypes
 from pathlib import Path
 import socket
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider.backends.base import BackendError, normalize_combo  # noqa: E402
+from phone_slider.backends.base import BackendError, normalize_combo, run_input_command  # noqa: E402
 from phone_slider.backends.factory import detect_backend_name  # noqa: E402
 from phone_slider.backends.linux_wtype import build_wtype_args  # noqa: E402
 from phone_slider.backends.linux_xdotool import format_xdotool_combo  # noqa: E402
@@ -145,6 +147,15 @@ class BackendTests(unittest.TestCase):
         mock.press_keys(["Left"])
         mock.press_keys(["ctrl", "f5"])
         self.assertEqual(mock.history, [["left"], ["ctrl", "f5"]])
+
+    def test_run_input_command_maps_subprocess_errors(self) -> None:
+        with patch(
+            "phone_slider.backends.base.subprocess.run",
+            side_effect=subprocess.CalledProcessError(1, ["xdotool"], stderr="bad display"),
+        ):
+            with self.assertRaises(BackendError) as ctx:
+                run_input_command(["xdotool", "key", "Left"], tool_name="xdotool")
+            self.assertIn("bad display", str(ctx.exception))
 
 
 if __name__ == "__main__":

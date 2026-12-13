@@ -124,7 +124,7 @@ class RemoteConfig:
     port: int = DEFAULT_PORT
     token: str = field(default_factory=lambda: secrets.token_urlsafe(16))
     lock_ip: bool = True
-    title: str = "Presentation Remote"
+    title: str | None = None
     profile: str = "presentation"
     backend: str = "auto"
     auto_ydotoold: bool = True
@@ -133,19 +133,25 @@ class RemoteConfig:
     swipe_right_action: str | None = None
 
     def __post_init__(self) -> None:
-        if not (0 <= self.port <= 65535):
-            raise ConfigError(f"Port must be between 0 and 65535, got {self.port}.")
+        if isinstance(self.port, bool) or not (0 <= self.port <= 65535):
+            raise ConfigError(f"Port must be between 0 and 65535, got {self.port!r}.")
         if not self.token or any(c.isspace() or c in "/?#&" for c in self.token):
             raise ConfigError("Token must be a non-empty URL-safe string without '/', '?', '#', or whitespace.")
+
+        profile_def = get_profile(self.profile)
+        if self.title is None or not self.title.strip():
+            self.title = profile_def.title
         if not self.actions:
-            profile_def = get_profile(self.profile)
             self.actions = profile_def.actions
-            if not self.title:
-                self.title = profile_def.title
             if self.swipe_left_action is None:
                 self.swipe_left_action = profile_def.swipe_left_action
             if self.swipe_right_action is None:
                 self.swipe_right_action = profile_def.swipe_right_action
+
+        if self.swipe_left_action == "":
+            self.swipe_left_action = None
+        if self.swipe_right_action == "":
+            self.swipe_right_action = None
 
         seen: set[str] = set()
         for action in self.actions:
@@ -271,9 +277,17 @@ def build_config(
     swipe_left = raw.get("swipe_left_action", profile_def.swipe_left_action if "actions" not in raw else None)
     swipe_right = raw.get("swipe_right_action", profile_def.swipe_right_action if "actions" not in raw else None)
 
+    raw_port = raw.get("port", DEFAULT_PORT)
+    if port is None:
+        if isinstance(raw_port, bool) or not isinstance(raw_port, int):
+            raise ConfigError(f"Config 'port' must be an integer, got {raw_port!r}.")
+        resolved_port = raw_port
+    else:
+        resolved_port = port
+
     return RemoteConfig(
         host=host if host is not None else str(raw.get("host", DEFAULT_HOST)),
-        port=port if port is not None else int(raw.get("port", DEFAULT_PORT)),
+        port=resolved_port,
         token=token if token is not None else str(raw.get("token", secrets.token_urlsafe(16))),
         lock_ip=lock_ip if lock_ip is not None else bool(raw.get("lock_ip", True)),
         title=resolved_title,

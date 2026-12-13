@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 import time
 
-from .base import BackendError, InputBackend, normalize_combo
+from .base import BackendError, InputBackend, normalize_combo, run_input_command
 
 logger = logging.getLogger(__name__)
 
@@ -258,17 +258,4 @@ class YdotoolBackend(InputBackend):
         if self._socket_path is not None:
             env["YDOTOOL_SOCKET"] = str(self._socket_path)
 
-        try:
-            subprocess.run(
-                [self._ydotool_bin, "key", *args],
-                env=env,
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=5.0,
-            )
-        except subprocess.CalledProcessError as exc:
-            err = (exc.stderr or exc.stdout or "").strip()
-            raise BackendError(f"ydotool failed: {err or exc}") from exc
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise BackendError(f"Failed to execute ydotool: {exc}") from exc
+        run_input_command([self._ydotool_bin, "key", *args], tool_name="ydotool", env=env)
