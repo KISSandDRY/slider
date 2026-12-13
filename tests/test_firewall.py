@@ -146,5 +146,99 @@ class FirewallTests(unittest.TestCase):
         self.assertIn("Remove-NetFirewallRule", advice.message)
 
 
+class TemporaryFirewallPortTests(unittest.TestCase):
+    def test_firewalld_auto_open_and_close_via_native_polkit(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+            calls.append(cmd)
+            if cmd[0].endswith("systemctl"):
+                return SimpleNamespace(
+                    returncode=0 if cmd[-1] == "firewalld" else 3,
+                    stdout="",
+                    stderr="",
+                )
+            if "GENERAL.CON-UUID" in cmd:
+                return SimpleNamespace(returncode=0, stdout="uuid-1\n", stderr="")
+            if "connection.zone" in cmd:
+                return SimpleNamespace(returncode=0, stdout="home\n", stderr="")
+            return SimpleNamespace(returncode=0, stdout="success\n", stderr="")
+
+        session = __import__("phone_slider.firewall", fromlist=["TemporaryFirewallPort"]).TemporaryFirewallPort(
+            "0.0.0.0",
+            41458,
+            platform="linux",
+            which=lambda name: f"/usr/bin/{name}",
+            run=fake_run,
+            default_iface="wlan0",
+            is_root=False,
+            has_gui=True,
+            has_tty=False,
+        )
+        res = session.open()
+        self.assertTrue(res.opened)
+        self.assertEqual(res.manager, "firewalld")
+        self.assertIn(["/usr/bin/firewall-cmd", "--zone=home", "--add-port=41458/tcp"], calls)
+
+        self.assertTrue(session.close())
+        self.assertIn(["/usr/bin/firewall-cmd", "--zone=home", "--remove-port=41458/tcp"], calls)
+
+    def test_cancelled_polkit_falls_back_to_cli_commands(self) -> None:
+        def fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+            if cmd[0].endswith("systemctl"):
+                return SimpleNamespace(
+                    returncode=0 if cmd[-1] == "firewalld" else 3,
+                    stdout="",
+                    stderr="",
+                )
+            if "GENERAL.CON-UUID" in cmd:
+                return SimpleNamespace(returncode=0, stdout="uuid-1\n", stderr="")
+            if "connection.zone" in cmd:
+                return SimpleNamespace(returncode=0, stdout="home\n", stderr="")
+            return SimpleNamespace(returncode=126, stdout="", stderr="Authorization failed")
+
+        from phone_slider.firewall import TemporaryFirewallPort
+
+        session = TemporaryFirewallPort(
+            "0.0.0.0",
+            41458,
+            platform="linux",
+            which=lambda name: f"/usr/bin/{name}",
+            run=fake_run,
+            default_iface="wlan0",
+            is_root=False,
+            has_gui=True,
+            has_tty=False,
+        )
+        res = session.open()
+        self.assertFalse(res.opened)
+        self.assertEqual(res.manager, "firewalld")
+        self.assertIn("Authorization failed", res.reason)
+        self.assertIn("--zone=home --add-port=41458/tcp", res.fallback_message)
+        self.assertTrue(session.close())
+
+    def test_non_interactive_ufw_returns_fallback_advice(self) -> None:
+        def fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+            return SimpleNamespace(returncode=0 if cmd[-1] == "ufw" else 3, stdout="", stderr="")
+
+        from phone_slider.firewall import TemporaryFirewallPort
+
+        with patch("phone_slider.firewall.os.geteuid", return_value=1000, create=True):
+            session = TemporaryFirewallPort(
+                "0.0.0.0",
+                41458,
+                platform="linux",
+                which=lambda name: f"/usr/bin/{name}",
+                run=fake_run,
+                is_root=False,
+                has_gui=False,
+                has_tty=False,
+            )
+            res = session.open()
+        self.assertFalse(res.opened)
+        self.assertEqual(res.manager, "ufw")
+        self.assertIn("sudo ufw allow 41458/tcp", res.fallback_message)
+
+
 if __name__ == "__main__":
     unittest.main()

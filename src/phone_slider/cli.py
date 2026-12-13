@@ -12,13 +12,12 @@ import platform
 import shutil
 import signal
 import sys
-import threading
 
 from . import __version__
 from .backends import AVAILABLE_BACKENDS, BackendError, create_backend, detect_backend_name
 from .backends.linux_ydotool import candidate_ydotool_sockets, is_unix_socket_alive
 from .config import DEFAULT_HOST, DEFAULT_PORT, PROFILES, ConfigError, build_config
-from .firewall import detect_firewall_advice
+from .firewall import TemporaryFirewallPort, detect_firewall_advice
 from .network import detect_local_ip, render_terminal_qr
 from .server import create_server
 
@@ -85,7 +84,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-firewall-check",
         action="store_true",
-        help="Skip checking firewall status on startup.",
+        help="Skip automatic firewall port opening and firewall checks on startup.",
     )
     parser.add_argument(
         "--log-level",
@@ -244,15 +243,26 @@ def main(argv: Sequence[str] | None = None) -> int:
             print("\nScan QR code:")
             print(qr)
 
-    print("\nWaiting for connection... Press Ctrl+C to stop.", flush=True)
-
+    fw_session: TemporaryFirewallPort | None = None
     if not args.no_firewall_check:
-        def _print_firewall_notice() -> None:
-            advice = detect_firewall_advice(config.host, actual_port)
-            if advice is not None:
-                print(f"\n{advice.message}\n", flush=True)
+        candidate_fw = TemporaryFirewallPort(config.host, actual_port)
+        advice = candidate_fw.detect()
+        if advice is not None:
+            print(
+                f"[FIREWALL] Detected {advice.manager}; requesting temporary access for TCP port {actual_port}..."
+            )
+            fw_result = candidate_fw.open(advice)
+            if fw_result.opened and fw_result.manager:
+                fw_session = candidate_fw
+                print(
+                    f"[FIREWALL] Temporarily opened TCP port {actual_port} ({fw_result.manager}); will remove on exit."
+                )
+            elif not fw_result.opened:
+                print(f"[FIREWALL] Could not auto-open port ({fw_result.reason}).")
+                if fw_result.fallback_message:
+                    print(fw_result.fallback_message)
 
-        threading.Thread(target=_print_firewall_notice, daemon=True).start()
+    print("\nWaiting for connection... Press Ctrl+C to stop.", flush=True)
 
     def _handle_sigterm(signum: int, frame: object) -> None:
         logger.info("Received SIGTERM; shutting down")
@@ -267,5 +277,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         signal.signal(signal.SIGTERM, previous_sigterm)
         server.server_close()
         backend.stop()
+        if fw_session is not None and not fw_session.close():
+            print(
+                f"[FIREWALL] Note: could not auto-remove temporary port {actual_port}; "
+                "it will clear on firewall reload/reboot."
+            )
 
     return 0

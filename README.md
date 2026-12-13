@@ -106,7 +106,8 @@ size = "compact"
 ### Linux (Firewalls & Wayland)
 
 - **Firewalls (`firewalld`, `ufw`, `nftables`, `iptables`, `OpenSnitch`):**
-  Phone Slider automatically detects which Linux firewall service is active on startup (disable with `--no-firewall-check`) and prints **temporary, session-only** commands so you never leave ports permanently open:
+  On startup (unless `--no-firewall-check` is passed), Phone Slider detects the active Linux firewall and **attempts to open the TCP port temporarily for the current session only** (via native Polkit for `firewalld`, `pkexec`, or interactive `sudo`) and **removes the rule automatically on exit** — never writing permanent rules.
+  If authentication is cancelled or unavailable, it prints the exact manual fallback commands:
   - **`firewalld`** (Fedora, Arch, RHEL):
     ```bash
     # Temporary (automatically cleared on reload/reboot; pass --zone=<zone> e.g. --zone=home if not in default zone):
