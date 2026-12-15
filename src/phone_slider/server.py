@@ -138,9 +138,16 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
     timeout = 15.0
 
     def setup(self) -> None:
+        self._requests_handled = 0
         super().setup()
         with contextlib.suppress(OSError):
             self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+    def parse_request(self) -> bool:
+        ok = super().parse_request()
+        if ok:
+            self._requests_handled += 1
+        return ok
 
     def handle(self) -> None:
         try:
@@ -148,6 +155,14 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         except (ConnectionResetError, BrokenPipeError, TimeoutError, ssl.SSLError, OSError) as exc:
             self.close_connection = True
             logger.debug("Keep-alive connection closed (%s): %s", self.client_address[0], exc)
+
+    def log_error(self, format: str, *args: object) -> None:
+        if args and isinstance(args[0], TimeoutError):
+            self.close_connection = True
+            if self._requests_handled == 0:
+                logger.debug("Idle client connection timed out (%s)", self.address_string())
+            return
+        self.log_message(format, *args)
 
     def _authorize_request(self, *, send_body: bool = True) -> list[str] | None:
         raw_path = urlsplit(self.path).path

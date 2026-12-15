@@ -81,7 +81,7 @@
 }
 
 .admin-auth-error {
-  color: var(--danger);
+  color: var(--err);
   font-size: 0.84rem;
   font-weight: 600;
 }

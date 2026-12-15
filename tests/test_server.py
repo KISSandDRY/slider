@@ -605,6 +605,30 @@ class ServerTests(unittest.TestCase):
         self.assertNotIn(self.token, joined)
         self.assertNotIn("Unhandled socket error", joined)
 
+    def test_keepalive_idle_timeout_suppresses_error_spam(self) -> None:
+        from phone_slider.server import RemoteRequestHandler
+
+        orig_timeout = RemoteRequestHandler.timeout
+        RemoteRequestHandler.timeout = 0.08
+        try:
+            with self.assertLogs("phone_slider.server", level="DEBUG") as cm:
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=2)
+                try:
+                    conn.request("GET", f"/{self.token}/api/health")
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 200)
+                    resp.read()
+                    # Hold the keep-alive socket idle until server keep-alive timeout fires
+                    threading.Event().wait(0.18)
+                finally:
+                    conn.close()
+        finally:
+            RemoteRequestHandler.timeout = orig_timeout
+
+        joined = "\n".join(cm.output)
+        self.assertNotIn("TimeoutError", joined)
+        self.assertNotIn("Request timed out", joined)
+
 
 if __name__ == "__main__":
     unittest.main()
