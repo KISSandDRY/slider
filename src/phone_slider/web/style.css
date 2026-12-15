@@ -59,6 +59,8 @@ body {
   color: var(--text);
   font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
   touch-action: manipulation;
+  overscroll-behavior: none;
+  overscroll-behavior-y: none;
   user-select: none;
   -webkit-user-select: none;
 }
@@ -306,6 +308,38 @@ body {
   color: var(--muted);
 }
 
+.spinner {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 2.5px solid var(--accent-soft);
+  border-top-color: var(--accent-text);
+  animation: spin-circle 0.75s linear infinite;
+  pointer-events: none;
+}
+
+.spinner[hidden] {
+  display: none;
+}
+
+.preview-spinner {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  margin: -14px 0 0 -14px;
+  width: 28px;
+  height: 28px;
+  padding: 3px;
+  background: var(--preview-btn-bg);
+  z-index: 2;
+}
+
+@keyframes spin-circle {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 .preview-refresh-btn {
   position: absolute;
   top: 8px;
@@ -542,6 +576,7 @@ body {
   display: flex;
   align-items: flex-end;
   justify-content: center;
+  overscroll-behavior: contain;
 }
 
 .modal[hidden] {
@@ -552,6 +587,7 @@ body {
   position: absolute;
   inset: 0;
   background: var(--overlay-scrim);
+  touch-action: none;
 }
 
 .modal:not([hidden]) .modal-backdrop {
@@ -572,6 +608,7 @@ body {
   gap: 10px;
   z-index: 1;
   overflow: hidden;
+  overscroll-behavior: contain;
 }
 
 .modal:not([hidden]) .modal-sheet {
@@ -686,6 +723,7 @@ body {
 
 .slides-grid {
   overflow-y: auto;
+  overscroll-behavior: contain;
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
   gap: 10px;
@@ -733,6 +771,22 @@ body {
   border-radius: 6px;
   overflow: hidden;
   background: var(--bg);
+}
+
+.slide-thumb-wrap.is-loading::before {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 20px;
+  height: 20px;
+  margin: -10px 0 0 -10px;
+  border-radius: 50%;
+  border: 2.5px solid var(--accent-soft);
+  border-top-color: var(--accent-text);
+  animation: spin-circle 0.75s linear infinite;
+  z-index: 1;
+  pointer-events: none;
 }
 
 .slide-thumb-wrap.is-loading::after {
@@ -795,6 +849,7 @@ body {
 
 .debug-cards {
   overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -966,8 +1021,15 @@ body {
   .modal:not([hidden]) .modal-backdrop,
   .modal:not([hidden]) .modal-sheet,
   .slides-grid.is-entering .slide-card,
-  .slide-thumb-wrap.is-loading::after {
+  .slide-thumb-wrap.is-loading::before,
+  .slide-thumb-wrap.is-loading::after,
+  .spinner {
     animation: none;
+  }
+
+  .spinner,
+  .slide-thumb-wrap.is-loading::before {
+    border-color: var(--accent-border);
   }
 }
 

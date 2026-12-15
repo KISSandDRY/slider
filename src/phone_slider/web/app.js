@@ -18,6 +18,7 @@
   const previewCard = document.getElementById("preview-card");
   let previewImg = null;
   const previewEmpty = document.getElementById("preview-empty");
+  const previewSpinner = document.getElementById("preview-spinner");
   const previewRefreshBtn = document.getElementById("preview-refresh-btn");
 
   const touchpadPanel = document.getElementById("touchpad-panel");
@@ -151,10 +152,16 @@
     img.addEventListener("load", () => {
       img.hidden = false;
       previewEmpty.hidden = true;
+      if (previewSpinner) {
+        previewSpinner.hidden = true;
+      }
     });
     img.addEventListener("error", () => {
       img.hidden = true;
       previewEmpty.hidden = false;
+      if (previewSpinner) {
+        previewSpinner.hidden = true;
+      }
     });
     previewCard.insertBefore(img, previewEmpty);
     previewImg = img;
@@ -171,8 +178,15 @@
     if (version !== undefined) {
       lastPreviewVersion = version;
     }
+    if (previewSpinner) {
+      previewSpinner.hidden = false;
+    }
     const qs = force ? `force=1&t=${Date.now()}` : `v=${lastPreviewVersion}`;
-    ensurePreviewImg().src = `${basePath}/api/preview?${qs}`;
+    const img = ensurePreviewImg();
+    img.src = `${basePath}/api/preview?${qs}`;
+    if (img.complete && img.naturalWidth > 0 && previewSpinner) {
+      previewSpinner.hidden = true;
+    }
   }
 
   function updatePreviewVisibility() {
@@ -912,6 +926,15 @@
       { passive: true }
     );
     slidesHeader.addEventListener(
+      "touchmove",
+      (e) => {
+        if (hdrStartY !== null && e.touches.length === 1 && e.touches[0].clientY > hdrStartY) {
+          e.preventDefault();
+        }
+      },
+      { passive: false }
+    );
+    slidesHeader.addEventListener(
       "touchend",
       (e) => {
         if (hdrStartX === null || hdrStartY === null || e.changedTouches.length !== 1) {
@@ -989,6 +1012,23 @@
       }
     },
     { passive: true }
+  );
+
+  document.addEventListener(
+    "touchmove",
+    (e) => {
+      if (touchpadMode || touchStartY === null || e.touches.length !== 1) {
+        return;
+      }
+      if (!slidesModal.hidden || !debugModal.hidden) {
+        return;
+      }
+      // Prevent mobile pull-to-refresh reload while swiping vertically on a fixed remote screen.
+      if (document.documentElement.scrollHeight <= window.innerHeight + 2) {
+        e.preventDefault();
+      }
+    },
+    { passive: false }
   );
 
   document.addEventListener(
