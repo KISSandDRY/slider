@@ -726,9 +726,9 @@ body {
 
 .modal.modal-top .modal-sheet {
   border-radius: 0 0 20px 20px;
-  height: calc(100dvh - 10px);
+  height: calc(100dvh - 56px);
   max-height: 100dvh;
-  padding-bottom: max(14px, env(safe-area-inset-bottom, 14px));
+  padding-bottom: 12px;
   transform: translateY(-100%);
 }
 
@@ -1130,9 +1130,9 @@ body.is-client-muted .jump-options {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 5px;
-  padding: 6px 0 2px;
-  font-size: 0.74rem;
+  gap: 6px;
+  padding: 14px 0 8px;
+  font-size: 0.76rem;
   color: var(--muted);
   touch-action: none;
   cursor: pointer;
