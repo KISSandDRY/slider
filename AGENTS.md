@@ -8,7 +8,7 @@ This document describes the architecture, invariants, and coding standards for *
 main.py                         # Root wrapper adding src/ to sys.path -> phone_slider.cli.main
 pyproject.toml                  # PEP 621/735 metadata, GPL-3.0-or-later, Ruff/Mypy/Coverage config
 CONTRIBUTING.md                 # Developer setup, lint/type/test guide
-.github/workflows/ci.yml        # Cross-platform Linux/Windows/macOS CI matrix
+.github/workflows/ci.yml        # Cross-platform Linux/Windows CI matrix
 src/phone_slider/
 ├── _priv.py                    # Shared privilege-elevation helpers (root/Admin/Polkit/pkexec/sudo)
 ├── cli.py                      # Argparse CLI, logging setup, --doctor diagnostics, lifecycle
