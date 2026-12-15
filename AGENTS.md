@@ -15,7 +15,8 @@ src/phone_slider/
 ├── firewall.py                 # Cross-distro Linux, Windows & macOS firewall advisor
 ├── hotspot.py                  # Temporary Wi-Fi hotspot w/ internet passthrough & capability checks
 ├── network.py                  # Default interface/LAN IP detection (/proc/net/route + fallbacks) & QR
-├── presentation.py             # .pptx/.odp/.pdf deck parser, thumbnails & jump-to-slide state
+├── presentation.py             # .pptx/.odp/.pdf deck parser, auto-discovery, thumbnails & jump state
+├── preview.py                  # Cross-platform live active-window slide preview capture & cache
 ├── qr.py                       # Pure-Python ISO/IEC 18004 QR encoder (Versions 1-9, Unicode/ASCII)
 ├── server.py                   # ThreadingHTTPServer, constant-time auth, IP lock, API & web assets
 ├── window_info.py              # Active window title/app/slide inspector (Linux/Windows/macOS)

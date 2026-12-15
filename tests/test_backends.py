@@ -26,10 +26,17 @@ from phone_slider.backends.mock import MockBackend  # noqa: E402
 from phone_slider.backends.windows import (  # noqa: E402
     INPUT,
     INPUT_KEYBOARD,
+    INPUT_MOUSE,
     KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP,
+    MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_MOVE,
+    MOUSEEVENTF_WHEEL,
     WindowsSendInputBackend,
     build_key_events,
+    build_mouse_click_events,
+    build_mouse_move_event,
+    build_mouse_scroll_event,
 )
 
 
@@ -109,6 +116,25 @@ class BackendTests(unittest.TestCase):
         failing = WindowsSendInputBackend(user32=_FakeUser32(return_value=0))
         with self.assertRaises(BackendError):
             failing.press_keys(["left"])
+
+    def test_windows_mouse_events(self) -> None:
+        mv = build_mouse_move_event(15, -20)
+        self.assertEqual(mv.type, INPUT_MOUSE)
+        self.assertEqual((mv.mi.dx, mv.mi.dy, mv.mi.dwFlags), (15, -20, MOUSEEVENTF_MOVE))
+
+        clicks = build_mouse_click_events("left")
+        self.assertEqual(len(clicks), 2)
+        self.assertEqual(clicks[0].mi.dwFlags, MOUSEEVENTF_LEFTDOWN)
+
+        wh = build_mouse_scroll_event(-2)
+        self.assertEqual(wh.mi.dwFlags, MOUSEEVENTF_WHEEL)
+
+        fake = _FakeUser32()
+        backend = WindowsSendInputBackend(user32=fake)
+        backend.move_mouse(5, 10)
+        backend.click_mouse("right")
+        backend.scroll_mouse(1)
+        self.assertEqual(len(fake.calls), 3)
 
     def test_backend_auto_detection(self) -> None:
         self.assertEqual(detect_backend_name(platform="win32"), "windows")

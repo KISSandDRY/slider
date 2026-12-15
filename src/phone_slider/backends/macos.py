@@ -101,7 +101,25 @@ MACOS_MEDIA_SCRIPTS: dict[str, str] = {
     "media_prev": 'tell application "System Events" to key code 98',
 }
 
+class _CGPoint(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+
 _K_CG_HID_EVENT_TAP = 0
+_K_CG_EVENT_LEFT_MOUSE_DOWN = 1
+_K_CG_EVENT_LEFT_MOUSE_UP = 2
+_K_CG_EVENT_RIGHT_MOUSE_DOWN = 3
+_K_CG_EVENT_RIGHT_MOUSE_UP = 4
+_K_CG_EVENT_MOUSE_MOVED = 5
+_K_CG_EVENT_OTHER_MOUSE_DOWN = 25
+_K_CG_EVENT_OTHER_MOUSE_UP = 26
+_K_CG_SCROLL_EVENT_UNIT_LINE = 1
+
+_MACOS_MOUSE_BUTTONS: dict[str, tuple[int, int, int]] = {
+    "left": (_K_CG_EVENT_LEFT_MOUSE_DOWN, _K_CG_EVENT_LEFT_MOUSE_UP, 0),
+    "right": (_K_CG_EVENT_RIGHT_MOUSE_DOWN, _K_CG_EVENT_RIGHT_MOUSE_UP, 1),
+    "middle": (_K_CG_EVENT_OTHER_MOUSE_DOWN, _K_CG_EVENT_OTHER_MOUSE_UP, 2),
+}
 
 
 def resolve_macos_events(keys: Sequence[str]) -> tuple[list[tuple[int, bool, int]], list[str]]:
@@ -173,9 +191,75 @@ class MacOSBackend(InputBackend):
         cg.CGEventCreateKeyboardEvent.argtypes = (ctypes.c_void_p, ctypes.c_uint16, ctypes.c_bool)
         cg.CGEventCreateKeyboardEvent.restype = ctypes.c_void_p
         cg.CGEventSetFlags.argtypes = (ctypes.c_void_p, ctypes.c_uint64)
+        cg.CGEventCreate.argtypes = (ctypes.c_void_p,)
+        cg.CGEventCreate.restype = ctypes.c_void_p
+        cg.CGEventGetLocation.argtypes = (ctypes.c_void_p,)
+        cg.CGEventGetLocation.restype = _CGPoint
+        cg.CGEventCreateMouseEvent.argtypes = (ctypes.c_void_p, ctypes.c_uint32, _CGPoint, ctypes.c_uint32)
+        cg.CGEventCreateMouseEvent.restype = ctypes.c_void_p
+        cg.CGEventCreateScrollWheelEvent.argtypes = (ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int32)
+        cg.CGEventCreateScrollWheelEvent.restype = ctypes.c_void_p
         cg.CGEventPost.argtypes = (ctypes.c_uint32, ctypes.c_void_p)
         cg.CFRelease.argtypes = (ctypes.c_void_p,)
         self._cg = cg
+
+    def _current_mouse_location(self) -> _CGPoint:
+        assert self._cg is not None
+        ev = self._cg.CGEventCreate(None)
+        if not ev:
+            return _CGPoint(0.0, 0.0)
+        try:
+            return self._cg.CGEventGetLocation(ev)
+        finally:
+            self._cg.CFRelease(ev)
+
+    def move_mouse(self, dx: int, dy: int) -> None:
+        if dx == 0 and dy == 0:
+            return
+        if self._cg is None:
+            self.start()
+        assert self._cg is not None
+        cur = self._current_mouse_location()
+        target = _CGPoint(cur.x + dx, cur.y + dy)
+        ev = self._cg.CGEventCreateMouseEvent(None, _K_CG_EVENT_MOUSE_MOVED, target, 0)
+        if not ev:
+            raise BackendError("CGEventCreateMouseEvent failed for move.")
+        try:
+            self._cg.CGEventPost(_K_CG_HID_EVENT_TAP, ev)
+        finally:
+            self._cg.CFRelease(ev)
+
+    def click_mouse(self, button: str = "left") -> None:
+        try:
+            down_type, up_type, btn_idx = _MACOS_MOUSE_BUTTONS[button]
+        except KeyError as exc:
+            raise BackendError(f"Unsupported mouse button {button!r}.") from exc
+        if self._cg is None:
+            self.start()
+        assert self._cg is not None
+        loc = self._current_mouse_location()
+        for ev_type in (down_type, up_type):
+            ev = self._cg.CGEventCreateMouseEvent(None, ev_type, loc, btn_idx)
+            if not ev:
+                raise BackendError("CGEventCreateMouseEvent failed for click.")
+            try:
+                self._cg.CGEventPost(_K_CG_HID_EVENT_TAP, ev)
+            finally:
+                self._cg.CFRelease(ev)
+
+    def scroll_mouse(self, dy: int) -> None:
+        if dy == 0:
+            return
+        if self._cg is None:
+            self.start()
+        assert self._cg is not None
+        ev = self._cg.CGEventCreateScrollWheelEvent(None, _K_CG_SCROLL_EVENT_UNIT_LINE, 1, dy)
+        if not ev:
+            raise BackendError("CGEventCreateScrollWheelEvent failed.")
+        try:
+            self._cg.CGEventPost(_K_CG_HID_EVENT_TAP, ev)
+        finally:
+            self._cg.CFRelease(ev)
 
     def press_keys(self, keys: Sequence[str]) -> None:
         steps, media_scripts = resolve_macos_events(keys)

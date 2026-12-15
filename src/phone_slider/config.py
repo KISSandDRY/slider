@@ -10,6 +10,8 @@ import secrets
 import tomllib
 from typing import Any
 
+from .network import is_loopback_host
+
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 41458
 VALID_ACTION_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
@@ -119,6 +121,14 @@ PROFILES: dict[str, ProfileDefinition] = {
             ActionConfig("back", "Esc", ("escape",), color="#b71c1c", size="compact", icon="✕"),
         ),
     ),
+    "touchpad": ProfileDefinition(
+        title="Touchpad Remote",
+        actions=(
+            ActionConfig("prev", "Prev", ("left",), color="#1565c0", size="compact", icon="◀"),
+            ActionConfig("next", "Next", ("right",), color="#2e7d32", size="compact", icon="▶"),
+            ActionConfig("exit", "Esc", ("escape",), color="#b71c1c", size="compact", icon="✕"),
+        ),
+    ),
 }
 
 
@@ -137,18 +147,23 @@ class RemoteConfig:
     actions: tuple[ActionConfig, ...] = ()
     swipe_left_action: str | None = None
     swipe_right_action: str | None = None
-    total_slides: int = 20
+    total_slides: int | None = None
     initial_slide: int = 1
     jump_mode: str = "digits_enter"
     deck_path: str | None = None
     presentation_hud: bool | None = None
+    touchpad_mode: bool | None = None
+    allow_client_debug: bool = False
+    enable_preview: bool = True
 
     def __post_init__(self) -> None:
         if isinstance(self.port, bool) or not (0 <= self.port <= 65535):
             raise ConfigError(f"Port must be between 0 and 65535, got {self.port!r}.")
         if not self.token or any(c.isspace() or c in "/?#&" for c in self.token):
             raise ConfigError("Token must be a non-empty URL-safe string without '/', '?', '#', or whitespace.")
-        if isinstance(self.total_slides, bool) or not (1 <= self.total_slides <= 9999):
+        if self.total_slides is not None and (
+            isinstance(self.total_slides, bool) or not (1 <= self.total_slides <= 9999)
+        ):
             raise ConfigError(f"total_slides must be between 1 and 9999, got {self.total_slides!r}.")
         if isinstance(self.initial_slide, bool) or not (1 <= self.initial_slide <= 9999):
             raise ConfigError(f"initial_slide must be between 1 and 9999, got {self.initial_slide!r}.")
@@ -160,6 +175,8 @@ class RemoteConfig:
         profile_def = get_profile(self.profile)
         if self.presentation_hud is None:
             self.presentation_hud = self.profile == "presentation"
+        if self.touchpad_mode is None:
+            self.touchpad_mode = self.profile == "touchpad"
         if self.title is None or not self.title.strip():
             self.title = profile_def.title
         if not self.actions:
@@ -189,12 +206,15 @@ class RemoteConfig:
         """Return a mapping of action id -> ActionConfig."""
         return {action.id: action for action in self.actions}
 
-    def to_public_dict(self) -> dict[str, Any]:
+    def to_public_dict(self, *, client_ip: str = "") -> dict[str, Any]:
         """Serialize UI-facing configuration (never exposing the auth token)."""
         return {
             "title": self.title,
             "profile": self.profile,
             "presentation_hud": bool(self.presentation_hud),
+            "touchpad_mode": bool(self.touchpad_mode),
+            "enable_preview": bool(self.enable_preview),
+            "show_debug_button": bool(self.allow_client_debug or (client_ip and is_loopback_host(client_ip))),
             "actions": [action.to_public_dict() for action in self.actions],
             "swipe": {
                 "left": self.swipe_left_action,
@@ -279,6 +299,8 @@ def build_config(
     initial_slide: int | None = None,
     jump_mode: str | None = None,
     deck_path: str | None = None,
+    allow_client_debug: bool | None = None,
+    enable_preview: bool | None = None,
 ) -> RemoteConfig:
     """Build a validated RemoteConfig from defaults, optional file, and CLI overrides."""
     raw: dict[str, Any] = {}
@@ -327,9 +349,20 @@ def build_config(
         actions=actions,
         swipe_left_action=swipe_left,
         swipe_right_action=swipe_right,
-        total_slides=total_slides if total_slides is not None else raw.get("total_slides", 20),
+        total_slides=total_slides if total_slides is not None else raw.get("total_slides"),
         initial_slide=initial_slide if initial_slide is not None else raw.get("initial_slide", 1),
         jump_mode=jump_mode if jump_mode is not None else str(raw.get("jump_mode", "digits_enter")),
         deck_path=deck_path if deck_path is not None else raw.get("deck_path"),
         presentation_hud=raw.get("presentation_hud"),
+        touchpad_mode=raw.get("touchpad_mode"),
+        allow_client_debug=(
+            allow_client_debug
+            if allow_client_debug is not None
+            else bool(raw.get("allow_client_debug", False))
+        ),
+        enable_preview=(
+            enable_preview
+            if enable_preview is not None
+            else bool(raw.get("enable_preview", True))
+        ),
     )

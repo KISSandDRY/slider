@@ -11,14 +11,27 @@ logger = logging.getLogger(__name__)
 
 
 class MockBackend(InputBackend):
-    """Records pressed key combinations in memory instead of controlling the OS."""
+    """Records pressed keys and mouse actions in memory instead of controlling the OS."""
 
     name = "mock"
 
     def __init__(self) -> None:
         self.history: list[list[str]] = []
+        self.mouse_moves: list[tuple[int, int]] = []
+        self.mouse_clicks: list[str] = []
+        self.mouse_scrolls: list[int] = []
 
     def press_keys(self, keys: Sequence[str]) -> None:
         combo = normalize_combo(keys)
         self.history.append(combo)
         logger.info("[mock] key press: %s", "+".join(combo))
+
+    def move_mouse(self, dx: int, dy: int) -> None:
+        self.mouse_moves.append((dx, dy))
+
+    def click_mouse(self, button: str = "left") -> None:
+        self.mouse_clicks.append(button)
+        logger.info("[mock] mouse click: %s", button)
+
+    def scroll_mouse(self, dy: int) -> None:
+        self.mouse_scrolls.append(dy)

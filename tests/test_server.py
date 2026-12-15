@@ -14,7 +14,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from phone_slider.backends.base import BackendError  # noqa: E402
 from phone_slider.backends.mock import MockBackend  # noqa: E402
 from phone_slider.config import RemoteConfig  # noqa: E402
+from phone_slider.preview import PreviewCache  # noqa: E402
 from phone_slider.server import create_server  # noqa: E402
+from phone_slider.window_info import WindowInfo  # noqa: E402
 
 
 class _FailingBackend(MockBackend):
@@ -33,7 +35,11 @@ class ServerTests(unittest.TestCase):
             profile="presentation",
             lock_ip=True,
         )
-        self.server = create_server(self.config, self.backend)
+        self.server = create_server(
+            self.config,
+            self.backend,
+            preview_cache=PreviewCache(enabled=True, capturer=lambda _w: (b"JPGDATA", "image/jpeg")),
+        )
         self.port = self.server.server_address[1]
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -122,7 +128,37 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 200)
         state_data = json.loads(raw)
         self.assertEqual(state_data["current_slide"], 2)
-        self.assertEqual(state_data["total_slides"], 20)
+        self.assertIsNone(state_data["total_slides"])
+
+        status, headers, preview_bytes = self._request("GET", f"/{self.token}/api/preview")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["content-type"], "image/jpeg")
+        self.assertEqual(preview_bytes, b"JPGDATA")
+
+        status, _, raw = self._request(
+            "POST",
+            f"/{self.token}/api/mouse/move",
+            body=json.dumps({"dx": 12, "dy": -8}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200)
+        status, _, _ = self._request(
+            "POST",
+            f"/{self.token}/api/mouse/click",
+            body=json.dumps({"button": "right"}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200)
+        status, _, _ = self._request(
+            "POST",
+            f"/{self.token}/api/mouse/scroll",
+            body=json.dumps({"dy": -3}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(self.backend.mouse_moves, [(12, -8)])
+        self.assertEqual(self.backend.mouse_clicks, ["right"])
+        self.assertEqual(self.backend.mouse_scrolls, [-3])
 
         status, _, raw = self._request(
             "POST",
@@ -156,6 +192,16 @@ class ServerTests(unittest.TestCase):
         self.assertTrue(self.server.state.authorize(self.token, "192.168.1.10"))
         self.assertTrue(self.server.state.authorize(self.token, "192.168.1.10"))
         self.assertFalse(self.server.state.authorize(self.token, "192.168.1.20"))
+
+    def test_debug_restricted_for_non_loopback_unless_allowed(self) -> None:
+        self.assertTrue(self.server.state.is_debug_allowed("127.0.0.1"))
+        self.assertFalse(self.server.state.is_debug_allowed("192.168.1.50"))
+        self.assertFalse(self.config.to_public_dict(client_ip="192.168.1.50")["show_debug_button"])
+        self.assertTrue(self.config.to_public_dict(client_ip="127.0.0.1")["show_debug_button"])
+
+        self.config.allow_client_debug = True
+        self.assertTrue(self.server.state.is_debug_allowed("192.168.1.50"))
+        self.assertTrue(self.config.to_public_dict(client_ip="192.168.1.50")["show_debug_button"])
 
     def test_backend_error_returns_500(self) -> None:
         self.server.state.backend = _FailingBackend()

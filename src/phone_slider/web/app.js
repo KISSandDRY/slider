@@ -13,6 +13,19 @@
   const slideCounterEl = document.getElementById("slide-counter");
   const slidesOpenBtn = document.getElementById("slides-open-btn");
 
+  const previewToggleBtn = document.getElementById("preview-toggle-btn");
+  const previewCard = document.getElementById("preview-card");
+  const previewImg = document.getElementById("preview-img");
+  const previewEmpty = document.getElementById("preview-empty");
+
+  const touchpadPanel = document.getElementById("touchpad-panel");
+  const touchpadSurface = document.getElementById("touchpad-surface");
+  const mouseLeftBtn = document.getElementById("mouse-left-btn");
+  const mouseMidBtn = document.getElementById("mouse-mid-btn");
+  const mouseRightBtn = document.getElementById("mouse-right-btn");
+  const touchpadSpeedInput = document.getElementById("touchpad-speed");
+  const touchpadSpeedVal = document.getElementById("touchpad-speed-val");
+
   const slidesModal = document.getElementById("slides-modal");
   const slidesGrid = document.getElementById("slides-grid");
   const jumpInput = document.getElementById("jump-input");
@@ -30,6 +43,9 @@
   let statePollTimer = null;
   let swipeConfig = { left: null, right: null };
   let presentationHud = false;
+  let touchpadMode = false;
+  let previewEnabled = false;
+  let previewVisible = true;
   let latestState = null;
   let touchStartX = null;
   let touchStartY = null;
@@ -38,6 +54,7 @@
   const ICON_SPECS = {
     powerpoint: { color: "#d24726", label: "P" },
     impress: { color: "#e65100", label: "I" },
+    onlyoffice: { color: "#ea580c", label: "O" },
     keynote: { color: "#0284c7", label: "K" },
     slides: { color: "#eab308", label: "S" },
     pdf: { color: "#dc2626", label: "PDF" },
@@ -93,6 +110,32 @@
     windowIconEl.replaceChildren(svg);
   }
 
+  function refreshPreview() {
+    if (!presentationHud || !previewEnabled || !previewVisible) {
+      return;
+    }
+    previewImg.src = `${basePath}/api/preview?t=${Date.now()}`;
+  }
+
+  previewImg.addEventListener("load", () => {
+    previewImg.hidden = false;
+    previewEmpty.hidden = true;
+  });
+
+  previewImg.addEventListener("error", () => {
+    previewImg.hidden = true;
+    previewEmpty.hidden = false;
+  });
+
+  function updatePreviewVisibility() {
+    const show = presentationHud && previewEnabled && previewVisible;
+    previewCard.hidden = !show;
+    previewToggleBtn.classList.toggle("active", show);
+    if (show) {
+      refreshPreview();
+    }
+  }
+
   function renderPresenterState(state) {
     latestState = state;
     if (!presentationHud || !state) {
@@ -105,13 +148,14 @@
     windowAppEl.textContent = win.app_id || (state.deck_name ? `Deck: ${state.deck_name}` : "Ready");
 
     const cur = state.current_slide || 1;
-    const tot = state.total_slides || 1;
-    slideCounterEl.textContent = `Slide ${cur} / ${tot}`;
+    const tot = state.total_slides;
+    slideCounterEl.textContent = tot ? `Slide ${cur} / ${tot}` : `Slide ${cur}`;
+
     if (document.activeElement !== jumpInput) {
       jumpInput.value = String(cur);
     }
     if (document.activeElement !== totalInput) {
-      totalInput.value = String(tot);
+      totalInput.value = tot ? String(tot) : "";
     }
     if (state.jump_mode) {
       jumpModeSelect.value = state.jump_mode;
@@ -194,6 +238,7 @@
       }
       setStatus("connected");
       renderPresenterState(data);
+      setTimeout(refreshPreview, 220);
     } catch (_) {
       setStatus("error");
       showToast("Connection lost");
@@ -222,14 +267,34 @@
     debugContent.textContent = "Loading...";
     try {
       const resp = await fetch(`${basePath}/api/debug`);
+      const data = await resp.json();
       if (!resp.ok) {
-        debugContent.textContent = `HTTP ${resp.status}`;
+        debugContent.textContent = data.error || `HTTP ${resp.status}`;
         return;
       }
-      const data = await resp.json();
       debugContent.textContent = JSON.stringify(data, null, 2);
     } catch (_) {
       debugContent.textContent = "Failed to fetch debug info.";
+    }
+  }
+
+  async function postMouse(endpoint, payload) {
+    try {
+      const resp = await fetch(`${basePath}/api/mouse/${endpoint}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!resp.ok) {
+        const data = await resp.json().catch(() => ({}));
+        setStatus("error");
+        showToast(data.error || `HTTP ${resp.status}`);
+        return;
+      }
+      setStatus("connected");
+    } catch (_) {
+      setStatus("error");
+      showToast("Connection lost");
     }
   }
 
@@ -257,6 +322,7 @@
       setStatus("connected");
       if (presentationHud) {
         fetchState();
+        setTimeout(refreshPreview, 220);
       }
     } catch (_) {
       setStatus("error");
@@ -299,7 +365,15 @@
     swipeHintEl.hidden = !(swipeConfig.left || swipeConfig.right);
 
     presentationHud = Boolean(config.presentation_hud);
+    touchpadMode = Boolean(config.touchpad_mode);
+    previewEnabled = Boolean(config.enable_preview);
+
     presenterBar.hidden = !presentationHud;
+    previewToggleBtn.hidden = !(presentationHud && previewEnabled);
+    debugBtn.hidden = !Boolean(config.show_debug_button);
+    touchpadPanel.hidden = !touchpadMode;
+    controlsEl.classList.toggle("compact-footer", touchpadMode);
+    updatePreviewVisibility();
 
     controlsEl.innerHTML = "";
     controlsEl.dataset.profile = config.profile || "";
@@ -331,6 +405,121 @@
     }
   }
 
+  function setupTouchpad() {
+    let activeFingers = 0;
+    let maxFingers = 0;
+    let startTime = 0;
+    let movedTotal = 0;
+    let lastX = 0;
+    let lastY = 0;
+    let accumDx = 0;
+    let accumDy = 0;
+    let scrollAccum = 0;
+    let rafScheduled = false;
+
+    function flushDeltas() {
+      rafScheduled = false;
+      const dx = Math.round(accumDx);
+      const dy = Math.round(accumDy);
+      accumDx -= dx;
+      accumDy -= dy;
+      if (dx !== 0 || dy !== 0) {
+        postMouse("move", { dx, dy });
+      }
+      const scrollSteps = Math.trunc(scrollAccum);
+      if (scrollSteps !== 0) {
+        scrollAccum -= scrollSteps;
+        postMouse("scroll", { dy: scrollSteps });
+      }
+    }
+
+    function scheduleFlush() {
+      if (!rafScheduled) {
+        rafScheduled = true;
+        requestAnimationFrame(flushDeltas);
+      }
+    }
+
+    touchpadSurface.addEventListener(
+      "touchstart",
+      (e) => {
+        e.preventDefault();
+        activeFingers = e.touches.length;
+        maxFingers = Math.max(maxFingers, activeFingers);
+        if (activeFingers === 1) {
+          startTime = Date.now();
+          movedTotal = 0;
+        }
+        lastX = e.touches[0].clientX;
+        lastY = e.touches[0].clientY;
+      },
+      { passive: false }
+    );
+
+    touchpadSurface.addEventListener(
+      "touchmove",
+      (e) => {
+        e.preventDefault();
+        if (e.touches.length === 0) {
+          return;
+        }
+        const curX = e.touches[0].clientX;
+        const curY = e.touches[0].clientY;
+        const rawDx = curX - lastX;
+        const rawDy = curY - lastY;
+        lastX = curX;
+        lastY = curY;
+        movedTotal += Math.hypot(rawDx, rawDy);
+
+        const speed = Number.parseFloat(touchpadSpeedInput.value) || 1.5;
+        if (e.touches.length >= 2) {
+          scrollAccum += (-rawDy / 14) * speed;
+        } else {
+          accumDx += rawDx * speed;
+          accumDy += rawDy * speed;
+        }
+        scheduleFlush();
+      },
+      { passive: false }
+    );
+
+    touchpadSurface.addEventListener(
+      "touchend",
+      (e) => {
+        e.preventDefault();
+        if (e.touches.length === 0) {
+          const elapsed = Date.now() - startTime;
+          if (elapsed < 260 && movedTotal < 12) {
+            haptic();
+            postMouse("click", { button: maxFingers >= 2 ? "right" : "left" });
+          }
+          activeFingers = 0;
+          maxFingers = 0;
+        } else {
+          lastX = e.touches[0].clientX;
+          lastY = e.touches[0].clientY;
+        }
+      },
+      { passive: false }
+    );
+
+    mouseLeftBtn.addEventListener("click", () => {
+      haptic();
+      postMouse("click", { button: "left" });
+    });
+    mouseMidBtn.addEventListener("click", () => {
+      haptic();
+      postMouse("click", { button: "middle" });
+    });
+    mouseRightBtn.addEventListener("click", () => {
+      haptic();
+      postMouse("click", { button: "right" });
+    });
+    touchpadSpeedInput.addEventListener("input", () => {
+      touchpadSpeedVal.textContent = `${touchpadSpeedInput.value}x`;
+    });
+  }
+
   async function requestWakeLock() {
     if (navigator.wakeLock && typeof navigator.wakeLock.request === "function") {
       try {
@@ -352,15 +541,18 @@
     clearInterval(statePollTimer);
     if (presentationHud) {
       fetchState();
+      refreshPreview();
       statePollTimer = setInterval(() => {
         if (document.visibilityState === "visible") {
           fetchState();
+          refreshPreview();
         }
       }, 2000);
     }
   }
 
   async function init() {
+    setupTouchpad();
     try {
       const resp = await fetch(`${basePath}/api/config`);
       if (!resp.ok) {
@@ -377,6 +569,11 @@
 
     requestWakeLock();
   }
+
+  previewToggleBtn.addEventListener("click", () => {
+    previewVisible = !previewVisible;
+    updatePreviewVisibility();
+  });
 
   slidesOpenBtn.addEventListener("click", () => {
     if (latestState) {
@@ -425,13 +622,14 @@
       requestWakeLock();
       refreshHealth();
       fetchState();
+      refreshPreview();
     }
   });
 
   document.addEventListener(
     "touchstart",
     (e) => {
-      if (!slidesModal.hidden || !debugModal.hidden) {
+      if (touchpadMode || !slidesModal.hidden || !debugModal.hidden) {
         return;
       }
       if (e.touches.length === 1) {
@@ -445,7 +643,7 @@
   document.addEventListener(
     "touchend",
     (e) => {
-      if (touchStartX === null || touchStartY === null || e.changedTouches.length !== 1) {
+      if (touchpadMode || touchStartX === null || touchStartY === null || e.changedTouches.length !== 1) {
         return;
       }
       const dx = e.changedTouches[0].clientX - touchStartX;

@@ -138,6 +138,13 @@ def resolve_ydotool_keycodes(keys: Sequence[str]) -> list[str]:
     return events
 
 
+_YDOTOOL_MOUSE_BUTTONS: dict[str, str] = {
+    "left": "0xC0",
+    "right": "0xC1",
+    "middle": "0xC2",
+}
+
+
 class YdotoolBackend(InputBackend):
     """Linux input backend using ``ydotool`` and auto-managing ``ydotoold`` if needed."""
 
@@ -254,17 +261,51 @@ class YdotoolBackend(InputBackend):
             self._temp_dir.cleanup()
             self._temp_dir = None
 
-    def press_keys(self, keys: Sequence[str]) -> None:
+    def _ensure_ready(self) -> str:
         if self._ydotool_bin is None:
             self.start()
         assert self._ydotool_bin is not None
-
         if self._daemon_proc is not None and self._daemon_proc.poll() is not None:
             raise BackendError("Managed ydotoold daemon exited unexpectedly.")
+        return self._ydotool_bin
 
+    def press_keys(self, keys: Sequence[str]) -> None:
+        ydotool_bin = self._ensure_ready()
         args = resolve_ydotool_keycodes(keys)
         run_input_command(
-            [self._ydotool_bin, "key", *args],
+            [ydotool_bin, "key", *args],
+            tool_name="ydotool",
+            env=self._ydotool_env,
+        )
+
+    def move_mouse(self, dx: int, dy: int) -> None:
+        if dx == 0 and dy == 0:
+            return
+        ydotool_bin = self._ensure_ready()
+        run_input_command(
+            [ydotool_bin, "mousemove", "-x", str(dx), "-y", str(dy)],
+            tool_name="ydotool",
+            env=self._ydotool_env,
+        )
+
+    def click_mouse(self, button: str = "left") -> None:
+        ydotool_bin = self._ensure_ready()
+        try:
+            code = _YDOTOOL_MOUSE_BUTTONS[button]
+        except KeyError as exc:
+            raise BackendError(f"Unsupported mouse button {button!r}.") from exc
+        run_input_command(
+            [ydotool_bin, "click", code],
+            tool_name="ydotool",
+            env=self._ydotool_env,
+        )
+
+    def scroll_mouse(self, dy: int) -> None:
+        if dy == 0:
+            return
+        ydotool_bin = self._ensure_ready()
+        run_input_command(
+            [ydotool_bin, "mousemove", "-w", "-x", "0", "-y", str(dy)],
             tool_name="ydotool",
             env=self._ydotool_env,
         )

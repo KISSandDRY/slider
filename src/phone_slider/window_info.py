@@ -35,6 +35,9 @@ class WindowInfo:
     parsed_slide: int | None = None
     parsed_total: int | None = None
     source: str = "unavailable"
+    pid: int | None = None
+    wid: int | None = None
+    rect: tuple[int, int, int, int] | None = None  # (x, y, width, height)
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
@@ -69,13 +72,15 @@ def infer_icon_key(app_id: str, title: str = "") -> str:
         return "powerpoint"
     if any(k in haystack for k in ("impress", "libreoffice", "soffice")):
         return "impress"
+    if any(k in haystack for k in ("onlyoffice", "desktopeditors")):
+        return "onlyoffice"
     if "keynote" in haystack:
         return "keynote"
-    if any(k in haystack for k in ("google slides", "slides -", "presentation", "canva")):
+    if any(k in haystack for k in ("google slides", "slides -", "presentation", "canva", "pitch", "reveal.js")):
         return "slides"
     if any(k in haystack for k in ("okular", "evince", "zathura", "mupdf", "acrobat", "foxit", "sumatra", ".pdf")):
         return "pdf"
-    if any(k in haystack for k in ("firefox", "chromium", "chrome", "brave", "safari", "msedge", "edge")):
+    if any(k in haystack for k in ("firefox", "librewolf", "zen", "floorp", "chromium", "chrome", "brave", "vivaldi", "safari", "msedge", "edge")):
         return "browser"
     if any(k in haystack for k in ("foot", "kitty", "alacritty", "wezterm", "iterm", "terminal", "powershell", "cmd.exe", "windowsterminal", "konsole")):
         return "terminal"
@@ -84,7 +89,15 @@ def infer_icon_key(app_id: str, title: str = "") -> str:
     return "window"
 
 
-def _make_window_info(title: str, app_id: str, source: str) -> WindowInfo:
+def _make_window_info(
+    title: str,
+    app_id: str,
+    source: str,
+    *,
+    pid: int | None = None,
+    wid: int | None = None,
+    rect: tuple[int, int, int, int] | None = None,
+) -> WindowInfo:
     clean_title = title.strip()
     clean_app = app_id.strip()
     slide, total = parse_slide_numbers_from_title(clean_title)
@@ -95,6 +108,9 @@ def _make_window_info(title: str, app_id: str, source: str) -> WindowInfo:
         parsed_slide=slide,
         parsed_total=total,
         source=source,
+        pid=pid,
+        wid=wid,
+        rect=rect,
     )
 
 
@@ -127,7 +143,18 @@ def parse_sway_tree_focused(tree_json: str) -> WindowInfo | None:
         win_props = focused.get("window_properties") or {}
         if isinstance(win_props, dict):
             app_id = str(win_props.get("class") or win_props.get("instance") or "")
-    return _make_window_info(title, app_id, "sway")
+    raw_pid = focused.get("pid")
+    pid = int(raw_pid) if isinstance(raw_pid, int) and raw_pid > 0 else None
+    raw_rect = focused.get("rect")
+    rect: tuple[int, int, int, int] | None = None
+    if isinstance(raw_rect, dict):
+        try:
+            x, y, w, h = int(raw_rect["x"]), int(raw_rect["y"]), int(raw_rect["width"]), int(raw_rect["height"])
+            if w > 0 and h > 0:
+                rect = (x, y, w, h)
+        except (KeyError, TypeError, ValueError):
+            rect = None
+    return _make_window_info(title, app_id, "sway", pid=pid, rect=rect)
 
 
 def parse_hyprctl_activewindow(raw_json: str) -> WindowInfo | None:
@@ -142,7 +169,18 @@ def parse_hyprctl_activewindow(raw_json: str) -> WindowInfo | None:
     app_id = str(data.get("class") or data.get("initialClass") or "")
     if not title and not app_id:
         return None
-    return _make_window_info(title, app_id, "hyprland")
+    raw_pid = data.get("pid")
+    pid = int(raw_pid) if isinstance(raw_pid, int) and raw_pid > 0 else None
+    rect: tuple[int, int, int, int] | None = None
+    at, sz = data.get("at"), data.get("size")
+    if isinstance(at, list) and isinstance(sz, list) and len(at) == 2 and len(sz) == 2:
+        try:
+            x, y, w, h = int(at[0]), int(at[1]), int(sz[0]), int(sz[1])
+            if w > 0 and h > 0:
+                rect = (x, y, w, h)
+        except (TypeError, ValueError):
+            rect = None
+    return _make_window_info(title, app_id, "hyprland", pid=pid, rect=rect)
 
 
 def parse_xprop_wm_class(raw_xprop: str) -> str:
@@ -175,6 +213,13 @@ def _query_windows_foreground() -> WindowInfo | None:
         pid = wintypes.DWORD(0)
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         app_id = ""
+        rect: tuple[int, int, int, int] | None = None
+        wrect = wintypes.RECT()
+        if user32.GetWindowRect(hwnd, ctypes.byref(wrect)):
+            w = int(wrect.right - wrect.left)
+            h = int(wrect.bottom - wrect.top)
+            if w > 0 and h > 0:
+                rect = (int(wrect.left), int(wrect.top), w, h)
         if pid.value:
             process_query_limited = 0x1000
             handle = kernel32.OpenProcess(process_query_limited, False, pid.value)
@@ -187,7 +232,7 @@ def _query_windows_foreground() -> WindowInfo | None:
                 finally:
                     kernel32.CloseHandle(handle)
 
-        return _make_window_info(title, app_id, "win32")
+        return _make_window_info(title, app_id, "win32", pid=int(pid.value) or None, wid=int(hwnd), rect=rect)
     except Exception:
         return None
 
@@ -323,12 +368,15 @@ class WindowInspector:
             wid = self._run_quiet([xdotool, "getactivewindow"])
             if wid and wid.strip():
                 wid_s = wid.strip()
+                wid_int = int(wid_s) if wid_s.isdigit() else None
                 title = self._run_quiet([xdotool, "getwindowname", wid_s]) or ""
+                pid_raw = self._run_quiet([xdotool, "getwindowpid", wid_s]) or ""
+                pid_int = int(pid_raw.strip()) if pid_raw.strip().isdigit() else None
                 app_id = ""
                 xprop = self._which("xprop")
                 if xprop:
                     raw_prop = self._run_quiet([xprop, "-id", wid_s, "WM_CLASS"]) or ""
                     app_id = parse_xprop_wm_class(raw_prop)
-                return _make_window_info(title, app_id, "x11")
+                return _make_window_info(title, app_id, "x11", pid=pid_int, wid=wid_int)
 
         return None

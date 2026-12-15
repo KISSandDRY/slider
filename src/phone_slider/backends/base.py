@@ -123,6 +123,18 @@ class InputBackend(ABC):
     def press_keys(self, keys: Sequence[str]) -> None:
         """Press and release a single key or key combination (e.g. ['ctrl', 'f5'])."""
 
+    def move_mouse(self, dx: int, dy: int) -> None:
+        """Move the mouse cursor by relative pixel offsets *(dx, dy)*."""
+        raise BackendError(f"Backend {self.name!r} does not support relative mouse movement.")
+
+    def click_mouse(self, button: str = "left") -> None:
+        """Click a mouse button ('left', 'right', or 'middle')."""
+        raise BackendError(f"Backend {self.name!r} does not support mouse clicks.")
+
+    def scroll_mouse(self, dy: int) -> None:
+        """Scroll vertically by *dy* wheel steps (positive = up, negative = down)."""
+        raise BackendError(f"Backend {self.name!r} does not support mouse wheel scrolling.")
+
     def __enter__(self) -> InputBackend:
         self.start()
         return self

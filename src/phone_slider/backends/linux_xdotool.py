@@ -34,6 +34,13 @@ def format_xdotool_combo(keys: Sequence[str]) -> str:
     return "+".join(mapped)
 
 
+_XDOTOOL_MOUSE_BUTTONS: dict[str, str] = {
+    "left": "1",
+    "middle": "2",
+    "right": "3",
+}
+
+
 class XdotoolBackend(InputBackend):
     """Linux X11 input backend powered by ``xdotool``."""
 
@@ -49,10 +56,40 @@ class XdotoolBackend(InputBackend):
                 "'xdotool' binary not found in PATH. Install xdotool for X11 sessions."
             )
 
-    def press_keys(self, keys: Sequence[str]) -> None:
+    def _ensure_ready(self) -> str:
         if self._xdotool_bin is None:
             self.start()
         assert self._xdotool_bin is not None
+        return self._xdotool_bin
 
+    def press_keys(self, keys: Sequence[str]) -> None:
+        xdotool_bin = self._ensure_ready()
         combo = format_xdotool_combo(keys)
-        run_input_command([self._xdotool_bin, "key", combo], tool_name="xdotool")
+        run_input_command([xdotool_bin, "key", combo], tool_name="xdotool")
+
+    def move_mouse(self, dx: int, dy: int) -> None:
+        if dx == 0 and dy == 0:
+            return
+        xdotool_bin = self._ensure_ready()
+        run_input_command(
+            [xdotool_bin, "mousemove_relative", "--", str(dx), str(dy)],
+            tool_name="xdotool",
+        )
+
+    def click_mouse(self, button: str = "left") -> None:
+        xdotool_bin = self._ensure_ready()
+        try:
+            btn = _XDOTOOL_MOUSE_BUTTONS[button]
+        except KeyError as exc:
+            raise BackendError(f"Unsupported mouse button {button!r}.") from exc
+        run_input_command([xdotool_bin, "click", btn], tool_name="xdotool")
+
+    def scroll_mouse(self, dy: int) -> None:
+        if dy == 0:
+            return
+        xdotool_bin = self._ensure_ready()
+        btn = "4" if dy > 0 else "5"
+        run_input_command(
+            [xdotool_bin, "click", "--repeat", str(abs(dy)), btn],
+            tool_name="xdotool",
+        )

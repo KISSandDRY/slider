@@ -1,16 +1,19 @@
-"""Slide deck introspection (.pptx/.odp/.pdf), thumbnail generation, and slide state."""
+"""Slide deck introspection (.pptx/.odp/.pdf), app auto-discovery, thumbnails, and slide state."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
 import logging
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
+import time
 from typing import Any
 import xml.etree.ElementTree as ET
 import zipfile
@@ -24,6 +27,27 @@ logger = logging.getLogger(__name__)
 _PPTX_SLIDE_RE = re.compile(r"^ppt/slides/slide(\d+)\.xml$")
 _PDF_PAGE_RE = re.compile(rb"/Type\s*/Page\b(?!s)")
 _PDFINFO_PAGES_RE = re.compile(r"^Pages:\s+(\d+)", re.MULTILINE)
+_DECK_EXTENSIONS = (".pptx", ".odp", ".pdf")
+
+_WINDOWS_POWERPOINT_PROBE_PS = """
+$ErrorActionPreference = 'SilentlyContinue'
+$ppt = [Runtime.InteropServices.Marshal]::GetActiveObject('PowerPoint.Application')
+if ($ppt) {
+  $pres = $ppt.ActivePresentation
+  if ($pres) {
+    $total = $pres.Slides.Count
+    $cur = 1
+    if ($ppt.SlideShowWindows.Count -gt 0) {
+      $cur = $ppt.SlideShowWindows.Item(1).View.CurrentShowPosition
+    } elseif ($ppt.ActiveWindow -and $ppt.ActiveWindow.View -and $ppt.ActiveWindow.View.Slide) {
+      $cur = $ppt.ActiveWindow.View.Slide.SlideIndex
+    }
+    Write-Output ("CUR=" + $cur)
+    Write-Output ("TOTAL=" + $total)
+    Write-Output ("PATH=" + $pres.FullName)
+  }
+}
+""".strip()
 
 
 class DeckError(ValueError):
@@ -276,15 +300,104 @@ def load_deck(
     return deck
 
 
+def find_open_deck_in_linux_proc(pid: int, *, proc_root: Path = Path("/proc")) -> Path | None:
+    """Inspect a Linux process's cmdline and open fds for an active ``.pptx``/``.odp``/``.pdf`` file."""
+    if pid <= 0:
+        return None
+    proc_dir = proc_root / str(pid)
+    if not proc_dir.is_dir():
+        return None
+
+    # 1. Check open file descriptors (catches LibreOffice, OnlyOffice, Okular, Evince, Zathura).
+    fd_dir = proc_dir / "fd"
+    if fd_dir.is_dir():
+        try:
+            for fd_entry in fd_dir.iterdir():
+                try:
+                    target = os.readlink(fd_entry)
+                except OSError:
+                    continue
+                if target.lower().endswith(_DECK_EXTENSIONS) and "phone-slider-" not in target:
+                    candidate = Path(target)
+                    if candidate.is_file():
+                        return candidate
+        except OSError:
+            pass
+
+    # 2. Check process command line arguments (catches files passed on launch and closed after read).
+    cmdline_file = proc_dir / "cmdline"
+    try:
+        raw = cmdline_file.read_bytes()
+        for arg in raw.decode("utf-8", errors="ignore").split("\x00"):
+            if arg.lower().endswith(_DECK_EXTENSIONS):
+                candidate = Path(arg)
+                if candidate.is_file():
+                    return candidate
+    except OSError:
+        pass
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class AppSlideProbe:
+    """Live slide telemetry discovered directly from a running presentation app."""
+
+    current_slide: int | None = None
+    total_slides: int | None = None
+    deck_path: Path | None = None
+
+
+def probe_windows_powerpoint(
+    *,
+    which: Callable[[str], str | None] = shutil.which,
+    run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> AppSlideProbe | None:
+    """Query Microsoft PowerPoint COM automation via PowerShell on Windows."""
+    ps = which("powershell.exe") or which("powershell")
+    if not ps:
+        return None
+    try:
+        res = run(
+            [ps, "-NoProfile", "-Command", _WINDOWS_POWERPOINT_PROBE_PS],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+
+    parsed: dict[str, str] = {}
+    for line in res.stdout.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            parsed[k.strip()] = v.strip()
+
+    cur = int(parsed["CUR"]) if parsed.get("CUR", "").isdigit() else None
+    tot = int(parsed["TOTAL"]) if parsed.get("TOTAL", "").isdigit() else None
+    raw_path = parsed.get("PATH", "")
+    deck_path = Path(raw_path) if raw_path and Path(raw_path).is_file() else None
+    if cur is None and tot is None and deck_path is None:
+        return None
+    return AppSlideProbe(current_slide=cur, total_slides=tot, deck_path=deck_path)
+
+
 @dataclass
 class PresentationState:
-    """Thread-safe presentation slide counter and jump-to-slide controller."""
+    """Thread-safe presentation slide counter, app auto-discovery, and jump controller."""
 
-    total_slides: int = 20
+    total_slides: int | None = None
     current_slide: int = 1
     jump_mode: str = "digits_enter"
     deck: PresentationDeck | None = None
+    auto_discover: bool = True
     _locked_total: bool = False
+    _auto_deck_path: Path | None = None
+    _last_probe_at: float = 0.0
+    _probing: bool = False
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
     def __post_init__(self) -> None:
@@ -295,35 +408,109 @@ class PresentationState:
         if self.deck is not None:
             self.total_slides = self.deck.total_slides
             self._locked_total = True
-        self.total_slides = max(1, self.total_slides)
-        self.current_slide = max(1, min(self.current_slide, self.total_slides))
+        elif self.total_slides is not None:
+            self.total_slides = max(1, min(self.total_slides, 9999))
+            self._locked_total = True
+
+        self.current_slide = max(1, self.current_slide)
+        if self.total_slides is not None:
+            self.current_slide = min(self.current_slide, self.total_slides)
 
     def apply_action(self, action_id: str) -> int:
         """Update tracked slide number in response to a remote button trigger."""
         with self._lock:
             if action_id == "next":
-                if self.current_slide < self.total_slides:
+                if self.total_slides is None or self.current_slide < self.total_slides:
                     self.current_slide += 1
-                elif not self._locked_total:
-                    self.current_slide += 1
-                    self.total_slides = self.current_slide
             elif action_id == "prev":
                 if self.current_slide > 1:
                     self.current_slide -= 1
             elif action_id in ("start", "home", "first"):
                 self.current_slide = 1
-            elif action_id in ("end", "last"):
+            elif action_id in ("end", "last") and self.total_slides is not None:
                 self.current_slide = self.total_slides
             return self.current_slide
 
-    def sync_from_window(self, window: WindowInfo) -> None:
-        """Incorporate slide/page numbers parsed from the active window title if present."""
-        if window.parsed_slide is None:
-            return
+    def sync_from_window(
+        self,
+        window: WindowInfo,
+        *,
+        platform: str | None = None,
+    ) -> None:
+        """Incorporate title slide numbers and trigger non-blocking app/deck discovery."""
         with self._lock:
-            if window.parsed_total is not None and not self._locked_total:
-                self.total_slides = max(1, window.parsed_total)
-            self.current_slide = max(1, min(window.parsed_slide, max(self.total_slides, window.parsed_slide)))
+            if window.parsed_slide is not None:
+                if window.parsed_total is not None and (not self._locked_total or self.deck is None):
+                    self.total_slides = max(1, window.parsed_total)
+                max_bound = self.total_slides or window.parsed_slide
+                self.current_slide = max(1, min(window.parsed_slide, max(max_bound, window.parsed_slide)))
+
+            if not self.auto_discover or (self._locked_total and self.deck is not None and self._auto_deck_path is None):
+                return
+
+            now = time.monotonic()
+            if self._probing or (now - self._last_probe_at) < 1.5:
+                return
+            self._probing = True
+            self._last_probe_at = now
+
+        plat = platform if platform is not None else sys.platform
+        threading.Thread(
+            target=self._discover_async,
+            args=(window, plat),
+            daemon=True,
+        ).start()
+
+    def _discover_async(self, window: WindowInfo, plat: str) -> None:
+        try:
+            probe: AppSlideProbe | None = None
+            if plat.startswith("linux") and window.pid:
+                found = find_open_deck_in_linux_proc(window.pid)
+                if found is not None:
+                    probe = AppSlideProbe(deck_path=found)
+            elif plat == "win32" and window.icon_key == "powerpoint":
+                probe = probe_windows_powerpoint()
+
+            if probe is not None:
+                self._apply_probe(probe)
+        finally:
+            with self._lock:
+                self._probing = False
+
+    def _apply_probe(self, probe: AppSlideProbe) -> None:
+        new_deck: PresentationDeck | None = None
+        old_auto_deck: PresentationDeck | None = None
+
+        with self._lock:
+            need_deck = (
+                probe.deck_path is not None
+                and probe.deck_path != self._auto_deck_path
+                and (self.deck is None or self._auto_deck_path is not None)
+            )
+            if probe.total_slides is not None and (not self._locked_total or self._auto_deck_path is not None):
+                self.total_slides = max(1, probe.total_slides)
+            if probe.current_slide is not None and probe.current_slide >= 1:
+                self.current_slide = probe.current_slide
+
+        if need_deck and probe.deck_path is not None:
+            try:
+                new_deck = load_deck(probe.deck_path)
+            except DeckError:
+                new_deck = None
+
+        if new_deck is not None:
+            with self._lock:
+                if self.deck is None or self._auto_deck_path is not None:
+                    old_auto_deck = self.deck
+                    self.deck = new_deck
+                    self._auto_deck_path = probe.deck_path
+                    self.total_slides = new_deck.total_slides
+                    self.current_slide = max(1, min(self.current_slide, self.total_slides))
+                    new_deck = None
+            if old_auto_deck is not None:
+                old_auto_deck.close()
+        if new_deck is not None:
+            new_deck.close()
 
     def update_bounds(self, *, current_slide: int | None = None, total_slides: int | None = None) -> None:
         """Allow manual slide count / current slide resync from the remote UI."""
@@ -332,7 +519,7 @@ class PresentationState:
                 self.total_slides = min(total_slides, 9999)
                 self._locked_total = True
             if current_slide is not None and current_slide >= 1:
-                self.current_slide = min(current_slide, self.total_slides)
+                self.current_slide = min(current_slide, self.total_slides) if self.total_slides else current_slide
 
     def set_jump_mode(self, jump_mode: str) -> None:
         if jump_mode not in VALID_JUMP_MODES:
@@ -364,31 +551,50 @@ class PresentationState:
                 backend.press_keys([key])
 
         with self._lock:
-            if target > self.total_slides and not self._locked_total:
+            if self.total_slides is not None and target > self.total_slides and not self._locked_total:
                 self.total_slides = target
             self.current_slide = target
             return self.current_slide
 
-    def to_public_dict(self, *, window: WindowInfo | None = None) -> dict[str, Any]:
+    def close(self) -> None:
+        with self._lock:
+            deck = self.deck
+            self.deck = None
+        if deck is not None:
+            deck.close()
+
+    def to_public_dict(self, *, window: WindowInfo | None = None, preview_available: bool = False) -> dict[str, Any]:
         with self._lock:
             if self.deck is not None:
                 slides = [s.to_public_dict() for s in self.deck.slides]
                 deck_name = self.deck.source_path.name
                 thumbs_ready = self.deck.thumbs_ready
-            else:
+                known_total = self.deck.total_slides
+            elif self.total_slides is not None:
                 slides = [
                     {"number": i, "title": f"Slide {i}", "has_thumbnail": False}
                     for i in range(1, self.total_slides + 1)
                 ]
                 deck_name = None
                 thumbs_ready = False
+                known_total = self.total_slides
+            else:
+                display_count = max(12, self.current_slide + 4)
+                slides = [
+                    {"number": i, "title": f"Slide {i}", "has_thumbnail": False}
+                    for i in range(1, display_count + 1)
+                ]
+                deck_name = None
+                thumbs_ready = False
+                known_total = None
 
             return {
                 "current_slide": self.current_slide,
-                "total_slides": self.total_slides,
+                "total_slides": known_total,
                 "jump_mode": self.jump_mode,
                 "deck_name": deck_name,
                 "thumbs_ready": thumbs_ready,
+                "preview_available": preview_available,
                 "slides": slides,
                 "window": window.to_public_dict() if window is not None else WindowInfo().to_public_dict(),
             }

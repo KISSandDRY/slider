@@ -10,9 +10,11 @@ A lightweight, secure, cross-platform Wi-Fi remote control that turns your phone
   - **Linux (X11):** Uses `xdotool`.
   - **macOS:** Uses native CoreGraphics `CGEvent` via `ctypes` (with `osascript` fallback for media/volume keys).
 - **Rich Presentation Mode (`presentation` profile):**
-  - Displays the active desktop window title, mini app icon, and live slide counter (`Slide X / Y`), plus a **Jump to Slide** control and an **All Slides** overview grid (supporting `.pptx`/`.odp`/`.pdf` via `--deck`, optional PDF/LibreOffice thumbnails, or custom `--slides N`).
-- **Client Device Telemetry & Debug Drawer:**
-  - Logs client IP, hostname (via non-blocking DNS + DHCP lease lookup), MAC address (via ARP/neighbor table), and device/browser hint, plus an in-app `ⓘ` Debug drawer (`/api/debug`).
+  - Displays the active desktop window title, mini app icon, **live active-window slide preview** (`Preview` toggle, powered by `grim` on Wayland, `import` on X11, built-in `BitBlt` on Windows, or `screencapture` on macOS), and a dynamic slide counter (`Slide X` or `Slide X / Y` auto-discovered from LibreOffice, OnlyOffice, PowerPoint COM, PDF viewers, or browser titles), plus a **Jump to Slide** control and an **All Slides** overview grid.
+- **Touchpad Mouse Mode (`touchpad` profile):**
+  - Turn your phone screen into a wireless touchpad with cursor movement, tap-to-click, two-finger scroll/right-click, adjustable cursor speed, and physical click buttons.
+- **Client Device Telemetry & Host-Only Debug:**
+  - Logs client IP, hostname (non-blocking DNS + DHCP lease lookup), MAC address (ARP/neighbor table), and device/browser hint. The `ⓘ` Debug drawer (`/api/debug`) is restricted to the host (`127.0.0.1`) by default unless `--allow-client-debug` is passed.
 - **General & Customizable:**
   - Built-in profiles: `presentation` (default), `simple`, `media`, and `navigation`.
   - Custom `.toml` or `.json` layouts with custom buttons, colors, icons, sizes, and key combinations (e.g. `["ctrl", "f5"]`).
@@ -26,10 +28,10 @@ A lightweight, secure, cross-platform Wi-Fi remote control that turns your phone
 
 ## Web UI Modes
 
-| `presentation` (default) | `simple` | `media` | `navigation` |
-| :---: | :---: | :---: | :---: |
-| ![Presentation Remote](docs/screenshots/presentation.png) | ![Simple Remote](docs/screenshots/simple.png) | ![Media Remote](docs/screenshots/media.png) | ![Navigation Remote](docs/screenshots/navigation.png) |
-| `python main.py` | `python main.py -p simple` | `python main.py -p media` | `python main.py -p navigation` |
+| `presentation` (default) | `simple` | `media` | `navigation` | `touchpad` |
+| :---: | :---: | :---: | :---: | :---: |
+| ![Presentation Remote](docs/screenshots/presentation.png) | ![Simple Remote](docs/screenshots/simple.png) | ![Media Remote](docs/screenshots/media.png) | ![Navigation Remote](docs/screenshots/navigation.png) | ![Touchpad Remote](docs/screenshots/touchpad.png) |
+| `python main.py` | `python main.py -p simple` | `python main.py -p media` | `python main.py -p navigation` | `python main.py -p touchpad` |
 
 ## Quick Start & Dependency Management
 
@@ -89,6 +91,12 @@ python main.py --doctor
 
 # Bypass campus/institute Wi-Fi isolation with a temporary hotspot + internet passthrough
 python main.py --hotspot
+
+# Touchpad mouse + slide quick buttons
+python main.py --profile touchpad
+
+# Allow connected phones to open the in-app Debug Info drawer
+python main.py --allow-client-debug
 
 # Write detailed debug logs to a file
 python main.py --log-level debug --log-file phone-slider.log
@@ -209,7 +217,8 @@ phone_slider/
 │   ├── firewall.py             # Cross-distro Linux, Windows & macOS firewall advisor
 │   ├── hotspot.py              # Temporary Wi-Fi hotspot & AP+STA capability checks
 │   ├── network.py              # Offline-safe LAN IP & QR helpers
-│   ├── presentation.py         # .pptx/.odp/.pdf deck loader, thumbnails, and jump state
+│   ├── presentation.py         # .pptx/.odp/.pdf deck loader, auto-discovery, thumbnails, and jump state
+│   ├── preview.py              # Cross-platform live active-window slide preview capture
 │   ├── qr.py                   # Built-in pure-Python QR code encoder
 │   ├── server.py               # ThreadingHTTPServer & auth/API routing
 │   ├── window_info.py          # Cross-platform active window title/icon inspector

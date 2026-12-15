@@ -57,7 +57,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--slides",
         type=int,
         default=None,
-        help="Initial total slide count when no --deck is provided (default: 20).",
+        help="Optional known total slide count when no --deck is provided.",
     )
     parser.add_argument(
         "--slide",
@@ -70,6 +70,18 @@ def build_parser() -> argparse.ArgumentParser:
         choices=sorted(VALID_JUMP_MODES),
         default=None,
         help="How jumping to slide N works: digits_enter (PowerPoint/Impress/Slides) or relative_steps (PDF viewers).",
+    )
+    parser.add_argument(
+        "--no-preview",
+        action="store_true",
+        default=None,
+        help="Disable live active-window slide preview capture in the phone UI.",
+    )
+    parser.add_argument(
+        "--allow-client-debug",
+        action="store_true",
+        default=None,
+        help="Trust connected phone clients to view the in-app Debug Info drawer (/api/debug).",
     )
     parser.add_argument(
         "--host",
@@ -216,6 +228,12 @@ def run_doctor(*, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> int:
     print(f"Window tracker:  {win_source} ({win_desc[:70]})")
     if sys.platform == "darwin":
         print(f"macOS Access.:   {'granted' if is_macos_accessibility_trusted() else 'NOT granted'}")
+    if sys.platform.startswith("linux"):
+        print(f"Live preview:    grim={shutil.which('grim') is not None}, import={shutil.which('import') is not None}")
+    elif sys.platform == "win32":
+        print("Live preview:    win32 BitBlt/StretchBlt (built-in)")
+    elif sys.platform == "darwin":
+        print(f"Live preview:    screencapture={shutil.which('screencapture') is not None}")
     print("-" * 48)
     print("Diagnostics complete (no server started). Run without --doctor to start and display the URL + QR code.")
     return 0
@@ -248,6 +266,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             initial_slide=args.slide,
             jump_mode=args.jump_mode,
             deck_path=args.deck,
+            allow_client_debug=True if args.allow_client_debug else None,
+            enable_preview=False if args.no_preview else None,
         )
     except ConfigError as exc:
         logger.error("Configuration error: %s", exc)
@@ -273,11 +293,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     logger.debug(
-        "Mode debug: platform=%s session=%s profile=%s hud=%s backend=%s jump_mode=%s slides=%d window_source=%s",
+        "Mode debug: platform=%s session=%s profile=%s hud=%s touchpad=%s preview=%s client_debug=%s backend=%s jump_mode=%s slides=%s window_source=%s",
         sys.platform,
         os.environ.get("XDG_SESSION_TYPE", ""),
         config.profile,
         config.presentation_hud,
+        config.touchpad_mode,
+        config.enable_preview,
+        config.allow_client_debug,
         config.backend,
         presentation_state.jump_mode,
         presentation_state.total_slides,
@@ -405,8 +428,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         signal.signal(signal.SIGTERM, previous_sigterm)
         server.server_close()
         backend.stop()
-        if deck is not None:
-            deck.close()
+        presentation_state.close()
         if fw_session is not None and not fw_session.close():
             print(
                 f"[FIREWALL] Note: could not auto-remove temporary port {actual_port}; "

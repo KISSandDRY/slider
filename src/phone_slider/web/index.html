@@ -16,7 +16,8 @@
     </div>
     <div class="topbar-actions">
       <span id="swipe-hint" class="swipe-hint" hidden>Swipe ◀ / ▶</span>
-      <button id="debug-btn" class="icon-pill" type="button" title="Debug Info" aria-label="Debug Info">ⓘ</button>
+      <button id="preview-toggle-btn" class="text-pill" type="button" hidden>Preview</button>
+      <button id="debug-btn" class="icon-pill" type="button" title="Debug Info" aria-label="Debug Info" hidden>ⓘ</button>
     </div>
   </header>
 
@@ -29,9 +30,33 @@
       </div>
     </div>
     <button id="slides-open-btn" class="slides-pill" type="button">
-      <span id="slide-counter">Slide 1 / 20</span>
+      <span id="slide-counter">Slide 1</span>
       <span class="slides-pill-sub">All</span>
     </button>
+  </section>
+
+  <section id="preview-card" class="preview-card" hidden>
+    <img id="preview-img" class="preview-img" alt="Live slide preview">
+    <div id="preview-empty" class="preview-empty" hidden>Preview unavailable for current window</div>
+  </section>
+
+  <section id="touchpad-panel" class="touchpad-panel" hidden>
+    <div id="touchpad-surface" class="touchpad-surface">
+      <div class="touchpad-hint">
+        <span>Drag: Move cursor</span>
+        <span>Tap: Left click • 2-finger tap: Right • 2-finger drag: Scroll</span>
+      </div>
+    </div>
+    <div class="mouse-buttons">
+      <button id="mouse-left-btn" class="mouse-btn" type="button">Left Click</button>
+      <button id="mouse-mid-btn" class="mouse-btn mid" type="button">Mid</button>
+      <button id="mouse-right-btn" class="mouse-btn" type="button">Right Click</button>
+    </div>
+    <label class="speed-bar">
+      <span>Speed</span>
+      <input id="touchpad-speed" type="range" min="0.5" max="3.0" step="0.25" value="1.5">
+      <span id="touchpad-speed-val">1.5x</span>
+    </label>
   </section>
 
   <main id="controls" class="controls" aria-live="polite"></main>
@@ -51,7 +76,7 @@
         <button id="jump-go-btn" class="mini-btn primary" type="button">Go</button>
         <label class="field-group">
           <span>Total</span>
-          <input id="total-input" type="number" min="1" max="9999" inputmode="numeric" value="20">
+          <input id="total-input" type="number" min="1" max="9999" inputmode="numeric" placeholder="auto">
         </label>
         <button id="total-save-btn" class="mini-btn" type="button">Set</button>
       </div>

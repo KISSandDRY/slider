@@ -12,10 +12,27 @@ from .base import BackendError, InputBackend, normalize_combo
 
 logger = logging.getLogger(__name__)
 
+INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
 KEYEVENTF_EXTENDEDKEY = 0x0001
 KEYEVENTF_KEYUP = 0x0002
 MAPVK_VK_TO_VSC = 0
+
+MOUSEEVENTF_MOVE = 0x0001
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_RIGHTDOWN = 0x0008
+MOUSEEVENTF_RIGHTUP = 0x0010
+MOUSEEVENTF_MIDDLEDOWN = 0x0020
+MOUSEEVENTF_MIDDLEUP = 0x0040
+MOUSEEVENTF_WHEEL = 0x0800
+WHEEL_DELTA = 120
+
+_MOUSE_BUTTON_FLAGS: dict[str, tuple[int, int]] = {
+    "left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+    "right": (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+    "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+}
 
 EXTENDED_VKS = frozenset({
     0x21,  # VK_PRIOR (Page Up)
@@ -148,6 +165,35 @@ def build_key_events(
     return events
 
 
+def build_mouse_move_event(dx: int, dy: int) -> INPUT:
+    """Build a relative Win32 ``INPUT_MOUSE`` move event."""
+    return INPUT(
+        type=INPUT_MOUSE,
+        mi=MOUSEINPUT(dx=dx, dy=dy, mouseData=0, dwFlags=MOUSEEVENTF_MOVE, time=0, dwExtraInfo=0),
+    )
+
+
+def build_mouse_click_events(button: str) -> list[INPUT]:
+    """Build Win32 ``INPUT_MOUSE`` down+up events for *button*."""
+    try:
+        down_flag, up_flag = _MOUSE_BUTTON_FLAGS[button]
+    except KeyError as exc:
+        raise BackendError(f"Unsupported mouse button {button!r}.") from exc
+    return [
+        INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=down_flag, time=0, dwExtraInfo=0)),
+        INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=up_flag, time=0, dwExtraInfo=0)),
+    ]
+
+
+def build_mouse_scroll_event(dy: int) -> INPUT:
+    """Build a vertical Win32 ``MOUSEEVENTF_WHEEL`` event."""
+    wheel_data = ctypes.c_uint32(dy * WHEEL_DELTA).value
+    return INPUT(
+        type=INPUT_MOUSE,
+        mi=MOUSEINPUT(dx=0, dy=0, mouseData=wheel_data, dwFlags=MOUSEEVENTF_WHEEL, time=0, dwExtraInfo=0),
+    )
+
+
 class WindowsSendInputBackend(InputBackend):
     """Windows input backend using ``user32.SendInput`` via ``ctypes``."""
 
@@ -176,12 +222,10 @@ class WindowsSendInputBackend(InputBackend):
             return 0
         return int(self._user32.MapVirtualKeyW(vk, MAPVK_VK_TO_VSC))
 
-    def press_keys(self, keys: Sequence[str]) -> None:
+    def _dispatch_inputs(self, events: Sequence[INPUT]) -> int:
         if self._user32 is None:
             self.start()
         assert self._user32 is not None
-
-        events = build_key_events(keys, scancode_lookup=self._lookup_scancode)
         array_type = INPUT * len(events)
         payload = array_type(*events)
         sent = self._user32.SendInput(len(events), payload, ctypes.sizeof(INPUT))
@@ -190,4 +234,24 @@ class WindowsSendInputBackend(InputBackend):
             raise BackendError(
                 f"SendInput dispatched {sent}/{len(events)} events (WinError={err})."
             )
+        return sent
+
+    def press_keys(self, keys: Sequence[str]) -> None:
+        if self._user32 is None:
+            self.start()
+        events = build_key_events(keys, scancode_lookup=self._lookup_scancode)
+        sent = self._dispatch_inputs(events)
         logger.debug("SendInput dispatched %d events for keys=%s", sent, list(keys))
+
+    def move_mouse(self, dx: int, dy: int) -> None:
+        if dx == 0 and dy == 0:
+            return
+        self._dispatch_inputs([build_mouse_move_event(dx, dy)])
+
+    def click_mouse(self, button: str = "left") -> None:
+        self._dispatch_inputs(build_mouse_click_events(button))
+
+    def scroll_mouse(self, dy: int) -> None:
+        if dy == 0:
+            return
+        self._dispatch_inputs([build_mouse_scroll_event(dy)])

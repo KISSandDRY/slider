@@ -5,13 +5,20 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from phone_slider.backends.mock import MockBackend  # noqa: E402
-from phone_slider.presentation import DeckError, PresentationState, load_deck  # noqa: E402
+from phone_slider.presentation import (  # noqa: E402
+    DeckError,
+    PresentationState,
+    find_open_deck_in_linux_proc,
+    load_deck,
+    probe_windows_powerpoint,
+)
 from phone_slider.window_info import WindowInfo  # noqa: E402
 
 
@@ -74,10 +81,34 @@ class PresentationTests(unittest.TestCase):
             state.jump_to_slide(500, mock)
 
     def test_sync_from_window_updates_slide_bounds(self) -> None:
-        state = PresentationState(total_slides=20, current_slide=1)
-        state.sync_from_window(WindowInfo(title="Deck.pdf (8 / 32)", parsed_slide=8, parsed_total=32))
+        state = PresentationState()
+        self.assertIsNone(state.total_slides)
+        state.sync_from_window(WindowInfo(title="Deck.pdf (8 / 32)", parsed_slide=8, parsed_total=32), platform="win32")
         self.assertEqual(state.current_slide, 8)
         self.assertEqual(state.total_slides, 32)
+
+    def test_linux_proc_deck_discovery_and_windows_powerpoint_probe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            deck = root / "lecture.pptx"
+            deck.write_bytes(b"zip")
+            proc_dir = root / "4321"
+            (proc_dir / "fd").mkdir(parents=True)
+            (proc_dir / "cmdline").write_bytes(b"soffice.bin\x00--impress\x00" + str(deck).encode() + b"\x00")
+            found = find_open_deck_in_linux_proc(4321, proc_root=root)
+            self.assertEqual(found, deck)
+
+            (proc_dir / "cmdline").write_bytes(b"soffice.bin\x00")
+            (proc_dir / "fd" / "15").symlink_to(deck)
+            self.assertEqual(find_open_deck_in_linux_proc(4321, proc_root=root), deck)
+
+        probe = probe_windows_powerpoint(
+            which=lambda name: "powershell.exe",
+            run=lambda *a, **kw: SimpleNamespace(returncode=0, stdout="CUR=4\nTOTAL=19\nPATH=\n", stderr=""),
+        )
+        self.assertIsNotNone(probe)
+        assert probe is not None
+        self.assertEqual((probe.current_slide, probe.total_slides), (4, 19))
 
 
 if __name__ == "__main__":

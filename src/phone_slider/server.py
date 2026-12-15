@@ -20,7 +20,9 @@ from . import __version__
 from .backends.base import BackendError, InputBackend
 from .client_info import ClientResolver
 from .config import ActionConfig, RemoteConfig
+from .network import is_loopback_host
 from .presentation import DeckError, PresentationState
+from .preview import PreviewCache
 from .window_info import WindowInspector
 
 logger = logging.getLogger(__name__)
@@ -48,6 +50,7 @@ class ServerState:
     client_resolver: ClientResolver = field(default_factory=ClientResolver)
     window_inspector: WindowInspector = field(default_factory=WindowInspector)
     presentation: PresentationState | None = None
+    preview_cache: PreviewCache | None = None
     hotspot_info: dict[str, Any] | None = None
     authorized_ip: str | None = None
     started_at: float = field(default_factory=time.time)
@@ -64,6 +67,8 @@ class ServerState:
                 current_slide=self.config.initial_slide,
                 jump_mode=self.config.jump_mode,
             )
+        if self.preview_cache is None:
+            self.preview_cache = PreviewCache(enabled=self.config.enable_preview)
         self._assets = {
             "index.html": _load_web_asset("index.html"),
             "style.css": _load_web_asset("style.css"),
@@ -124,7 +129,8 @@ class ServerState:
         slide_tag = ""
         if self.config.presentation_hud and self.presentation is not None:
             cur = self.presentation.apply_action(action.id)
-            slide_tag = f" [slide={cur}/{self.presentation.total_slides}]"
+            tot = self.presentation.total_slides
+            slide_tag = f" [slide={cur}/{tot}]" if tot else f" [slide={cur}]"
 
         logger.info(
             "Action %r (%s) triggered by %s%s in %.1f ms",
@@ -153,21 +159,44 @@ class ServerState:
             user_agent=user_agent,
             action_id=f"jump:{target}",
         )
+        tot = self.presentation.total_slides
+        slide_desc = f"{new_slide}/{tot}" if tot else str(new_slide)
         logger.info(
-            "Jump to slide %d/%d (%s) triggered by %s in %.1f ms",
-            new_slide,
-            self.presentation.total_slides,
+            "Jump to slide %s (%s) triggered by %s in %.1f ms",
+            slide_desc,
             self.presentation.jump_mode,
             identity.format_log_tag(),
             elapsed_ms,
         )
         return new_slide
 
+    def is_debug_allowed(self, client_ip: str) -> bool:
+        return bool(self.config.allow_client_debug or is_loopback_host(client_ip))
+
+    def move_mouse(self, dx: int, dy: int, *, client_ip: str = "unknown", user_agent: str = "") -> None:
+        with self._input_lock:
+            self.backend.move_mouse(dx, dy)
+        self.client_resolver.observe(client_ip, user_agent=user_agent, action_id="mouse:move")
+
+    def click_mouse(self, button: str, *, client_ip: str = "unknown", user_agent: str = "") -> None:
+        with self._input_lock:
+            self.backend.click_mouse(button)
+        identity = self.client_resolver.observe(client_ip, user_agent=user_agent, action_id=f"mouse:{button}")
+        logger.info("Mouse click %r triggered by %s", button, identity.format_log_tag())
+
+    def scroll_mouse(self, dy: int, *, client_ip: str = "unknown", user_agent: str = "") -> None:
+        with self._input_lock:
+            self.backend.scroll_mouse(dy)
+        self.client_resolver.observe(client_ip, user_agent=user_agent, action_id="mouse:scroll")
+
     def get_presentation_snapshot(self, *, force_window_refresh: bool = False) -> dict[str, Any]:
         assert self.presentation is not None
         window = self.window_inspector.get_active_window(force_refresh=force_window_refresh)
         self.presentation.sync_from_window(window)
-        return self.presentation.to_public_dict(window=window)
+        return self.presentation.to_public_dict(
+            window=window,
+            preview_available=bool(self.preview_cache and self.preview_cache.enabled),
+        )
 
     def get_debug_snapshot(self) -> dict[str, Any]:
         window = self.window_inspector.get_active_window()
@@ -323,7 +352,11 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             return
 
         if subpath == ["api", "config"]:
-            self._send_json(HTTPStatus.OK, self.server.state.config.to_public_dict(), send_body=send_body)
+            self._send_json(
+                HTTPStatus.OK,
+                self.server.state.config.to_public_dict(client_ip=self.client_address[0]),
+                send_body=send_body,
+            )
             return
 
         if subpath == ["api", "health"]:
@@ -342,7 +375,27 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if subpath == ["api", "preview"]:
+            cache = self.server.state.preview_cache
+            if cache is None or not cache.enabled:
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Preview disabled"}, send_body=send_body)
+                return
+            window = self.server.state.window_inspector.get_active_window()
+            frame = cache.get_preview(window)
+            if frame is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Preview unavailable"}, send_body=send_body)
+                return
+            self._send_bytes(HTTPStatus.OK, frame.data, frame.content_type, send_body=send_body)
+            return
+
         if subpath == ["api", "debug"]:
+            if not self.server.state.is_debug_allowed(self.client_address[0]):
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"ok": False, "error": "Debug info is restricted to the host machine."},
+                    send_body=send_body,
+                )
+                return
             self._send_json(
                 HTTPStatus.OK,
                 self.server.state.get_debug_snapshot(),
@@ -437,6 +490,55 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, payload)
             return
 
+        if subpath == ["api", "mouse", "move"]:
+            body = self._read_json_body()
+            if body is None:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON payload"})
+                return
+            raw_dx, raw_dy = body.get("dx", 0), body.get("dy", 0)
+            if isinstance(raw_dx, bool) or isinstance(raw_dy, bool) or not isinstance(raw_dx, int) or not isinstance(raw_dy, int):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "'dx' and 'dy' must be integers"})
+                return
+            dx = max(-500, min(500, raw_dx))
+            dy = max(-500, min(500, raw_dy))
+            try:
+                self.server.state.move_mouse(dx, dy, client_ip=client_ip, user_agent=user_agent)
+            except BackendError as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, {"ok": True})
+            return
+
+        if subpath == ["api", "mouse", "click"]:
+            body = self._read_json_body() or {}
+            button = str(body.get("button", "left"))
+            try:
+                self.server.state.click_mouse(button, client_ip=client_ip, user_agent=user_agent)
+            except BackendError as exc:
+                status = HTTPStatus.BAD_REQUEST if "Unsupported mouse button" in str(exc) else HTTPStatus.INTERNAL_SERVER_ERROR
+                self._send_json(status, {"ok": False, "error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, {"ok": True, "button": button})
+            return
+
+        if subpath == ["api", "mouse", "scroll"]:
+            body = self._read_json_body()
+            if body is None:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON payload"})
+                return
+            raw_dy = body.get("dy", 0)
+            if isinstance(raw_dy, bool) or not isinstance(raw_dy, int):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "'dy' must be an integer"})
+                return
+            dy = max(-20, min(20, raw_dy))
+            try:
+                self.server.state.scroll_mouse(dy, client_ip=client_ip, user_agent=user_agent)
+            except BackendError as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, {"ok": True})
+            return
+
         action_id: str | None = None
         legacy = False
         if len(subpath) == 3 and subpath[0] == "api" and subpath[1] == "trigger":
@@ -494,6 +596,7 @@ def create_server(
     on_client_locked: Callable[[str], None] | None = None,
     presentation: PresentationState | None = None,
     window_inspector: WindowInspector | None = None,
+    preview_cache: PreviewCache | None = None,
 ) -> PhoneSliderHTTPServer:
     """Create a configured ``PhoneSliderHTTPServer`` instance."""
     state = ServerState(
@@ -502,5 +605,6 @@ def create_server(
         on_client_locked=on_client_locked,
         presentation=presentation,
         window_inspector=window_inspector or WindowInspector(),
+        preview_cache=preview_cache,
     )
     return PhoneSliderHTTPServer((config.host, config.port), state)
