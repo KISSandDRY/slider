@@ -5,6 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
 import logging
+import os
 import shutil
 import subprocess
 import time
@@ -49,6 +50,7 @@ X11_KEYSYMS: dict[str, str] = {
     "delete": "Delete",
     "home": "Home",
     "end": "End",
+    "insert": "Insert",
     "page_up": "Prior",
     "page_down": "Next",
     "media_play_pause": "XF86AudioPlay",
@@ -244,6 +246,59 @@ def try_linux_mpris_media(
     return False
 
 
+def try_linux_clipboard_type(
+    text: str,
+    press_fn: Callable[[Sequence[str]], None],
+    *,
+    paste_keys: Sequence[str] = ("ctrl", "v"),
+    which: Callable[[str], str | None] = shutil.which,
+    run: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
+    sleep: Callable[[float], None] = time.sleep,
+) -> bool:
+    """Copy *text* to the desktop clipboard and paste it for full Unicode/multilingual support."""
+    if not text:
+        return True
+
+    wl_copy = which("wl-copy")
+    xclip = which("xclip")
+    xsel = which("xsel")
+
+    cmd: list[str] | None = None
+    if os.environ.get("WAYLAND_DISPLAY") and wl_copy:
+        cmd = [wl_copy]
+    elif xclip:
+        cmd = [xclip, "-selection", "clipboard", "-in"]
+    elif xsel:
+        cmd = [xsel, "--clipboard", "--input"]
+    elif wl_copy:
+        cmd = [wl_copy]
+
+    if cmd is None:
+        return False
+
+    try:
+        # Redirect stdout/stderr to DEVNULL so background-forked wl-copy/xclip never stalls pipes.
+        res = run(
+            cmd,
+            input=text.encode("utf-8"),
+            stdin=None,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            timeout=1.5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+    if res.returncode != 0:
+        return False
+
+    sleep(0.025)
+    press_fn(list(paste_keys))
+    return True
+
+
 class InputBackend(ABC):
     """Abstract interface for OS-specific keyboard/media input dispatchers."""
 
@@ -274,6 +329,10 @@ class InputBackend(ABC):
     def type_text(self, text: str) -> None:
         """Type raw UTF-8 text into the currently focused desktop window."""
         raise BackendError(f"Backend {self.name!r} does not support text typing.")
+
+    def set_terminal_focused(self, active: bool) -> None:
+        """Hint whether the focused window is a terminal (e.g. Ctrl+Shift+V vs Ctrl+V)."""
+        _ = active
 
     def __enter__(self) -> InputBackend:
         self.start()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import contextlib
 from dataclasses import dataclass, field
 import hashlib
 from http import HTTPStatus
@@ -12,10 +13,11 @@ import json
 import logging
 import queue
 import secrets
+import socket
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, TypeGuard
 from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
@@ -27,6 +29,16 @@ from .network import is_loopback_host
 from .presentation import DeckError, PresentationState
 from .preview import PreviewCache
 from .window_info import WindowInfo, WindowInspector
+from .ws import (
+    OP_CLOSE,
+    OP_PING,
+    OP_PONG,
+    OP_TEXT,
+    WebSocketError,
+    compute_accept_key,
+    encode_ws_frame,
+    read_ws_frame,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +51,8 @@ STATIC_MIME_TYPES: dict[str, str] = {
 MAX_JSON_BODY_BYTES = 4096
 _CSP_HEADER = (
     "default-src 'self'; style-src 'self'; script-src 'self'; "
-    "img-src 'self' data:; object-src 'none'; frame-ancestors 'none'"
+    "img-src 'self' data:; connect-src 'self' ws: wss:; "
+    "object-src 'none'; frame-ancestors 'none'"
 )
 
 
@@ -76,6 +89,13 @@ class ServerState:
     _last_win_fp: tuple[str, str, int | None, int | None] | None = None
     _actions_by_id: dict[str, ActionConfig] = field(init=False)
     _assets: dict[str, bytes] = field(init=False)
+    _ws_lock: threading.Lock = field(default_factory=threading.Lock)
+    _ws_sockets: set[socket.socket] = field(default_factory=set)
+    _mouse_cond: threading.Condition = field(default_factory=threading.Condition)
+    _pending_dx: int = 0
+    _pending_dy: int = 0
+    _pending_scroll: int = 0
+    _mouse_worker_started: bool = False
 
     def __post_init__(self) -> None:
         self._actions_by_id = self.config.action_map()
@@ -209,6 +229,16 @@ class ServerState:
     def close(self) -> None:
         """Stop background watcher/timers, wake SSE subscribers, and free caches."""
         self._stop_event.set()
+        with self._mouse_cond:
+            self._mouse_cond.notify_all()
+        with self._ws_lock:
+            sockets = list(self._ws_sockets)
+            self._ws_sockets.clear()
+        for sock in sockets:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                sock.close()
         with self._timer_lock:
             if self._preview_timer is not None:
                 self._preview_timer.cancel()
@@ -218,6 +248,54 @@ class ServerState:
             self.preview_cache.clear()
         if self.presentation is not None:
             self.presentation.close()
+
+    def register_ws(self, sock: socket.socket) -> None:
+        with self._ws_lock:
+            self._ws_sockets.add(sock)
+
+    def unregister_ws(self, sock: socket.socket) -> None:
+        with self._ws_lock:
+            self._ws_sockets.discard(sock)
+
+    def ensure_mouse_worker(self) -> None:
+        """Start the coalescing mouse/scroll dispatcher thread once on demand."""
+        with self._mouse_cond:
+            if self._mouse_worker_started or self._stop_event.is_set():
+                return
+            self._mouse_worker_started = True
+            worker = threading.Thread(
+                target=self._mouse_worker_loop,
+                name="phone-slider-mouse",
+                daemon=True,
+            )
+            worker.start()
+
+    def _mouse_worker_loop(self) -> None:
+        while not self._stop_event.is_set():
+            with self._mouse_cond:
+                while (
+                    self._pending_dx == 0
+                    and self._pending_dy == 0
+                    and self._pending_scroll == 0
+                    and not self._stop_event.is_set()
+                ):
+                    self._mouse_cond.wait(timeout=0.5)
+                if self._stop_event.is_set():
+                    return
+                dx = self._pending_dx
+                dy = self._pending_dy
+                scroll = self._pending_scroll
+                self._pending_dx = 0
+                self._pending_dy = 0
+                self._pending_scroll = 0
+            try:
+                with self._input_lock:
+                    if dx or dy:
+                        self.backend.move_mouse(dx, dy)
+                    if scroll:
+                        self.backend.scroll_mouse(scroll)
+            except BackendError as exc:
+                logger.warning("Coalesced mouse/scroll error: %s", exc)
 
     def authorize(
         self,
@@ -326,6 +404,41 @@ class ServerState:
     def is_debug_allowed(self, client_ip: str) -> bool:
         return bool(self.config.allow_client_debug or is_loopback_host(client_ip))
 
+    def queue_mouse_move(
+        self, dx: int, dy: int, *, client_ip: str = "unknown", user_agent: str = ""
+    ) -> None:
+        dx = max(-500, min(500, dx))
+        dy = max(-500, min(500, dy))
+        if dx or dy:
+            self.ensure_mouse_worker()
+            with self._mouse_cond:
+                self._pending_dx = max(-2000, min(2000, self._pending_dx + dx))
+                self._pending_dy = max(-2000, min(2000, self._pending_dy + dy))
+                self._mouse_cond.notify()
+        self.client_resolver.observe(client_ip, user_agent=user_agent, action_id="mouse:move")
+
+    def queue_mouse_scroll(self, dy: int, *, client_ip: str = "unknown", user_agent: str = "") -> None:
+        dy = max(-20, min(20, dy))
+        if dy:
+            self.ensure_mouse_worker()
+            with self._mouse_cond:
+                self._pending_scroll = max(-60, min(60, self._pending_scroll + dy))
+                self._mouse_cond.notify()
+        self.client_resolver.observe(client_ip, user_agent=user_agent, action_id="mouse:scroll")
+
+    def _flush_pending_mouse_locked(self) -> None:
+        with self._mouse_cond:
+            dx = self._pending_dx
+            dy = self._pending_dy
+            scroll = self._pending_scroll
+            self._pending_dx = 0
+            self._pending_dy = 0
+            self._pending_scroll = 0
+        if dx or dy:
+            self.backend.move_mouse(dx, dy)
+        if scroll:
+            self.backend.scroll_mouse(scroll)
+
     def move_mouse(self, dx: int, dy: int, *, client_ip: str = "unknown", user_agent: str = "") -> None:
         with self._input_lock:
             self.backend.move_mouse(dx, dy)
@@ -333,6 +446,7 @@ class ServerState:
 
     def click_mouse(self, button: str, *, client_ip: str = "unknown", user_agent: str = "") -> None:
         with self._input_lock:
+            self._flush_pending_mouse_locked()
             self.backend.click_mouse(button)
         identity = self.client_resolver.observe(
             client_ip, user_agent=user_agent, action_id=f"mouse:{button}"
@@ -345,7 +459,9 @@ class ServerState:
         self.client_resolver.observe(client_ip, user_agent=user_agent, action_id="mouse:scroll")
 
     def type_text(self, text: str, *, client_ip: str = "unknown", user_agent: str = "") -> None:
+        win = self.window_inspector.get_active_window()
         with self._input_lock:
+            self.backend.set_terminal_focused(win.icon_key == "terminal")
             self.backend.type_text(text)
         self.client_resolver.observe(client_ip, user_agent=user_agent, action_id="kbd:type")
 
@@ -380,6 +496,7 @@ class ServerState:
             "authorized_ip": self.authorized_ip,
             "uptime_s": round(max(0.0, time.time() - self.started_at), 1),
             "sse_subscribers": self.event_bus.subscriber_count,
+            "ws_clients": len(self._ws_sockets),
             "window_source": self.window_inspector.detect_source_name(),
             "window": window.to_public_dict(),
             "clients": self.client_resolver.snapshot_all(),
@@ -417,11 +534,36 @@ class PhoneSliderHTTPServer(ThreadingHTTPServer):
     def handle_error(self, request: object, client_address: tuple[str, int] | object) -> None:
         logger.debug("Unhandled socket error from %s", client_address, exc_info=True)
 
+    def server_close(self) -> None:
+        self.state.close()
+        super().server_close()
+
+
+def _is_strict_int(value: object) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_keyboard_keys(raw_keys: object) -> list[str] | None:
+    if (
+        not isinstance(raw_keys, list)
+        or not raw_keys
+        or len(raw_keys) > 4
+        or not all(isinstance(k, str) and k.strip() for k in raw_keys)
+    ):
+        return None
+    return [k.strip() for k in raw_keys]
+
 
 class RemoteRequestHandler(BaseHTTPRequestHandler):
-    """HTTP handler serving the remote UI, SSE updates, and control endpoints."""
+    """HTTP handler serving the remote UI, SSE updates, WebSocket stream, and control endpoints."""
 
     server: PhoneSliderHTTPServer
+    protocol_version = "HTTP/1.1"
+
+    def setup(self) -> None:
+        super().setup()
+        with contextlib.suppress(OSError):
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
     def _parse_authorized_subpath(self) -> list[str] | None:
         raw_path = urlsplit(self.path).path
@@ -482,6 +624,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         try:
             self.send_response(HTTPStatus.NOT_MODIFIED)
             self.send_header("ETag", etag)
+            self.send_header("Content-Length", "0")
             self.send_header("Cache-Control", cache_control)
             self.end_headers()
         except (BrokenPipeError, ConnectionResetError):
@@ -500,6 +643,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         )
 
     def _handle_sse_events(self) -> None:
+        self.close_connection = True
         self.server.state.ensure_desktop_watcher()
         sub = self.server.state.event_bus.subscribe()
         try:
@@ -663,6 +807,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         raw_path = parsed.path
         if raw_path == "/favicon.ico":
             self.send_response(HTTPStatus.NO_CONTENT)
+            self.send_header("Content-Length", "0")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             return
@@ -672,10 +817,15 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self._send_forbidden(send_body=send_body)
             return
 
+        if subpath == ["ws"] and send_body:
+            self._handle_websocket()
+            return
+
         if not subpath:
             if not raw_path.endswith("/"):
                 self.send_response(HTTPStatus.FOUND)
                 self.send_header("Location", f"/{self.server.state.config.token}/")
+                self.send_header("Content-Length", "0")
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Referrer-Policy", "no-referrer")
                 self.end_headers()
@@ -705,6 +855,117 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
 
     def do_HEAD(self) -> None:
         self._handle_get_or_head(send_body=False)
+
+    def _handle_websocket(self) -> None:
+        upgrade = (self.headers.get("Upgrade") or "").strip().lower()
+        conn_hdr = (self.headers.get("Connection") or "").lower()
+        ws_key = (self.headers.get("Sec-WebSocket-Key") or "").strip()
+        if upgrade != "websocket" or "upgrade" not in conn_hdr or not ws_key:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Expected WebSocket upgrade request"}
+            )
+            return
+
+        self.close_connection = True
+        client_ip = self.client_address[0]
+        user_agent = self.headers.get("User-Agent", "")
+        state = self.server.state
+
+        try:
+            self.send_response(HTTPStatus.SWITCHING_PROTOCOLS)
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Sec-WebSocket-Accept", compute_accept_key(ws_key))
+            self.end_headers()
+            self.wfile.flush()
+        except OSError:
+            return
+
+        send_lock = threading.Lock()
+
+        def send_frame(opcode: int, payload: bytes = b"") -> None:
+            frame = encode_ws_frame(opcode, payload)
+            with send_lock:
+                self.wfile.write(frame)
+                self.wfile.flush()
+
+        def send_json(data: dict[str, Any]) -> None:
+            send_frame(OP_TEXT, json.dumps(data).encode("utf-8"))
+
+        state.register_ws(self.connection)
+        logger.debug("WebSocket connected from %s", client_ip)
+        try:
+            while not state._stop_event.is_set():
+                msg_frame = read_ws_frame(self.rfile)
+                if msg_frame is None:
+                    break
+                opcode, payload = msg_frame
+                if opcode == OP_CLOSE:
+                    with contextlib.suppress(OSError):
+                        send_frame(OP_CLOSE)
+                    break
+                if opcode == OP_PING:
+                    send_frame(OP_PONG, payload)
+                    continue
+                if opcode != OP_TEXT:
+                    continue
+                try:
+                    msg = json.loads(payload.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    send_json({"t": "err", "error": "Invalid JSON message"})
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                self._dispatch_ws_message(msg, client_ip, user_agent, send_json)
+        except (WebSocketError, BrokenPipeError, ConnectionResetError, OSError):
+            logger.debug("WebSocket disconnected (%s)", client_ip)
+        finally:
+            state.unregister_ws(self.connection)
+
+    def _dispatch_ws_message(
+        self,
+        msg: dict[str, Any],
+        client_ip: str,
+        user_agent: str,
+        send_json: Callable[[dict[str, Any]], None],
+    ) -> None:
+        kind = msg.get("t")
+        state = self.server.state
+        try:
+            if kind == "m":
+                dx, dy = msg.get("dx", 0), msg.get("dy", 0)
+                if _is_strict_int(dx) and _is_strict_int(dy):
+                    state.queue_mouse_move(dx, dy, client_ip=client_ip, user_agent=user_agent)
+                return
+            if kind == "s":
+                dy = msg.get("dy", 0)
+                if _is_strict_int(dy):
+                    state.queue_mouse_scroll(dy, client_ip=client_ip, user_agent=user_agent)
+                return
+            if kind == "c":
+                state.click_mouse(
+                    str(msg.get("button", "left")), client_ip=client_ip, user_agent=user_agent
+                )
+                return
+            if kind == "kt":
+                raw_text = msg.get("text")
+                if isinstance(raw_text, str) and 1 <= len(raw_text) <= 1000:
+                    state.type_text(raw_text, client_ip=client_ip, user_agent=user_agent)
+                else:
+                    send_json({"t": "err", "error": "'text' must be 1..1000 characters"})
+                return
+            if kind == "kk":
+                keys = _validate_keyboard_keys(msg.get("keys"))
+                if keys is not None:
+                    state.press_keyboard_combo(keys, client_ip=client_ip, user_agent=user_agent)
+                else:
+                    send_json({"t": "err", "error": "'keys' must be 1..4 non-empty strings"})
+                return
+            if kind == "ping":
+                send_json({"t": "pong"})
+                return
+        except BackendError as exc:
+            send_json({"t": "err", "error": str(exc)})
 
     def _handle_mouse_post(self, endpoint: str, client_ip: str, user_agent: str) -> None:
         body = self._read_json_body()
@@ -791,20 +1052,15 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if endpoint == "key":
-                raw_keys = body.get("keys")
-                if (
-                    not isinstance(raw_keys, list)
-                    or not raw_keys
-                    or len(raw_keys) > 4
-                    or not all(isinstance(k, str) and k.strip() for k in raw_keys)
-                ):
+                keys = _validate_keyboard_keys(body.get("keys"))
+                if keys is None:
                     self._send_json(
                         HTTPStatus.BAD_REQUEST,
                         {"ok": False, "error": "'keys' must be a list of 1..4 non-empty strings"},
                     )
                     return
                 self.server.state.press_keyboard_combo(
-                    [k.strip() for k in raw_keys],
+                    keys,
                     client_ip=client_ip,
                     user_agent=user_agent,
                 )
@@ -932,6 +1188,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
 
         if legacy:
             self.send_response(HTTPStatus.NO_CONTENT)
+            self.send_header("Content-Length", "0")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             return

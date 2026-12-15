@@ -21,8 +21,9 @@ src/phone_slider/
 ├── presentation.py             # .pptx/.odp/.pdf deck parser, auto-discovery, thumbnails & jump state
 ├── preview.py                  # Event-driven live window preview capture & ETag/dirty cache
 ├── qr.py                       # Pure-Python ISO/IEC 18004 QR encoder (Versions 1-9, Unicode/ASCII)
-├── server.py                   # ThreadingHTTPServer, SSE stream, constant-time auth, IP lock, UI/API
+├── server.py                   # ThreadingHTTPServer (HTTP/1.1), WS/SSE, constant-time auth, UI/API
 ├── window_info.py              # Active window title/app/slide inspector (Linux/Windows/macOS)
+├── ws.py                       # Pure-Python RFC 6455 WebSocket framing codec
 ├── backends/
 │   ├── base.py                 # InputBackend ABC, BackendError, key normalization, run_input_command
 │   ├── factory.py              # OS / display-server auto-detection

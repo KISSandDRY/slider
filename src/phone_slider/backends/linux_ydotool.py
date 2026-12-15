@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import atexit
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+import contextlib
+import ctypes
 import errno
 import logging
 import os
@@ -11,6 +13,7 @@ from pathlib import Path
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -19,6 +22,7 @@ from .base import (
     InputBackend,
     normalize_combo,
     run_input_command,
+    try_linux_clipboard_type,
     try_linux_mpris_media,
 )
 
@@ -90,6 +94,7 @@ LINUX_KEYCODES: dict[str, int] = {
     "end": 107,
     "down": 108,
     "page_down": 109,
+    "insert": 110,
     "delete": 111,
     "mute": 113,
     "volume_down": 114,
@@ -151,6 +156,134 @@ _YDOTOOL_MOUSE_BUTTONS: dict[str, str] = {
     "middle": "0xC2",
 }
 
+_EV_SYN = 0x00
+_EV_KEY = 0x01
+_EV_REL = 0x02
+_SYN_REPORT = 0x00
+_REL_X = 0x00
+_REL_Y = 0x01
+_REL_WHEEL = 0x08
+_UINPUT_MOUSE_BTNS: dict[str, int] = {
+    "left": 0x110,
+    "right": 0x111,
+    "middle": 0x112,
+}
+_UI_DEV_CREATE = 0x5501
+_UI_DEV_DESTROY = 0x5502
+_UI_SET_EVBIT = 0x40045564
+_UI_SET_KEYBIT = 0x40045565
+_UI_SET_RELBIT = 0x40045566
+
+
+class _InputEvent(ctypes.Structure):
+    _fields_ = [
+        ("tv_sec", ctypes.c_long),
+        ("tv_usec", ctypes.c_long),
+        ("type", ctypes.c_uint16),
+        ("code", ctypes.c_uint16),
+        ("value", ctypes.c_int32),
+    ]
+
+
+class _UInputUserDev(ctypes.Structure):
+    _fields_ = [
+        ("name", ctypes.c_char * 80),
+        ("bustype", ctypes.c_uint16),
+        ("vendor", ctypes.c_uint16),
+        ("product", ctypes.c_uint16),
+        ("version", ctypes.c_uint16),
+        ("ff_effects_max", ctypes.c_uint32),
+        ("absmax", ctypes.c_int32 * 64),
+        ("absmin", ctypes.c_int32 * 64),
+        ("absfuzz", ctypes.c_int32 * 64),
+        ("absflat", ctypes.c_int32 * 64),
+    ]
+
+
+class _UInputMouse:
+    """Direct ``/dev/uinput`` virtual mouse avoiding per-event ``ydotool`` subprocess spawns."""
+
+    def __init__(self, fd: int) -> None:
+        self._fd: int | None = fd
+
+    @classmethod
+    def try_open(cls) -> _UInputMouse | None:
+        if not sys.platform.startswith("linux"):
+            return None
+        try:
+            import fcntl
+        except ImportError:
+            return None
+        fd: int | None = None
+        try:
+            fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+            for evbit in (_EV_SYN, _EV_KEY, _EV_REL):
+                fcntl.ioctl(fd, _UI_SET_EVBIT, evbit)
+            for btn in _UINPUT_MOUSE_BTNS.values():
+                fcntl.ioctl(fd, _UI_SET_KEYBIT, btn)
+            for relbit in (_REL_X, _REL_Y, _REL_WHEEL):
+                fcntl.ioctl(fd, _UI_SET_RELBIT, relbit)
+
+            dev = _UInputUserDev(
+                name=b"Phone Slider Virtual Mouse",
+                bustype=0x03,  # BUS_USB
+                vendor=0x1234,
+                product=0x5678,
+                version=1,
+            )
+            os.write(fd, bytes(dev))
+            fcntl.ioctl(fd, _UI_DEV_CREATE)
+            # Brief one-time settle so compositor/libinput attaches before first event.
+            time.sleep(0.05)
+            logger.info("Using direct /dev/uinput mouse device for low-latency pointer control.")
+            return cls(fd)
+        except OSError as exc:
+            logger.debug("Direct /dev/uinput mouse unavailable (%s); falling back to ydotool.", exc)
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            return None
+
+    def _emit(self, events: list[tuple[int, int, int]]) -> None:
+        if self._fd is None:
+            raise OSError("uinput device is closed")
+        buf = bytearray()
+        for ev_type, code, value in (*events, (_EV_SYN, _SYN_REPORT, 0)):
+            buf.extend(bytes(_InputEvent(0, 0, ev_type, code, value)))
+        os.write(self._fd, bytes(buf))
+
+    def move(self, dx: int, dy: int) -> None:
+        events: list[tuple[int, int, int]] = []
+        if dx:
+            events.append((_EV_REL, _REL_X, dx))
+        if dy:
+            events.append((_EV_REL, _REL_Y, dy))
+        if events:
+            self._emit(events)
+
+    def click(self, button: str) -> None:
+        code = _UINPUT_MOUSE_BTNS[button]
+        self._emit([(_EV_KEY, code, 1)])
+        self._emit([(_EV_KEY, code, 0)])
+
+    def scroll(self, dy: int) -> None:
+        if dy:
+            self._emit([(_EV_REL, _REL_WHEEL, dy)])
+
+    def close(self) -> None:
+        fd = self._fd
+        self._fd = None
+        if fd is None:
+            return
+        try:
+            import fcntl
+
+            fcntl.ioctl(fd, _UI_DEV_DESTROY)
+        except OSError:
+            pass
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
 
 class YdotoolBackend(InputBackend):
     """Linux input backend using ``ydotool`` and auto-managing ``ydotoold`` if needed."""
@@ -171,6 +304,33 @@ class YdotoolBackend(InputBackend):
         self._daemon_proc: subprocess.Popen[bytes] | None = None
         self._temp_dir: tempfile.TemporaryDirectory[str] | None = None
         self._atexit_registered = False
+        self._uinput_mouse: _UInputMouse | None = None
+        self._uinput_probed = False
+        self._paste_keys: tuple[str, ...] = ("ctrl", "v")
+
+    def set_terminal_focused(self, active: bool) -> None:
+        self._paste_keys = ("ctrl", "shift", "v") if active else ("ctrl", "v")
+
+    def _get_uinput_mouse(self) -> _UInputMouse | None:
+        if not self._uinput_probed:
+            self._uinput_probed = True
+            self._uinput_mouse = _UInputMouse.try_open()
+            if self._uinput_mouse is not None and not self._atexit_registered:
+                atexit.register(self.stop)
+                self._atexit_registered = True
+        return self._uinput_mouse
+
+    def _run_uinput(self, fn: Callable[[_UInputMouse], None]) -> bool:
+        uinput = self._get_uinput_mouse()
+        if uinput is None:
+            return False
+        try:
+            fn(uinput)
+            return True
+        except OSError:
+            uinput.close()
+            self._uinput_mouse = None
+            return False
 
     @property
     def managed_daemon(self) -> bool:
@@ -249,6 +409,9 @@ class YdotoolBackend(InputBackend):
         raise BackendError(f"Failed to start ydotoold automatically.{detail} {hint}")
 
     def stop(self) -> None:
+        if self._uinput_mouse is not None:
+            self._uinput_mouse.close()
+            self._uinput_mouse = None
         proc = self._daemon_proc
         self._daemon_proc = None
         if proc is not None and proc.poll() is None:
@@ -293,6 +456,12 @@ class YdotoolBackend(InputBackend):
             if wtype_bin:
                 run_input_command([wtype_bin, "-"], tool_name="wtype", input_text=text)
                 return
+            if try_linux_clipboard_type(text, self.press_keys, paste_keys=self._paste_keys):
+                return
+            raise BackendError(
+                "Typing non-ASCII characters on Linux requires 'wtype' or a clipboard utility "
+                "('wl-copy' on Wayland, 'xclip'/'xsel' on X11)."
+            )
         ydotool_bin = self._ensure_ready()
         run_input_command(
             [ydotool_bin, "type", "-d", "4", "-f", "-"],
@@ -304,6 +473,8 @@ class YdotoolBackend(InputBackend):
     def move_mouse(self, dx: int, dy: int) -> None:
         if dx == 0 and dy == 0:
             return
+        if self._run_uinput(lambda dev: dev.move(dx, dy)):
+            return
         ydotool_bin = self._ensure_ready()
         run_input_command(
             [ydotool_bin, "mousemove", "-x", str(dx), "-y", str(dy)],
@@ -312,11 +483,12 @@ class YdotoolBackend(InputBackend):
         )
 
     def click_mouse(self, button: str = "left") -> None:
+        if button not in _YDOTOOL_MOUSE_BUTTONS:
+            raise BackendError(f"Unsupported mouse button {button!r}.")
+        if self._run_uinput(lambda dev: dev.click(button)):
+            return
         ydotool_bin = self._ensure_ready()
-        try:
-            code = _YDOTOOL_MOUSE_BUTTONS[button]
-        except KeyError as exc:
-            raise BackendError(f"Unsupported mouse button {button!r}.") from exc
+        code = _YDOTOOL_MOUSE_BUTTONS[button]
         run_input_command(
             [ydotool_bin, "click", code],
             tool_name="ydotool",
@@ -325,6 +497,8 @@ class YdotoolBackend(InputBackend):
 
     def scroll_mouse(self, dy: int) -> None:
         if dy == 0:
+            return
+        if self._run_uinput(lambda dev: dev.scroll(dy)):
             return
         ydotool_bin = self._ensure_ready()
         run_input_command(

@@ -212,6 +212,13 @@ class MacOSBackend(InputBackend):
         cg.CGEventCreateScrollWheelEvent.restype = ctypes.c_void_p
         cg.CGEventPost.argtypes = (ctypes.c_uint32, ctypes.c_void_p)
         cg.CFRelease.argtypes = (ctypes.c_void_p,)
+        if hasattr(cg, "CGEventKeyboardSetUnicodeString"):
+            cg.CGEventKeyboardSetUnicodeString.argtypes = (
+                ctypes.c_void_p,
+                ctypes.c_ulong,
+                ctypes.POINTER(ctypes.c_uint16),
+            )
+            cg.CGEventKeyboardSetUnicodeString.restype = None
         self._cg = cg
 
     def _current_mouse_location(self) -> _CGPoint:
@@ -296,6 +303,27 @@ class MacOSBackend(InputBackend):
 
     def type_text(self, text: str) -> None:
         if not text:
+            return
+        if (
+            self._cg is not None
+            and hasattr(self._cg, "CGEventKeyboardSetUnicodeString")
+            and hasattr(self._cg, "CGEventCreateKeyboardEvent")
+        ):
+            encoded = text.encode("utf-16-le")
+            units = [int.from_bytes(encoded[i : i + 2], "little") for i in range(0, len(encoded), 2)]
+            # CGEventKeyboardSetUnicodeString supports up to 20 UTF-16 code units per event.
+            for offset in range(0, len(units), 20):
+                chunk = units[offset : offset + 20]
+                arr = (ctypes.c_uint16 * len(chunk))(*chunk)
+                for is_down in (True, False):
+                    ev = self._cg.CGEventCreateKeyboardEvent(None, 0, is_down)
+                    if not ev:
+                        raise BackendError("CGEventCreateKeyboardEvent failed for Unicode text.")
+                    try:
+                        self._cg.CGEventKeyboardSetUnicodeString(ev, len(chunk), arr)
+                        self._cg.CGEventPost(_K_CG_HID_EVENT_TAP, ev)
+                    finally:
+                        self._cg.CFRelease(ev)
             return
         script = 'on run argv\ntell application "System Events" to keystroke (item 1 of argv)\nend run'
         run_input_command(["osascript", "-e", script, text], tool_name="osascript")

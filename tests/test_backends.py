@@ -17,6 +17,7 @@ from phone_slider.backends.base import (
     BackendError,
     normalize_combo,
     run_input_command,
+    try_linux_clipboard_type,
     try_linux_mpris_media,
 )
 from phone_slider.backends.factory import detect_backend_name
@@ -24,6 +25,7 @@ from phone_slider.backends.linux_wtype import WtypeBackend, build_wtype_args
 from phone_slider.backends.linux_xdotool import XdotoolBackend, format_xdotool_combo
 from phone_slider.backends.linux_ydotool import (
     YdotoolBackend,
+    _UInputMouse,
     is_unix_socket_alive,
     resolve_ydotool_keycodes,
 )
@@ -359,6 +361,104 @@ class BackendTests(unittest.TestCase):
             m_backend.type_text("hello")
             self.assertEqual(run_mac.call_args.args[0][0], "osascript")
             self.assertEqual(run_mac.call_args.args[0][-1], "hello")
+
+    def test_try_linux_clipboard_type_and_non_ascii_fallbacks(self) -> None:
+        pasted: list[tuple[str, ...]] = []
+        runs: list[tuple[list[str], bytes | None]] = []
+
+        def fake_run(
+            cmd: list[str], *, input: bytes | None = None, **_kwargs: object
+        ) -> subprocess.CompletedProcess[bytes]:
+            runs.append((cmd, input))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with patch.dict("os.environ", {"WAYLAND_DISPLAY": "wayland-1"}, clear=False):
+            ok = try_linux_clipboard_type(
+                "Привіт 🌍",
+                lambda keys: pasted.append(tuple(keys)),
+                paste_keys=("ctrl", "shift", "v"),
+                which=lambda n: "/usr/bin/wl-copy" if n == "wl-copy" else None,
+                run=fake_run,
+                sleep=lambda _s: None,
+            )
+        self.assertTrue(ok)
+        self.assertEqual(runs[-1], (["/usr/bin/wl-copy"], "Привіт 🌍".encode()))
+        self.assertEqual(pasted[-1], ("ctrl", "shift", "v"))
+
+        # Without wtype, YdotoolBackend falls back to clipboard helper and respects terminal focus.
+        y_backend = YdotoolBackend(auto_start_daemon=False)
+        y_backend.set_terminal_focused(True)
+        with (
+            patch("phone_slider.backends.linux_ydotool.shutil.which", return_value=None),
+            patch(
+                "phone_slider.backends.linux_ydotool.try_linux_clipboard_type", return_value=True
+            ) as clip_mock,
+        ):
+            y_backend.type_text("Привіт")
+            self.assertEqual(clip_mock.call_args.kwargs["paste_keys"], ("ctrl", "shift", "v"))
+
+        # Explicit error when neither wtype nor clipboard tool is installed.
+        with (
+            patch("phone_slider.backends.linux_ydotool.shutil.which", return_value=None),
+            patch("phone_slider.backends.linux_ydotool.try_linux_clipboard_type", return_value=False),
+            self.assertRaises(BackendError),
+        ):
+            y_backend.type_text("Привіт")
+
+    def test_uinput_mouse_fast_path_and_macos_unicode_cgevent(self) -> None:
+        written: list[bytes] = []
+
+        class _FakeUInput(_UInputMouse):
+            def __init__(self) -> None:
+                super().__init__(fd=99)
+
+            def _emit(self, events: list[tuple[int, int, int]]) -> None:
+                buf = bytearray()
+                for t, c, v in (*events, (0, 0, 0)):
+                    buf.extend(
+                        t.to_bytes(2, "little")
+                        + c.to_bytes(2, "little")
+                        + v.to_bytes(4, "little", signed=True)
+                    )
+                written.append(bytes(buf))
+
+            def close(self) -> None:
+                self._fd = None
+
+        y_backend = YdotoolBackend(auto_start_daemon=False)
+        y_backend._uinput_probed = True
+        y_backend._uinput_mouse = _FakeUInput()
+        with patch("phone_slider.backends.linux_ydotool.run_input_command") as run_ydo:
+            y_backend.move_mouse(12, -5)
+            y_backend.click_mouse("left")
+            y_backend.scroll_mouse(2)
+            run_ydo.assert_not_called()
+        self.assertEqual(len(written), 4)  # 1 move + 2 click (down/up) + 1 scroll
+
+        class _FakeUnicodeCG:
+            def __init__(self) -> None:
+                self.unicode_chunks: list[list[int]] = []
+                self.posted = 0
+                self.released = 0
+
+            def CGEventCreateKeyboardEvent(self, _src: object, _kc: int, is_down: bool) -> int:
+                return 10 if is_down else 11
+
+            def CGEventKeyboardSetUnicodeString(self, _ev: int, count: int, buf: object) -> None:
+                self.unicode_chunks.append([buf[i] for i in range(count)])  # type: ignore[index]
+
+            def CGEventPost(self, _tap: int, _ev: int) -> None:
+                self.posted += 1
+
+            def CFRelease(self, _ev: int) -> None:
+                self.released += 1
+
+        cg = _FakeUnicodeCG()
+        mac = MacOSBackend(cg=cg, check_accessibility=False)
+        mac.type_text("Привіт")
+        self.assertEqual(cg.posted, 2)  # down + up
+        self.assertEqual(cg.released, 2)
+        self.assertEqual(len(cg.unicode_chunks[0]), len("Привіт"))
 
 
 if __name__ == "__main__":

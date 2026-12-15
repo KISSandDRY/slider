@@ -213,7 +213,7 @@ def run_doctor(*, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> int:
         print(f"Session type:    {os.environ.get('XDG_SESSION_TYPE', '<unset>')}")
         print(f"WAYLAND_DISPLAY: {os.environ.get('WAYLAND_DISPLAY', '<unset>')}")
         print(f"DISPLAY:         {os.environ.get('DISPLAY', '<unset>')}")
-        for tool in ("ydotool", "ydotoold", "xdotool", "wtype"):
+        for tool in ("ydotool", "ydotoold", "xdotool", "wtype", "wl-copy", "xclip"):
             print(f"Tool {tool:10s}  {shutil.which(tool) or 'not found'}")
         uinput = Path("/dev/uinput")
         uinput_rw = uinput.exists() and os.access(uinput, os.R_OK | os.W_OK)

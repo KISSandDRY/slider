@@ -11,6 +11,7 @@ from .base import (
     InputBackend,
     normalize_combo,
     run_input_command,
+    try_linux_clipboard_type,
     try_linux_mpris_media,
 )
 
@@ -49,6 +50,10 @@ class XdotoolBackend(InputBackend):
 
     def __init__(self) -> None:
         self._xdotool_bin: str | None = None
+        self._paste_keys: tuple[str, ...] = ("ctrl", "v")
+
+    def set_terminal_focused(self, active: bool) -> None:
+        self._paste_keys = ("ctrl", "shift", "v") if active else ("ctrl", "v")
 
     def start(self) -> None:
         self._xdotool_bin = shutil.which("xdotool")
@@ -70,6 +75,10 @@ class XdotoolBackend(InputBackend):
 
     def type_text(self, text: str) -> None:
         if not text:
+            return
+        if not text.isascii() and try_linux_clipboard_type(
+            text, self.press_keys, paste_keys=self._paste_keys
+        ):
             return
         xdotool_bin = self._ensure_ready()
         run_input_command(

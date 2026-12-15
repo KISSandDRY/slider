@@ -12,7 +12,7 @@ A lightweight, secure, cross-platform Wi-Fi remote control that turns your phone
 - **Rich Presentation Mode (`presentation` profile):**
   - Displays the active desktop window title, mini app icon, **event-driven live slide preview** (`Preview` toggle + `↻` refresh, captured only when slides/windows change via SSE + `ETag` caching; powered by `grim` on Wayland, `import` on X11, built-in `BitBlt` on Windows, or `screencapture` on macOS), and a dynamic slide counter (`Slide X` or `Slide X / Y` auto-discovered from LibreOffice, OnlyOffice, PowerPoint COM, PDF viewers, or browser titles), plus a **Jump to Slide** control and an **All Slides** overview grid (opened via tap or **swipe up**).
 - **Desktop Remote Mode (`remote` profile, alias `touchpad`):**
-  - Turn your phone screen into a full wireless desktop remote with a large touchpad (cursor movement, tap-to-click, two-finger scroll/right-click, **Natural / Regular scroll toggle** via `--scroll-mode`, adjustable cursor speed, and physical click buttons), a **pop-out mobile keyboard** (`⌨ Keys` for Android/iOS soft-keyboard typing and shortcut chips like `Ctrl+C`/`Alt+Tab`), and quick volume/media/escape controls.
+  - Turn your phone screen into a full wireless desktop remote with a large touchpad (low-latency WebSocket + direct kernel `/dev/uinput` mouse streaming on Linux, cursor movement, tap-to-click, two-finger scroll/right-click, **Natural / Regular scroll toggle** via `--scroll-mode`, adjustable cursor speed, and physical click buttons), a **pop-out mobile keyboard** (`⌨ Keys` for multilingual Android/iOS soft-keyboard typing and shortcut chips like `Ctrl+C`/`Alt+Tab`), and quick volume/media/escape controls.
 - **Client Device Telemetry & Parsed Host-Only Debug UI:**
   - Logs client IP, hostname (non-blocking DNS + DHCP lease lookup), MAC address (ARP/neighbor table), and device/browser hint. The `ⓘ` Debug modal renders structured overview, active window, hotspot, and connected-device cards and is restricted to the host (`127.0.0.1`) by default unless `--allow-client-debug` is passed.
 - **General & Customizable:**
@@ -183,7 +183,7 @@ Campus, corporate, and conference Wi-Fi networks often enable **AP/Client Isolat
     ```
   - If you prefer `wtype` on wlroots compositors (Sway/Hyprland), run with `--backend wtype`.
   - **Media playback (`media` / `remote` profiles):** Play/Pause, Next, and Previous automatically prefer **MPRIS D-Bus** (`playerctl` or `busctl --user`) when available so Firefox/Chrome YouTube and desktop players respond even on compositors without hardware media-key daemons.
-  - **Keyboard typing (`⌨ Keys` in `remote` profile):** Uses `ydotool type` (or `wtype` automatically for Unicode text when installed).
+  - **Keyboard typing (`⌨ Keys` in `remote` profile):** Uses `ydotool type` for ASCII and `wtype` or clipboard paste (`wl-copy` on Wayland, `xclip`/`xsel` on X11) for non-English/Unicode text.
 
 ### Windows
 
@@ -223,8 +223,9 @@ phone_slider/
 │   ├── presentation.py         # .pptx/.odp/.pdf deck loader, auto-discovery, thumbnails, and jump state
 │   ├── preview.py              # Event-driven live active-window slide preview capture & ETag cache
 │   ├── qr.py                   # Built-in pure-Python QR code encoder
-│   ├── server.py               # ThreadingHTTPServer, SSE stream & auth/API routing
+│   ├── server.py               # ThreadingHTTPServer (HTTP/1.1), SSE & WebSocket streaming, API routing
 │   ├── window_info.py          # Cross-platform active window title/icon inspector
+│   ├── ws.py                   # Pure-Python RFC 6455 WebSocket framing helper
 │   ├── backends/               # Windows SendInput, macOS CGEvent, Linux ydotool/xdotool/wtype, Mock
 │   └── web/                    # Mobile HTML/CSS/JS remote UI & SVG favicon
 └── tests/                      # Automated unit & integration tests

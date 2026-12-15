@@ -56,6 +56,9 @@
 
   let toastTimer = null;
   let eventSource = null;
+  let controlWs = null;
+  let wsReconnectTimer = null;
+  let wsRetryMs = 800;
   let fallbackPollTimer = null;
   let swipeConfig = { left: null, right: null };
   let presentationHud = false;
@@ -628,7 +631,71 @@
     }
   }
 
+  function sendWs(payload) {
+    if (
+      !controlWs ||
+      controlWs.readyState !== WebSocket.OPEN ||
+      controlWs.bufferedAmount > 16384
+    ) {
+      return false;
+    }
+    try {
+      controlWs.send(JSON.stringify(payload));
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function connectControlSocket() {
+    if (!touchpadMode || typeof WebSocket !== "function") {
+      return;
+    }
+    if (
+      controlWs &&
+      (controlWs.readyState === WebSocket.OPEN || controlWs.readyState === WebSocket.CONNECTING)
+    ) {
+      return;
+    }
+    clearTimeout(wsReconnectTimer);
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const ws = new WebSocket(`${proto}//${window.location.host}${basePath}/ws`);
+    controlWs = ws;
+
+    ws.onopen = () => {
+      wsRetryMs = 800;
+      setStatus("connected");
+    };
+    ws.onmessage = (evt) => {
+      try {
+        const msg = JSON.parse(evt.data);
+        if (msg && msg.t === "err" && msg.error) {
+          showToast(msg.error);
+        }
+      } catch (_) {}
+    };
+    ws.onclose = () => {
+      if (controlWs === ws) {
+        controlWs = null;
+      }
+      if (touchpadMode && document.visibilityState === "visible") {
+        wsReconnectTimer = setTimeout(connectControlSocket, wsRetryMs);
+        wsRetryMs = Math.min(wsRetryMs * 2, 5000);
+      }
+    };
+  }
+
   async function postMouse(endpoint, payload) {
+    if (endpoint === "click" && sendWs({ t: "c", button: payload.button || "left" })) {
+      setStatus("connected");
+      return;
+    }
+    if (endpoint === "move" && sendWs({ t: "m", dx: payload.dx || 0, dy: payload.dy || 0 })) {
+      return;
+    }
+    if (endpoint === "scroll" && sendWs({ t: "s", dy: payload.dy || 0 })) {
+      return;
+    }
     try {
       const resp = await fetch(`${basePath}/api/mouse/${endpoint}`, {
         method: "POST",
@@ -768,6 +835,7 @@
   function setupTouchpad() {
     let activeFingers = 0;
     let maxFingers = 0;
+    let primaryTouchId = null;
     let startTime = 0;
     let movedTotal = 0;
     let lastX = 0;
@@ -782,6 +850,7 @@
     function resetTouchState() {
       activeFingers = 0;
       maxFingers = 0;
+      primaryTouchId = null;
       movedTotal = 0;
       accumDx = 0;
       accumDy = 0;
@@ -824,11 +893,32 @@
 
     function flushDeltas() {
       rafScheduled = false;
-      if (Math.round(accumDx) !== 0 || Math.round(accumDy) !== 0) {
-        drainMove();
+      const moveDx = Math.round(accumDx);
+      const moveDy = Math.round(accumDy);
+      if (moveDx !== 0 || moveDy !== 0) {
+        if (controlWs && controlWs.readyState === WebSocket.OPEN) {
+          if (sendWs({ t: "m", dx: moveDx, dy: moveDy })) {
+            accumDx -= moveDx;
+            accumDy -= moveDy;
+          } else {
+            scheduleFlush();
+          }
+        } else {
+          drainMove();
+        }
       }
-      if (Math.trunc(scrollAccum) !== 0) {
-        drainScroll();
+
+      const scrollSteps = Math.trunc(scrollAccum);
+      if (scrollSteps !== 0) {
+        if (controlWs && controlWs.readyState === WebSocket.OPEN) {
+          if (sendWs({ t: "s", dy: scrollSteps })) {
+            scrollAccum -= scrollSteps;
+          } else {
+            scheduleFlush();
+          }
+        } else {
+          drainScroll();
+        }
       }
     }
 
@@ -849,6 +939,7 @@
           startTime = Date.now();
           movedTotal = 0;
         }
+        primaryTouchId = e.touches[0].identifier;
         lastX = e.touches[0].clientX;
         lastY = e.touches[0].clientY;
       },
@@ -862,8 +953,15 @@
         if (e.touches.length === 0) {
           return;
         }
-        const curX = e.touches[0].clientX;
-        const curY = e.touches[0].clientY;
+        const t = e.touches[0];
+        if (t.identifier !== primaryTouchId) {
+          primaryTouchId = t.identifier;
+          lastX = t.clientX;
+          lastY = t.clientY;
+          return;
+        }
+        const curX = t.clientX;
+        const curY = t.clientY;
         const rawDx = curX - lastX;
         const rawDy = curY - lastY;
         lastX = curX;
@@ -895,7 +993,9 @@
           }
           activeFingers = 0;
           maxFingers = 0;
+          primaryTouchId = null;
         } else {
+          primaryTouchId = e.touches[0].identifier;
           lastX = e.touches[0].clientX;
           lastY = e.touches[0].clientY;
         }
@@ -926,10 +1026,19 @@
 
     let lastKbdVal = "";
     let isComposing = false;
+    let lastEmptyBkspAt = 0;
     let kbdQueue = Promise.resolve();
 
     function postKeyboard(endpoint, payload) {
       kbdQueue = kbdQueue.then(async () => {
+        const wsMsg =
+          endpoint === "type"
+            ? { t: "kt", text: payload.text }
+            : { t: "kk", keys: payload.keys };
+        if (sendWs(wsMsg)) {
+          setStatus("connected");
+          return;
+        }
         try {
           const resp = await fetch(`${basePath}/api/keyboard/${endpoint}`, {
             method: "POST",
@@ -960,13 +1069,15 @@
       if (nextVal === lastKbdVal) {
         return;
       }
+      const prevChars = Array.from(lastKbdVal);
+      const nextChars = Array.from(nextVal);
       let p = 0;
-      const minLen = Math.min(lastKbdVal.length, nextVal.length);
-      while (p < minLen && lastKbdVal[p] === nextVal[p]) {
+      const minLen = Math.min(prevChars.length, nextChars.length);
+      while (p < minLen && prevChars[p] === nextChars[p]) {
         p += 1;
       }
-      const deleted = lastKbdVal.length - p;
-      const added = nextVal.slice(p);
+      const deleted = prevChars.length - p;
+      const added = nextChars.slice(p).join("");
       lastKbdVal = nextVal;
       for (let i = 0; i < deleted; i += 1) {
         postKeyboard("key", { keys: ["backspace"] });
@@ -974,7 +1085,7 @@
       if (added) {
         postKeyboard("type", { text: added });
       }
-      if (nextVal.length > 48 && !isComposing) {
+      if (nextChars.length > 48 && !isComposing) {
         kbdInput.value = "";
         lastKbdVal = "";
       }
@@ -1024,6 +1135,15 @@
         flushKbdDiff();
       }
     });
+    kbdInput.addEventListener("beforeinput", (e) => {
+      if (e.inputType === "deleteContentBackward" && kbdInput.value === "") {
+        const now = Date.now();
+        if (now - lastEmptyBkspAt > 40) {
+          lastEmptyBkspAt = now;
+          sendKeyCombo(["backspace"]);
+        }
+      }
+    });
     kbdInput.addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
         e.preventDefault();
@@ -1033,7 +1153,11 @@
         lastKbdVal = "";
       } else if (e.key === "Backspace" && kbdInput.value === "") {
         e.preventDefault();
-        sendKeyCombo(["backspace"]);
+        const now = Date.now();
+        if (now - lastEmptyBkspAt > 40) {
+          lastEmptyBkspAt = now;
+          sendKeyCombo(["backspace"]);
+        }
       } else if (e.key === "Tab") {
         e.preventDefault();
         sendKeyCombo(["tab"]);
@@ -1133,6 +1257,7 @@
       renderControls(config);
       setStatus("connected");
       connectEvents();
+      connectControlSocket();
     } catch (err) {
       setStatus("error");
       showToast(err.message || "Failed to connect");
@@ -1269,6 +1394,7 @@
     if (document.visibilityState === "visible") {
       requestWakeLock();
       refreshHealth();
+      connectControlSocket();
       if (presentationHud) {
         fetchState();
       }
