@@ -33,10 +33,10 @@ A lightweight, secure, cross-platform Wi-Fi remote control that turns your phone
 
 ## Web UI Modes
 
-| `presentation` (default) | `simple` | `media` | `navigation` | `remote` (`touchpad`) |
-| :---: | :---: | :---: | :---: | :---: |
-| ![Presentation Remote](docs/screenshots/presentation.png) | ![Simple Remote](docs/screenshots/simple.png) | ![Media Remote](docs/screenshots/media.png) | ![Navigation Remote](docs/screenshots/navigation.png) | ![Desktop Remote](docs/screenshots/remote.png) |
-| `python main.py` | `python main.py -p simple` | `python main.py -p media` | `python main.py -p navigation` | `python main.py -p remote` |
+| `presentation` (default) | `simple` | `media` | `navigation` | `remote` (`touchpad`) | Admin Console (`/admin`) |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| ![Presentation Remote](docs/screenshots/presentation.png) | ![Simple Remote](docs/screenshots/simple.png) | ![Media Remote](docs/screenshots/media.png) | ![Navigation Remote](docs/screenshots/navigation.png) | ![Desktop Remote](docs/screenshots/remote.png) | ![Admin Console](docs/screenshots/admin.png) |
+| `python main.py` | `python main.py -p simple` | `python main.py -p media` | `python main.py -p navigation` | `python main.py -p remote` | `/<token>/admin` |
 
 ## Quick Start & Dependency Management
 

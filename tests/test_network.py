@@ -7,6 +7,7 @@ import socket
 import struct
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -61,15 +62,25 @@ class NetworkTests(unittest.TestCase):
 
         with (
             patch("phone_slider.network.detect_linux_default_interface", return_value="wlan0"),
-            patch(
-                "fcntl.ioctl", return_value=b"\x00" * 20 + socket.inet_aton("192.168.1.42") + b"\x00" * 8
+            patch.dict(
+                sys.modules,
+                {
+                    "fcntl": SimpleNamespace(
+                        ioctl=lambda *_args: (
+                            b"\x00" * 20 + socket.inet_aton("192.168.1.42") + b"\x00" * 8
+                        )
+                    )
+                },
             ),
         ):
             self.assertEqual(_detect_linux_route_ip(), "192.168.1.42")
 
+        def _fail_ioctl(*_args: object) -> bytes:
+            raise OSError("SIOCGIFADDR failed")
+
         with (
             patch("phone_slider.network.detect_linux_default_interface", return_value="wlan0"),
-            patch("fcntl.ioctl", side_effect=OSError("SIOCGIFADDR failed")),
+            patch.dict(sys.modules, {"fcntl": SimpleNamespace(ioctl=_fail_ioctl)}),
         ):
             self.assertIsNone(_detect_linux_route_ip())
 

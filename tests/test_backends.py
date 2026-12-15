@@ -82,15 +82,16 @@ class BackendTests(unittest.TestCase):
             sock_path = Path(tmp) / "test.sock"
             self.assertFalse(is_unix_socket_alive(sock_path))
 
-            srv = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-            try:
-                srv.bind(str(sock_path))
-                self.assertTrue(is_unix_socket_alive(sock_path))
-            finally:
-                srv.close()
+            if sys.platform != "win32" and hasattr(socket, "AF_UNIX"):
+                srv = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+                try:
+                    srv.bind(str(sock_path))
+                    self.assertTrue(is_unix_socket_alive(sock_path))
+                finally:
+                    srv.close()
 
-            # Stale socket file left on disk after server closed
-            self.assertFalse(is_unix_socket_alive(sock_path))
+                # Stale socket file left on disk after server closed
+                self.assertFalse(is_unix_socket_alive(sock_path))
 
     def test_xdotool_and_wtype_formatting(self) -> None:
         self.assertEqual(format_xdotool_combo(["ctrl", "f5"]), "ctrl+F5")

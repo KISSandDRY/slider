@@ -211,7 +211,7 @@ class HotspotTests(unittest.TestCase):
         self.assertFalse(bad_ctrl.started)
 
         sh_bin = shutil.which("sh")
-        if sh_bin:
+        if sys.platform != "win32" and sh_bin:
             for script in (
                 _LINUX_CONCURRENT_START_SCRIPT,
                 _LINUX_CONCURRENT_STOP_SCRIPT,
