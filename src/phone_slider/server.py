@@ -12,6 +12,7 @@ import logging
 import queue
 import socket
 import ssl
+import sys
 import threading
 import time
 from typing import Any, TypeGuard
@@ -116,6 +117,12 @@ class PhoneSliderHTTPServer(ThreadingHTTPServer):
         super().finish_request(request, client_address)
 
     def handle_error(self, request: object, client_address: tuple[str, int] | object) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(
+            exc, ConnectionResetError | BrokenPipeError | TimeoutError | ssl.SSLError | EOFError
+        ):
+            logger.debug("Client socket disconnected (%s): %s", client_address, exc)
+            return
         logger.debug("Unhandled socket error from %s", client_address, exc_info=True)
 
     def server_close(self) -> None:
@@ -128,11 +135,19 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
 
     server: PhoneSliderHTTPServer
     protocol_version = "HTTP/1.1"
+    timeout = 15.0
 
     def setup(self) -> None:
         super().setup()
         with contextlib.suppress(OSError):
             self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+    def handle(self) -> None:
+        try:
+            super().handle()
+        except (ConnectionResetError, BrokenPipeError, TimeoutError, ssl.SSLError, OSError) as exc:
+            self.close_connection = True
+            logger.debug("Keep-alive connection closed (%s): %s", self.client_address[0], exc)
 
     def _authorize_request(self, *, send_body: bool = True) -> list[str] | None:
         raw_path = urlsplit(self.path).path
@@ -260,6 +275,8 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_sse_events(self) -> None:
         self.close_connection = True
+        with contextlib.suppress(OSError):
+            self.connection.settimeout(None)
         self.server.state.ensure_desktop_watcher()
         sub = self.server.state.event_bus.subscribe()
         try:
@@ -533,6 +550,8 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             return
 
         self.close_connection = True
+        with contextlib.suppress(OSError):
+            self.connection.settimeout(None)
         client_ip = self.client_address[0]
         user_agent = self.headers.get("User-Agent", "")
         state = self.server.state
@@ -983,7 +1002,11 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.OK, response_payload)
 
     def log_message(self, format: str, *args: object) -> None:
-        logger.debug("%s - %s", self.address_string(), format % args)
+        msg = format % args
+        token = self.server.state.config.token
+        if token:
+            msg = msg.replace(f"/{token}", "/<token>")
+        logger.debug("%s - %s", self.address_string(), msg)
 
 
 def create_server(

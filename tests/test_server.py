@@ -579,6 +579,32 @@ class ServerTests(unittest.TestCase):
         )
         self.assertEqual(status, 400)
 
+    def test_keepalive_reset_and_log_token_redaction(self) -> None:
+        import socket
+        import struct
+
+        with self.assertLogs("phone_slider.server", level="DEBUG") as cm:
+            sock = socket.create_connection(("127.0.0.1", self.port), timeout=2)
+            try:
+                sock.sendall(
+                    f"GET /{self.token}/api/health HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n\r\n".encode(
+                        "ascii"
+                    )
+                )
+                resp = sock.recv(4096)
+                self.assertIn(b"200 OK", resp)
+                # Force TCP RST on idle keep-alive socket just like a mobile browser aborting
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            finally:
+                sock.close()
+            # Brief yield so server thread processes the RST before asserting logs
+            threading.Event().wait(0.05)
+
+        joined = "\n".join(cm.output)
+        self.assertIn("/<token>/api/health", joined)
+        self.assertNotIn(self.token, joined)
+        self.assertNotIn("Unhandled socket error", joined)
+
 
 if __name__ == "__main__":
     unittest.main()
