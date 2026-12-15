@@ -80,7 +80,6 @@ PROFILES: dict[str, ProfileDefinition] = {
         actions=(
             ActionConfig("prev", "Prev", ("left",), color="#1565c0", size="large", icon="◀"),
             ActionConfig("next", "Next", ("right",), color="#2e7d32", size="large", icon="▶"),
-            ActionConfig("start", "Start", ("f5",), color="#37474f", size="compact", icon="▶"),
             ActionConfig("blank", "Black", ("b",), color="#424242", size="compact", icon="■"),
             ActionConfig("exit", "Esc", ("escape",), color="#b71c1c", size="compact", icon="✕"),
         ),

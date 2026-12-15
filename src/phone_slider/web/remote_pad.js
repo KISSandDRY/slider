@@ -10,14 +10,17 @@ export function createPointerController({
   setStatus,
   showToast,
   haptic,
+  openModal,
+  closeModal,
   onMutedChange,
-  onLaserChange,
+  onLaserOpen,
 }) {
   const pointerPanel = document.getElementById("pointer-panel");
   const pointerSurface = document.getElementById("pointer-surface");
-  const pointerHintEl = pointerSurface ? pointerSurface.querySelector(".pointer-hint") : null;
-  const mouseButtonsEl = pointerPanel ? pointerPanel.querySelector(".mouse-buttons") : null;
-  const scrollSegEl = pointerPanel ? pointerPanel.querySelector('[aria-label="Scroll direction"]') : null;
+  const laserModal = document.getElementById("laser-modal");
+  const laserSurface = document.getElementById("laser-surface");
+  const laserSpeedInput = document.getElementById("laser-speed");
+  const laserSpeedVal = document.getElementById("laser-speed-val");
   const kbdToggleBtn = document.getElementById("kbd-toggle-btn");
   const kbdDrawer = document.getElementById("kbd-drawer");
   const kbdInput = document.getElementById("kbd-input");
@@ -33,32 +36,8 @@ export function createPointerController({
   const scrollRegularBtn = document.getElementById("scroll-regular-btn");
 
   let pointerMode = false;
-  let laserActive = false;
   let scrollMode = "natural";
-
-  function updatePanelVisibility() {
-    const active = pointerMode || laserActive;
-    const isLaserOnly = laserActive && !pointerMode;
-    pointerPanel.hidden = !active;
-    pointerPanel.dataset.laser = isLaserOnly ? "true" : "false";
-    if (mouseButtonsEl) {
-      mouseButtonsEl.hidden = isLaserOnly;
-    }
-    if (scrollSegEl) {
-      scrollSegEl.hidden = isLaserOnly;
-    }
-    if (pointerHintEl) {
-      if (isLaserOnly) {
-        pointerHintEl.innerHTML =
-          '<span class="laser-hint-title"><span class="laser-dot" aria-hidden="true"></span>Laser Pointer — Drag to point on slide</span>' +
-          "<span>Tap: Click • Use Prev / Next below</span>";
-      } else {
-        pointerHintEl.innerHTML =
-          "<span>Drag: Move cursor</span>" +
-          "<span>Tap: Left click • 2-finger tap: Right • 2-finger drag: Scroll</span>";
-      }
-    }
-  }
+  let currentSpeed = 1.5;
 
   function setScrollMode(mode, { persist = true } = {}) {
     scrollMode = mode === "regular" ? "regular" : "natural";
@@ -75,12 +54,18 @@ export function createPointerController({
 
   function setPointerSpeed(rawSpeed, { persist = true } = {}) {
     const num = Number.parseFloat(rawSpeed);
-    const clamped = Number.isFinite(num) ? Math.min(3.0, Math.max(0.5, num)) : 1.5;
-    pointerSpeedInput.value = String(clamped);
+    currentSpeed = Number.isFinite(num) ? Math.min(3.0, Math.max(0.5, num)) : 1.5;
+    pointerSpeedInput.value = String(currentSpeed);
     pointerSpeedVal.textContent = `${pointerSpeedInput.value}x`;
+    if (laserSpeedInput) {
+      laserSpeedInput.value = String(currentSpeed);
+    }
+    if (laserSpeedVal) {
+      laserSpeedVal.textContent = `${pointerSpeedInput.value}x`;
+    }
     if (persist) {
       try {
-        localStorage.setItem(SPEED_PREF_KEY, String(clamped));
+        localStorage.setItem(SPEED_PREF_KEY, String(currentSpeed));
       } catch (_) {}
     }
   }
@@ -222,82 +207,171 @@ export function createPointerController({
       }
     }
 
-    pointerSurface.addEventListener(
-      "touchstart",
-      (e) => {
-        e.preventDefault();
-        activeFingers = e.touches.length;
-        maxFingers = Math.max(maxFingers, activeFingers);
-        if (activeFingers === 1) {
-          startTime = Date.now();
-          movedTotal = 0;
-        }
-        primaryTouchId = e.touches[0].identifier;
-        lastX = e.touches[0].clientX;
-        lastY = e.touches[0].clientY;
-      },
-      { passive: false }
-    );
-
-    pointerSurface.addEventListener(
-      "touchmove",
-      (e) => {
-        e.preventDefault();
-        if (e.touches.length === 0) {
-          return;
-        }
-        const t = e.touches[0];
-        if (t.identifier !== primaryTouchId) {
-          primaryTouchId = t.identifier;
-          lastX = t.clientX;
-          lastY = t.clientY;
-          return;
-        }
-        const curX = t.clientX;
-        const curY = t.clientY;
-        const rawDx = curX - lastX;
-        const rawDy = curY - lastY;
-        lastX = curX;
-        lastY = curY;
-        movedTotal += Math.hypot(rawDx, rawDy);
-
-        const speed = Number.parseFloat(pointerSpeedInput.value) || 1.5;
-        if (e.touches.length >= 2) {
-          const dir = scrollMode === "natural" ? 1 : -1;
-          scrollAccum += ((rawDy * dir) / 14) * speed;
-        } else {
-          accumDx += rawDx * speed;
-          accumDy += rawDy * speed;
-        }
-        scheduleFlush();
-      },
-      { passive: false }
-    );
-
-    pointerSurface.addEventListener(
-      "touchend",
-      (e) => {
-        e.preventDefault();
-        if (e.touches.length === 0) {
-          const elapsed = Date.now() - startTime;
-          if (elapsed < 260 && movedTotal < 12) {
-            haptic();
-            postMouse("click", { button: maxFingers >= 2 ? "right" : "left" });
+    function attachTouchSurface(surfaceEl) {
+      if (!surfaceEl) {
+        return;
+      }
+      surfaceEl.addEventListener(
+        "touchstart",
+        (e) => {
+          e.preventDefault();
+          activeFingers = e.touches.length;
+          maxFingers = Math.max(maxFingers, activeFingers);
+          if (activeFingers === 1) {
+            startTime = Date.now();
+            movedTotal = 0;
           }
-          activeFingers = 0;
-          maxFingers = 0;
-          primaryTouchId = null;
-        } else {
           primaryTouchId = e.touches[0].identifier;
           lastX = e.touches[0].clientX;
           lastY = e.touches[0].clientY;
-        }
-      },
-      { passive: false }
-    );
+        },
+        { passive: false }
+      );
 
-    pointerSurface.addEventListener("touchcancel", resetTouchState);
+      surfaceEl.addEventListener(
+        "touchmove",
+        (e) => {
+          e.preventDefault();
+          if (e.touches.length === 0) {
+            return;
+          }
+          const t = e.touches[0];
+          if (t.identifier !== primaryTouchId) {
+            primaryTouchId = t.identifier;
+            lastX = t.clientX;
+            lastY = t.clientY;
+            return;
+          }
+          const curX = t.clientX;
+          const curY = t.clientY;
+          const rawDx = curX - lastX;
+          const rawDy = curY - lastY;
+          lastX = curX;
+          lastY = curY;
+          movedTotal += Math.hypot(rawDx, rawDy);
+
+          if (e.touches.length >= 2) {
+            const dir = scrollMode === "natural" ? 1 : -1;
+            scrollAccum += ((rawDy * dir) / 14) * currentSpeed;
+          } else {
+            accumDx += rawDx * currentSpeed;
+            accumDy += rawDy * currentSpeed;
+          }
+          scheduleFlush();
+        },
+        { passive: false }
+      );
+
+      surfaceEl.addEventListener(
+        "touchend",
+        (e) => {
+          e.preventDefault();
+          if (e.touches.length === 0) {
+            const elapsed = Date.now() - startTime;
+            if (elapsed < 260 && movedTotal < 12) {
+              haptic();
+              postMouse("click", { button: maxFingers >= 2 ? "right" : "left" });
+            }
+            activeFingers = 0;
+            maxFingers = 0;
+            primaryTouchId = null;
+          } else {
+            primaryTouchId = e.touches[0].identifier;
+            lastX = e.touches[0].clientX;
+            lastY = e.touches[0].clientY;
+          }
+        },
+        { passive: false }
+      );
+
+      surfaceEl.addEventListener("touchcancel", resetTouchState);
+    }
+
+    attachTouchSurface(pointerSurface);
+    attachTouchSurface(laserSurface);
     window.addEventListener("blur", resetTouchState);
+
+    if (laserModal) {
+      const laserSheet = laserModal.querySelector(".modal-sheet");
+      let sheetStartX = null;
+      let sheetStartY = null;
+      let allowLaserSwipeUp = false;
+
+      const resetLaserSheetDrag = () => {
+        sheetStartX = null;
+        sheetStartY = null;
+        allowLaserSwipeUp = false;
+        if (laserSheet) {
+          laserSheet.style.transform = "";
+          laserSheet.style.transition = "";
+        }
+      };
+
+      laserModal.addEventListener(
+        "touchstart",
+        (e) => {
+          if (e.touches.length !== 1) {
+            return;
+          }
+          const target = e.target;
+          if (
+            target instanceof HTMLElement &&
+            (target.closest("#laser-surface") || target.closest("input, select"))
+          ) {
+            allowLaserSwipeUp = false;
+            return;
+          }
+          sheetStartX = e.touches[0].clientX;
+          sheetStartY = e.touches[0].clientY;
+          allowLaserSwipeUp = true;
+        },
+        { passive: true }
+      );
+
+      laserModal.addEventListener(
+        "touchmove",
+        (e) => {
+          if (!allowLaserSwipeUp || sheetStartX === null || sheetStartY === null || e.touches.length !== 1) {
+            return;
+          }
+          const dx = e.touches[0].clientX - sheetStartX;
+          const dy = e.touches[0].clientY - sheetStartY;
+          if (dy < -8 && -dy > Math.abs(dx) * 1.1) {
+            e.preventDefault();
+            if (laserSheet) {
+              laserSheet.style.transition = "none";
+              laserSheet.style.transform = `translateY(${Math.max(dy * 0.55, -180)}px)`;
+            }
+          }
+        },
+        { passive: false }
+      );
+
+      laserModal.addEventListener(
+        "touchend",
+        (e) => {
+          if (sheetStartX === null || sheetStartY === null || e.changedTouches.length !== 1) {
+            resetLaserSheetDrag();
+            return;
+          }
+          const dx = e.changedTouches[0].clientX - sheetStartX;
+          const dy = e.changedTouches[0].clientY - sheetStartY;
+          const shouldClose = allowLaserSwipeUp && dy < -45 && -dy > Math.abs(dx) * 1.15;
+          if (shouldClose) {
+            sheetStartX = null;
+            sheetStartY = null;
+            allowLaserSwipeUp = false;
+            haptic();
+            closeModal(laserModal, { fromDrag: true });
+          } else {
+            resetLaserSheetDrag();
+          }
+        },
+        { passive: true }
+      );
+
+      laserModal.addEventListener("touchcancel", resetLaserSheetDrag);
+    }
 
     mouseLeftBtn.addEventListener("click", () => {
       haptic();
@@ -314,6 +388,11 @@ export function createPointerController({
     pointerSpeedInput.addEventListener("input", () => {
       setPointerSpeed(pointerSpeedInput.value, { persist: true });
     });
+    if (laserSpeedInput) {
+      laserSpeedInput.addEventListener("input", () => {
+        setPointerSpeed(laserSpeedInput.value, { persist: true });
+      });
+    }
     scrollNaturalBtn.addEventListener("click", () => setScrollMode("natural"));
     scrollRegularBtn.addEventListener("click", () => setScrollMode("regular"));
 
@@ -484,7 +563,6 @@ export function createPointerController({
   return {
     applyConfig(config) {
       pointerMode = Boolean(config.pointer_mode);
-      laserActive = false;
       let savedScroll = null;
       let savedSpeed = null;
       try {
@@ -499,30 +577,28 @@ export function createPointerController({
         kbdDrawer.hidden = true;
         kbdToggleBtn.setAttribute("aria-pressed", "false");
       }
-      updatePanelVisibility();
-      if (onLaserChange) {
-        onLaserChange(false);
+      pointerPanel.hidden = !pointerMode;
+      if (pointerMode && laserModal && !laserModal.hidden) {
+        closeModal(laserModal);
       }
     },
-    setLaserActive(active) {
-      const next = Boolean(active) && !pointerMode;
-      if (laserActive === next) {
+    openLaserModal(triggerEl) {
+      if (pointerMode || !laserModal) {
         return;
       }
-      laserActive = next;
-      updatePanelVisibility();
-      if (onLaserChange) {
-        onLaserChange(laserActive);
+      openModal(laserModal, triggerEl);
+      if (onLaserOpen) {
+        onLaserOpen();
       }
     },
-    isLaserActive: () => laserActive,
-    isEnabled: () => pointerMode || laserActive,
+    isEnabled: () => pointerMode || Boolean(laserModal && !laserModal.hidden),
+    isModalOpen: () => Boolean(laserModal && !laserModal.hidden),
+    modalElement: laserModal,
     hideAll() {
-      laserActive = false;
       kbdToggleBtn.hidden = true;
       pointerPanel.hidden = true;
-      if (onLaserChange) {
-        onLaserChange(false);
+      if (laserModal && !laserModal.hidden) {
+        closeModal(laserModal);
       }
     },
   };

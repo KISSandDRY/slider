@@ -16,40 +16,26 @@ const slidesModal = document.getElementById("slides-modal");
 
 let toastTimer = null;
 let clientMuted = false;
-let slideShowPhase = "ready";
-let comboBtnEl = null;
-let comboStartColor = "#37474f";
-let comboBlankColor = "#424242";
-let laserBtnEl = null;
+let isBlackScreen = false;
+let blankBtnEl = null;
+let blankBaseColor = "#424242";
 
-function setSlideShowPhase(phase) {
-  slideShowPhase = phase;
-  if (!comboBtnEl) {
+function setBlackScreenState(active) {
+  isBlackScreen = Boolean(active);
+  if (!blankBtnEl) {
     return;
   }
-  const iconEl = comboBtnEl.querySelector(".btn-icon");
-  const labelEl = comboBtnEl.querySelector(".btn-label");
-  comboBtnEl.classList.remove("is-started", "is-blacked");
-  if (phase === "blacked") {
+  const iconEl = blankBtnEl.querySelector(".btn-icon");
+  const labelEl = blankBtnEl.querySelector(".btn-label");
+  blankBtnEl.classList.toggle("is-blacked", isBlackScreen);
+  blankBtnEl.setAttribute("aria-pressed", String(isBlackScreen));
+  if (isBlackScreen) {
     if (iconEl) iconEl.textContent = "☀";
     if (labelEl) labelEl.textContent = "Unblack";
-    comboBtnEl.style.backgroundColor = "#b45309";
-    comboBtnEl.classList.add("is-started", "is-blacked");
-    comboBtnEl.setAttribute("aria-pressed", "true");
-    comboBtnEl.dataset.actionId = "blank";
-  } else if (phase === "live") {
+  } else {
     if (iconEl) iconEl.textContent = "■";
     if (labelEl) labelEl.textContent = "Black";
-    comboBtnEl.style.backgroundColor = comboBlankColor;
-    comboBtnEl.classList.add("is-started");
-    comboBtnEl.setAttribute("aria-pressed", "false");
-    comboBtnEl.dataset.actionId = "blank";
-  } else {
-    if (iconEl) iconEl.textContent = "▶";
-    if (labelEl) labelEl.textContent = "Start";
-    comboBtnEl.style.backgroundColor = comboStartColor;
-    comboBtnEl.setAttribute("aria-pressed", "false");
-    comboBtnEl.dataset.actionId = "start";
+    blankBtnEl.style.backgroundColor = blankBaseColor;
   }
 }
 
@@ -113,6 +99,10 @@ function getActiveModal() {
   if (!slidesModal.hidden && !slidesModal.classList.contains("is-closing")) {
     return slidesModal;
   }
+  const laserModalEl = pointerCtrl ? pointerCtrl.modalElement : null;
+  if (laserModalEl && !laserModalEl.hidden && !laserModalEl.classList.contains("is-closing")) {
+    return laserModalEl;
+  }
   const adminModalEl = adminCtrl ? adminCtrl.modalElement : null;
   if (adminModalEl && !adminModalEl.hidden && !adminModalEl.classList.contains("is-closing")) {
     return adminModalEl;
@@ -162,6 +152,7 @@ function closeModal(modalEl, { fromDrag = false, fromPopstate = false } = {}) {
   }
   const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const sheet = modalEl.querySelector(".modal-sheet");
+  const laserClosed = !pointerCtrl || !pointerCtrl.isModalOpen();
   const adminClosed = !adminCtrl || !adminCtrl.isModalOpen();
   if (reduced) {
     modalEl.classList.remove("is-open", "is-closing");
@@ -170,7 +161,7 @@ function closeModal(modalEl, { fromDrag = false, fromPopstate = false } = {}) {
       sheet.style.transition = "";
     }
     modalEl.hidden = true;
-    if (slidesModal.hidden && adminClosed && lastFocusedTrigger && typeof lastFocusedTrigger.focus === "function") {
+    if (slidesModal.hidden && laserClosed && adminClosed && lastFocusedTrigger && typeof lastFocusedTrigger.focus === "function") {
       const target = lastFocusedTrigger;
       lastFocusedTrigger = null;
       target.focus();
@@ -199,8 +190,9 @@ function closeModal(modalEl, { fromDrag = false, fromPopstate = false } = {}) {
       sheet.style.transform = "";
       sheet.style.transition = "";
     }
+    const stillLaserClosed = !pointerCtrl || !pointerCtrl.isModalOpen();
     const stillAdminClosed = !adminCtrl || !adminCtrl.isModalOpen();
-    if (slidesModal.hidden && stillAdminClosed && lastFocusedTrigger && typeof lastFocusedTrigger.focus === "function") {
+    if (slidesModal.hidden && stillLaserClosed && stillAdminClosed && lastFocusedTrigger && typeof lastFocusedTrigger.focus === "function") {
       const target = lastFocusedTrigger;
       lastFocusedTrigger = null;
       target.focus();
@@ -218,8 +210,8 @@ const presenterCtrl = createPresenterController({
   haptic,
   onMutedChange: setMutedState,
   onPresentingChange(active) {
-    if (!active && slideShowPhase !== "ready") {
-      setSlideShowPhase("ready");
+    if (!active && isBlackScreen) {
+      setBlackScreenState(false);
     }
   },
 });
@@ -231,17 +223,11 @@ const pointerCtrl = createPointerController({
   setStatus,
   showToast,
   haptic,
+  openModal,
+  closeModal,
   onMutedChange: setMutedState,
-  onLaserChange(active) {
-    document.body.classList.toggle("laser-active", active);
-    controlsEl.classList.toggle("compact-footer", pointerCtrl.isEnabled());
-    if (laserBtnEl) {
-      laserBtnEl.classList.toggle("is-active", active);
-      laserBtnEl.setAttribute("aria-pressed", String(active));
-    }
-    if (active) {
-      connectControlSocket();
-    }
+  onLaserOpen() {
+    connectControlSocket();
   },
 });
 
@@ -322,8 +308,10 @@ async function triggerAction(actionId, buttonEl) {
       setMutedState(false);
     }
     setStatus("connected");
-    if (actionId === "exit") {
-      setSlideShowPhase("ready");
+    if (actionId === "blank") {
+      setBlackScreenState(!isBlackScreen);
+    } else if (actionId === "exit") {
+      setBlackScreenState(false);
     }
     if (presenterCtrl.isHudEnabled() && !presenterCtrl.hasEventSource()) {
       presenterCtrl.fetchState();
@@ -336,45 +324,11 @@ async function triggerAction(actionId, buttonEl) {
   }
 }
 
-function makeStartBlackComboButton(startAction, blankAction) {
-  comboStartColor = startAction.color || "#37474f";
-  comboBlankColor = blankAction.color || "#424242";
-  const btn = document.createElement("button");
-  btn.type = "button";
-  btn.className = "btn btn-compact btn-combo-start-black";
-  btn.dataset.actionCombo = "start-blank";
-
-  const iconSpan = document.createElement("span");
-  iconSpan.className = "btn-icon";
-  btn.appendChild(iconSpan);
-
-  const labelSpan = document.createElement("span");
-  labelSpan.className = "btn-label";
-  btn.appendChild(labelSpan);
-
-  comboBtnEl = btn;
-  setSlideShowPhase("ready");
-
-  btn.addEventListener("click", async () => {
-    if (Date.now() - lastSwipeAt < 350) {
-      return;
-    }
-    const targetAction = slideShowPhase === "ready" ? "start" : "blank";
-    const nextPhase = slideShowPhase === "ready" ? "live" : slideShowPhase === "live" ? "blacked" : "live";
-    const ok = await triggerAction(targetAction, btn);
-    if (ok) {
-      setSlideShowPhase(nextPhase);
-    }
-  });
-  return btn;
-}
-
 function makeLaserToggleButton() {
   const btn = document.createElement("button");
   btn.type = "button";
-  btn.id = "laser-toggle-btn";
+  btn.id = "laser-open-btn";
   btn.className = "btn btn-compact btn-laser";
-  btn.setAttribute("aria-pressed", "false");
 
   const iconSpan = document.createElement("span");
   iconSpan.className = "btn-icon";
@@ -387,10 +341,12 @@ function makeLaserToggleButton() {
   btn.appendChild(labelSpan);
 
   btn.addEventListener("click", () => {
+    if (Date.now() - lastSwipeAt < 350) {
+      return;
+    }
     haptic();
-    pointerCtrl.setLaserActive(!pointerCtrl.isLaserActive());
+    pointerCtrl.openLaserModal(btn);
   });
-  laserBtnEl = btn;
   return btn;
 }
 
@@ -400,6 +356,13 @@ function makeButton(action) {
   btn.className = `btn btn-${action.size || "normal"}`;
   btn.style.backgroundColor = action.color || "#263238";
   btn.dataset.actionId = action.id;
+
+  if (action.id === "blank") {
+    btn.classList.add("btn-black");
+    blankBaseColor = action.color || "#424242";
+    blankBtnEl = btn;
+    btn.setAttribute("aria-pressed", "false");
+  }
 
   if (action.icon) {
     const iconSpan = document.createElement("span");
@@ -434,16 +397,14 @@ function renderControls(config) {
   controlsEl.classList.toggle("compact-footer", pointerCtrl.isEnabled());
 
   controlsEl.innerHTML = "";
-  comboBtnEl = null;
-  laserBtnEl = null;
+  blankBtnEl = null;
+  isBlackScreen = false;
   controlsEl.dataset.profile = config.profile || "";
   const actions = Array.isArray(config.actions) ? config.actions : [];
   const large = actions.filter((a) => a.size === "large");
   const normal = actions.filter((a) => !a.size || a.size === "normal");
   const compact = actions.filter((a) => a.size === "compact");
-  const startAct = compact.find((a) => a.id === "start");
-  const blankAct = compact.find((a) => a.id === "blank");
-  const combineStartBlank = Boolean(config.presentation_hud && !config.pointer_mode && startAct && blankAct);
+  const showLaserBtn = Boolean(config.presentation_hud && !config.pointer_mode);
 
   if (large.length > 0) {
     const largeWrap = document.createElement("div");
@@ -460,15 +421,12 @@ function renderControls(config) {
   if (compact.length > 0) {
     const compactWrap = document.createElement("div");
     compactWrap.className = "section-grid section-compact";
-    if (combineStartBlank) {
-      compactWrap.appendChild(makeStartBlackComboButton(startAct, blankAct));
-      compactWrap.appendChild(makeLaserToggleButton());
-      compact
-        .filter((a) => a.id !== "start" && a.id !== "blank")
-        .forEach((a) => compactWrap.appendChild(makeButton(a)));
-    } else {
-      compact.forEach((a) => compactWrap.appendChild(makeButton(a)));
-    }
+    compact.forEach((a, idx) => {
+      compactWrap.appendChild(makeButton(a));
+      if (showLaserBtn && idx === 0) {
+        compactWrap.appendChild(makeLaserToggleButton());
+      }
+    });
     controlsEl.appendChild(compactWrap);
   }
 }
@@ -569,6 +527,14 @@ document.addEventListener(
       lastSwipeAt = Date.now();
       haptic();
       presenterCtrl.openSlidesModal();
+    } else if (
+      presenterCtrl.isHudEnabled() &&
+      dy > 70 &&
+      Math.abs(dy) > Math.abs(dx) * 1.6
+    ) {
+      lastSwipeAt = Date.now();
+      haptic();
+      pointerCtrl.openLaserModal();
     }
   },
   { passive: true }
