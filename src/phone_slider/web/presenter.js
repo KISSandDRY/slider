@@ -480,9 +480,24 @@ export function createPresenterController({
             } else if (!pointerMode && presentationHud && data.is_presenting === true) {
               isPresenting = true;
               presenterBar.hidden = false;
+              if (latestState) {
+                latestState.is_presenting = true;
+                if (data.preview_source !== undefined) {
+                  latestState.preview_source = data.preview_source;
+                }
+                if (data.thumbs_ready !== undefined) {
+                  latestState.thumbs_ready = data.thumbs_ready;
+                }
+                if (data.current_slide !== undefined) {
+                  latestState.current_slide = data.current_slide;
+                }
+                if (data.preview_version !== undefined) {
+                  latestState.preview_version = data.preview_version;
+                }
+              }
               updatePreviewVisibility();
-              if (!isBlacked && data.preview_source === "deck" && data.thumbs_ready && data.current_slide) {
-                loadPreviewFrame(data.preview_version, { deckSlide: data.current_slide });
+              if (!isBlacked) {
+                syncPreviewForState(data);
               }
             }
             fetchState();

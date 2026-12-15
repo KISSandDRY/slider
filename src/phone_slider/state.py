@@ -125,6 +125,7 @@ class ServerState:
     _watcher_started: bool = False
     _was_in_presentation: bool = False
     _last_win_fp: tuple[str, str, int | None, int | None] | None = None
+    _last_watcher_grid: tuple[float, ...] | None = None
     _actions_by_id: dict[str, ActionConfig] = field(init=False)
     _assets: dict[str, bytes] = field(init=False)
     _ws_lock: threading.Lock = field(default_factory=threading.Lock)
@@ -177,44 +178,127 @@ class ServerState:
             self._watcher_started = True
         threading.Thread(target=self._desktop_watcher_loop, daemon=True).start()
 
+    @staticmethod
+    def _is_powerpoint_com_window(win: WindowInfo) -> bool:
+        return sys.platform == "win32" and win.icon_key == "powerpoint"
+
+    def _should_prefer_live_preview(self, win: WindowInfo) -> bool:
+        if self.config.pointer_mode:
+            return True
+        return bool(
+            self.preview_cache is not None
+            and self.preview_cache.enabled
+            and self.config.presentation_hud
+            and self.presentation is not None
+            and win.parsed_slide is None
+            and not self._is_powerpoint_com_window(win)
+            and self.presentation.needs_visual_sync
+        )
+
     def _should_invalidate_preview(self, win: WindowInfo, *, use_deck_thumb: bool = False) -> bool:
         if self.config.pointer_mode:
             return True
         if self.config.presentation_hud and self.presentation is not None:
-            return self.presentation.is_active_presentation(win) and not use_deck_thumb
+            effective_deck = use_deck_thumb and not self._should_prefer_live_preview(win)
+            return self.presentation.is_active_presentation(win) and not effective_deck
         return False
 
-    def _resync_slide_from_capture(self, win: WindowInfo) -> None:
+    def _resync_slide_from_capture(self, win: WindowInfo) -> bool:
         """Capture one frame and visually match it to restore ``current_slide``."""
         if (
             self.presentation is None
             or self.preview_cache is None
             or not self.preview_cache.enabled
             or win.parsed_slide is not None
+            or self._is_powerpoint_com_window(win)
             or not self.presentation.matches_active_window(win)
         ):
+            return False
+        frame, _changed, new_grid = self.preview_cache.store_if_changed(win, prev_grid=None)
+        if new_grid is not None:
+            self._last_watcher_grid = new_grid
+        if frame is None:
+            return False
+        return self.presentation.identify_slide_from_image(frame.data, frame.content_type) is not None
+
+    def _poll_host_visual_update(self, win: WindowInfo, *, now_presenting: bool) -> None:
+        if self.preview_cache is None or not self.preview_cache.enabled:
             return
-        frame, _ = self.preview_cache.get_preview(win, force=True)
-        if frame is not None:
-            self.presentation.identify_slide_from_image(frame.data, frame.content_type)
+        frame, changed, new_grid = self.preview_cache.store_if_changed(
+            win, prev_grid=self._last_watcher_grid
+        )
+        if new_grid is not None:
+            self._last_watcher_grid = new_grid
+        if frame is None:
+            return
+
+        slide_changed = False
+        sync_changed = False
+        now_matched = False
+        if (
+            now_presenting
+            and self.config.presentation_hud
+            and self.presentation is not None
+            and self.presentation.matches_active_window(win)
+            and win.parsed_slide is None
+            and not self._is_powerpoint_com_window(win)
+        ):
+            now_matched = True
+            if changed or self.presentation.needs_visual_sync:
+                prev_slide = self.presentation.current_slide
+                prev_needed = self.presentation.needs_visual_sync
+                matched = self.presentation.identify_slide_from_image(frame.data, frame.content_type)
+                if matched is not None:
+                    slide_changed = matched != prev_slide
+                    sync_changed = prev_needed
+                elif changed and not self.presentation.looks_like_current_slide(
+                    frame.data, frame.content_type
+                ):
+                    self.presentation.mark_visual_sync_needed()
+                    sync_changed = not prev_needed
+
+        if not (changed or slide_changed or sync_changed):
+            return
+        self.event_bus.publish("state", self._state_event_payload(win, frame.version))
+        if self._should_invalidate_preview(win, use_deck_thumb=now_matched):
+            self.event_bus.publish("preview", {"preview_version": frame.version})
 
     def _desktop_watcher_loop(self) -> None:
-        """Poll window metadata at 1.5s intervals only while SSE subscribers exist."""
-        while not self._stop_event.wait(1.5):
+        """Poll window metadata at 1.0s intervals only while SSE subscribers exist."""
+        while not self._stop_event.wait(1.0):
             if self.event_bus.subscriber_count == 0:
                 continue
             win = self.window_inspector.get_active_window(force_refresh=True)
             fp = _window_fingerprint(win)
             if fp == self._last_win_fp:
-                if self.presentation is not None:
+                now_presenting = False
+                if self.presentation is not None and self.config.presentation_hud:
                     now_presenting = self.presentation.is_active_presentation(win)
                     self._was_in_presentation = (
                         now_presenting and self.presentation.matches_active_window(win)
                     )
-                    if now_presenting and sys.platform == "win32" and win.icon_key == "powerpoint":
+                    if now_presenting:
                         self.presentation.sync_from_window(win)
+                wants_visual_poll = bool(
+                    self.preview_cache is not None
+                    and self.preview_cache.enabled
+                    and (
+                        self.config.pointer_mode
+                        or (
+                            self.config.presentation_hud
+                            and now_presenting
+                            and self.presentation is not None
+                            and not self.presentation.is_blacked
+                            and win.parsed_slide is None
+                            and not self._is_powerpoint_com_window(win)
+                        )
+                    )
+                )
+                if wants_visual_poll:
+                    self._poll_host_visual_update(win, now_presenting=now_presenting)
                 continue
             self._last_win_fp = fp
+            self._last_watcher_grid = None
             now_presenting = False
             now_matched = False
             if self.presentation is not None and self.config.presentation_hud:
@@ -222,7 +306,11 @@ class ServerState:
                 if now_presenting:
                     self.presentation.sync_from_window(win)
                     now_matched = self.presentation.matches_active_window(win)
-                    if now_matched and not self._was_in_presentation and win.parsed_slide is None:
+                    if (
+                        now_matched
+                        and win.parsed_slide is None
+                        and not self._is_powerpoint_com_window(win)
+                    ):
                         self._resync_slide_from_capture(win)
                 else:
                     self.presentation.is_blacked = False
@@ -233,12 +321,13 @@ class ServerState:
             )
 
     def _on_presentation_async_update(self) -> None:
-        win = self.window_inspector.get_active_window()
+        win = self.window_inspector.get_active_window(force_refresh=True)
         is_presenting = bool(self.presentation and self.presentation.is_active_presentation(win))
         matched = bool(
             is_presenting and self.presentation and self.presentation.matches_active_window(win)
         )
-        if matched and win.parsed_slide is None and sys.platform != "win32":
+        self._was_in_presentation = matched
+        if matched and win.parsed_slide is None and not self._is_powerpoint_com_window(win):
             self._resync_slide_from_capture(win)
         self.notify_state_changed(
             invalidate_preview=self._should_invalidate_preview(win, use_deck_thumb=matched),
@@ -252,10 +341,10 @@ class ServerState:
         preview_source = (
             "deck"
             if (
-                not self.config.pointer_mode
-                and is_presenting
+                is_presenting
                 and pres
                 and pres.matches_active_window(win)
+                and not self._should_prefer_live_preview(win)
             )
             else "live"
         )
@@ -276,20 +365,26 @@ class ServerState:
         self,
         *,
         invalidate_preview: bool = False,
+        verify_slide_on_timer: bool = False,
         delay_preview_s: float = 0.15,
     ) -> None:
-        """Broadcast a state update immediately and optionally schedule debounced preview invalidation."""
+        """Broadcast a state update immediately and optionally schedule debounced preview/slide sync."""
         if self._stop_event.is_set():
             return
         preview_ver = self.preview_cache.version if self.preview_cache else 0
         win = self.window_inspector.get_active_window()
         self.event_bus.publish("state", self._state_event_payload(win, preview_ver))
-        if not invalidate_preview or self.preview_cache is None or not self.preview_cache.enabled:
+        if (
+            (not invalidate_preview and not verify_slide_on_timer)
+            or self.preview_cache is None
+            or not self.preview_cache.enabled
+        ):
             return
 
         if delay_preview_s <= 0:
-            new_ver = self.preview_cache.invalidate()
-            self.event_bus.publish("preview", {"preview_version": new_ver})
+            if invalidate_preview:
+                new_ver = self.preview_cache.invalidate()
+                self.event_bus.publish("preview", {"preview_version": new_ver})
             return
 
         def _invalidate() -> None:
@@ -299,17 +394,52 @@ class ServerState:
             fp = _window_fingerprint(latest_win)
             if fp != self._last_win_fp:
                 self._last_win_fp = fp
-                if self.presentation is not None:
+                self._last_watcher_grid = None
+                if self.presentation is not None and self.config.presentation_hud:
                     self.presentation.sync_from_window(latest_win)
-            if (
-                not self.config.pointer_mode
-                and self.presentation is not None
-                and not self.presentation.is_active_presentation(latest_win)
-            ):
+            is_presenting = bool(
+                self.presentation is not None and self.presentation.is_active_presentation(latest_win)
+            )
+            if not self.config.pointer_mode and self.presentation is not None and not is_presenting:
                 return
-            new_ver = self.preview_cache.invalidate()
-            self.event_bus.publish("state", self._state_event_payload(latest_win, new_ver))
-            self.event_bus.publish("preview", {"preview_version": new_ver})
+
+            if (
+                verify_slide_on_timer
+                and self.config.presentation_hud
+                and self.presentation is not None
+                and is_presenting
+                and not self.presentation.is_blacked
+                and latest_win.parsed_slide is None
+                and not self._is_powerpoint_com_window(latest_win)
+                and self.presentation.matches_active_window(latest_win)
+            ):
+                frame, changed, new_grid = self.preview_cache.store_if_changed(
+                    latest_win, prev_grid=None
+                )
+                if new_grid is not None:
+                    self._last_watcher_grid = new_grid
+                slide_changed = False
+                if frame is not None:
+                    prev_slide = self.presentation.current_slide
+                    prev_needed = self.presentation.needs_visual_sync
+                    matched = self.presentation.identify_slide_from_image(frame.data, frame.content_type)
+                    if matched is not None:
+                        slide_changed = matched != prev_slide or prev_needed
+                if (
+                    invalidate_preview
+                    or slide_changed
+                    or (changed and self.presentation.needs_visual_sync)
+                ):
+                    ver = frame.version if frame is not None else self.preview_cache.version
+                    self.event_bus.publish("state", self._state_event_payload(latest_win, ver))
+                    if invalidate_preview or self._should_prefer_live_preview(latest_win):
+                        self.event_bus.publish("preview", {"preview_version": ver})
+                return
+
+            if invalidate_preview:
+                new_ver = self.preview_cache.invalidate()
+                self.event_bus.publish("state", self._state_event_payload(latest_win, new_ver))
+                self.event_bus.publish("preview", {"preview_version": new_ver})
 
         with self._timer_lock:
             if self._preview_timer is not None:
@@ -539,7 +669,7 @@ class ServerState:
         )
         slide_tag = ""
         if self.config.presentation_hud and self.presentation is not None:
-            win = self.window_inspector.get_active_window()
+            win = self.window_inspector.get_active_window(force_refresh=True)
             is_presenting = self.presentation.is_active_presentation(win)
             if is_presenting and self.presentation.should_track_action(win):
                 cur = self.presentation.apply_action(action.id)
@@ -554,9 +684,17 @@ class ServerState:
             should_inv = not self.presentation.is_blacked and self._should_invalidate_preview(
                 win, use_deck_thumb=use_deck_thumb
             )
+            should_verify = (
+                is_presenting
+                and not self.presentation.is_blacked
+                and win.parsed_slide is None
+                and not self._is_powerpoint_com_window(win)
+                and action.id not in ("blank", "exit")
+            )
             self.notify_state_changed(
                 invalidate_preview=should_inv,
-                delay_preview_s=0.15,
+                verify_slide_on_timer=should_verify,
+                delay_preview_s=0.22 if should_verify else 0.15,
             )
         elif self.config.pointer_mode:
             self.notify_state_changed(invalidate_preview=True, delay_preview_s=0.18)
@@ -597,12 +735,19 @@ class ServerState:
             identity.format_log_tag(),
             elapsed_ms,
         )
-        win = self.window_inspector.get_active_window()
+        win = self.window_inspector.get_active_window(force_refresh=True)
         is_presenting = self.presentation.is_active_presentation(win)
         use_deck_thumb = is_presenting and self.presentation.matches_active_window(win)
+        should_verify = (
+            is_presenting
+            and not self.presentation.is_blacked
+            and win.parsed_slide is None
+            and not self._is_powerpoint_com_window(win)
+        )
         self.notify_state_changed(
             invalidate_preview=self._should_invalidate_preview(win, use_deck_thumb=use_deck_thumb),
-            delay_preview_s=0.18,
+            verify_slide_on_timer=should_verify,
+            delay_preview_s=0.22 if should_verify else 0.18,
         )
         return new_slide
 
@@ -1005,6 +1150,7 @@ class ServerState:
                 window=window,
                 preview_available=bool(self.preview_cache and self.preview_cache.enabled),
                 always_preview=bool(self.config.pointer_mode),
+                prefer_live_preview=self._should_prefer_live_preview(window),
             )
         else:
             payload = {

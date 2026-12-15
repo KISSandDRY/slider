@@ -254,6 +254,65 @@ class PresentationTests(unittest.TestCase):
         self.assertEqual(state.current_slide, 1)
         self.assertIsNone(state.total_slides)
 
+    def test_identify_slide_in_impress_editor_chrome_clears_visual_sync(self) -> None:
+        def make_slide_bmp(slide_idx: int) -> bytes:
+            w, h = 32, 18
+            buf = bytearray(w * h * 3)
+            for y in range(h):
+                for x in range(w):
+                    bright = (
+                        (slide_idx == 1 and y < 6)
+                        or (slide_idx == 2 and y >= h - 6)
+                        or (slide_idx == 3 and x >= w - 10)
+                    )
+                    v = 240 if bright else 25
+                    i = (y * w + x) * 3
+                    buf[i] = buf[i + 1] = buf[i + 2] = v
+            return encode_rgb24_bmp(w, h, bytes(buf))
+
+        def wrap_editor_chrome(slide_idx: int) -> bytes:
+            # Place slide pattern inside (0.13..0.80, 0.15..0.94) bordered by dark chrome
+            w, h = 100, 100
+            buf = bytearray(w * h * 3)
+            x0, x1 = int(w * 0.13), int(w * 0.80)
+            y0, y1 = int(h * 0.15), int(h * 0.94)
+            for y in range(h):
+                for x in range(w):
+                    v = 15
+                    if x0 <= x < x1 and y0 <= y < y1:
+                        ry = (y - y0) / (y1 - y0)
+                        rx = (x - x0) / (x1 - x0)
+                        bright = (
+                            (slide_idx == 1 and ry < 0.33)
+                            or (slide_idx == 2 and ry >= 0.66)
+                            or (slide_idx == 3 and rx >= 0.68)
+                        )
+                        v = 240 if bright else 25
+                    i = (y * w + x) * 3
+                    buf[i] = buf[i + 1] = buf[i + 2] = v
+            return encode_rgb24_bmp(w, h, bytes(buf))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            slides = []
+            for idx in (1, 2, 3):
+                p = Path(tmp) / f"slide-0{idx}.bmp"
+                p.write_bytes(make_slide_bmp(idx))
+                slides.append(SlideInfo(number=idx, title=f"S{idx}", thumbnail_path=p))
+            deck = PresentationDeck(
+                source_path=Path(tmp) / "Deck.odp",
+                deck_type="odp",
+                slides=slides,
+                thumbs_ready=True,
+            )
+            state = PresentationState(deck=deck, auto_discover=False, current_slide=1)
+            state.mark_visual_sync_needed()
+            self.assertTrue(state.needs_visual_sync)
+            matched = state.identify_slide_from_image(wrap_editor_chrome(2), "image/bmp")
+            self.assertEqual(matched, 2)
+            self.assertEqual(state.current_slide, 2)
+            self.assertFalse(state.needs_visual_sync)
+            state.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -35,6 +35,18 @@ class PreviewFrame:
         return f'"{self.version}"'
 
 
+@dataclass(frozen=True, slots=True)
+class CaptureSignatures:
+    """Normalized visual signatures across full, letterbox-center, editor, and presenter views."""
+
+    full: tuple[float, ...]
+    center: tuple[float, ...]
+    edit_wide: tuple[float, ...]
+    edit_sidebar: tuple[float, ...]
+    presenter_left: tuple[float, ...]
+    raw_grid: tuple[float, ...]
+
+
 def encode_rgb24_bmp(width: int, height: int, bottom_up_bgr: bytes) -> bytes:
     """Wrap raw 24-bit bottom-up BGR pixel data into an uncompressed BMP image."""
     row_stride = (width * 3 + 3) & ~3
@@ -340,7 +352,7 @@ def decode_grayscale_grid(
     return None
 
 
-def compute_image_signature(
+def _compute_cell_means(
     gray: bytes,
     width: int,
     height: int,
@@ -349,7 +361,7 @@ def compute_image_signature(
     cols: int = 16,
     rows: int = 9,
 ) -> tuple[float, ...]:
-    """Compute a normalized zero-mean unit L2 grayscale vector for visual matching."""
+    """Compute a ``cols x rows`` grid of raw mean grayscale values in ``[0, 255]``."""
     x0 = max(0, min(width - 1, int(width * crop[0])))
     y0 = max(0, min(height - 1, int(height * crop[1])))
     x1 = max(x0 + 1, min(width, int(width * crop[2])))
@@ -372,7 +384,10 @@ def compute_image_signature(
                     total += gray[base + xx]
                     count += 1
             cells.append(total / max(1, count))
+    return tuple(cells)
 
+
+def _normalize_cells(cells: Sequence[float]) -> tuple[float, ...]:
     mean = sum(cells) / len(cells)
     centered = [v - mean for v in cells]
     norm = math.sqrt(sum(v * v for v in centered))
@@ -381,6 +396,19 @@ def compute_image_signature(
         lvl = (mean / 255.0) - 0.5
         return (lvl,) * len(centered)
     return tuple(v / norm for v in centered)
+
+
+def compute_image_signature(
+    gray: bytes,
+    width: int,
+    height: int,
+    *,
+    crop: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0),
+    cols: int = 16,
+    rows: int = 9,
+) -> tuple[float, ...]:
+    """Compute a normalized zero-mean unit L2 grayscale vector for visual matching."""
+    return _normalize_cells(_compute_cell_means(gray, width, height, crop=crop, cols=cols, rows=rows))
 
 
 def compute_signatures_from_image(
@@ -392,8 +420,33 @@ def compute_signatures_from_image(
         return None
     w, h, gray = decoded
     full_sig = compute_image_signature(gray, w, h)
-    center_sig = compute_image_signature(gray, w, h, crop=(0.18, 0.14, 0.84, 0.88))
+    center_sig = compute_image_signature(gray, w, h, crop=(0.15, 0.12, 0.85, 0.88))
     return full_sig, center_sig
+
+
+def compute_capture_signatures(data: bytes, content_type: str = "") -> CaptureSignatures | None:
+    """Decode capture once and extract aligned slide signatures plus a raw change-detection grid."""
+    decoded = decode_grayscale_grid(data, content_type)
+    if decoded is None:
+        return None
+    w, h, gray = decoded
+    raw_grid = _compute_cell_means(gray, w, h)
+    return CaptureSignatures(
+        full=_normalize_cells(raw_grid),
+        center=compute_image_signature(gray, w, h, crop=(0.15, 0.12, 0.85, 0.88)),
+        edit_wide=compute_image_signature(gray, w, h, crop=(0.13, 0.15, 0.97, 0.94)),
+        edit_sidebar=compute_image_signature(gray, w, h, crop=(0.13, 0.15, 0.80, 0.94)),
+        presenter_left=compute_image_signature(gray, w, h, crop=(0.03, 0.11, 0.52, 0.72)),
+        raw_grid=raw_grid,
+    )
+
+
+def frames_visually_similar(grid_a: Sequence[float] | None, grid_b: Sequence[float] | None) -> bool:
+    """Return True when two coarse grayscale grids match within JPEG compression/cursor noise."""
+    if grid_a is None or grid_b is None or len(grid_a) != len(grid_b) or not grid_a:
+        return False
+    diffs = [abs(a - b) for a, b in zip(grid_a, grid_b, strict=False)]
+    return max(diffs) <= 6.0 and (sum(diffs) / len(diffs)) <= 2.0
 
 
 def ncc_similarity(sig_a: Sequence[float], sig_b: Sequence[float]) -> float:
@@ -482,3 +535,50 @@ class PreviewCache:
                 self._dirty = False
             self._latest = frame
         return frame, False
+
+    def store_if_changed(
+        self,
+        window: WindowInfo,
+        *,
+        prev_grid: Sequence[float] | None = None,
+    ) -> tuple[PreviewFrame | None, bool, tuple[float, ...] | None]:
+        """Capture one frame and update the cached version only if screen pixels changed."""
+        if not self.enabled:
+            return None, False, tuple(prev_grid) if prev_grid is not None else None
+
+        captured = self._capturer(window)
+        if captured is None:
+            return None, False, tuple(prev_grid) if prev_grid is not None else None
+        raw_bytes, ctype = captured
+
+        with self._lock:
+            latest = self._latest
+        if latest is not None and raw_bytes == latest.data and prev_grid is not None:
+            return latest, False, tuple(prev_grid)
+
+        decoded = decode_grayscale_grid(raw_bytes, ctype)
+        new_grid = (
+            _compute_cell_means(decoded[2], decoded[0], decoded[1]) if decoded is not None else None
+        )
+
+        if latest is not None and raw_bytes == latest.data:
+            return latest, False, new_grid
+        if (
+            latest is not None
+            and prev_grid is not None
+            and new_grid is not None
+            and frames_visually_similar(prev_grid, new_grid)
+        ):
+            return latest, False, new_grid
+
+        with self._lock:
+            self._version += 1
+            frame = PreviewFrame(
+                data=raw_bytes,
+                content_type=ctype,
+                captured_at=time.monotonic(),
+                version=self._version,
+            )
+            self._latest = frame
+            self._dirty = False
+        return frame, True, new_grid

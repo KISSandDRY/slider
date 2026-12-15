@@ -150,6 +150,49 @@ class PreviewTests(unittest.TestCase):
         assert decoded_ppm is not None
         self.assertEqual(decoded_ppm[:2], (1, 1))
 
+    def test_store_if_changed_suppresses_static_and_detects_real_pixel_delta(self) -> None:
+        def make_bmp(val: int, *, strip_bottom: bool = False) -> bytes:
+            w, h = 32, 18
+            buf = bytearray(w * h * 3)
+            for y in range(h):
+                for x in range(w):
+                    px = val if (not strip_bottom or y >= h - 6) else 25
+                    idx = (y * w + x) * 3
+                    buf[idx] = buf[idx + 1] = buf[idx + 2] = px
+            return encode_rgb24_bmp(w, h, bytes(buf))
+
+        current = [make_bmp(210)]
+
+        def fake_cap(_win: WindowInfo) -> tuple[bytes, str]:
+            return (current[0], "image/bmp")
+
+        cache = PreviewCache(enabled=True, min_interval_seconds=0.0, capturer=fake_cap)
+        win = WindowInfo(title="Deck — LibreOffice Impress", icon_key="impress")
+
+        f1, ch1, g1 = cache.store_if_changed(win, prev_grid=None)
+        self.assertTrue(ch1)
+        assert f1 is not None and g1 is not None
+        self.assertEqual(f1.version, 2)
+
+        # Identical capture must not bump version or emit change
+        f2, ch2, g2 = cache.store_if_changed(win, prev_grid=g1)
+        self.assertFalse(ch2)
+        self.assertEqual(cache.version, 2)
+        assert f2 is not None
+        self.assertIs(f2, f1)
+
+        # Tiny noise within threshold is ignored; real visual delta bumps version
+        current[0] = make_bmp(211)
+        _f3, ch3, g3 = cache.store_if_changed(win, prev_grid=g2)
+        self.assertFalse(ch3)
+        self.assertEqual(cache.version, 2)
+
+        current[0] = make_bmp(210, strip_bottom=True)
+        f4, ch4, _g4 = cache.store_if_changed(win, prev_grid=g3)
+        self.assertTrue(ch4)
+        assert f4 is not None
+        self.assertEqual(f4.version, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,9 +5,11 @@ from __future__ import annotations
 import http.client
 import json
 from pathlib import Path
+import queue
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -979,6 +981,98 @@ class ServerTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
             thread.join(timeout=2)
+
+    def test_libreoffice_nonfirst_start_syncs_and_host_changes_stream_sse(self) -> None:
+        from phone_slider.preview import PreviewCache, encode_rgb24_bmp
+
+        def make_slide_bmp(slide_idx: int) -> bytes:
+            w, h = 32, 18
+            buf = bytearray(w * h * 3)
+            for y in range(h):
+                for x in range(w):
+                    bright = (
+                        (slide_idx == 1 and y < 6)
+                        or (slide_idx == 2 and y >= h - 6)
+                        or (slide_idx == 3 and x >= w - 10)
+                    )
+                    v = 240 if bright else 25
+                    i = (y * w + x) * 3
+                    buf[i] = buf[i + 1] = buf[i + 2] = v
+            return encode_rgb24_bmp(w, h, bytes(buf))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            slides = []
+            for idx in (1, 2, 3):
+                p = Path(tmp) / f"slide-0{idx}.bmp"
+                p.write_bytes(make_slide_bmp(idx))
+                slides.append(SlideInfo(number=idx, title=f"Slide {idx}", thumbnail_path=p))
+            deck = PresentationDeck(
+                source_path=Path(tmp) / "Talk.odp",
+                deck_type="odp",
+                slides=slides,
+                thumbs_ready=True,
+            )
+            # Host starts already on Slide 2 (NOT slide 1!) without parsed title slide info
+            screen_slide = [2]
+            preview = PreviewCache(
+                enabled=True,
+                min_interval_seconds=0.0,
+                capturer=lambda _w: (make_slide_bmp(screen_slide[0]), "image/bmp"),
+            )
+            backend = MockBackend()
+            cfg = RemoteConfig(
+                host="127.0.0.1",
+                port=0,
+                token="lo-tok",
+                profile="presentation",
+                lock_ip=False,
+            )
+            srv = create_server(cfg, backend, preview_cache=preview)
+            pres = PresentationState(deck=deck, auto_discover=False, current_slide=1)
+            pres.mark_visual_sync_needed()
+            srv.state.presentation = pres
+            win = WindowInfo(title="Talk.odp — LibreOffice Impress", icon_key="impress", source="sway")
+            srv.state.window_inspector.get_active_window = lambda force_refresh=False: win
+
+            sub = srv.state.event_bus.subscribe()
+            try:
+                # Before visual sync resolves, preview_source stays "live" instead of false Slide 1
+                st_before = srv.state.get_presentation_snapshot()
+                self.assertEqual(st_before["preview_source"], "live")
+
+                # Async thumb readiness fires -> visually syncs to Slide 2
+                srv.state._on_presentation_async_update()
+                st_synced = srv.state.get_presentation_snapshot()
+                self.assertEqual(st_synced["current_slide"], 2)
+                self.assertEqual(st_synced["preview_source"], "deck")
+
+                # Drain initial SSE messages, then host presses Next on laptop -> Slide 3
+                while True:
+                    try:
+                        sub.get(timeout=0.01)
+                    except queue.Empty:
+                        break
+                screen_slide[0] = 3
+                srv.state._poll_host_visual_update(win, now_presenting=True)
+
+                ev = sub.get(timeout=0.5)
+                self.assertIsNotNone(ev)
+                assert ev is not None
+                self.assertEqual(ev.event, "state")
+                self.assertEqual(ev.data["current_slide"], 3)
+
+                # Simulate unverified state + phone Next moving screen 2 -> 3
+                pres.update_bounds(current_slide=1)
+                pres.mark_visual_sync_needed()
+                srv.state.notify_state_changed(
+                    invalidate_preview=False, verify_slide_on_timer=True, delay_preview_s=0.05
+                )
+                time.sleep(0.15)
+                self.assertEqual(pres.current_slide, 3)
+            finally:
+                sub.close()
+                srv.state.close()
+                srv.server_close()
 
 
 if __name__ == "__main__":

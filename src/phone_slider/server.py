@@ -404,6 +404,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 return
             if (
                 force
+                and self.server.state.config.presentation_hud
                 and self.server.state.presentation is not None
                 and window.parsed_slide is None
                 and self.server.state.presentation.matches_active_window(window)

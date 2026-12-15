@@ -20,7 +20,11 @@ import zipfile
 
 from .backends.base import InputBackend
 from .config import VALID_JUMP_MODES
-from .preview import compute_signatures_from_image, ncc_similarity
+from .preview import (
+    compute_capture_signatures,
+    compute_signatures_from_image,
+    ncc_similarity,
+)
 from .window_info import WindowInfo
 
 logger = logging.getLogger(__name__)
@@ -89,27 +93,26 @@ class PresentationDeck:
     thumbs_ready: bool = False
     thumbs_loading: bool = False
     on_thumbs_ready: Callable[[], None] | None = None
-    _signatures: list[tuple[float, ...] | None] = field(default_factory=list)
+    _signatures: list[tuple[tuple[float, ...], tuple[float, ...]] | None] = field(default_factory=list)
     _closed: threading.Event = field(default_factory=threading.Event)
 
     @property
     def total_slides(self) -> int:
         return len(self.slides)
 
-    def get_signatures(self) -> list[tuple[float, ...] | None]:
-        """Return cached normalized visual signatures aligned with ``slides``."""
+    def get_signatures(self) -> list[tuple[tuple[float, ...], tuple[float, ...]] | None]:
+        """Return cached normalized ``(full, center)`` visual signatures aligned with ``slides``."""
         if self._closed.is_set():
             return []
         if len(self._signatures) != len(self.slides):
-            sigs: list[tuple[float, ...] | None] = []
+            sigs: list[tuple[tuple[float, ...], tuple[float, ...]] | None] = []
             for idx in range(1, len(self.slides) + 1):
                 raw = self.get_thumbnail_bytes(idx)
                 if raw is None:
                     sigs.append(None)
                     continue
                 ctype = "image/bmp" if raw.startswith(b"BM") else "image/jpeg"
-                res = compute_signatures_from_image(raw, ctype)
-                sigs.append(res[0] if res is not None else None)
+                sigs.append(compute_signatures_from_image(raw, ctype))
             self._signatures = sigs
         return self._signatures
 
@@ -442,6 +445,7 @@ class PresentationState:
     on_change: Callable[[], None] | None = None
     is_blacked: bool = False
     _locked_total: bool = False
+    _needs_visual_sync: bool = False
     _auto_deck_path: Path | None = None
     _last_probe_at: float = 0.0
     _probing: bool = False
@@ -504,6 +508,7 @@ class PresentationState:
                 self.current_slide = max(
                     1, min(window.parsed_slide, max(max_bound, window.parsed_slide))
                 )
+                self._needs_visual_sync = False
 
             if not self.auto_discover or (
                 self._locked_total and self.deck is not None and self._auto_deck_path is None
@@ -511,7 +516,7 @@ class PresentationState:
                 return
 
             now = time.monotonic()
-            if self._probing or (now - self._last_probe_at) < 1.5:
+            if self._probing or (now - self._last_probe_at) < 0.8:
                 return
             self._probing = True
             self._last_probe_at = now
@@ -556,6 +561,9 @@ class PresentationState:
                 self.total_slides = max(1, probe.total_slides)
             if probe.current_slide is not None and probe.current_slide >= 1:
                 self.current_slide = probe.current_slide
+                self._needs_visual_sync = False
+            elif need_deck and not self._locked_total:
+                self._needs_visual_sync = True
 
         if need_deck and probe.deck_path is not None:
             try:
@@ -595,6 +603,7 @@ class PresentationState:
                 self.current_slide = (
                     min(current_slide, self.total_slides) if self.total_slides else current_slide
                 )
+                self._needs_visual_sync = False
 
     def set_jump_mode(self, jump_mode: str) -> None:
         if jump_mode not in VALID_JUMP_MODES:
@@ -629,6 +638,8 @@ class PresentationState:
             if self.total_slides is not None and target > self.total_slides and not self._locked_total:
                 self.total_slides = target
             self.current_slide = target
+            if mode == "digits_enter":
+                self._needs_visual_sync = False
             return self.current_slide
 
     def close(self) -> None:
@@ -709,6 +720,46 @@ class PresentationState:
             return self._window_matches_deck_context(deck, auto_path, window)
         return True
 
+    @property
+    def needs_visual_sync(self) -> bool:
+        with self._lock:
+            return self._needs_visual_sync
+
+    def mark_visual_sync_needed(self) -> None:
+        with self._lock:
+            self._needs_visual_sync = True
+
+    @staticmethod
+    def _score_slide_pair(
+        cap: Any,
+        slide_pair: tuple[tuple[float, ...], tuple[float, ...]],
+    ) -> float:
+        slide_full, slide_center = slide_pair
+        return max(
+            ncc_similarity(cap.full, slide_full),
+            ncc_similarity(cap.center, slide_center),
+            ncc_similarity(cap.edit_wide, slide_full),
+            ncc_similarity(cap.edit_sidebar, slide_full),
+            ncc_similarity(cap.presenter_left, slide_full),
+        )
+
+    def looks_like_current_slide(self, data: bytes, content_type: str = "") -> bool:
+        """Return True when *data* reasonably resembles ``current_slide`` (or deck sigs are absent)."""
+        with self._lock:
+            deck = self.deck
+            cur = self.current_slide
+        if deck is None or not deck.thumbs_ready:
+            return True
+        sigs = deck.get_signatures()
+        if not (1 <= cur <= len(sigs)) or sigs[cur - 1] is None:
+            return True
+        cap = compute_capture_signatures(data, content_type)
+        if cap is None:
+            return True
+        slide_pair = sigs[cur - 1]
+        assert slide_pair is not None
+        return self._score_slide_pair(cap, slide_pair) >= 0.58
+
     def identify_slide_from_image(self, data: bytes, content_type: str = "") -> int | None:
         """Visually match a live window capture against deck thumbnails to restore current_slide."""
         with self._lock:
@@ -716,16 +767,15 @@ class PresentationState:
         if deck is None or not deck.thumbs_ready:
             return None
         sigs = deck.get_signatures()
-        captured = compute_signatures_from_image(data, content_type)
-        if captured is None:
+        cap = compute_capture_signatures(data, content_type)
+        if cap is None:
             return None
-        full_sig, center_sig = captured
 
         scores: list[tuple[float, int]] = []
-        for idx, slide_sig in enumerate(sigs, start=1):
-            if slide_sig is None:
+        for idx, slide_pair in enumerate(sigs, start=1):
+            if slide_pair is None:
                 continue
-            sim = max(ncc_similarity(full_sig, slide_sig), ncc_similarity(center_sig, slide_sig))
+            sim = self._score_slide_pair(cap, slide_pair)
             scores.append((sim, idx))
         if not scores:
             return None
@@ -739,6 +789,7 @@ class PresentationState:
 
         with self._lock:
             self.current_slide = best_slide
+            self._needs_visual_sync = False
         logger.info(
             "Restored current slide to #%d via visual match (score=%.3f)", best_slide, best_score
         )
@@ -750,11 +801,17 @@ class PresentationState:
         window: WindowInfo | None = None,
         preview_available: bool = False,
         always_preview: bool = False,
+        prefer_live_preview: bool = False,
     ) -> dict[str, Any]:
         is_presenting = self.is_active_presentation(window)
         preview_source = (
             "deck"
-            if (not always_preview and is_presenting and self.matches_active_window(window))
+            if (
+                not always_preview
+                and not prefer_live_preview
+                and is_presenting
+                and self.matches_active_window(window)
+            )
             else "live"
         )
         with self._lock:
