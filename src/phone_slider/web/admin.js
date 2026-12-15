@@ -76,13 +76,26 @@ export function createAdminController({
   const adminStatusCardsEl = document.getElementById("admin-status-cards");
   const adminRawEl = document.getElementById("admin-raw");
   const adminRefreshBtn = document.getElementById("admin-refresh-btn");
+  const transferModal = document.getElementById("transfer-modal");
+  const transferModalDesc = document.getElementById("transfer-modal-desc");
+  const transferAcceptForm = document.getElementById("transfer-accept-form");
+  const transferPassInput = document.getElementById("transfer-pass-input");
+  const transferError = document.getElementById("transfer-error");
+  const transferAcceptBtn = document.getElementById("transfer-accept-btn");
+  const transferDeclineBtn = document.getElementById("transfer-decline-btn");
 
   let adminPollTimer = null;
   let adminLastLogSeq = 0;
   let activeAdminTab = "status";
   let isCurrentAdmin = false;
   let adminMode = "first";
+  let myClientIp = "";
   let clientsMuted = false;
+  let pendingTransferState = null;
+  let lastOutcomeKey = "";
+  let activePromptTransferId = null;
+  let transferCountdownTimer = null;
+  let transferExpiresAtMs = 0;
   let cachedClients = [];
   let cachedLogs = [];
 
@@ -156,6 +169,22 @@ export function createAdminController({
     adminRawEl.textContent = JSON.stringify(data, null, 2);
     adminStatusCardsEl.replaceChildren();
     clientsMuted = Boolean(data.clients_muted);
+    pendingTransferState = data.pending_transfer || null;
+
+    if (data.transfer_outcome) {
+      const key = `${data.transfer_outcome.status}:${data.transfer_outcome.target_ip}`;
+      if (key !== lastOutcomeKey) {
+        lastOutcomeKey = key;
+        const st = data.transfer_outcome.status;
+        const tip = data.transfer_outcome.target_ip;
+        if (st === "declined") showToast(`Admin transfer declined by ${tip}`);
+        else if (st === "expired") showToast(`Admin transfer to ${tip} timed out`);
+        else if (st === "left") showToast(`Admin transfer cancelled — ${tip} left`);
+        else if (st === "accepted") showToast(`Admin transferred to ${tip}`);
+      }
+    } else {
+      lastOutcomeKey = "";
+    }
 
     if (adminMuteAllBtn) {
       adminMuteAllBtn.className = `mini-btn client-action-btn${clientsMuted ? " primary" : " warn"}`;
@@ -254,6 +283,12 @@ export function createAdminController({
     const statusFilter = adminClientFilterEl ? adminClientFilterEl.value : "all";
     const query = (adminClientSearchEl ? adminClientSearchEl.value : "").trim().toLowerCase();
     const filtered = cachedClients.filter((client) => {
+      if (statusFilter === "online" && !client.online) {
+        return false;
+      }
+      if (statusFilter === "offline" && client.online) {
+        return false;
+      }
       if (statusFilter === "muted" && !client.muted) {
         return false;
       }
@@ -273,6 +308,23 @@ export function createAdminController({
     });
 
     adminClientsListEl.replaceChildren();
+    if (pendingTransferState) {
+      const pendingBar = document.createElement("div");
+      pendingBar.className = "transfer-pending-bar";
+      const txt = document.createElement("span");
+      txt.textContent = `Waiting for ${pendingTransferState.target_ip} to accept (${pendingTransferState.expires_in_s}s)…`;
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "mini-btn client-action-btn danger";
+      cancelBtn.textContent = "Cancel";
+      cancelBtn.addEventListener("click", () => {
+        postAdmin("transfer/cancel", {}, "Transfer cancelled", cancelBtn);
+      });
+      pendingBar.appendChild(txt);
+      pendingBar.appendChild(cancelBtn);
+      adminClientsListEl.appendChild(pendingBar);
+    }
+
     if (filtered.length === 0) {
       const empty = document.createElement("div");
       empty.className = "device-meta";
@@ -286,7 +338,7 @@ export function createAdminController({
 
     filtered.forEach((client) => {
       const card = document.createElement("div");
-      card.className = "device-card";
+      card.className = `device-card${!client.online && client.role !== "host" ? " is-offline-card" : ""}`;
 
       const topRow = document.createElement("div");
       topRow.className = "device-row";
@@ -296,6 +348,12 @@ export function createAdminController({
 
       const badges = document.createElement("div");
       badges.className = "device-badges";
+      if (client.role !== "host") {
+        const connBadge = document.createElement("span");
+        connBadge.className = `device-badge ${client.online ? "is-online" : "is-offline"}`;
+        connBadge.textContent = client.online ? "Online" : "Left";
+        badges.appendChild(connBadge);
+      }
       if (client.role && client.role !== "client") {
         const roleBadge = document.createElement("span");
         roleBadge.className = `device-badge role-${client.role}`;
@@ -352,9 +410,22 @@ export function createAdminController({
           const makeAdminBtn = document.createElement("button");
           makeAdminBtn.type = "button";
           makeAdminBtn.className = "mini-btn client-action-btn";
-          makeAdminBtn.textContent = "Make Admin";
+          const hasPending = Boolean(pendingTransferState);
+          makeAdminBtn.disabled = !client.online || hasPending;
+          makeAdminBtn.textContent =
+            pendingTransferState && pendingTransferState.target_ip === client.ip
+              ? `Waiting (${pendingTransferState.expires_in_s}s)`
+              : "Make Admin";
+          if (!client.online) {
+            makeAdminBtn.title = "Cannot transfer: client has left";
+          }
           makeAdminBtn.addEventListener("click", () => {
-            postAdmin("transfer", { ip: client.ip }, `Admin transferred to ${client.ip}`, makeAdminBtn);
+            postAdmin(
+              "transfer/request",
+              { ip: client.ip },
+              `Transfer confirmation sent to ${client.ip}`,
+              makeAdminBtn
+            );
           });
           actionsRow.appendChild(makeAdminBtn);
         }
@@ -650,6 +721,123 @@ export function createAdminController({
     }
   });
 
+  function closeTransferPrompt() {
+    clearInterval(transferCountdownTimer);
+    transferCountdownTimer = null;
+    activePromptTransferId = null;
+    if (transferModal && !transferModal.hidden) {
+      if (closeModal) {
+        closeModal(transferModal);
+      } else {
+        transferModal.hidden = true;
+      }
+    }
+  }
+
+  function updateTransferCountdownText() {
+    if (!transferAcceptBtn) return;
+    const rem = Math.max(0, Math.ceil((transferExpiresAtMs - Date.now()) / 1000));
+    transferAcceptBtn.textContent = rem > 0 ? `Accept (${rem}s)` : "Accept";
+    if (rem <= 0) {
+      closeTransferPrompt();
+    }
+  }
+
+  function handleTransferPrompt(pending) {
+    if (!transferModal || isAdminRoute) {
+      return;
+    }
+    const isForMe = Boolean(
+      pending && (pending.for_me || (myClientIp && pending.target_ip === myClientIp))
+    );
+    if (!isForMe) {
+      closeTransferPrompt();
+      return;
+    }
+    transferExpiresAtMs = Date.now() + (pending.expires_in_s || 20) * 1000;
+    if (activePromptTransferId !== pending.id) {
+      activePromptTransferId = pending.id;
+      if (transferModalDesc) {
+        transferModalDesc.textContent = `${pending.from_ip || "Current Admin"} wants to transfer Admin rights to your device (${pending.target_ip}).`;
+      }
+      if (transferPassInput) {
+        const needsPw = Boolean(pending.requires_password);
+        transferPassInput.hidden = !needsPw;
+        transferPassInput.required = needsPw;
+        transferPassInput.value = "";
+      }
+      if (transferError) {
+        transferError.hidden = true;
+        transferError.textContent = "";
+      }
+      if (openModal) {
+        openModal(transferModal);
+      } else {
+        transferModal.hidden = false;
+      }
+      clearInterval(transferCountdownTimer);
+      transferCountdownTimer = setInterval(updateTransferCountdownText, 500);
+    }
+    updateTransferCountdownText();
+  }
+
+  async function submitTransferResponse(accept) {
+    if (!transferAcceptBtn || !transferDeclineBtn) return;
+    transferAcceptBtn.disabled = true;
+    transferDeclineBtn.disabled = true;
+    if (transferError) {
+      transferError.hidden = true;
+    }
+    try {
+      const resp = await fetch(`${basePath}/api/admin/transfer/respond`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          accept,
+          password: transferPassInput && !transferPassInput.hidden ? transferPassInput.value : "",
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        if (resp.status === 403 && transferError) {
+          transferError.textContent = data.error || "Incorrect transfer password.";
+          transferError.hidden = false;
+          if (transferPassInput && !transferPassInput.hidden) {
+            transferPassInput.focus();
+          }
+          return;
+        }
+        closeTransferPrompt();
+        showToast(data.error || `HTTP ${resp.status}`);
+        return;
+      }
+      closeTransferPrompt();
+      if (data.accepted && data.is_admin) {
+        setAdminStatus(true);
+        showToast("Admin rights accepted");
+      } else {
+        showToast(data.message || "Admin transfer declined");
+      }
+    } catch (_) {
+      showToast("Transfer request failed");
+    } finally {
+      transferAcceptBtn.disabled = false;
+      transferDeclineBtn.disabled = false;
+    }
+  }
+
+  if (transferAcceptForm) {
+    transferAcceptForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      submitTransferResponse(true);
+    });
+  }
+  if (transferDeclineBtn) {
+    transferDeclineBtn.addEventListener("click", () => {
+      submitTransferResponse(false);
+    });
+  }
+
   adminLogoutBtn.addEventListener("click", async () => {
     try {
       await fetch(`${basePath}/api/admin/logout`, { method: "POST" });
@@ -665,11 +853,13 @@ export function createAdminController({
     applyRemoteConfig(config) {
       isCurrentAdmin = Boolean(config.is_admin);
       adminMode = config.admin_mode || "first";
+      myClientIp = config.client_ip || "";
       adminBtn.hidden = !isCurrentAdmin;
       adminPage.hidden = true;
       controlsEl.hidden = false;
     },
     setAdminStatus,
+    handleTransferPrompt,
     renderAdminRoute,
     stopPolling,
     isModalOpen: () => !adminModal.hidden,

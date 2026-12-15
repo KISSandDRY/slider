@@ -106,6 +106,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Preset password required to unlock the /<token>/admin console (automatically sets --admin-mode password).",
     )
     parser.add_argument(
+        "--transfer-password",
+        default=None,
+        help="Optional password required when accepting an Admin role transfer in automatic mode.",
+    )
+    parser.add_argument(
+        "--transfer-timeout",
+        type=int,
+        default=None,
+        help="Timeout in seconds for a client to accept an Admin role transfer (default: 20).",
+    )
+    parser.add_argument(
         "--tls",
         action="store_true",
         default=None,
@@ -317,6 +328,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             deck_path=args.deck,
             admin_mode=args.admin_mode,
             admin_password=args.admin_password,
+            transfer_password=args.transfer_password,
+            transfer_timeout=args.transfer_timeout,
             tls=True if args.tls else None,
             tls_cert=args.tls_cert,
             tls_key=args.tls_key,

@@ -177,6 +177,8 @@ class RemoteConfig:
     pointer_mode: bool | None = None
     admin_mode: str = "first"
     admin_password: str | None = None
+    transfer_password: str | None = None
+    transfer_timeout: int = 20
     tls: bool = False
     tls_cert: str | None = None
     tls_key: str | None = None
@@ -213,6 +215,12 @@ class RemoteConfig:
             )
         if self.admin_mode == "password" and not self.admin_password:
             raise ConfigError("'admin_mode = password' requires a non-empty 'admin_password'.")
+        if self.transfer_password is not None and not self.transfer_password.strip():
+            raise ConfigError("transfer_password must be a non-empty string.")
+        if isinstance(self.transfer_timeout, bool) or not (5 <= self.transfer_timeout <= 300):
+            raise ConfigError(
+                f"transfer_timeout must be between 5 and 300 seconds, got {self.transfer_timeout!r}."
+            )
         if bool(self.tls_cert) != bool(self.tls_key):
             raise ConfigError("Both 'tls_cert' and 'tls_key' must be provided together.")
 
@@ -268,6 +276,8 @@ class RemoteConfig:
             "admin_mode": self.admin_mode,
             "is_admin": resolved_admin,
             "requires_admin_login": bool(self.admin_mode == "password" and not resolved_admin),
+            "requires_transfer_password": bool(self.transfer_password),
+            "transfer_timeout": self.transfer_timeout,
             "actions": [action.to_public_dict() for action in self.actions],
             "swipe": {
                 "left": self.swipe_left_action,
@@ -357,6 +367,8 @@ def build_config(
     deck_path: str | None = None,
     admin_mode: str | None = None,
     admin_password: str | None = None,
+    transfer_password: str | None = None,
+    transfer_timeout: int | None = None,
     tls: bool | None = None,
     tls_cert: str | None = None,
     tls_key: str | None = None,
@@ -391,6 +403,13 @@ def build_config(
     else:
         resolved_port = port
 
+    resolved_timeout = raw.get("transfer_timeout", 20)
+    if transfer_timeout is None:
+        if isinstance(resolved_timeout, bool) or not isinstance(resolved_timeout, int):
+            raise ConfigError(f"Config 'transfer_timeout' must be an integer, got {resolved_timeout!r}.")
+    else:
+        resolved_timeout = transfer_timeout
+
     return RemoteConfig(
         host=host if host is not None else str(raw.get("host", DEFAULT_HOST)),
         port=resolved_port,
@@ -418,6 +437,10 @@ def build_config(
             else str(raw.get("admin_mode", "password" if admin_password else "first"))
         ),
         admin_password=(admin_password if admin_password is not None else raw.get("admin_password")),
+        transfer_password=(
+            transfer_password if transfer_password is not None else raw.get("transfer_password")
+        ),
+        transfer_timeout=resolved_timeout,
         tls=tls if tls is not None else bool(raw.get("tls", False)),
         tls_cert=tls_cert if tls_cert is not None else raw.get("tls_cert"),
         tls_key=tls_key if tls_key is not None else raw.get("tls_key"),

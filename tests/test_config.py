@@ -125,6 +125,18 @@ size = "large"
         with self.assertRaises(ConfigError):
             RemoteConfig(admin_password="   ")
 
+        xfer_cfg = RemoteConfig(transfer_password="swap-pass", transfer_timeout=15)
+        xfer_pub = xfer_cfg.to_public_dict()
+        self.assertTrue(xfer_pub["requires_transfer_password"])
+        self.assertEqual(xfer_pub["transfer_timeout"], 15)
+        self.assertNotIn("swap-pass", repr(xfer_pub))
+        with self.assertRaises(ConfigError):
+            RemoteConfig(transfer_password="  ")
+        with self.assertRaises(ConfigError):
+            RemoteConfig(transfer_timeout=2)
+        with self.assertRaises(ConfigError):
+            RemoteConfig(transfer_timeout=True)  # type: ignore[arg-type]
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -331,6 +331,30 @@ body:has(#pointer-panel:not([hidden])) .preview-img {
   color: var(--muted);
 }
 
+.preview-card.is-blacked {
+  background: #050608;
+  min-height: 112px;
+  border-color: #334155;
+}
+
+.preview-card.is-blacked .preview-img,
+.preview-card.is-blacked .preview-empty,
+.preview-card.is-blacked .preview-spinner {
+  display: none !important;
+}
+
+.preview-black {
+  padding: 24px 12px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: 0.02em;
+}
+
+.preview-black[hidden] {
+  display: none;
+}
+
 .spinner {
   width: 22px;
   height: 22px;

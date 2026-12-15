@@ -81,6 +81,27 @@ def _record_window_failure(store: dict[str, list[float]], client_ip: str, now: f
     store[client_ip] = recent
 
 
+class PendingAdminTransfer:
+    """In-flight admin role transfer waiting for target client confirmation."""
+
+    __slots__ = ("created_at", "expires_at", "from_ip", "target_ip", "transfer_id")
+
+    def __init__(
+        self,
+        *,
+        transfer_id: str,
+        target_ip: str,
+        from_ip: str,
+        created_at: float,
+        expires_at: float,
+    ) -> None:
+        self.transfer_id = transfer_id
+        self.target_ip = target_ip
+        self.from_ip = from_ip
+        self.created_at = created_at
+        self.expires_at = expires_at
+
+
 @dataclass
 class ServerState:
     """Thread-safe shared state, event bus, and caches across HTTP handler threads."""
@@ -108,9 +129,14 @@ class ServerState:
     _assets: dict[str, bytes] = field(init=False)
     _ws_lock: threading.Lock = field(default_factory=threading.Lock)
     _ws_sockets: dict[socket.socket, str] = field(default_factory=dict)
+    _sse_clients: dict[int, str] = field(default_factory=dict)
+    _left_ips: set[str] = field(default_factory=set)
     _admin_lock: threading.Lock = field(default_factory=threading.Lock)
     admin_ip: str | None = None
     _admin_sessions: dict[str, float] = field(default_factory=dict)
+    _pending_transfer: PendingAdminTransfer | None = None
+    _transfer_timer: threading.Timer | None = None
+    _transfer_outcome: tuple[float, str, str] | None = None
     _admin_failures: dict[str, list[float]] = field(default_factory=dict)
     _token_failures: dict[str, list[float]] = field(default_factory=dict)
     _banned_ips: set[str] = field(default_factory=set)
@@ -198,6 +224,8 @@ class ServerState:
                     now_matched = self.presentation.matches_active_window(win)
                     if now_matched and not self._was_in_presentation and win.parsed_slide is None:
                         self._resync_slide_from_capture(win)
+                else:
+                    self.presentation.is_blacked = False
                 self._was_in_presentation = now_matched
             self.notify_state_changed(
                 invalidate_preview=self._should_invalidate_preview(win, use_deck_thumb=now_matched),
@@ -219,19 +247,29 @@ class ServerState:
 
     def _state_event_payload(self, win: WindowInfo, preview_ver: int) -> dict[str, Any]:
         pres = self.presentation
-        is_presenting = bool(pres and pres.is_active_presentation(win))
+        hud = bool(self.config.presentation_hud)
+        is_presenting = bool(hud and pres and pres.is_active_presentation(win))
         preview_source = (
-            "deck" if (is_presenting and pres and pres.matches_active_window(win)) else "live"
+            "deck"
+            if (
+                not self.config.pointer_mode
+                and is_presenting
+                and pres
+                and pres.matches_active_window(win)
+            )
+            else "live"
         )
         return {
             "is_presenting": is_presenting,
+            "is_blacked": bool(hud and pres and pres.is_blacked and is_presenting),
             "admin_ip": self.admin_ip,
             "clients_muted": self.clients_muted,
+            "pending_transfer": self.get_pending_transfer_public(),
             "preview_version": preview_ver,
             "preview_source": preview_source,
-            "thumbs_ready": bool(pres and pres.deck and pres.deck.thumbs_ready),
-            "current_slide": pres.current_slide if pres else 1,
-            "total_slides": pres.total_slides if pres else None,
+            "thumbs_ready": bool(hud and pres and pres.deck and pres.deck.thumbs_ready),
+            "current_slide": pres.current_slide if (hud and pres) else 1,
+            "total_slides": pres.total_slides if (hud and pres) else None,
         }
 
     def notify_state_changed(
@@ -290,6 +328,7 @@ class ServerState:
         with self._ws_lock:
             sockets = list(self._ws_sockets.keys())
             self._ws_sockets.clear()
+            self._sse_clients.clear()
         for sock in sockets:
             with contextlib.suppress(OSError):
                 sock.shutdown(socket.SHUT_RDWR)
@@ -299,19 +338,66 @@ class ServerState:
             if self._preview_timer is not None:
                 self._preview_timer.cancel()
                 self._preview_timer = None
+            if self._transfer_timer is not None:
+                self._transfer_timer.cancel()
+                self._transfer_timer = None
         self.event_bus.close()
         if self.preview_cache is not None:
             self.preview_cache.clear()
         if self.presentation is not None:
             self.presentation.close()
 
+    def _live_ips_locked(self) -> set[str]:
+        return {ip for ip in self._ws_sockets.values() if ip} | {
+            ip for ip in self._sse_clients.values() if ip
+        }
+
     def register_ws(self, sock: socket.socket, client_ip: str = "") -> None:
         with self._ws_lock:
             self._ws_sockets[sock] = client_ip
+            if client_ip:
+                self._left_ips.discard(client_ip)
 
     def unregister_ws(self, sock: socket.socket) -> None:
+        became_offline_ip = ""
         with self._ws_lock:
-            self._ws_sockets.pop(sock, None)
+            c_ip = self._ws_sockets.pop(sock, "")
+            if c_ip and c_ip not in self._live_ips_locked():
+                self._left_ips.add(c_ip)
+                became_offline_ip = c_ip
+        if became_offline_ip:
+            self._handle_client_went_offline(became_offline_ip)
+
+    def register_sse(self, sub: Any, client_ip: str) -> None:
+        with self._ws_lock:
+            self._sse_clients[id(sub)] = client_ip
+            if client_ip:
+                self._left_ips.discard(client_ip)
+        self.notify_state_changed(invalidate_preview=False)
+
+    def unregister_sse(self, sub: Any) -> None:
+        became_offline_ip = ""
+        c_ip = ""
+        with self._ws_lock:
+            c_ip = self._sse_clients.pop(id(sub), "")
+            if c_ip and c_ip not in self._live_ips_locked():
+                self._left_ips.add(c_ip)
+                became_offline_ip = c_ip
+        if became_offline_ip:
+            self._handle_client_went_offline(became_offline_ip)
+        elif c_ip:
+            self.notify_state_changed(invalidate_preview=False)
+
+    def _handle_client_went_offline(self, client_ip: str) -> None:
+        if self._stop_event.is_set():
+            return
+        with self._admin_lock:
+            if self._pending_transfer and self._pending_transfer.target_ip == client_ip:
+                self._pending_transfer = None
+                self._transfer_outcome = (time.monotonic(), "left", client_ip)
+                self._cancel_transfer_timer_locked()
+                logger.info("Cancelled pending admin transfer because %s left", client_ip)
+        self.notify_state_changed(invalidate_preview=False)
 
     def _drop_ws_for_ip(self, target_ip: str) -> int:
         with self._ws_lock:
@@ -460,11 +546,16 @@ class ServerState:
                 tot = self.presentation.total_slides
                 slide_tag = f" [slide={cur}/{tot}]" if tot else f" [slide={cur}]"
             else:
+                if action.id in ("blank", "exit") and is_presenting:
+                    self.presentation.apply_action(action.id)
                 slide_tag = " [outside presentation]"
             use_deck_thumb = is_presenting and self.presentation.matches_active_window(win)
             self._was_in_presentation = use_deck_thumb
+            should_inv = not self.presentation.is_blacked and self._should_invalidate_preview(
+                win, use_deck_thumb=use_deck_thumb
+            )
             self.notify_state_changed(
-                invalidate_preview=self._should_invalidate_preview(win, use_deck_thumb=use_deck_thumb),
+                invalidate_preview=should_inv,
                 delay_preview_s=0.15,
             )
         elif self.config.pointer_mode:
@@ -669,6 +760,11 @@ class ServerState:
         ip = target_ip.strip()
         if not ip or is_loopback_host(ip):
             raise ValueError("Admin role can only be transferred to a connected non-loopback IP.")
+        with self._ws_lock:
+            live_ips = self._live_ips_locked()
+            is_left = ip in self._left_ips and ip not in live_ips
+        if is_left:
+            raise ValueError("Cannot transfer Admin role: client has left the server.")
         with self._ip_lock:
             if ip in self._banned_ips:
                 raise ValueError("Unban the client before transferring Admin role.")
@@ -679,6 +775,149 @@ class ServerState:
             self.admin_ip = ip
         logger.info("Admin role transferred from %s to %s", prev or "none", ip)
         self.notify_state_changed(invalidate_preview=False)
+
+    def _cancel_transfer_timer_locked(self) -> None:
+        with self._timer_lock:
+            if self._transfer_timer is not None:
+                self._transfer_timer.cancel()
+                self._transfer_timer = None
+
+    def _expire_pending_transfer_locked(self, now: float) -> bool:
+        if self._pending_transfer is not None and now >= self._pending_transfer.expires_at:
+            target = self._pending_transfer.target_ip
+            self._pending_transfer = None
+            self._transfer_outcome = (now, "expired", target)
+            self._cancel_transfer_timer_locked()
+            logger.info("Admin transfer request to %s timed out", target)
+            return True
+        return False
+
+    def _on_transfer_timeout(self, transfer_id: str) -> None:
+        if self._stop_event.is_set():
+            return
+        expired = False
+        with self._admin_lock:
+            if self._pending_transfer and self._pending_transfer.transfer_id == transfer_id:
+                expired = self._expire_pending_transfer_locked(time.monotonic())
+        if expired:
+            self.notify_state_changed(invalidate_preview=False)
+
+    def get_pending_transfer_public(self, *, client_ip: str = "") -> dict[str, Any] | None:
+        now = time.monotonic()
+        expired = False
+        res: dict[str, Any] | None = None
+        with self._admin_lock:
+            expired = self._expire_pending_transfer_locked(now)
+            if self._pending_transfer is not None:
+                pt = self._pending_transfer
+                res = {
+                    "id": pt.transfer_id,
+                    "target_ip": pt.target_ip,
+                    "from_ip": pt.from_ip,
+                    "expires_in_s": max(1, round(pt.expires_at - now)),
+                    "requires_password": bool(self.config.transfer_password),
+                    "for_me": bool(client_ip and client_ip == pt.target_ip),
+                }
+        if expired:
+            self.notify_state_changed(invalidate_preview=False)
+        return res
+
+    def request_admin_transfer(self, target_ip: str, *, from_ip: str) -> dict[str, Any]:
+        """Initiate a timed confirmation request to transfer Admin role to *target_ip*."""
+        if self.config.admin_mode != "first":
+            raise ValueError("Admin transfer is only available in automatic first-join mode.")
+        ip = target_ip.strip()
+        if not ip or is_loopback_host(ip):
+            raise ValueError("Admin role can only be transferred to a connected non-loopback IP.")
+        with self._ws_lock:
+            live_ips = self._live_ips_locked()
+            is_left = ip in self._left_ips and ip not in live_ips
+        if is_left:
+            raise ValueError("Cannot transfer Admin role: client has left the server.")
+        with self._ip_lock:
+            if ip in self._banned_ips:
+                raise ValueError("Unban the client before transferring Admin role.")
+
+        now = time.monotonic()
+        timeout_s = float(self.config.transfer_timeout)
+        tid = secrets.token_urlsafe(8)
+        with self._admin_lock:
+            if self.admin_ip == ip:
+                raise ValueError("Client is already the active Admin.")
+            self._pending_transfer = PendingAdminTransfer(
+                transfer_id=tid,
+                target_ip=ip,
+                from_ip=from_ip,
+                created_at=now,
+                expires_at=now + timeout_s,
+            )
+            self._transfer_outcome = None
+        with self._timer_lock:
+            if self._transfer_timer is not None:
+                self._transfer_timer.cancel()
+            timer = threading.Timer(timeout_s + 0.05, self._on_transfer_timeout, args=(tid,))
+            timer.daemon = True
+            self._transfer_timer = timer
+            timer.start()
+
+        logger.info(
+            "Admin transfer requested for %s by %s (timeout=%ds)",
+            ip,
+            from_ip,
+            self.config.transfer_timeout,
+        )
+        self.notify_state_changed(invalidate_preview=False)
+        pending = self.get_pending_transfer_public()
+        assert pending is not None
+        return pending
+
+    def cancel_admin_transfer(self) -> None:
+        now = time.monotonic()
+        with self._admin_lock:
+            if self._pending_transfer is None:
+                return
+            target = self._pending_transfer.target_ip
+            self._pending_transfer = None
+            self._transfer_outcome = (now, "cancelled", target)
+            self._cancel_transfer_timer_locked()
+        logger.info("Admin transfer request cancelled")
+        self.notify_state_changed(invalidate_preview=False)
+
+    def respond_admin_transfer(
+        self, client_ip: str, *, accept: bool, password: str = ""
+    ) -> tuple[bool, str]:
+        """Target client accepts (with optional transfer password) or declines a pending transfer."""
+        now = time.monotonic()
+        with self._admin_lock:
+            expired = self._expire_pending_transfer_locked(now)
+            pt = self._pending_transfer
+            if pt is None:
+                msg = "Admin transfer request expired." if expired else "No pending admin transfer."
+                raise ValueError(msg)
+            if client_ip != pt.target_ip:
+                raise PermissionError("This admin transfer request is for another device.")
+            if not accept:
+                self._pending_transfer = None
+                self._transfer_outcome = (now, "declined", client_ip)
+                self._cancel_transfer_timer_locked()
+                accepted_flag = False
+            else:
+                expected = self.config.transfer_password
+                if expected and not secrets.compare_digest(password, expected):
+                    logger.warning("Wrong admin transfer password from %s", client_ip)
+                    raise PermissionError("Incorrect transfer password.")
+                self._pending_transfer = None
+                self._transfer_outcome = (now, "accepted", client_ip)
+                self._cancel_transfer_timer_locked()
+                accepted_flag = True
+
+        if not accepted_flag:
+            logger.info("Client %s declined admin transfer", client_ip)
+            self.notify_state_changed(invalidate_preview=False)
+            return False, "Admin transfer declined."
+
+        self.transfer_admin(client_ip)
+        return True, "Admin rights accepted."
 
     def queue_mouse_move(
         self, dx: int, dy: int, *, client_ip: str = "unknown", user_agent: str = ""
@@ -754,18 +993,39 @@ class ServerState:
         if self.config.pointer_mode and self.preview_cache and self.preview_cache.enabled:
             self.notify_state_changed(invalidate_preview=True, delay_preview_s=0.20)
 
-    def get_presentation_snapshot(self, *, force_window_refresh: bool = False) -> dict[str, Any]:
+    def get_presentation_snapshot(
+        self, *, force_window_refresh: bool = False, client_ip: str = ""
+    ) -> dict[str, Any]:
         assert self.presentation is not None
         window = self.window_inspector.get_active_window(force_refresh=force_window_refresh)
         self._last_win_fp = _window_fingerprint(window)
-        self.presentation.sync_from_window(window)
-        payload = self.presentation.to_public_dict(
-            window=window,
-            preview_available=bool(self.preview_cache and self.preview_cache.enabled),
-            always_preview=bool(self.config.pointer_mode),
-        )
+        if self.config.presentation_hud:
+            self.presentation.sync_from_window(window)
+            payload = self.presentation.to_public_dict(
+                window=window,
+                preview_available=bool(self.preview_cache and self.preview_cache.enabled),
+                always_preview=bool(self.config.pointer_mode),
+            )
+        else:
+            payload = {
+                "is_presenting": False,
+                "is_blacked": False,
+                "current_slide": 1,
+                "total_slides": None,
+                "jump_mode": self.config.jump_mode,
+                "deck_name": None,
+                "thumbs_ready": False,
+                "thumbs_loading": False,
+                "preview_available": bool(
+                    self.preview_cache and self.preview_cache.enabled and self.config.pointer_mode
+                ),
+                "preview_source": "live",
+                "slides": [],
+                "window": window.to_public_dict(),
+            }
         payload["state_version"] = self.event_bus.version
         payload["preview_version"] = self.preview_cache.version if self.preview_cache else 0
+        payload["pending_transfer"] = self.get_pending_transfer_public(client_ip=client_ip)
         return payload
 
     def get_admin_snapshot(self) -> dict[str, Any]:
@@ -778,12 +1038,24 @@ class ServerState:
             all_muted = self.clients_muted
         with self._ws_lock:
             ws_count = len(self._ws_sockets)
+            live_ips = self._live_ips_locked()
+            left_snapshot = set(self._left_ips)
         with self._admin_lock:
             admin_sessions = sum(1 for exp in self._admin_sessions.values() if exp > now)
+            self._expire_pending_transfer_locked(now)
+            outcome = self._transfer_outcome
+            recent_outcome = (
+                {"status": outcome[1], "target_ip": outcome[2]}
+                if outcome is not None and (now - outcome[0]) < 8.0
+                else None
+            )
+        pending_transfer = self.get_pending_transfer_public()
         clients = self.client_resolver.snapshot_all()
         for entry in clients:
             c_ip = str(entry.get("ip", ""))
             entry["banned"] = c_ip in banned_snapshot
+            entry["online"] = c_ip in live_ips
+            entry["left"] = (c_ip in left_snapshot) and (c_ip not in live_ips)
             if is_loopback_host(c_ip):
                 entry["role"] = "host"
             elif self.config.admin_mode == "first" and self.admin_ip and c_ip == self.admin_ip:
@@ -823,6 +1095,8 @@ class ServerState:
             "ws_clients": ws_count,
             "banned_count": len(banned_snapshot),
             "muted_count": muted_count,
+            "pending_transfer": pending_transfer,
+            "transfer_outcome": recent_outcome,
             "log_count": self.log_buffer.count,
             "window_source": self.window_inspector.detect_source_name(),
             "window": window.to_public_dict(),

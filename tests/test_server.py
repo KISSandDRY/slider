@@ -643,8 +643,14 @@ class ServerTests(unittest.TestCase):
             MockBackend(),
             preview_cache=PreviewCache(enabled=True, capturer=_cap),
         )
+        # Focus a presentation window to verify remote mode never collects slides
         srv.state.window_inspector.get_active_window = lambda force_refresh=False: WindowInfo(
-            title="foot", app_id="foot", icon_key="terminal", source="sway"
+            title="Talk.pptx (4 / 12) — LibreOffice Impress",
+            app_id="impress",
+            icon_key="impress",
+            parsed_slide=4,
+            parsed_total=12,
+            source="sway",
         )
         port = srv.server_address[1]
         thread = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -658,6 +664,9 @@ class ServerTests(unittest.TestCase):
                 st_data = json.loads(resp.read())
                 self.assertTrue(st_data["preview_available"])
                 self.assertEqual(st_data["preview_source"], "live")
+                self.assertEqual(st_data["slides"], [])
+                self.assertIsNone(st_data["total_slides"])
+                self.assertFalse(st_data["is_presenting"])
 
                 conn.request("GET", "/rem-tok/api/preview")
                 prev_resp = conn.getresponse()
@@ -671,6 +680,92 @@ class ServerTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
             thread.join(timeout=2)
+
+    def test_black_screen_state_syncs_across_clients_and_resets_on_exit(self) -> None:
+        status, _, _ = self._request("POST", f"/{self.token}/api/trigger/blank")
+        self.assertEqual(status, 200)
+        status, _, raw = self._request("GET", f"/{self.token}/api/state")
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(raw)["is_blacked"])
+
+        status, _, _ = self._request("POST", f"/{self.token}/api/trigger/exit")
+        self.assertEqual(status, 200)
+        status, _, raw = self._request("GET", f"/{self.token}/api/state")
+        self.assertFalse(json.loads(raw)["is_blacked"])
+
+    def test_admin_transfer_confirmation_password_decline_timeout_and_offline(self) -> None:
+        cfg = RemoteConfig(
+            host="127.0.0.1",
+            port=0,
+            token="xf-tok",
+            profile="presentation",
+            lock_ip=False,
+            transfer_password="let-me-in",
+            transfer_timeout=15,
+        )
+        from phone_slider.server import ServerState
+
+        state = ServerState(config=cfg, backend=MockBackend())
+        try:
+            state.authorize("xf-tok", "203.0.113.10", user_agent="Android")
+            state.authorize("xf-tok", "203.0.113.20", user_agent="iPhone")
+
+            # Simulate client .20 connecting via SSE then disconnecting -> marked offline/left
+            sub = state.event_bus.subscribe()
+            state.register_sse(sub, "203.0.113.20")
+            snap_online = state.get_admin_snapshot()
+            by_ip = {c["ip"]: c for c in snap_online["clients"]}
+            self.assertTrue(by_ip["203.0.113.20"]["online"])
+            self.assertFalse(by_ip["203.0.113.20"]["left"])
+
+            state.unregister_sse(sub)
+            sub.close()
+            snap_left = state.get_admin_snapshot()
+            by_ip_left = {c["ip"]: c for c in snap_left["clients"]}
+            self.assertFalse(by_ip_left["203.0.113.20"]["online"])
+            self.assertTrue(by_ip_left["203.0.113.20"]["left"])
+            with self.assertRaises(ValueError):
+                state.request_admin_transfer("203.0.113.20", from_ip="203.0.113.10")
+
+            # Reconnect SSE -> online again, request transfer, verify wrong IP & wrong password blocked
+            sub2 = state.event_bus.subscribe()
+            state.register_sse(sub2, "203.0.113.20")
+            pending = state.request_admin_transfer("203.0.113.20", from_ip="203.0.113.10")
+            self.assertTrue(pending["requires_password"])
+            self.assertEqual(pending["target_ip"], "203.0.113.20")
+            self.assertNotIn("let-me-in", repr(pending))
+
+            with self.assertRaises(PermissionError):
+                state.respond_admin_transfer("203.0.113.99", accept=True, password="let-me-in")
+            with self.assertRaises(PermissionError):
+                state.respond_admin_transfer("203.0.113.20", accept=True, password="wrong")
+            self.assertEqual(state.admin_ip, "203.0.113.10")
+
+            # Decline resets pending cleanly without changing admin
+            accepted, _ = state.respond_admin_transfer("203.0.113.20", accept=False)
+            self.assertFalse(accepted)
+            self.assertEqual(state.admin_ip, "203.0.113.10")
+            self.assertIsNone(state.get_pending_transfer_public())
+
+            # Expired timeout cannot be accepted
+            state.request_admin_transfer("203.0.113.20", from_ip="203.0.113.10")
+            assert state._pending_transfer is not None
+            state._pending_transfer.expires_at = 0.0
+            with self.assertRaises(ValueError):
+                state.respond_admin_transfer("203.0.113.20", accept=True, password="let-me-in")
+            self.assertEqual(state.admin_ip, "203.0.113.10")
+
+            # Valid accept transfers admin
+            state.request_admin_transfer("203.0.113.20", from_ip="203.0.113.10")
+            accepted2, _ = state.respond_admin_transfer(
+                "203.0.113.20", accept=True, password="let-me-in"
+            )
+            self.assertTrue(accepted2)
+            self.assertEqual(state.admin_ip, "203.0.113.20")
+            state.unregister_sse(sub2)
+            sub2.close()
+        finally:
+            state.close()
 
     def test_keyboard_type_and_key_endpoints(self) -> None:
         status, _, raw = self._request(

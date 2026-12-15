@@ -44,6 +44,7 @@
 
   <section id="preview-card" class="preview-card" hidden>
     <div id="preview-empty" class="preview-empty" hidden>Preview unavailable for current window</div>
+    <div id="preview-black" class="preview-black" hidden>Screen blacked</div>
     <span id="preview-spinner" class="spinner preview-spinner" aria-hidden="true" hidden></span>
     <button id="preview-refresh-btn" class="preview-refresh-btn" type="button" title="Refresh preview" aria-label="Refresh preview">↻</button>
   </section>
@@ -227,6 +228,8 @@
             <div class="clients-toolbar">
               <select id="admin-client-filter" class="log-level-select" aria-label="Filter clients by status">
                 <option value="all" selected>All clients</option>
+                <option value="online">Online</option>
+                <option value="offline">Left / Offline</option>
                 <option value="active">Active</option>
                 <option value="muted">Muted</option>
                 <option value="banned">Banned</option>
@@ -252,6 +255,24 @@
           </div>
         </div>
       </div>
+    </div>
+  </div>
+
+  <div id="transfer-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="transfer-modal-title" hidden>
+    <div class="modal-backdrop"></div>
+    <div class="modal-sheet transfer-sheet">
+      <div class="modal-header">
+        <h2 id="transfer-modal-title">Admin Role Transfer</h2>
+      </div>
+      <p id="transfer-modal-desc" class="admin-auth-desc"></p>
+      <form id="transfer-accept-form" class="transfer-form">
+        <input id="transfer-pass-input" class="kbd-input" type="password" autocomplete="off" placeholder="Transfer password" aria-label="Transfer password" hidden>
+        <div id="transfer-error" class="admin-auth-error" hidden></div>
+        <div class="transfer-actions">
+          <button id="transfer-decline-btn" class="mini-btn client-action-btn danger" type="button">Decline</button>
+          <button id="transfer-accept-btn" class="mini-btn client-action-btn primary" type="submit">Accept</button>
+        </div>
+      </form>
     </div>
   </div>
 

@@ -23,6 +23,8 @@ export function createPresenterController({
   onMutedChange,
   onPresentingChange,
   onAdminChange,
+  onBlackChange,
+  onTransferChange,
 }) {
   const presenterBar = document.getElementById("presenter-bar");
   const windowIconEl = document.getElementById("window-icon");
@@ -34,6 +36,7 @@ export function createPresenterController({
   const previewToggleBtn = document.getElementById("preview-toggle-btn");
   const previewCard = document.getElementById("preview-card");
   const previewEmpty = document.getElementById("preview-empty");
+  const previewBlack = document.getElementById("preview-black");
   const previewSpinner = document.getElementById("preview-spinner");
   const previewRefreshBtn = document.getElementById("preview-refresh-btn");
 
@@ -51,6 +54,7 @@ export function createPresenterController({
   let presentationHud = false;
   let pointerMode = false;
   let isPresenting = false;
+  let isBlacked = false;
   let previewEnabled = false;
   let previewVisible = true;
   let lastPreviewVersion = -1;
@@ -119,6 +123,9 @@ export function createPresenterController({
 
   function loadPreviewFrame(version, { force = false, deckSlide = null } = {}) {
     if (!canShowPreview() || !previewVisible) {
+      return;
+    }
+    if (isBlacked && !pointerMode && presentationHud) {
       return;
     }
     if (!force && deckSlide !== null) {
@@ -198,6 +205,11 @@ export function createPresenterController({
     previewCard.hidden = !show;
     previewToggleBtn.classList.toggle("active", show);
     previewToggleBtn.setAttribute("aria-pressed", String(show));
+    const showBlack = Boolean(show && isBlacked && presentationHud && !pointerMode);
+    previewCard.classList.toggle("is-blacked", showBlack);
+    if (previewBlack) {
+      previewBlack.hidden = !showBlack;
+    }
     if (!show) {
       lastPreviewKey = "";
       if (previewImg) {
@@ -207,7 +219,9 @@ export function createPresenterController({
       previewCard.classList.remove("is-loading", "is-loaded");
       return;
     }
-    syncPreviewForState(latestState, { force: !latestState && lastPreviewVersion < 0 });
+    if (!showBlack) {
+      syncPreviewForState(latestState, { force: !latestState && lastPreviewVersion < 0 });
+    }
   }
 
   function renderSlidesGrid(state) {
@@ -289,6 +303,13 @@ export function createPresenterController({
     }
     if (onAdminChange && state.is_admin !== undefined) {
       onAdminChange(Boolean(state.is_admin));
+    }
+    if (onTransferChange && state.pending_transfer !== undefined) {
+      onTransferChange(state.pending_transfer);
+    }
+    isBlacked = Boolean(state.is_blacked && presentationHud && !pointerMode);
+    if (onBlackChange && presentationHud && state.is_blacked !== undefined) {
+      onBlackChange(isBlacked);
     }
     if (!presentationHud) {
       if (pointerMode) {
@@ -438,8 +459,21 @@ export function createPresenterController({
           if (data.window) {
             renderPresenterState(data);
           } else {
+            if (onTransferChange && data.pending_transfer !== undefined) {
+              onTransferChange(data.pending_transfer);
+            }
+            if (!pointerMode && presentationHud && data.is_blacked !== undefined) {
+              isBlacked = Boolean(data.is_blacked);
+              if (onBlackChange) {
+                onBlackChange(isBlacked);
+              }
+            }
             if (!pointerMode && presentationHud && data.is_presenting === false) {
               isPresenting = false;
+              isBlacked = false;
+              if (onBlackChange) {
+                onBlackChange(false);
+              }
               presenterBar.hidden = true;
               slidesOpenBtn.hidden = true;
               updatePreviewVisibility();
@@ -447,7 +481,7 @@ export function createPresenterController({
               isPresenting = true;
               presenterBar.hidden = false;
               updatePreviewVisibility();
-              if (data.preview_source === "deck" && data.thumbs_ready && data.current_slide) {
+              if (!isBlacked && data.preview_source === "deck" && data.thumbs_ready && data.current_slide) {
                 loadPreviewFrame(data.preview_version, { deckSlide: data.current_slide });
               }
             }

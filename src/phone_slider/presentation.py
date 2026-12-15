@@ -440,6 +440,7 @@ class PresentationState:
     deck: PresentationDeck | None = None
     auto_discover: bool = True
     on_change: Callable[[], None] | None = None
+    is_blacked: bool = False
     _locked_total: bool = False
     _auto_deck_path: Path | None = None
     _last_probe_at: float = 0.0
@@ -480,6 +481,10 @@ class PresentationState:
                 self.current_slide = 1
             elif action_id in ("end", "last") and self.total_slides is not None:
                 self.current_slide = self.total_slides
+            elif action_id == "blank":
+                self.is_blacked = not self.is_blacked
+            elif action_id == "exit":
+                self.is_blacked = False
             return self.current_slide
 
     def sync_from_window(
@@ -787,6 +792,7 @@ class PresentationState:
 
             return {
                 "is_presenting": is_presenting,
+                "is_blacked": bool(self.is_blacked and is_presenting),
                 "current_slide": self.current_slide,
                 "total_slides": known_total,
                 "jump_mode": self.jump_mode,

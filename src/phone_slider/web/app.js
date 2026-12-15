@@ -219,6 +219,14 @@ const presenterCtrl = createPresenterController({
       adminCtrl.setAdminStatus(isAdmin);
     }
   },
+  onBlackChange(blacked) {
+    setBlackScreenState(blacked);
+  },
+  onTransferChange(pending) {
+    if (adminCtrl) {
+      adminCtrl.handleTransferPrompt(pending);
+    }
+  },
 });
 
 const pointerCtrl = createPointerController({

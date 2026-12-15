@@ -290,10 +290,13 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_sse_events(self) -> None:
         self.close_connection = True
+        client_ip = self.client_address[0]
         with contextlib.suppress(OSError):
             self.connection.settimeout(None)
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
         self.server.state.ensure_desktop_watcher()
         sub = self.server.state.event_bus.subscribe()
+        self.server.state.register_sse(sub, client_ip)
         try:
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -303,13 +306,13 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
 
-            initial = self.server.state.get_presentation_snapshot()
+            initial = self.server.state.get_presentation_snapshot(client_ip=client_ip)
             self.wfile.write(f"event: state\ndata: {json.dumps(initial)}\n\n".encode())
             self.wfile.flush()
 
             while True:
                 try:
-                    msg = sub.get(timeout=25.0)
+                    msg = sub.get(timeout=8.0)
                 except queue.Empty:
                     self.wfile.write(b": ping\n\n")
                     self.wfile.flush()
@@ -320,8 +323,9 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 self.wfile.write(f"event: {msg.event}\ndata: {payload}\n\n".encode())
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, ssl.SSLError, OSError):
-            logger.debug("SSE client disconnected (%s)", self.client_address[0])
+            logger.debug("SSE client disconnected (%s)", client_ip)
         finally:
+            self.server.state.unregister_sse(sub)
             sub.close()
 
     def _handle_api_get(self, subpath: list[str], query: str, *, send_body: bool) -> None:
@@ -333,6 +337,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 client_ip=client_ip,
                 is_admin=is_admin,
             )
+            payload["client_ip"] = client_ip
             payload["client_muted"] = self.server.state.is_client_muted(client_ip, cookie_hdr)
             self._send_json(HTTPStatus.OK, payload, send_body=send_body)
             return
@@ -348,7 +353,8 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         if subpath == ["api", "state"]:
             cookie_hdr = self.headers.get("Cookie", "")
             client_ip = self.client_address[0]
-            snap = self.server.state.get_presentation_snapshot()
+            snap = self.server.state.get_presentation_snapshot(client_ip=client_ip)
+            snap["client_ip"] = client_ip
             snap["client_muted"] = self.server.state.is_client_muted(client_ip, cookie_hdr)
             snap["is_admin"] = self.server.state.is_admin_request(client_ip, cookie_hdr)
             snap["admin_ip"] = self.server.state.admin_ip
@@ -718,6 +724,40 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if tail == ["transfer", "respond"]:
+            body = self._read_json_body()
+            if body is None or not isinstance(body.get("accept"), bool):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error": 'Expected JSON {"accept": bool}'},
+                )
+                return
+            password = str(body.get("password", ""))
+            try:
+                accepted, msg = self.server.state.respond_admin_transfer(
+                    client_ip,
+                    accept=body["accept"],
+                    password=password,
+                )
+            except PermissionError as exc:
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
+                return
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "accepted": accepted,
+                    "is_admin": self.server.state.is_admin_request(
+                        client_ip, self.headers.get("Cookie", "")
+                    ),
+                    "message": msg,
+                },
+            )
+            return
+
         if not self._require_admin():
             return
 
@@ -731,6 +771,36 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self._send_json(
                 HTTPStatus.OK,
                 {"ok": True, "released": prev, "state": self.server.state.get_admin_snapshot()},
+            )
+            return
+
+        if tail == ["transfer", "request"]:
+            body = self._read_json_body()
+            if body is None or not isinstance(body.get("ip"), str):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST, {"ok": False, "error": 'Expected JSON {"ip": str}'}
+                )
+                return
+            try:
+                pending = self.server.state.request_admin_transfer(body["ip"], from_ip=client_ip)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "pending_transfer": pending,
+                    "state": self.server.state.get_admin_snapshot(),
+                },
+            )
+            return
+
+        if tail == ["transfer", "cancel"]:
+            self.server.state.cancel_admin_transfer()
+            self._send_json(
+                HTTPStatus.OK,
+                {"ok": True, "state": self.server.state.get_admin_snapshot()},
             )
             return
 
