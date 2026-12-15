@@ -370,7 +370,7 @@ body {
   place-items: center;
 }
 
-.touchpad-panel {
+.pointer-panel {
   flex: 1;
   display: flex;
   flex-direction: column;
@@ -378,11 +378,11 @@ body {
   min-height: 0;
 }
 
-.touchpad-panel[hidden] {
+.pointer-panel[hidden] {
   display: none;
 }
 
-.touchpad-surface {
+.pointer-surface {
   flex: 1;
   min-height: 150px;
   background: linear-gradient(180deg, var(--track-top) 0%, var(--track-bottom) 100%);
@@ -455,7 +455,7 @@ body {
   filter: brightness(0.8);
 }
 
-.touchpad-hint {
+.pointer-hint {
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -488,7 +488,7 @@ body {
   transform: scale(0.98);
 }
 
-.touchpad-settings {
+.pointer-settings {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -925,334 +925,6 @@ body {
   line-height: 1.25;
 }
 
-.debug-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.admin-page {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.admin-page[hidden],
-.admin-auth-card[hidden],
-.admin-tab-pane[hidden] {
-  display: none;
-}
-
-.admin-page-bar,
-.admin-toolbar-actions,
-.logs-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.admin-nav-link {
-  text-decoration: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.admin-auth-card {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 14px;
-  padding: 18px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  max-width: 440px;
-  width: 100%;
-  margin: 24px auto;
-}
-
-.admin-auth-card h2 {
-  margin: 0;
-  font-size: 1.1rem;
-}
-
-.admin-auth-desc {
-  margin: 0;
-  font-size: 0.86rem;
-  color: var(--muted);
-  line-height: 1.4;
-}
-
-.admin-login-form {
-  display: flex;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.admin-auth-error {
-  color: var(--danger);
-  font-size: 0.84rem;
-  font-weight: 600;
-}
-
-.admin-page-host,
-.admin-modal-host,
-.admin-console-panel,
-.admin-tab-pane {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  min-height: 0;
-}
-
-.admin-page-host {
-  flex: 1;
-}
-
-.admin-page-host .debug-cards,
-.admin-page-host .log-feed {
-  max-height: none;
-  flex: 1;
-}
-
-.admin-tabs {
-  width: 100%;
-}
-
-.admin-tabs .seg-btn {
-  flex: 1;
-}
-
-.device-badges {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  flex-wrap: wrap;
-}
-
-.device-badge.role-admin,
-.device-badge.role-host {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-  color: var(--accent-text);
-}
-
-.device-badge.is-blocked {
-  background: rgba(198, 40, 40, 0.2);
-  border-color: rgba(239, 68, 68, 0.45);
-  color: #fca5a5;
-}
-
-.device-actions {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-top: 2px;
-}
-
-.client-action-btn {
-  min-height: 34px;
-  padding: 4px 10px;
-  font-size: 0.78rem;
-}
-
-.client-action-btn.danger {
-  border-color: rgba(239, 68, 68, 0.45);
-  color: #fca5a5;
-}
-
-.log-level-select {
-  background: var(--surface-2);
-  color: var(--text);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 6px 10px;
-  min-height: 40px;
-  font-size: 0.85rem;
-}
-
-.log-feed {
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 10px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 0.74rem;
-  line-height: 1.4;
-  max-height: 48vh;
-  min-height: 180px;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  user-select: text;
-  -webkit-user-select: text;
-}
-
-.log-line {
-  display: flex;
-  gap: 6px;
-  word-break: break-word;
-}
-
-.log-ts {
-  color: var(--muted);
-  flex-shrink: 0;
-}
-
-.log-lvl {
-  font-weight: 700;
-  flex-shrink: 0;
-}
-
-.log-lvl-ERROR,
-.log-lvl-CRITICAL {
-  color: #f87171;
-}
-
-.log-lvl-WARNING {
-  color: #fbbf24;
-}
-
-.log-lvl-INFO {
-  color: var(--accent-text);
-}
-
-.log-lvl-DEBUG {
-  color: var(--muted);
-}
-
-.debug-summary {
-  font-size: 0.8rem;
-  color: var(--muted);
-}
-
-.debug-cards {
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  max-height: 55vh;
-  padding-right: 2px;
-}
-
-.debug-section {
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.debug-section-title {
-  font-size: 0.76rem;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: var(--muted);
-}
-
-.debug-kv-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(125px, 1fr));
-  gap: 8px;
-}
-
-.debug-kv {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  padding: 7px 9px;
-  min-width: 0;
-}
-
-.debug-k {
-  font-size: 0.68rem;
-  color: var(--muted);
-}
-
-.debug-v {
-  font-size: 0.82rem;
-  font-weight: 600;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.device-card {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 8px 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.device-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.device-ip {
-  font-weight: 700;
-  font-size: 0.86rem;
-  color: var(--accent-text);
-}
-
-.device-badge {
-  font-size: 0.7rem;
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  padding: 2px 8px;
-  color: var(--text);
-}
-
-.device-meta {
-  font-size: 0.74rem;
-  color: var(--muted);
-  word-break: break-all;
-}
-
-.debug-raw-wrap {
-  font-size: 0.78rem;
-  color: var(--muted);
-}
-
-.debug-raw-wrap summary {
-  cursor: pointer;
-  padding: 2px 0;
-}
-
-.debug-content {
-  margin: 6px 0 0;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 10px;
-  font-size: 0.74rem;
-  color: var(--raw-text);
-  overflow: auto;
-  max-height: 26vh;
-  white-space: pre-wrap;
-  word-break: break-word;
-  user-select: text;
-  -webkit-user-select: text;
-}
-
 .toast {
   position: fixed;
   left: 50%;
@@ -1343,7 +1015,7 @@ body {
     max-height: 82px;
   }
 
-  .touchpad-surface {
+  .pointer-surface {
     min-height: 110px;
   }
 

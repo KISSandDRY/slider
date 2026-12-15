@@ -17,11 +17,14 @@ src/phone_slider/
 ├── events.py                   # Thread-safe EventBus pub/sub for SSE & cache invalidation
 ├── firewall.py                 # Cross-distro Linux, Windows & macOS firewall advisor
 ├── hotspot.py                  # Temporary Wi-Fi hotspot w/ internet passthrough & capability checks
+├── log_buffer.py               # Bounded thread-safe in-memory log ring buffer
 ├── network.py                  # Default interface/LAN IP detection (/proc/net/route + fallbacks) & QR
 ├── presentation.py             # .pptx/.odp/.pdf deck parser, auto-discovery, thumbnails & jump state
 ├── preview.py                  # Event-driven live window preview capture & ETag/dirty cache
 ├── qr.py                       # Pure-Python ISO/IEC 18004 QR encoder (Versions 1-9, Unicode/ASCII)
-├── server.py                   # ThreadingHTTPServer (HTTP/1.1), WS/SSE, constant-time auth, UI/API
+├── server.py                   # ThreadingHTTPServer (HTTP/HTTPS), WS/SSE, routing & security
+├── state.py                    # Thread-safe ServerState, admin/ban/mute/kick, mouse coalescer
+├── tls.py                      # Custom PEM & ephemeral openssl self-signed LAN TLS helpers
 ├── window_info.py              # Active window title/app/slide inspector (Linux/Windows/macOS)
 ├── ws.py                       # Pure-Python RFC 6455 WebSocket framing codec
 ├── backends/

@@ -1,0 +1,748 @@
+"""Thread-safe shared server state, auth/admin enforcement, and coalesced input dispatch."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+import contextlib
+from dataclasses import dataclass, field
+from http import HTTPStatus
+from http.cookies import SimpleCookie
+from importlib import resources
+import logging
+import secrets
+import socket
+import sys
+import threading
+import time
+from typing import Any
+
+from . import __version__
+from .backends.base import BackendError, InputBackend
+from .client_info import ClientResolver
+from .config import ActionConfig, RemoteConfig
+from .events import EventBus
+from .log_buffer import LogBufferHandler
+from .network import is_loopback_host
+from .presentation import PresentationState
+from .preview import PreviewCache
+from .window_info import WindowInfo, WindowInspector
+
+logger = logging.getLogger(__name__)
+
+ADMIN_SESSION_TTL_S = 12 * 3600.0
+MAX_ADMIN_SESSIONS = 64
+FAILURE_WINDOW_S = 30.0
+MAX_ADMIN_FAILURES = 5
+MAX_TOKEN_FAILURES = 20
+MAX_FAILURE_IPS = 256
+
+WEB_ASSET_FILES: tuple[str, ...] = (
+    "index.html",
+    "style.css",
+    "admin.css",
+    "app.js",
+    "remote_pad.js",
+    "presenter.js",
+    "admin.js",
+    "favicon.svg",
+)
+
+
+def _load_web_asset(filename: str) -> bytes:
+    return resources.files("phone_slider.web").joinpath(filename).read_bytes()
+
+
+def _window_fingerprint(win: WindowInfo) -> tuple[str, str, int | None, int | None]:
+    return (win.app_id, win.title, win.parsed_slide, win.parsed_total)
+
+
+def _prune_window_failures(
+    store: dict[str, list[float]],
+    client_ip: str,
+    now: float,
+    limit: int,
+) -> bool:
+    """Return True if *client_ip* is currently over *limit* within ``FAILURE_WINDOW_S``."""
+    recent = [t for t in store.get(client_ip, []) if now - t < FAILURE_WINDOW_S]
+    if recent:
+        store[client_ip] = recent
+    else:
+        store.pop(client_ip, None)
+    return len(recent) >= limit
+
+
+def _record_window_failure(store: dict[str, list[float]], client_ip: str, now: float) -> None:
+    recent = [t for t in store.get(client_ip, []) if now - t < FAILURE_WINDOW_S]
+    recent.append(now)
+    if client_ip not in store and len(store) >= MAX_FAILURE_IPS:
+        oldest = next(iter(store))
+        store.pop(oldest, None)
+    store[client_ip] = recent
+
+
+@dataclass
+class ServerState:
+    """Thread-safe shared state, event bus, and caches across HTTP handler threads."""
+
+    config: RemoteConfig
+    backend: InputBackend
+    on_client_locked: Callable[[str], None] | None = None
+    client_resolver: ClientResolver = field(default_factory=ClientResolver)
+    window_inspector: WindowInspector = field(default_factory=WindowInspector)
+    presentation: PresentationState | None = None
+    preview_cache: PreviewCache | None = None
+    event_bus: EventBus = field(default_factory=EventBus)
+    hotspot_info: dict[str, Any] | None = None
+    authorized_ip: str | None = None
+    started_at: float = field(default_factory=time.time)
+    _ip_lock: threading.Lock = field(default_factory=threading.Lock)
+    _input_lock: threading.Lock = field(default_factory=threading.Lock)
+    _timer_lock: threading.Lock = field(default_factory=threading.Lock)
+    _preview_timer: threading.Timer | None = None
+    _stop_event: threading.Event = field(default_factory=threading.Event)
+    _watcher_started: bool = False
+    _was_in_presentation: bool = False
+    _last_win_fp: tuple[str, str, int | None, int | None] | None = None
+    _actions_by_id: dict[str, ActionConfig] = field(init=False)
+    _assets: dict[str, bytes] = field(init=False)
+    _ws_lock: threading.Lock = field(default_factory=threading.Lock)
+    _ws_sockets: dict[socket.socket, str] = field(default_factory=dict)
+    _admin_lock: threading.Lock = field(default_factory=threading.Lock)
+    admin_ip: str | None = None
+    _admin_sessions: dict[str, float] = field(default_factory=dict)
+    _admin_failures: dict[str, list[float]] = field(default_factory=dict)
+    _token_failures: dict[str, list[float]] = field(default_factory=dict)
+    _banned_ips: set[str] = field(default_factory=set)
+    _muted_ips: set[str] = field(default_factory=set)
+    log_buffer: LogBufferHandler = field(default_factory=LogBufferHandler)
+    _mouse_cond: threading.Condition = field(default_factory=threading.Condition)
+    _pending_dx: int = 0
+    _pending_dy: int = 0
+    _pending_scroll: int = 0
+    _mouse_worker_started: bool = False
+
+    def __post_init__(self) -> None:
+        self._actions_by_id = self.config.action_map()
+        if self.presentation is None:
+            self.presentation = PresentationState(
+                total_slides=self.config.total_slides,
+                current_slide=self.config.initial_slide,
+                jump_mode=self.config.jump_mode,
+            )
+        self.presentation.on_change = self._on_presentation_async_update
+        if self.preview_cache is None:
+            self.preview_cache = PreviewCache(enabled=self.config.enable_preview)
+        self._assets = {name: _load_web_asset(name) for name in WEB_ASSET_FILES}
+        logging.getLogger("phone_slider").addHandler(self.log_buffer)
+
+    def ensure_desktop_watcher(self) -> None:
+        """Start the lightweight desktop metadata watcher once a presentation client subscribes."""
+        if not self.config.presentation_hud or self._stop_event.is_set():
+            return
+        with self._timer_lock:
+            if self._watcher_started:
+                return
+            self._watcher_started = True
+        threading.Thread(target=self._desktop_watcher_loop, daemon=True).start()
+
+    def _resync_slide_from_capture(self, win: WindowInfo) -> None:
+        """Capture one frame and visually match it to restore ``current_slide``."""
+        if (
+            self.presentation is None
+            or self.preview_cache is None
+            or not self.preview_cache.enabled
+            or win.parsed_slide is not None
+            or not self.presentation.matches_active_window(win)
+        ):
+            return
+        frame, _ = self.preview_cache.get_preview(win, force=True)
+        if frame is not None:
+            self.presentation.identify_slide_from_image(frame.data, frame.content_type)
+
+    def _desktop_watcher_loop(self) -> None:
+        """Poll window metadata at 1.5s intervals only while SSE subscribers exist."""
+        while not self._stop_event.wait(1.5):
+            if self.event_bus.subscriber_count == 0:
+                continue
+            win = self.window_inspector.get_active_window(force_refresh=True)
+            fp = _window_fingerprint(win)
+            if fp == self._last_win_fp:
+                if self.presentation is not None:
+                    self._was_in_presentation = self.presentation.matches_active_window(win)
+                    if sys.platform == "win32" and win.icon_key == "powerpoint":
+                        self.presentation.sync_from_window(win)
+                continue
+            self._last_win_fp = fp
+            now_matched = False
+            if self.presentation is not None:
+                self.presentation.sync_from_window(win)
+                now_matched = self.presentation.matches_active_window(win)
+                if now_matched and not self._was_in_presentation and win.parsed_slide is None:
+                    self._resync_slide_from_capture(win)
+                self._was_in_presentation = now_matched
+            self.notify_state_changed(invalidate_preview=not now_matched, delay_preview_s=0.0)
+
+    def _on_presentation_async_update(self) -> None:
+        win = self.window_inspector.get_active_window()
+        matched = bool(self.presentation and self.presentation.matches_active_window(win))
+        if matched and win.parsed_slide is None and sys.platform != "win32":
+            self._resync_slide_from_capture(win)
+        self.notify_state_changed(invalidate_preview=not matched, delay_preview_s=0.05)
+
+    def _state_event_payload(self, win: WindowInfo, preview_ver: int) -> dict[str, Any]:
+        pres = self.presentation
+        preview_source = "deck" if (pres and pres.matches_active_window(win)) else "live"
+        return {
+            "preview_version": preview_ver,
+            "preview_source": preview_source,
+            "thumbs_ready": bool(pres and pres.deck and pres.deck.thumbs_ready),
+            "current_slide": pres.current_slide if pres else 1,
+            "total_slides": pres.total_slides if pres else None,
+        }
+
+    def notify_state_changed(
+        self,
+        *,
+        invalidate_preview: bool = False,
+        delay_preview_s: float = 0.15,
+    ) -> None:
+        """Broadcast a state update immediately and optionally schedule debounced preview invalidation."""
+        if self._stop_event.is_set():
+            return
+        preview_ver = self.preview_cache.version if self.preview_cache else 0
+        win = self.window_inspector.get_active_window()
+        self.event_bus.publish("state", self._state_event_payload(win, preview_ver))
+        if not invalidate_preview or self.preview_cache is None or not self.preview_cache.enabled:
+            return
+
+        if delay_preview_s <= 0:
+            new_ver = self.preview_cache.invalidate()
+            self.event_bus.publish("preview", {"preview_version": new_ver})
+            return
+
+        def _invalidate() -> None:
+            if self._stop_event.is_set() or self.preview_cache is None:
+                return
+            latest_win = self.window_inspector.get_active_window(force_refresh=True)
+            fp = _window_fingerprint(latest_win)
+            if fp != self._last_win_fp:
+                self._last_win_fp = fp
+                if self.presentation is not None:
+                    self.presentation.sync_from_window(latest_win)
+            new_ver = self.preview_cache.invalidate()
+            self.event_bus.publish("state", self._state_event_payload(latest_win, new_ver))
+            self.event_bus.publish("preview", {"preview_version": new_ver})
+
+        with self._timer_lock:
+            if self._preview_timer is not None:
+                self._preview_timer.cancel()
+            timer = threading.Timer(delay_preview_s, _invalidate)
+            timer.daemon = True
+            self._preview_timer = timer
+            timer.start()
+
+    def close(self) -> None:
+        """Stop background watcher/timers, wake SSE subscribers, and free caches."""
+        self._stop_event.set()
+        logging.getLogger("phone_slider").removeHandler(self.log_buffer)
+        with self._mouse_cond:
+            self._mouse_cond.notify_all()
+        with self._ws_lock:
+            sockets = list(self._ws_sockets.keys())
+            self._ws_sockets.clear()
+        for sock in sockets:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                sock.close()
+        with self._timer_lock:
+            if self._preview_timer is not None:
+                self._preview_timer.cancel()
+                self._preview_timer = None
+        self.event_bus.close()
+        if self.preview_cache is not None:
+            self.preview_cache.clear()
+        if self.presentation is not None:
+            self.presentation.close()
+
+    def register_ws(self, sock: socket.socket, client_ip: str = "") -> None:
+        with self._ws_lock:
+            self._ws_sockets[sock] = client_ip
+
+    def unregister_ws(self, sock: socket.socket) -> None:
+        with self._ws_lock:
+            self._ws_sockets.pop(sock, None)
+
+    def _drop_ws_for_ip(self, target_ip: str) -> int:
+        with self._ws_lock:
+            victims = [sock for sock, s_ip in self._ws_sockets.items() if s_ip == target_ip]
+        for sock in victims:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                sock.close()
+        return len(victims)
+
+    def ensure_mouse_worker(self) -> None:
+        """Start the coalescing mouse/scroll dispatcher thread once on demand."""
+        with self._mouse_cond:
+            if self._mouse_worker_started or self._stop_event.is_set():
+                return
+            self._mouse_worker_started = True
+            worker = threading.Thread(
+                target=self._mouse_worker_loop,
+                name="phone-slider-mouse",
+                daemon=True,
+            )
+            worker.start()
+
+    def _mouse_worker_loop(self) -> None:
+        while not self._stop_event.is_set():
+            with self._mouse_cond:
+                while (
+                    self._pending_dx == 0
+                    and self._pending_dy == 0
+                    and self._pending_scroll == 0
+                    and not self._stop_event.is_set()
+                ):
+                    self._mouse_cond.wait(timeout=0.5)
+                if self._stop_event.is_set():
+                    return
+                dx = self._pending_dx
+                dy = self._pending_dy
+                scroll = self._pending_scroll
+                self._pending_dx = 0
+                self._pending_dy = 0
+                self._pending_scroll = 0
+            try:
+                with self._input_lock:
+                    if dx or dy:
+                        self.backend.move_mouse(dx, dy)
+                    if scroll:
+                        self.backend.scroll_mouse(scroll)
+            except BackendError as exc:
+                logger.warning("Coalesced mouse/scroll error: %s", exc)
+
+    def is_token_rate_limited(self, client_ip: str) -> bool:
+        now = time.monotonic()
+        with self._admin_lock:
+            return _prune_window_failures(self._token_failures, client_ip, now, MAX_TOKEN_FAILURES)
+
+    def record_token_failure(self, client_ip: str) -> None:
+        now = time.monotonic()
+        with self._admin_lock:
+            _record_window_failure(self._token_failures, client_ip, now)
+
+    def authorize(
+        self,
+        token_segment: str,
+        client_ip: str,
+        *,
+        user_agent: str = "",
+    ) -> bool:
+        """Verify URL token in constant time, ban check, IP lock, and first-admin role."""
+        if not token_segment or not secrets.compare_digest(token_segment, self.config.token):
+            return False
+
+        with self._ip_lock:
+            if client_ip in self._banned_ips:
+                return False
+
+            if self.config.lock_ip:
+                newly_locked = False
+                if self.authorized_ip is None:
+                    self.authorized_ip = client_ip
+                    newly_locked = True
+                allowed = client_ip == self.authorized_ip
+            else:
+                newly_locked = False
+                allowed = True
+
+        if not allowed:
+            return False
+
+        identity = self.client_resolver.observe(client_ip, user_agent=user_agent)
+        if newly_locked:
+            logger.info("Remote locked to device: %s", identity.format_log_tag())
+            if self.on_client_locked is not None:
+                self.on_client_locked(identity.format_log_tag())
+
+        if self.config.admin_mode == "first" and not is_loopback_host(client_ip):
+            assigned_admin = False
+            with self._admin_lock:
+                if self.admin_ip is None:
+                    self.admin_ip = client_ip
+                    assigned_admin = True
+            if assigned_admin:
+                logger.info(
+                    "Admin role assigned to first connected device: %s",
+                    identity.format_log_tag(),
+                )
+        return True
+
+    def is_client_muted(self, client_ip: str) -> bool:
+        with self._ip_lock:
+            return client_ip in self._muted_ips
+
+    def get_action(self, action_id: str) -> ActionConfig | None:
+        return self._actions_by_id.get(action_id)
+
+    def trigger_action(
+        self,
+        action: ActionConfig,
+        *,
+        client_ip: str = "unknown",
+        user_agent: str = "",
+    ) -> float:
+        start = time.perf_counter()
+        with self._input_lock:
+            self.backend.press_keys(action.keys)
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+
+        identity = self.client_resolver.observe(
+            client_ip,
+            user_agent=user_agent,
+            action_id=action.id,
+        )
+        slide_tag = ""
+        if self.config.presentation_hud and self.presentation is not None:
+            win = self.window_inspector.get_active_window()
+            if self.presentation.should_track_action(win):
+                cur = self.presentation.apply_action(action.id)
+                tot = self.presentation.total_slides
+                slide_tag = f" [slide={cur}/{tot}]" if tot else f" [slide={cur}]"
+            else:
+                slide_tag = " [outside presentation]"
+            use_deck_thumb = self.presentation.matches_active_window(win)
+            self._was_in_presentation = use_deck_thumb
+            self.notify_state_changed(invalidate_preview=not use_deck_thumb, delay_preview_s=0.15)
+
+        logger.info(
+            "Action %r (%s) triggered by %s%s in %.1f ms",
+            action.id,
+            "+".join(action.keys),
+            identity.format_log_tag(),
+            slide_tag,
+            elapsed_ms,
+        )
+        return elapsed_ms
+
+    def jump_to_slide(
+        self,
+        target: int,
+        *,
+        client_ip: str = "unknown",
+        user_agent: str = "",
+    ) -> int:
+        assert self.presentation is not None
+        start = time.perf_counter()
+        with self._input_lock:
+            new_slide = self.presentation.jump_to_slide(target, self.backend)
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        identity = self.client_resolver.observe(
+            client_ip,
+            user_agent=user_agent,
+            action_id=f"jump:{target}",
+        )
+        tot = self.presentation.total_slides
+        slide_desc = f"{new_slide}/{tot}" if tot else str(new_slide)
+        logger.info(
+            "Jump to slide %s (%s) triggered by %s in %.1f ms",
+            slide_desc,
+            self.presentation.jump_mode,
+            identity.format_log_tag(),
+            elapsed_ms,
+        )
+        win = self.window_inspector.get_active_window()
+        use_deck_thumb = self.presentation.matches_active_window(win)
+        self.notify_state_changed(invalidate_preview=not use_deck_thumb, delay_preview_s=0.18)
+        return new_slide
+
+    def _extract_admin_cookie(self, cookie_header: str) -> str:
+        if not cookie_header:
+            return ""
+        jar: SimpleCookie = SimpleCookie()
+        with contextlib.suppress(Exception):
+            jar.load(cookie_header)
+        morsel = jar.get("ps_admin")
+        return morsel.value if morsel is not None else ""
+
+    def _has_valid_admin_cookie(self, cookie_header: str) -> bool:
+        tok = self._extract_admin_cookie(cookie_header)
+        if not tok:
+            return False
+        now = time.monotonic()
+        with self._admin_lock:
+            expired = [k for k, exp in self._admin_sessions.items() if exp <= now]
+            for k in expired:
+                self._admin_sessions.pop(k, None)
+            sessions = list(self._admin_sessions.keys())
+        matched = False
+        for session in sessions:
+            if secrets.compare_digest(tok, session):
+                matched = True
+        return matched
+
+    def is_admin_request(self, client_ip: str, cookie_header: str = "") -> bool:
+        """Return True when the caller is authorized to access Admin Console endpoints."""
+        with self._ip_lock:
+            if client_ip in self._banned_ips:
+                return False
+        if self.config.admin_mode == "password":
+            return self._has_valid_admin_cookie(cookie_header)
+        return is_loopback_host(client_ip) or (self.admin_ip is not None and client_ip == self.admin_ip)
+
+    def attempt_admin_login(self, client_ip: str, password: str) -> tuple[bool, int, str]:
+        """Verify preset admin password with rate limiting and return session token or error."""
+        expected = self.config.admin_password
+        if self.config.admin_mode != "password" or not expected:
+            return False, int(HTTPStatus.BAD_REQUEST), "Password admin mode is not enabled."
+        now = time.monotonic()
+        with self._admin_lock:
+            if _prune_window_failures(self._admin_failures, client_ip, now, MAX_ADMIN_FAILURES):
+                return (
+                    False,
+                    int(HTTPStatus.TOO_MANY_REQUESTS),
+                    "Too many failed attempts. Wait 30 seconds before retrying.",
+                )
+
+            if secrets.compare_digest(password, expected):
+                self._admin_failures.pop(client_ip, None)
+                expired = [k for k, exp in self._admin_sessions.items() if exp <= now]
+                for k in expired:
+                    self._admin_sessions.pop(k, None)
+                while len(self._admin_sessions) >= MAX_ADMIN_SESSIONS:
+                    oldest_tok = next(iter(self._admin_sessions))
+                    self._admin_sessions.pop(oldest_tok, None)
+                session_tok = secrets.token_urlsafe(32)
+                self._admin_sessions[session_tok] = now + ADMIN_SESSION_TTL_S
+                ok = True
+            else:
+                _record_window_failure(self._admin_failures, client_ip, now)
+                session_tok = ""
+                ok = False
+
+        if ok:
+            logger.info("Admin console unlocked for %s", client_ip)
+            return True, int(HTTPStatus.OK), session_tok
+        logger.warning("Failed admin password attempt from %s", client_ip)
+        return False, int(HTTPStatus.FORBIDDEN), "Invalid admin password."
+
+    def revoke_admin_session(self, cookie_header: str) -> None:
+        tok = self._extract_admin_cookie(cookie_header)
+        if not tok:
+            return
+        with self._admin_lock:
+            for existing in list(self._admin_sessions):
+                if secrets.compare_digest(tok, existing):
+                    self._admin_sessions.pop(existing, None)
+
+    def _validate_target_client(self, target_ip: str, *, verb: str) -> str:
+        ip = target_ip.strip()
+        if not ip:
+            raise ValueError("Target client IP is required.")
+        if is_loopback_host(ip):
+            raise ValueError(f"Cannot {verb} host loopback address.")
+        if self.admin_ip is not None and ip == self.admin_ip:
+            raise ValueError(f"Cannot {verb} the active Admin device.")
+        return ip
+
+    def set_client_banned(self, target_ip: str, banned: bool) -> None:
+        """Ban or unban a non-admin LAN client IP and drop open WebSockets."""
+        ip = self._validate_target_client(target_ip, verb="ban") if banned else target_ip.strip()
+        if not ip:
+            raise ValueError("Target client IP is required.")
+        with self._ip_lock:
+            if banned:
+                self._banned_ips.add(ip)
+                if self.authorized_ip == ip:
+                    self.authorized_ip = None
+            else:
+                self._banned_ips.discard(ip)
+        if banned:
+            self._drop_ws_for_ip(ip)
+        logger.warning("Client %s %s by admin", ip, "banned" if banned else "unbanned")
+
+    def kick_client(self, target_ip: str) -> None:
+        """Disconnect open WebSockets and clear IP lock for *target_ip* (allows reconnecting)."""
+        ip = self._validate_target_client(target_ip, verb="kick")
+        dropped = self._drop_ws_for_ip(ip)
+        with self._ip_lock:
+            if self.authorized_ip == ip:
+                self.authorized_ip = None
+        logger.info("Client %s kicked by admin (ws_closed=%d)", ip, dropped)
+
+    def set_client_muted(self, target_ip: str, muted: bool) -> None:
+        """Mute or unmute input commands from *target_ip* without disconnecting UI view."""
+        ip = self._validate_target_client(target_ip, verb="mute") if muted else target_ip.strip()
+        if not ip:
+            raise ValueError("Target client IP is required.")
+        with self._ip_lock:
+            if muted:
+                self._muted_ips.add(ip)
+            else:
+                self._muted_ips.discard(ip)
+        logger.info("Client %s %s by admin", ip, "muted" if muted else "unmuted")
+
+    def release_ip_lock(self) -> str | None:
+        """Release the current first-IP lock so the next client can claim access."""
+        with self._ip_lock:
+            prev = self.authorized_ip
+            self.authorized_ip = None
+        if prev:
+            logger.info("Released IP lock (was %s)", prev)
+        return prev
+
+    def transfer_admin(self, target_ip: str) -> None:
+        """Transfer automatic Admin role to another non-banned LAN client IP."""
+        if self.config.admin_mode != "first":
+            raise ValueError("Admin transfer is only available in automatic first-join mode.")
+        ip = target_ip.strip()
+        if not ip or is_loopback_host(ip):
+            raise ValueError("Admin role can only be transferred to a connected non-loopback IP.")
+        with self._ip_lock:
+            if ip in self._banned_ips:
+                raise ValueError("Unban the client before transferring Admin role.")
+            self._muted_ips.discard(ip)
+        with self._admin_lock:
+            prev = self.admin_ip
+            self.admin_ip = ip
+        logger.info("Admin role transferred from %s to %s", prev or "none", ip)
+
+    def queue_mouse_move(
+        self, dx: int, dy: int, *, client_ip: str = "unknown", user_agent: str = ""
+    ) -> None:
+        dx = max(-500, min(500, dx))
+        dy = max(-500, min(500, dy))
+        if dx or dy:
+            self.ensure_mouse_worker()
+            with self._mouse_cond:
+                self._pending_dx = max(-2000, min(2000, self._pending_dx + dx))
+                self._pending_dy = max(-2000, min(2000, self._pending_dy + dy))
+                self._mouse_cond.notify()
+        self.client_resolver.observe(client_ip, user_agent=user_agent, action_id="mouse:move")
+
+    def queue_mouse_scroll(self, dy: int, *, client_ip: str = "unknown", user_agent: str = "") -> None:
+        dy = max(-20, min(20, dy))
+        if dy:
+            self.ensure_mouse_worker()
+            with self._mouse_cond:
+                self._pending_scroll = max(-60, min(60, self._pending_scroll + dy))
+                self._mouse_cond.notify()
+        self.client_resolver.observe(client_ip, user_agent=user_agent, action_id="mouse:scroll")
+
+    def _flush_pending_mouse_locked(self) -> None:
+        with self._mouse_cond:
+            dx = self._pending_dx
+            dy = self._pending_dy
+            scroll = self._pending_scroll
+            self._pending_dx = 0
+            self._pending_dy = 0
+            self._pending_scroll = 0
+        if dx or dy:
+            self.backend.move_mouse(dx, dy)
+        if scroll:
+            self.backend.scroll_mouse(scroll)
+
+    def move_mouse(self, dx: int, dy: int, *, client_ip: str = "unknown", user_agent: str = "") -> None:
+        with self._input_lock:
+            self.backend.move_mouse(dx, dy)
+        self.client_resolver.observe(client_ip, user_agent=user_agent, action_id="mouse:move")
+
+    def click_mouse(self, button: str, *, client_ip: str = "unknown", user_agent: str = "") -> None:
+        with self._input_lock:
+            self._flush_pending_mouse_locked()
+            self.backend.click_mouse(button)
+        identity = self.client_resolver.observe(
+            client_ip, user_agent=user_agent, action_id=f"mouse:{button}"
+        )
+        logger.info("Mouse click %r triggered by %s", button, identity.format_log_tag())
+
+    def scroll_mouse(self, dy: int, *, client_ip: str = "unknown", user_agent: str = "") -> None:
+        with self._input_lock:
+            self.backend.scroll_mouse(dy)
+        self.client_resolver.observe(client_ip, user_agent=user_agent, action_id="mouse:scroll")
+
+    def type_text(self, text: str, *, client_ip: str = "unknown", user_agent: str = "") -> None:
+        win = self.window_inspector.get_active_window()
+        with self._input_lock:
+            self.backend.set_terminal_focused(win.icon_key == "terminal")
+            self.backend.type_text(text)
+        self.client_resolver.observe(client_ip, user_agent=user_agent, action_id="kbd:type")
+
+    def press_keyboard_combo(
+        self, keys: list[str], *, client_ip: str = "unknown", user_agent: str = ""
+    ) -> None:
+        with self._input_lock:
+            self.backend.press_keys(keys)
+        self.client_resolver.observe(client_ip, user_agent=user_agent, action_id=f"kbd:{'+'.join(keys)}")
+
+    def get_presentation_snapshot(self, *, force_window_refresh: bool = False) -> dict[str, Any]:
+        assert self.presentation is not None
+        window = self.window_inspector.get_active_window(force_refresh=force_window_refresh)
+        self._last_win_fp = _window_fingerprint(window)
+        self.presentation.sync_from_window(window)
+        payload = self.presentation.to_public_dict(
+            window=window,
+            preview_available=bool(self.preview_cache and self.preview_cache.enabled),
+        )
+        payload["state_version"] = self.event_bus.version
+        payload["preview_version"] = self.preview_cache.version if self.preview_cache else 0
+        return payload
+
+    def get_admin_snapshot(self) -> dict[str, Any]:
+        window = self.window_inspector.get_active_window()
+        now = time.monotonic()
+        with self._ip_lock:
+            banned_snapshot = set(self._banned_ips)
+            muted_snapshot = set(self._muted_ips)
+        with self._ws_lock:
+            ws_count = len(self._ws_sockets)
+        with self._admin_lock:
+            admin_sessions = sum(1 for exp in self._admin_sessions.values() if exp > now)
+        clients = self.client_resolver.snapshot_all()
+        for entry in clients:
+            c_ip = str(entry.get("ip", ""))
+            entry["banned"] = c_ip in banned_snapshot
+            entry["muted"] = c_ip in muted_snapshot
+            if is_loopback_host(c_ip):
+                entry["role"] = "host"
+            elif self.config.admin_mode == "first" and self.admin_ip and c_ip == self.admin_ip:
+                entry["role"] = "admin"
+            else:
+                entry["role"] = "client"
+
+        payload: dict[str, Any] = {
+            "version": __version__,
+            "platform": sys.platform,
+            "profile": self.config.profile,
+            "backend": self.backend.name,
+            "admin_mode": self.config.admin_mode,
+            "admin_ip": self.admin_ip,
+            "admin_sessions": admin_sessions,
+            "lock_ip": self.config.lock_ip,
+            "authorized_ip": self.authorized_ip,
+            "uptime_s": round(max(0.0, time.time() - self.started_at), 1),
+            "sse_subscribers": self.event_bus.subscriber_count,
+            "ws_clients": ws_count,
+            "banned_count": len(banned_snapshot),
+            "muted_count": len(muted_snapshot),
+            "log_count": self.log_buffer.count,
+            "window_source": self.window_inspector.detect_source_name(),
+            "window": window.to_public_dict(),
+            "clients": clients,
+        }
+        if self.config.presentation_hud and self.presentation is not None:
+            payload["presentation"] = {
+                "current_slide": self.presentation.current_slide,
+                "total_slides": self.presentation.total_slides,
+                "jump_mode": self.presentation.jump_mode,
+                "deck": self.presentation.deck.source_path.name if self.presentation.deck else None,
+                "thumbs_ready": self.presentation.deck.thumbs_ready if self.presentation.deck else False,
+                "preview_version": self.preview_cache.version if self.preview_cache else 0,
+            }
+        if self.config.pointer_mode:
+            payload["pointer"] = {"scroll_mode": self.config.scroll_mode}
+        if self.hotspot_info:
+            payload["hotspot"] = self.hotspot_info
+        return payload

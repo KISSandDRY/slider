@@ -84,6 +84,53 @@ class WindowInfoTests(unittest.TestCase):
         self.assertEqual(win.icon_key, "keynote")
         self.assertEqual((win.parsed_slide, win.parsed_total), (5, 18))
 
+    def test_linux_inspector_sway_hypr_x11_and_kde_sources(self) -> None:
+        from unittest.mock import patch
+
+        with patch.dict("os.environ", {"SWAYSOCK": "/tmp/sway.sock"}, clear=False):
+            insp = WindowInspector(
+                cache_ttl=0.0,
+                platform="linux",
+                which=lambda n: f"/usr/bin/{n}" if n == "swaymsg" else None,
+                run=lambda cmd, **_kw: SimpleNamespace(
+                    returncode=0,
+                    stdout=json.dumps(
+                        {"focused": True, "name": "Deck (2/8)", "app_id": "libreoffice-impress"}
+                    ),
+                    stderr="",
+                ),
+            )
+            self.assertEqual(insp.detect_source_name(), "sway (swaymsg)")
+            win = insp.get_active_window()
+            self.assertEqual(win.icon_key, "impress")
+            self.assertEqual((win.parsed_slide, win.parsed_total), (2, 8))
+
+        with patch.dict(
+            "os.environ",
+            {"DISPLAY": ":0", "SWAYSOCK": "", "HYPRLAND_INSTANCE_SIGNATURE": ""},
+            clear=False,
+        ):
+
+            def fake_x11(cmd: list[str], **_kw: object) -> SimpleNamespace:
+                if "getwindowfocus" in cmd:
+                    return SimpleNamespace(returncode=0, stdout="12345\n", stderr="")
+                if "getwindowname" in cmd:
+                    return SimpleNamespace(returncode=0, stdout="Talk.pdf (1/5)\n", stderr="")
+                return SimpleNamespace(
+                    returncode=0, stdout='WM_CLASS(STRING) = "okular", "okular"', stderr=""
+                )
+
+            insp_x = WindowInspector(
+                cache_ttl=0.0,
+                platform="linux",
+                which=lambda n: f"/usr/bin/{n}" if n in ("xdotool", "xprop") else None,
+                run=fake_x11,
+            )
+            self.assertEqual(insp_x.detect_source_name(), "x11 (xdotool)")
+            win_x = insp_x.get_active_window()
+            self.assertEqual(win_x.icon_key, "pdf")
+            self.assertEqual((win_x.parsed_slide, win_x.parsed_total), (1, 5))
+
 
 if __name__ == "__main__":
     unittest.main()

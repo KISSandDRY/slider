@@ -33,6 +33,7 @@ from .hotspot import HotspotSession, detect_hotspot_capability, format_wifi_qr_p
 from .network import detect_local_ip, render_terminal_qr
 from .presentation import DeckError, PresentationDeck, PresentationState, load_deck
 from .server import create_server
+from .tls import TlsConfig, TlsError, prepare_tls_config
 from .window_info import WindowInspector
 
 logger = logging.getLogger(__name__)
@@ -103,6 +104,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--admin-password",
         default=None,
         help="Preset password required to unlock the /<token>/admin console (automatically sets --admin-mode password).",
+    )
+    parser.add_argument(
+        "--tls",
+        action="store_true",
+        default=None,
+        help="Enable HTTPS/WSS encryption on the LAN using an automatic temporary self-signed certificate (via openssl).",
+    )
+    parser.add_argument(
+        "--tls-cert",
+        default=None,
+        help="Path to an existing PEM TLS certificate chain (e.g. Let's Encrypt fullchain.pem or mkcert cert).",
+    )
+    parser.add_argument(
+        "--tls-key",
+        default=None,
+        help="Path to the private key PEM matching --tls-cert.",
     )
     parser.add_argument(
         "--host",
@@ -232,6 +249,8 @@ def run_doctor(*, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> int:
     has_qrcode_pkg = importlib.util.find_spec("qrcode") is not None
     has_qrencode = shutil.which("qrencode") is not None
     print(f"QR support:      built-in=True, qrcode={has_qrcode_pkg}, qrencode={has_qrencode}")
+    openssl_bin = shutil.which("openssl")
+    print(f"TLS support:     openssl={openssl_bin or 'not found (pass --tls-cert/--tls-key)'}")
 
     effective_port = port if port > 0 else DEFAULT_PORT
     advice = detect_firewall_advice(host, effective_port)
@@ -298,6 +317,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             deck_path=args.deck,
             admin_mode=args.admin_mode,
             admin_password=args.admin_password,
+            tls=True if args.tls else None,
+            tls_cert=args.tls_cert,
+            tls_key=args.tls_key,
             enable_preview=False if args.no_preview else None,
         )
     except ConfigError as exc:
@@ -324,14 +346,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     logger.debug(
-        "Mode debug: platform=%s session=%s profile=%s hud=%s touchpad=%s preview=%s admin_mode=%s backend=%s jump_mode=%s slides=%s window_source=%s",
+        "Mode debug: platform=%s session=%s profile=%s hud=%s pointer=%s preview=%s admin_mode=%s tls=%s backend=%s jump_mode=%s slides=%s window_source=%s",
         sys.platform,
         os.environ.get("XDG_SESSION_TYPE", ""),
         config.profile,
         config.presentation_hud,
-        config.touchpad_mode,
+        config.pointer_mode,
         config.enable_preview,
         config.admin_mode,
+        bool(config.tls or config.tls_cert),
         config.backend,
         presentation_state.jump_mode,
         presentation_state.total_slides,
@@ -368,6 +391,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     fw_session: TemporaryFirewallPort | None = None
     hotspot_session: HotspotSession | None = None
+    tls_session: TlsConfig | None = None
 
     def _handle_sigterm(signum: int, frame: object) -> None:
         logger.info("Received SIGTERM; shutting down")
@@ -408,7 +432,24 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if hs_res.fallback_advice:
                     print(f"[HOTSPOT] Tip: {hs_res.fallback_advice}")
 
-        url = f"http://{display_ip}:{actual_port}/{config.token}/"
+        if config.tls or config.tls_cert:
+            try:
+                tls_session = prepare_tls_config(
+                    tls_enabled=config.tls,
+                    tls_cert=config.tls_cert,
+                    tls_key=config.tls_key,
+                    lan_ip=display_ip,
+                )
+                if tls_session is not None:
+                    server.ssl_context = tls_session.create_ssl_context()
+                    server.is_tls = True
+            except TlsError as exc:
+                logger.error("TLS error: %s", exc)
+                print(f"TLS error: {exc}", file=sys.stderr)
+                return 2
+
+        scheme = "https" if server.is_tls else "http"
+        url = f"{scheme}://{display_ip}:{actual_port}/{config.token}/"
 
         if not args.no_firewall_check:
             candidate_fw = TemporaryFirewallPort(
@@ -447,6 +488,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"Admin Console: {url}admin (protected by preset admin password)")
         else:
             print(f"Admin Console: {url}admin (automatic: host + first connected device)")
+        if tls_session is not None:
+            cert_kind = "ephemeral self-signed" if tls_session.is_self_signed else "custom PEM"
+            print(f"TLS ({cert_kind}): SHA-256 {tls_session.sha256_fingerprint}")
 
         if not args.no_qr:
             qr = render_terminal_qr(url)
@@ -464,6 +508,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         server.state.close()
         server.server_close()
         backend.stop()
+        if tls_session is not None:
+            tls_session.cleanup()
         if fw_session is not None and not fw_session.close():
             print(
                 f"[FIREWALL] Note: could not auto-remove temporary port {actual_port}; "

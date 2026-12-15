@@ -1,0 +1,529 @@
+// Presentation HUD, live slide preview, SSE state sync, and All Slides modal
+
+const ICON_SPECS = {
+  powerpoint: { color: "#d24726", label: "P" },
+  impress: { color: "#e65100", label: "I" },
+  onlyoffice: { color: "#ea580c", label: "O" },
+  keynote: { color: "#0284c7", label: "K" },
+  slides: { color: "#eab308", label: "S" },
+  pdf: { color: "#dc2626", label: "PDF" },
+  browser: { color: "#2563eb", label: "W" },
+  terminal: { color: "#16a34a", label: ">_" },
+  editor: { color: "#7c3aed", label: "{}" },
+  window: { color: "#475569", label: "□" },
+};
+
+export function createPresenterController({
+  basePath,
+  openModal,
+  closeModal,
+  setStatus,
+  showToast,
+  haptic,
+}) {
+  const presenterBar = document.getElementById("presenter-bar");
+  const windowIconEl = document.getElementById("window-icon");
+  const windowTitleEl = document.getElementById("window-title");
+  const windowAppEl = document.getElementById("window-app");
+  const slideCounterEl = document.getElementById("slide-counter");
+  const slidesOpenBtn = document.getElementById("slides-open-btn");
+
+  const previewToggleBtn = document.getElementById("preview-toggle-btn");
+  const previewCard = document.getElementById("preview-card");
+  const previewEmpty = document.getElementById("preview-empty");
+  const previewSpinner = document.getElementById("preview-spinner");
+  const previewRefreshBtn = document.getElementById("preview-refresh-btn");
+
+  const slidesModal = document.getElementById("slides-modal");
+  const slidesGrid = document.getElementById("slides-grid");
+  const jumpInput = document.getElementById("jump-input");
+  const jumpGoBtn = document.getElementById("jump-go-btn");
+  const totalInput = document.getElementById("total-input");
+  const totalSaveBtn = document.getElementById("total-save-btn");
+  const jumpModeSelect = document.getElementById("jump-mode-select");
+
+  let previewImg = null;
+  let eventSource = null;
+  let fallbackPollTimer = null;
+  let presentationHud = false;
+  let previewEnabled = false;
+  let previewVisible = true;
+  let lastPreviewVersion = -1;
+  let lastPreviewKey = "";
+  let latestState = null;
+
+  function renderWindowIcon(iconKey) {
+    const spec = ICON_SPECS[iconKey] || ICON_SPECS.window;
+    const svgNS = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+
+    const rect = document.createElementNS(svgNS, "rect");
+    rect.setAttribute("width", "24");
+    rect.setAttribute("height", "24");
+    rect.setAttribute("rx", "6");
+    rect.setAttribute("fill", spec.color);
+    svg.appendChild(rect);
+
+    const text = document.createElementNS(svgNS, "text");
+    text.setAttribute("x", "12");
+    text.setAttribute("y", "16");
+    text.setAttribute("text-anchor", "middle");
+    text.setAttribute("fill", "#ffffff");
+    text.setAttribute("font-family", "sans-serif");
+    text.setAttribute("font-weight", "700");
+    text.setAttribute("font-size", spec.label.length > 2 ? "8.5" : "11");
+    text.textContent = spec.label;
+    svg.appendChild(text);
+
+    windowIconEl.replaceChildren(svg);
+  }
+
+  function ensurePreviewImg() {
+    if (previewImg) {
+      return previewImg;
+    }
+    const img = document.createElement("img");
+    img.id = "preview-img";
+    img.className = "preview-img";
+    img.alt = "Live slide preview";
+    img.hidden = true;
+    img.addEventListener("load", () => {
+      img.hidden = false;
+      previewEmpty.hidden = true;
+      previewCard.classList.remove("is-loading");
+      previewCard.classList.add("is-loaded");
+      if (previewSpinner) {
+        previewSpinner.hidden = true;
+      }
+    });
+    img.addEventListener("error", () => {
+      img.hidden = true;
+      previewEmpty.hidden = false;
+      previewCard.classList.remove("is-loading", "is-loaded");
+      if (previewSpinner) {
+        previewSpinner.hidden = true;
+      }
+    });
+    previewCard.insertBefore(img, previewEmpty);
+    previewImg = img;
+    return img;
+  }
+
+  function loadPreviewFrame(version, { force = false, deckSlide = null } = {}) {
+    if (!presentationHud || !previewEnabled || !previewVisible) {
+      return;
+    }
+    if (!force && deckSlide !== null) {
+      const key = `deck:${deckSlide}`;
+      if (key === lastPreviewKey) {
+        return;
+      }
+      lastPreviewKey = key;
+      const img = ensurePreviewImg();
+      previewCard.classList.add("is-loading");
+      if (previewSpinner) {
+        previewSpinner.hidden = false;
+      }
+      img.src = `${basePath}/api/slides/${deckSlide}/thumb`;
+      if (img.complete && img.naturalWidth > 0) {
+        previewCard.classList.remove("is-loading");
+        previewCard.classList.add("is-loaded");
+        if (previewSpinner) {
+          previewSpinner.hidden = true;
+        }
+      }
+      return;
+    }
+    if (
+      !force &&
+      version !== undefined &&
+      version === lastPreviewVersion &&
+      lastPreviewKey === `live:${version}`
+    ) {
+      return;
+    }
+    if (version !== undefined) {
+      lastPreviewVersion = version;
+    }
+    lastPreviewKey = force ? `force:${Date.now()}` : `live:${lastPreviewVersion}`;
+    previewCard.classList.add("is-loading");
+    if (previewSpinner) {
+      previewSpinner.hidden = false;
+    }
+    const qs = force ? `force=1&t=${Date.now()}` : `v=${lastPreviewVersion}`;
+    const img = ensurePreviewImg();
+    img.src = `${basePath}/api/preview?${qs}`;
+    if (img.complete && img.naturalWidth > 0) {
+      previewCard.classList.remove("is-loading");
+      previewCard.classList.add("is-loaded");
+      if (previewSpinner) {
+        previewSpinner.hidden = true;
+      }
+    }
+  }
+
+  function syncPreviewForState(state, { force = false } = {}) {
+    if (!state) {
+      loadPreviewFrame(undefined, { force: force || lastPreviewVersion < 0 });
+      return;
+    }
+    if (!force && state.preview_source === "deck" && state.thumbs_ready && state.current_slide) {
+      loadPreviewFrame(state.preview_version, { deckSlide: state.current_slide });
+    } else if (force || state.preview_version !== undefined) {
+      loadPreviewFrame(state.preview_version, { force });
+    }
+  }
+
+  function updatePreviewVisibility() {
+    const show = presentationHud && previewEnabled && previewVisible;
+    previewCard.hidden = !show;
+    previewToggleBtn.classList.toggle("active", show);
+    previewToggleBtn.setAttribute("aria-pressed", String(show));
+    if (show) {
+      syncPreviewForState(latestState, { force: !latestState && lastPreviewVersion < 0 });
+    }
+  }
+
+  function renderSlidesGrid(state) {
+    const slides = Array.isArray(state.slides) ? state.slides : [];
+    const cur = state.current_slide || 1;
+    const thumbsLoading = Boolean(state.thumbs_loading);
+    const deckSig =
+      `${thumbsLoading ? 1 : 0}|` +
+      slides.map((s) => `${s.number}:${s.has_thumbnail ? 1 : 0}:${s.title || ""}`).join("|");
+
+    if (slidesGrid.dataset.deckSig === deckSig && slidesGrid.children.length === slides.length) {
+      Array.from(slidesGrid.children).forEach((card, idx) => {
+        const num = slides[idx] ? slides[idx].number : idx + 1;
+        card.classList.toggle("current", num === cur);
+      });
+      return;
+    }
+
+    slidesGrid.dataset.deckSig = deckSig;
+    const frag = document.createDocumentFragment();
+    slides.forEach((slide, idx) => {
+      const card = document.createElement("button");
+      card.type = "button";
+      card.className = `slide-card${slide.number === cur ? " current" : ""}`;
+      card.style.setProperty("--stagger", String(Math.min(idx, 11)));
+
+      if (slide.has_thumbnail || thumbsLoading) {
+        const wrap = document.createElement("div");
+        wrap.className = "slide-thumb-wrap is-loading";
+        if (slide.has_thumbnail) {
+          const img = document.createElement("img");
+          img.className = "slide-thumb";
+          img.loading = "lazy";
+          img.alt = `Slide ${slide.number}`;
+          img.addEventListener("load", () => {
+            wrap.classList.remove("is-loading");
+            wrap.classList.add("is-loaded");
+          });
+          img.addEventListener("error", () => {
+            wrap.classList.remove("is-loading");
+            wrap.hidden = true;
+          });
+          img.src = `${basePath}/api/slides/${slide.number}/thumb`;
+          if (img.complete && img.naturalWidth > 0) {
+            wrap.classList.remove("is-loading");
+            wrap.classList.add("is-loaded");
+          }
+          wrap.appendChild(img);
+        }
+        card.appendChild(wrap);
+      }
+
+      const num = document.createElement("div");
+      num.className = "slide-num";
+      num.textContent = `#${slide.number}`;
+      card.appendChild(num);
+
+      const title = document.createElement("div");
+      title.className = "slide-title";
+      title.textContent = slide.title || `Slide ${slide.number}`;
+      card.appendChild(title);
+
+      card.addEventListener("click", async () => {
+        await jumpToSlide(slide.number);
+        closeModal(slidesModal);
+      });
+      frag.appendChild(card);
+    });
+    slidesGrid.replaceChildren(frag);
+  }
+
+  function renderPresenterState(state) {
+    latestState = state;
+    if (!presentationHud || !state) {
+      return;
+    }
+
+    const win = state.window || {};
+    renderWindowIcon(win.icon_key || "window");
+    windowTitleEl.textContent = win.title || state.deck_name || "No active window";
+    windowAppEl.textContent = win.app_id || (state.deck_name ? `Deck: ${state.deck_name}` : "Ready");
+
+    const cur = state.current_slide || 1;
+    const tot = state.total_slides;
+    slideCounterEl.textContent = tot ? `Slide ${cur} / ${tot}` : `Slide ${cur}`;
+
+    if (document.activeElement !== jumpInput) {
+      jumpInput.value = String(cur);
+    }
+    if (document.activeElement !== totalInput) {
+      totalInput.value = tot ? String(tot) : "";
+    }
+    if (state.jump_mode) {
+      jumpModeSelect.value = state.jump_mode;
+    }
+
+    syncPreviewForState(state);
+
+    if (!slidesModal.hidden) {
+      renderSlidesGrid(state);
+    }
+  }
+
+  async function fetchState() {
+    if (!presentationHud) {
+      return;
+    }
+    try {
+      const resp = await fetch(`${basePath}/api/state`);
+      if (!resp.ok) {
+        return;
+      }
+      renderPresenterState(await resp.json());
+    } catch (_) {}
+  }
+
+  async function jumpToSlide(targetSlide) {
+    const slideNum = Number.parseInt(targetSlide, 10);
+    if (!Number.isFinite(slideNum) || slideNum < 1) {
+      showToast("Enter a valid slide number");
+      return;
+    }
+    haptic();
+    try {
+      const resp = await fetch(`${basePath}/api/jump`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ slide: slideNum, jump_mode: jumpModeSelect.value }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        setStatus("error");
+        showToast(data.error || `HTTP ${resp.status}`);
+        return;
+      }
+      setStatus("connected");
+      renderPresenterState(data);
+    } catch (_) {
+      setStatus("error");
+      showToast("Connection lost");
+    }
+  }
+
+  async function updateSlideSettings(payload) {
+    try {
+      const resp = await fetch(`${basePath}/api/state`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        showToast(data.error || `HTTP ${resp.status}`);
+        return;
+      }
+      renderPresenterState(data);
+    } catch (_) {
+      showToast("Failed to update slide settings");
+    }
+  }
+
+  function openSlidesModal(triggerEl) {
+    slidesGrid.classList.remove("is-entering");
+    if (latestState) {
+      renderSlidesGrid(latestState);
+    }
+    void slidesGrid.offsetWidth;
+    slidesGrid.classList.add("is-entering");
+    openModal(slidesModal, triggerEl || slidesOpenBtn);
+    fetchState();
+  }
+
+  function connectEvents() {
+    if (!presentationHud) {
+      return;
+    }
+    if (eventSource) {
+      eventSource.close();
+      eventSource = null;
+    }
+    clearInterval(fallbackPollTimer);
+
+    if (typeof EventSource === "function") {
+      const es = new EventSource(`${basePath}/api/events`);
+      eventSource = es;
+      es.addEventListener("state", (evt) => {
+        try {
+          const data = JSON.parse(evt.data);
+          if (data.window) {
+            renderPresenterState(data);
+          } else {
+            if (data.preview_source === "deck" && data.thumbs_ready && data.current_slide) {
+              loadPreviewFrame(data.preview_version, { deckSlide: data.current_slide });
+            }
+            fetchState();
+          }
+          setStatus("connected");
+        } catch (_) {}
+      });
+      es.addEventListener("preview", (evt) => {
+        try {
+          const data = JSON.parse(evt.data);
+          if (latestState && latestState.preview_source === "deck" && latestState.thumbs_ready) {
+            return;
+          }
+          loadPreviewFrame(data.preview_version);
+        } catch (_) {}
+      });
+      es.onerror = () => {
+        setStatus("error");
+      };
+      return;
+    }
+
+    fetchState();
+    fallbackPollTimer = setInterval(() => {
+      if (document.visibilityState === "visible") {
+        fetchState();
+      }
+    }, 3000);
+  }
+
+  previewToggleBtn.addEventListener("click", () => {
+    previewVisible = !previewVisible;
+    updatePreviewVisibility();
+  });
+  previewRefreshBtn.addEventListener("click", () => {
+    loadPreviewFrame(undefined, { force: true });
+  });
+  slidesOpenBtn.addEventListener("click", () => openSlidesModal(slidesOpenBtn));
+
+  const slidesSheet = slidesModal.querySelector(".modal-sheet");
+  let modalStartX = null;
+  let modalStartY = null;
+  let allowModalSwipeDown = false;
+
+  function resetModalDrag() {
+    modalStartX = null;
+    modalStartY = null;
+    allowModalSwipeDown = false;
+    if (slidesSheet) {
+      slidesSheet.style.transform = "";
+      slidesSheet.style.transition = "";
+    }
+  }
+
+  slidesModal.addEventListener(
+    "touchstart",
+    (e) => {
+      if (e.touches.length !== 1) {
+        return;
+      }
+      const target = e.target;
+      if (target instanceof HTMLElement && target.closest("input, select")) {
+        allowModalSwipeDown = false;
+        return;
+      }
+      modalStartX = e.touches[0].clientX;
+      modalStartY = e.touches[0].clientY;
+      allowModalSwipeDown = !slidesGrid.contains(target) || slidesGrid.scrollTop <= 1;
+    },
+    { passive: true }
+  );
+
+  slidesModal.addEventListener(
+    "touchmove",
+    (e) => {
+      if (!allowModalSwipeDown || modalStartY === null || modalStartX === null || e.touches.length !== 1) {
+        return;
+      }
+      const dx = e.touches[0].clientX - modalStartX;
+      const dy = e.touches[0].clientY - modalStartY;
+      if (dy > 8 && dy > Math.abs(dx) * 1.1) {
+        e.preventDefault();
+        if (slidesSheet) {
+          slidesSheet.style.transition = "none";
+          slidesSheet.style.transform = `translateY(${Math.min(dy * 0.55, 160)}px)`;
+        }
+      }
+    },
+    { passive: false }
+  );
+
+  slidesModal.addEventListener(
+    "touchend",
+    (e) => {
+      if (modalStartX === null || modalStartY === null || e.changedTouches.length !== 1) {
+        resetModalDrag();
+        return;
+      }
+      const dx = e.changedTouches[0].clientX - modalStartX;
+      const dy = e.changedTouches[0].clientY - modalStartY;
+      const shouldClose = allowModalSwipeDown && dy > 55 && dy > Math.abs(dx) * 1.2;
+      if (shouldClose) {
+        modalStartX = null;
+        modalStartY = null;
+        allowModalSwipeDown = false;
+        haptic();
+        closeModal(slidesModal, { fromDrag: true });
+      } else {
+        resetModalDrag();
+      }
+    },
+    { passive: true }
+  );
+
+  slidesModal.addEventListener("touchcancel", resetModalDrag);
+
+  jumpGoBtn.addEventListener("click", () => jumpToSlide(jumpInput.value));
+  jumpInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      jumpToSlide(jumpInput.value);
+    }
+  });
+  totalSaveBtn.addEventListener("click", () => {
+    const tot = Number.parseInt(totalInput.value, 10);
+    if (Number.isFinite(tot) && tot >= 1) {
+      updateSlideSettings({ total_slides: tot });
+    }
+  });
+  jumpModeSelect.addEventListener("change", () => {
+    updateSlideSettings({ jump_mode: jumpModeSelect.value });
+  });
+
+  return {
+    applyConfig(config) {
+      presentationHud = Boolean(config.presentation_hud);
+      previewEnabled = Boolean(config.enable_preview);
+      presenterBar.hidden = !presentationHud;
+      previewToggleBtn.hidden = !(presentationHud && previewEnabled);
+      updatePreviewVisibility();
+    },
+    isHudEnabled: () => presentationHud,
+    hasEventSource: () => Boolean(eventSource),
+    fetchState,
+    connectEvents,
+    openSlidesModal: () => openSlidesModal(slidesOpenBtn),
+    hideAll() {
+      presenterBar.hidden = true;
+      previewToggleBtn.hidden = true;
+      previewCard.hidden = true;
+    },
+  };
+}

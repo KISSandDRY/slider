@@ -20,7 +20,7 @@ from phone_slider.backends.base import (
     try_linux_clipboard_type,
     try_linux_mpris_media,
 )
-from phone_slider.backends.factory import detect_backend_name
+from phone_slider.backends.factory import create_backend, detect_backend_name
 from phone_slider.backends.linux_wtype import WtypeBackend, build_wtype_args
 from phone_slider.backends.linux_xdotool import XdotoolBackend, format_xdotool_combo
 from phone_slider.backends.linux_ydotool import (
@@ -459,6 +459,82 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(cg.posted, 2)  # down + up
         self.assertEqual(cg.released, 2)
         self.assertEqual(len(cg.unicode_chunks[0]), len("Привіт"))
+
+    def test_backend_factory_macos_mouse_and_xdotool_paths(self) -> None:
+        mock = create_backend("mock")
+        self.assertEqual(mock.name, "mock")
+        with self.assertRaises(BackendError):
+            create_backend("nonexistent")
+
+        # MacOSBackend mouse move/click/scroll dispatch with mocked CG
+        class _FakeMouseCG:
+            def __init__(self) -> None:
+                self.mouse_events: list[int] = []
+                self.scroll_events: list[int] = []
+
+            def CGEventCreate(self, _src: object) -> int:
+                return 1
+
+            def CGEventGetLocation(self, _ev: int) -> tuple[float, float]:
+                class _Pt:
+                    x = 100.0
+                    y = 200.0
+
+                return _Pt()  # type: ignore[return-value]
+
+            def CGEventCreateMouseEvent(self, _src: object, ev_type: int, _pt: object, _btn: int) -> int:
+                self.mouse_events.append(ev_type)
+                return ev_type + 10
+
+            def CGEventCreateScrollWheelEvent(self, _src: object, _unit: int, _cnt: int, dy: int) -> int:
+                self.scroll_events.append(dy)
+                return 99
+
+            def CGEventPost(self, _tap: int, _ev: int) -> None:
+                pass
+
+            def CFRelease(self, _ev: int) -> None:
+                pass
+
+        m_cg = _FakeMouseCG()
+        mac = MacOSBackend(cg=m_cg, check_accessibility=False)
+        mac.move_mouse(5, -3)
+        mac.click_mouse("right")
+        mac.scroll_mouse(2)
+        self.assertEqual(len(m_cg.mouse_events), 3)  # move + right_down + right_up
+        self.assertEqual(m_cg.scroll_events, [2])
+        with self.assertRaises(BackendError):
+            mac.click_mouse("extra")
+
+        # XdotoolBackend mouse move/click/scroll dispatch
+        with patch("phone_slider.backends.linux_xdotool.run_input_command") as run_xdo:
+            x_backend = XdotoolBackend()
+            x_backend._xdotool_bin = "/usr/bin/xdotool"
+            x_backend.move_mouse(4, 6)
+            x_backend.click_mouse("middle")
+            x_backend.scroll_mouse(-2)
+            self.assertEqual(run_xdo.call_count, 3)
+
+        # YdotoolBackend fallback when uinput emits OSError
+        y_backend = YdotoolBackend(auto_start_daemon=False)
+        y_backend._ydotool_bin = "/usr/bin/ydotool"
+
+        class _BrokenUInput(_UInputMouse):
+            def __init__(self) -> None:
+                super().__init__(fd=1)
+
+            def move(self, _dx: int, _dy: int) -> None:
+                raise OSError("broken pipe")
+
+            def close(self) -> None:
+                self._fd = None
+
+        y_backend._uinput_probed = True
+        y_backend._uinput_mouse = _BrokenUInput()
+        with patch("phone_slider.backends.linux_ydotool.run_input_command") as run_ydo:
+            y_backend.move_mouse(3, 4)
+            run_ydo.assert_called_once()
+        self.assertIsNone(y_backend._uinput_mouse)
 
 
 if __name__ == "__main__":

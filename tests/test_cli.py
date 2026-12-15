@@ -35,6 +35,52 @@ class CliTests(unittest.TestCase):
             self.assertTrue(log_path.exists())
             self.assertIn("Configuration error", log_path.read_text(encoding="utf-8"))
 
+    def test_cli_invalid_tls_pair_returns_code_2(self) -> None:
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            rc = main(["--tls-cert", "/tmp/only-cert.pem"])
+        self.assertEqual(rc, 2)
+        self.assertIn("tls_cert", err_buf.getvalue())
+
+    def test_cli_main_startup_with_tls_and_password_admin(self) -> None:
+        from unittest.mock import MagicMock, patch
+
+        fake_srv = MagicMock()
+        fake_srv.server_address = ("127.0.0.1", 41458)
+        fake_srv.is_tls = False
+        fake_srv.serve_forever.side_effect = KeyboardInterrupt
+
+        fake_tls = MagicMock()
+        fake_tls.is_self_signed = True
+        fake_tls.sha256_fingerprint = "AA:BB:CC"
+        fake_tls.create_ssl_context.return_value = MagicMock()
+
+        out_buf = io.StringIO()
+        with (
+            patch("phone_slider.cli.create_backend") as mk_backend,
+            patch("phone_slider.cli.create_server", return_value=fake_srv),
+            patch("phone_slider.cli.prepare_tls_config", return_value=fake_tls),
+            contextlib.redirect_stdout(out_buf),
+        ):
+            mk_backend.return_value.name = "mock"
+            rc = main(
+                [
+                    "--host",
+                    "127.0.0.1",
+                    "--no-qr",
+                    "--no-firewall-check",
+                    "--tls",
+                    "--admin-password",
+                    "cli-pass",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        text = out_buf.getvalue()
+        self.assertIn("https://127.0.0.1:41458/", text)
+        self.assertIn("protected by preset admin password", text)
+        self.assertIn("SHA-256 AA:BB:CC", text)
+        fake_tls.cleanup.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

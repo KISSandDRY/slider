@@ -14,8 +14,10 @@ A lightweight, secure, cross-platform Wi-Fi remote control that turns your phone
 - **Desktop Remote Mode (`remote` profile, alias `touchpad`):**
   - Turn your phone screen into a full wireless desktop remote with a large touchpad (low-latency WebSocket + direct kernel `/dev/uinput` mouse streaming on Linux, cursor movement, tap-to-click, two-finger scroll/right-click, **Natural / Regular scroll toggle** via `--scroll-mode`, adjustable cursor speed, and physical click buttons), a **pop-out mobile keyboard** (`⌨ Keys` for multilingual Android/iOS soft-keyboard typing and shortcut chips like `Ctrl+C`/`Alt+Tab`), and quick volume/media/escape controls.
 - **Admin Console & Live Telemetry (`/<token>/admin`):**
-  - Logs client IP, hostname (non-blocking DNS + DHCP lease lookup), MAC address (ARP/neighbor table), and device/browser hint, plus a live in-memory server log stream.
-  - **Two Admin Modes:** **Automatic first-join (default)** grants Admin Console access (`🛡` button and `/<token>/admin`) only to the host (`127.0.0.1`) and the first connected device; or set `--admin-password <secret>` so every friend uses the regular QR link while anyone opening `/<token>/admin` can unlock the Admin Console (with client monitoring, live logs, and non-admin client block/unblock controls).
+  - Logs client IP, hostname (non-blocking DNS + DHCP lease lookup), MAC address (ARP/neighbor table), and device/browser hint, plus a live searchable/exportable in-memory server log stream.
+  - **Two Admin Modes:** **Automatic first-join (default)** grants Admin Console access (`🛡` button and `/<token>/admin`) only to the host (`127.0.0.1`) and the first connected device; or set `--admin-password <secret>` so every friend uses the regular QR link while anyone opening `/<token>/admin` can unlock the Admin Console (with client **Mute**, **Kick**, **Ban/Unban**, **Make Admin**, and **Release IP Lock** controls).
+- **Optional LAN HTTPS/WSS (`--tls` / `--tls-cert` / `--tls-key`):**
+  - Pass `--tls` for an automatic per-session self-signed ECDSA certificate via `openssl` (encrypts LAN HTTP/WebSockets and unlocks mobile `wakeLock`), or pass `--tls-cert` & `--tls-key` to use an existing Let's Encrypt, `mkcert`, or custom CA certificate cleanly.
 - **General & Customizable:**
   - Built-in profiles: `presentation` (default), `remote` (alias `touchpad`), `simple`, `media`, and `navigation`.
   - Custom `.toml` or `.json` layouts with custom buttons, colors, icons, sizes, and key combinations (e.g. `["ctrl", "f5"]`).
@@ -31,7 +33,7 @@ A lightweight, secure, cross-platform Wi-Fi remote control that turns your phone
 
 | `presentation` (default) | `simple` | `media` | `navigation` | `remote` (`touchpad`) |
 | :---: | :---: | :---: | :---: | :---: |
-| ![Presentation Remote](docs/screenshots/presentation.png) | ![Simple Remote](docs/screenshots/simple.png) | ![Media Remote](docs/screenshots/media.png) | ![Navigation Remote](docs/screenshots/navigation.png) | ![Desktop Remote](docs/screenshots/touchpad.png) |
+| ![Presentation Remote](docs/screenshots/presentation.png) | ![Simple Remote](docs/screenshots/simple.png) | ![Media Remote](docs/screenshots/media.png) | ![Navigation Remote](docs/screenshots/navigation.png) | ![Desktop Remote](docs/screenshots/remote.png) |
 | `python main.py` | `python main.py -p simple` | `python main.py -p media` | `python main.py -p navigation` | `python main.py -p remote` |
 
 ## Quick Start & Dependency Management
@@ -96,8 +98,11 @@ python main.py --hotspot
 # Desktop Remote (touchpad + pop-out phone keyboard + volume/media controls; alias: touchpad)
 python main.py --profile remote --scroll-mode regular
 
-# Multi-user remote with password-protected Admin Console at http://<ip>:<port>/<token>/admin
-python main.py --no-ip-lock --admin-password mysecret
+# Multi-user remote with password-protected Admin Console at https://<ip>:<port>/<token>/admin
+python main.py --no-ip-lock --admin-password mysecret --tls
+
+# Use an existing Let's Encrypt or mkcert PEM certificate chain
+python main.py --tls-cert fullchain.pem --tls-key privkey.pem
 
 # Write detailed debug logs to a file
 python main.py --log-level debug --log-file phone-slider.log
@@ -220,15 +225,18 @@ phone_slider/
 │   ├── events.py               # Thread-safe EventBus pub/sub for SSE & cache invalidation
 │   ├── firewall.py             # Cross-distro Linux, Windows & macOS firewall advisor
 │   ├── hotspot.py              # Temporary Wi-Fi hotspot & AP+STA capability checks
+│   ├── log_buffer.py           # Bounded in-memory log ring buffer for Admin Console
 │   ├── network.py              # Offline-safe LAN IP & QR helpers
 │   ├── presentation.py         # .pptx/.odp/.pdf deck loader, auto-discovery, thumbnails, and jump state
 │   ├── preview.py              # Event-driven live active-window slide preview capture & ETag cache
 │   ├── qr.py                   # Built-in pure-Python QR code encoder
-│   ├── server.py               # ThreadingHTTPServer (HTTP/1.1), SSE & WebSocket streaming, API routing
+│   ├── server.py               # ThreadingHTTPServer (HTTP/HTTPS), WS/SSE & routing
+│   ├── state.py                # Thread-safe ServerState, admin/ban/mute, mouse coalescing
+│   ├── tls.py                  # Custom PEM & automatic ephemeral LAN HTTPS certificate helpers
 │   ├── window_info.py          # Cross-platform active window title/icon inspector
 │   ├── ws.py                   # Pure-Python RFC 6455 WebSocket framing helper
 │   ├── backends/               # Windows SendInput, macOS CGEvent, Linux ydotool/xdotool/wtype, Mock
-│   └── web/                    # Mobile HTML/CSS/JS remote UI & SVG favicon
+│   └── web/                    # ES-module remote & Admin Console UI + SVG favicon
 └── tests/                      # Automated unit & integration tests
 ```
 

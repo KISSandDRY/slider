@@ -21,6 +21,8 @@ from phone_slider.server import create_server
 from phone_slider.ws import (
     OP_CLOSE,
     OP_CONT,
+    OP_PING,
+    OP_PONG,
     OP_TEXT,
     WebSocketError,
     compute_accept_key,
@@ -59,12 +61,18 @@ class WebSocketTests(unittest.TestCase):
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
         )
 
-        # Fragmented client text frame reassembles cleanly
-        raw = _client_ws_frame(OP_TEXT, b"Hello ", fin=False) + _client_ws_frame(
-            OP_CONT, b"WS", fin=True
+        # Fragmented client text frame with interleaved OP_PING control frame
+        raw = (
+            _client_ws_frame(OP_TEXT, b"Hello ", fin=False)
+            + _client_ws_frame(OP_PING, b"hb", fin=True)
+            + _client_ws_frame(OP_CONT, b"WS", fin=True)
         )
         msg = read_ws_frame(io.BytesIO(raw))
         self.assertEqual(msg, (OP_TEXT, b"Hello WS"))
+
+        # Fragmented message interrupted by OP_CLOSE yields OP_CLOSE cleanly
+        aborted = _client_ws_frame(OP_TEXT, b"Hello ", fin=False) + _client_ws_frame(OP_CLOSE, b"")
+        self.assertEqual(read_ws_frame(io.BytesIO(aborted)), (OP_CLOSE, b""))
 
         # Unmasked client frames are rejected
         with self.assertRaises(WebSocketError):
@@ -76,6 +84,14 @@ class WebSocketTests(unittest.TestCase):
 
         encoded = encode_ws_frame(OP_TEXT, b"ok")
         self.assertEqual(encoded, b"\x81\x02ok")
+
+        # 16-bit (126..65535) and 64-bit (>=65536) frame length encoding/decoding
+        medium = b"a" * 300
+        self.assertEqual(read_ws_frame(io.BytesIO(_client_ws_frame(OP_TEXT, medium))), (OP_TEXT, medium))
+        med_srv = encode_ws_frame(OP_TEXT, medium)
+        self.assertEqual(med_srv[1], 126)
+        large_srv = encode_ws_frame(OP_TEXT, b"b" * 70000)
+        self.assertEqual(large_srv[1], 127)
 
     def test_server_websocket_streaming_coalescing_and_unicode_typing(self) -> None:
         token = "ws-secret-tok"
@@ -161,6 +177,66 @@ class WebSocketTests(unittest.TestCase):
             finally:
                 ws1.close()
                 ws2.close()
+
+            # Cross-origin WebSocket upgrade rejected (CSWSH guard)
+            with socket.create_connection(("127.0.0.1", port), timeout=3) as evil_sock:
+                evil_sock.sendall(
+                    (
+                        f"GET /{token}/ws HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{port}\r\n"
+                        "Origin: https://evil.example\r\n"
+                        "Upgrade: websocket\r\n"
+                        "Connection: Upgrade\r\n"
+                        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+                    ).encode("ascii")
+                )
+                self.assertIn(b"403", evil_sock.recv(1024).split(b"\r\n", 1)[0])
+
+            # WS errors (invalid JSON, empty text) and mute enforcement
+            ws3 = connect_ws()
+            try:
+                ws3.sendall(_client_ws_frame(OP_PING, b"p"))
+                ws3.sendall(_client_ws_frame(OP_TEXT, b"{not json"))
+                ws3.sendall(_client_ws_frame(OP_TEXT, json.dumps({"t": "kt", "text": ""}).encode()))
+                server.state.set_client_muted("127.0.0.2_unused", True)
+                with server.state._ip_lock:
+                    server.state._muted_ips.add("127.0.0.1")
+                ws3.sendall(
+                    _client_ws_frame(OP_TEXT, json.dumps({"t": "kt", "text": "blocked"}).encode())
+                )
+                ws3.sendall(_client_ws_frame(OP_CLOSE, b""))
+
+                received = b""
+                ws3.settimeout(1.0)
+                while True:
+                    try:
+                        chunk = ws3.recv(4096)
+                        if not chunk:
+                            break
+                        received += chunk
+                    except OSError:
+                        break
+                self.assertIn(bytes([0x80 | OP_PONG]), received)
+                self.assertIn(b"Invalid JSON message", received)
+                self.assertIn(b"Input muted by admin", received)
+                self.assertNotIn("blocked", backend.typed_texts)
+            finally:
+                ws3.close()
+
+            # Kicking/banning an IP terminates its active WebSocket socket immediately
+            ws4 = connect_ws()
+            try:
+                wait_reg = time.monotonic() + 1.0
+                while time.monotonic() < wait_reg and not server.state._ws_sockets:
+                    time.sleep(0.01)
+                with server.state._ws_lock:
+                    for sock in list(server.state._ws_sockets):
+                        server.state._ws_sockets[sock] = "198.51.100.88"
+                server.state.kick_client("198.51.100.88")
+                ws4.settimeout(1.0)
+                self.assertEqual(ws4.recv(1024), b"")
+            finally:
+                ws4.close()
         finally:
             server.shutdown()
             server.server_close()

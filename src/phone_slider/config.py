@@ -175,9 +175,12 @@ class RemoteConfig:
     scroll_mode: str = "natural"
     deck_path: str | None = None
     presentation_hud: bool | None = None
-    touchpad_mode: bool | None = None
+    pointer_mode: bool | None = None
     admin_mode: str = "first"
     admin_password: str | None = None
+    tls: bool = False
+    tls_cert: str | None = None
+    tls_key: str | None = None
     enable_preview: bool = True
 
     def __post_init__(self) -> None:
@@ -211,13 +214,15 @@ class RemoteConfig:
             )
         if self.admin_mode == "password" and not self.admin_password:
             raise ConfigError("'admin_mode = password' requires a non-empty 'admin_password'.")
+        if bool(self.tls_cert) != bool(self.tls_key):
+            raise ConfigError("Both 'tls_cert' and 'tls_key' must be provided together.")
 
         self.profile = PROFILE_ALIASES.get(self.profile, self.profile)
         profile_def = get_profile(self.profile)
         if self.presentation_hud is None:
             self.presentation_hud = self.profile == "presentation"
-        if self.touchpad_mode is None:
-            self.touchpad_mode = self.profile == "remote"
+        if self.pointer_mode is None:
+            self.pointer_mode = self.profile == "remote"
         if self.title is None or not self.title.strip():
             self.title = profile_def.title
         if not self.actions:
@@ -258,7 +263,7 @@ class RemoteConfig:
             "title": self.title,
             "profile": self.profile,
             "presentation_hud": bool(self.presentation_hud),
-            "touchpad_mode": bool(self.touchpad_mode),
+            "pointer_mode": bool(self.pointer_mode),
             "scroll_mode": self.scroll_mode,
             "enable_preview": bool(self.enable_preview),
             "admin_mode": self.admin_mode,
@@ -353,6 +358,9 @@ def build_config(
     deck_path: str | None = None,
     admin_mode: str | None = None,
     admin_password: str | None = None,
+    tls: bool | None = None,
+    tls_cert: str | None = None,
+    tls_key: str | None = None,
     enable_preview: bool | None = None,
 ) -> RemoteConfig:
     """Build a validated RemoteConfig from defaults, optional file, and CLI overrides."""
@@ -404,13 +412,16 @@ def build_config(
         scroll_mode=scroll_mode if scroll_mode is not None else str(raw.get("scroll_mode", "natural")),
         deck_path=deck_path if deck_path is not None else raw.get("deck_path"),
         presentation_hud=raw.get("presentation_hud"),
-        touchpad_mode=raw.get("touchpad_mode"),
+        pointer_mode=raw.get("pointer_mode") if "pointer_mode" in raw else raw.get("touchpad_mode"),
         admin_mode=(
             admin_mode
             if admin_mode is not None
             else str(raw.get("admin_mode", "password" if admin_password else "first"))
         ),
         admin_password=(admin_password if admin_password is not None else raw.get("admin_password")),
+        tls=tls if tls is not None else bool(raw.get("tls", False)),
+        tls_cert=tls_cert if tls_cert is not None else raw.get("tls_cert"),
+        tls_key=tls_key if tls_key is not None else raw.get("tls_key"),
         enable_preview=(
             enable_preview if enable_preview is not None else bool(raw.get("enable_preview", True))
         ),

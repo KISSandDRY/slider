@@ -102,8 +102,9 @@ size = "large"
         cfg = RemoteConfig(profile="touchpad")
         self.assertEqual(cfg.profile, "remote")
         self.assertEqual(cfg.title, "Desktop Remote")
-        self.assertTrue(cfg.touchpad_mode)
+        self.assertTrue(cfg.pointer_mode)
         self.assertEqual(cfg.to_public_dict()["profile"], "remote")
+        self.assertTrue(cfg.to_public_dict()["pointer_mode"])
 
     def test_admin_modes_and_password_validation(self) -> None:
         default_cfg = RemoteConfig()

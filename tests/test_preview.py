@@ -117,6 +117,39 @@ class PreviewTests(unittest.TestCase):
         self.assertLess(ncc_similarity(top_sig[0], bot_sig[0]), 0.3)
         self.assertLess(ncc_similarity(top_sig[0], right_sig[0]), 0.3)
 
+    def test_capture_x11_macos_and_pnm_decoder(self) -> None:
+        from phone_slider.preview import decode_grayscale_grid
+
+        with patch.dict("os.environ", {"DISPLAY": ":0", "WAYLAND_DISPLAY": ""}, clear=False):
+            res = capture_window_preview(
+                WindowInfo(title="Talk", wid=12345),
+                platform="linux",
+                which=lambda n: "/usr/bin/import" if n == "import" else None,
+                run=lambda cmd, **_kw: SimpleNamespace(returncode=0, stdout=b"JPEGX", stderr=b""),
+            )
+        self.assertEqual(res, (b"JPEGX", "image/jpeg"))
+
+        def fake_mac(cmd: list[str], **_kw: object) -> SimpleNamespace:
+            Path(cmd[-1]).write_bytes(b"MJPG")
+            return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+        res_mac = capture_window_preview(
+            WindowInfo(title="Keynote"),
+            platform="darwin",
+            which=lambda n: "/usr/sbin/screencapture" if n == "screencapture" else None,
+            run=fake_mac,
+        )
+        self.assertEqual(res_mac, (b"MJPG", "image/jpeg"))
+
+        # Decode P5 PGM and P6 PPM grayscale cleanly
+        pgm = b"P5\n2 2\n255\n\x10\x20\x30\x40"
+        self.assertEqual(decode_grayscale_grid(pgm), (2, 2, b"\x10\x20\x30\x40"))
+        ppm = b"P6\n1 1\n255\n\xff\x00\x00"
+        decoded_ppm = decode_grayscale_grid(ppm)
+        self.assertIsNotNone(decoded_ppm)
+        assert decoded_ppm is not None
+        self.assertEqual(decoded_ppm[:2], (1, 1))
+
 
 if __name__ == "__main__":
     unittest.main()

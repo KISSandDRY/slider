@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -193,12 +194,16 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(raw)["current_slide"], 12)
 
-        status, _, raw = self._request("GET", f"/{self.token}/api/debug")
+        status, _, raw = self._request("GET", f"/{self.token}/api/admin/state")
         self.assertEqual(status, 200)
-        debug_data = json.loads(raw)
-        self.assertEqual(debug_data["profile"], "presentation")
+        admin_data = json.loads(raw)
+        self.assertEqual(admin_data["profile"], "presentation")
         self.assertNotIn(self.token, raw.decode())
-        self.assertGreaterEqual(len(debug_data["clients"]), 1)
+        self.assertGreaterEqual(len(admin_data["clients"]), 1)
+
+        # Legacy /api/debug route removed cleanly in favor of /api/admin/state.
+        status_legacy, _, _ = self._request("GET", f"/{self.token}/api/debug")
+        self.assertEqual(status_legacy, 404)
 
         status, _, _ = self._request("POST", f"/{self.token}/prev")
         self.assertEqual(status, 204)
@@ -217,7 +222,7 @@ class ServerTests(unittest.TestCase):
         self.assertTrue(self.server.state.authorize(self.token, "192.168.1.10"))
         self.assertFalse(self.server.state.authorize(self.token, "192.168.1.20"))
 
-    def test_admin_first_join_mode_and_client_blocking(self) -> None:
+    def test_admin_first_join_ban_kick_mute_and_transfer(self) -> None:
         self.assertEqual(self.config.admin_mode, "first")
         # Host loopback has admin access without claiming the first remote phone slot.
         self.assertTrue(self.server.state.is_admin_request("127.0.0.1"))
@@ -245,22 +250,47 @@ class ServerTests(unittest.TestCase):
             self.assertTrue(multi_cfg.to_public_dict(is_admin=True)["is_admin"])
             self.assertFalse(multi_cfg.to_public_dict(is_admin=False)["is_admin"])
 
-            # Cannot block host loopback or active admin
-            with self.assertRaises(ValueError):
-                state.set_client_blocked("127.0.0.1", True)
-            with self.assertRaises(ValueError):
-                state.set_client_blocked("203.0.113.10", True)
+            # Cannot ban, kick, or mute host loopback or active admin
+            for fn in (
+                lambda ip: state.set_client_banned(ip, True),
+                lambda ip: state.set_client_muted(ip, True),
+                state.kick_client,
+            ):
+                with self.assertRaises(ValueError):
+                    fn("127.0.0.1")
+                with self.assertRaises(ValueError):
+                    fn("203.0.113.10")
 
-            # Block second client, verify denied, then unblock
-            state.set_client_blocked("203.0.113.11", True)
+            # Mute/unmute tracks state cleanly
+            state.set_client_muted("203.0.113.11", True)
+            self.assertTrue(state.is_client_muted("203.0.113.11"))
+            state.set_client_muted("203.0.113.11", False)
+            self.assertFalse(state.is_client_muted("203.0.113.11"))
+
+            # Kick clears lock and permits rejoin
+            state.authorized_ip = "203.0.113.11"
+            state.kick_client("203.0.113.11")
+            self.assertIsNone(state.authorized_ip)
+            self.assertTrue(state.authorize(self.token, "203.0.113.11"))
+
+            # Ban second client, verify denied, then unban and transfer admin
+            state.set_client_banned("203.0.113.11", True)
             self.assertFalse(state.authorize(self.token, "203.0.113.11"))
-            snapshot = state.get_debug_snapshot()
+            snapshot = state.get_admin_snapshot()
             by_ip = {c["ip"]: c for c in snapshot["clients"]}
             self.assertEqual(by_ip["203.0.113.10"]["role"], "admin")
-            self.assertTrue(by_ip["203.0.113.11"]["blocked"])
+            self.assertTrue(by_ip["203.0.113.11"]["banned"])
 
-            state.set_client_blocked("203.0.113.11", False)
+            state.set_client_banned("203.0.113.11", False)
             self.assertTrue(state.authorize(self.token, "203.0.113.11"))
+            state.transfer_admin("203.0.113.11")
+            self.assertEqual(state.admin_ip, "203.0.113.11")
+            self.assertTrue(state.is_admin_request("203.0.113.11"))
+            self.assertFalse(state.is_admin_request("203.0.113.10"))
+
+            state.authorized_ip = "203.0.113.11"
+            self.assertEqual(state.release_ip_lock(), "203.0.113.11")
+            self.assertIsNone(state.authorized_ip)
         finally:
             state.close()
 
@@ -298,9 +328,9 @@ class ServerTests(unittest.TestCase):
             st, _, html = req("GET", "/pw-tok/admin")
             self.assertEqual(st, 200)
             self.assertIn(b"admin-login-card", html)
-            st, _, js = req("GET", "/pw-tok/admin/app.js")
+            st, _, admin_js = req("GET", "/pw-tok/admin/admin.js")
             self.assertEqual(st, 200)
-            self.assertIn(b"/api/admin/login", js)
+            self.assertIn(b"/api/admin/", admin_js)
 
             # Admin endpoints require cookie session even on loopback in password mode
             st, _, raw_cfg = req("GET", "/pw-tok/api/config")
@@ -357,10 +387,85 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(st, 200)
             st, _, _ = req("GET", "/pw-tok/api/admin/state", headers={"Cookie": cookie_pair})
             self.assertEqual(st, 403)
+
+            # Admin login rate limit (5 failures -> 6th attempt returns 429) + session TTL expiry
+            for _ in range(5):
+                st_fail, _, _ = req(
+                    "POST",
+                    "/pw-tok/api/admin/login",
+                    body=json.dumps({"password": "bad"}).encode(),
+                    headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(st_fail, 403)
+            st_429, _, _ = req(
+                "POST",
+                "/pw-tok/api/admin/login",
+                body=json.dumps({"password": "bad"}).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st_429, 429)
+
+            # Session TTL expiry invalidates existing sessions
+            with pw_srv.state._admin_lock:
+                pw_srv.state._admin_failures.clear()
+                pw_srv.state._admin_sessions["expired-tok"] = 0.0
+            self.assertFalse(pw_srv.state.is_admin_request("127.0.0.1", "ps_admin=expired-tok"))
         finally:
             pw_srv.shutdown()
             pw_srv.server_close()
             pw_thread.join(timeout=2)
+
+    def test_token_brute_force_429_and_admin_http_client_controls(self) -> None:
+        # Simulate token failures reaching cooldown threshold
+        for _ in range(20):
+            self.server.state.record_token_failure("127.0.0.1")
+        st, _, _ = self._request("GET", f"/{self.token}/api/health")
+        self.assertEqual(st, 429)
+        with self.server.state._admin_lock:
+            self.server.state._token_failures.clear()
+
+        # Mute/unmute HTTP returns 423 Locked for input endpoints
+        with self.server.state._ip_lock:
+            self.server.state._muted_ips.add("127.0.0.1")
+        st, _, raw = self._request("POST", f"/{self.token}/api/trigger/next")
+        self.assertEqual(st, 423)
+        self.assertIn("muted", json.loads(raw)["error"].lower())
+        with self.server.state._ip_lock:
+            self.server.state._muted_ips.clear()
+
+        # Observe a simulated remote IP and control via HTTP admin endpoints
+        self.server.state.authorize(self.token, "127.0.0.1")
+        with self.server.state._ip_lock:
+            self.server.state.authorized_ip = None
+        self.server.state.config.lock_ip = False
+        self.server.state.authorize(self.token, "198.51.100.5", user_agent="Android")
+        self.server.state.authorize(self.token, "198.51.100.6", user_agent="iPhone")
+
+        for endpoint, body, expected_status in (
+            ("clients/mute", {"ip": "198.51.100.6", "muted": True}, 200),
+            ("clients/kick", {"ip": "198.51.100.6"}, 200),
+            ("clients/ban", {"ip": "198.51.100.6", "banned": True}, 200),
+            ("clients/ban", {"ip": "198.51.100.6", "banned": False}, 200),
+            ("transfer", {"ip": "198.51.100.6"}, 200),
+            ("ip-lock/release", {}, 200),
+        ):
+            st, _, _ = self._request(
+                "POST",
+                f"/{self.token}/api/admin/{endpoint}",
+                body=json.dumps(body).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st, expected_status, f"Unexpected status for {endpoint}")
+        self.assertEqual(self.server.state.admin_ip, "198.51.100.6")
+
+        with patch("phone_slider.state.MAX_FAILURE_IPS", 2):
+            store: dict[str, list[float]] = {}
+            from phone_slider.state import _record_window_failure
+
+            _record_window_failure(store, "1.1.1.1", 10.0)
+            _record_window_failure(store, "2.2.2.2", 11.0)
+            _record_window_failure(store, "3.3.3.3", 12.0)
+            self.assertEqual(len(store), 2)
 
     def test_backend_error_returns_500(self) -> None:
         self.server.state.backend = _FailingBackend()

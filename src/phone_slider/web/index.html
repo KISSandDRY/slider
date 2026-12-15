@@ -7,6 +7,7 @@
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <title>Phone Slider</title>
   <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="admin.css">
 </head>
 <body>
   <header class="topbar">
@@ -19,7 +20,7 @@
       <span id="swipe-hint" class="swipe-hint" hidden>Swipe ◀ / ▶</span>
       <button id="preview-toggle-btn" class="text-pill" type="button" aria-pressed="false" hidden>Preview</button>
       <button id="kbd-toggle-btn" class="text-pill" type="button" aria-pressed="false" hidden>⌨ Keys</button>
-      <button id="debug-btn" class="icon-pill" type="button" title="Admin Console" aria-label="Admin Console" hidden>🛡</button>
+      <button id="admin-btn" class="icon-pill" type="button" title="Admin Console" aria-label="Admin Console" hidden>🛡</button>
     </div>
   </header>
 
@@ -43,9 +44,9 @@
     <button id="preview-refresh-btn" class="preview-refresh-btn" type="button" title="Refresh preview" aria-label="Refresh preview">↻</button>
   </section>
 
-  <section id="touchpad-panel" class="touchpad-panel" hidden>
-    <div id="touchpad-surface" class="touchpad-surface">
-      <div class="touchpad-hint">
+  <section id="pointer-panel" class="pointer-panel" hidden>
+    <div id="pointer-surface" class="pointer-surface">
+      <div class="pointer-hint">
         <span>Drag: Move cursor</span>
         <span>Tap: Left click • 2-finger tap: Right • 2-finger drag: Scroll</span>
       </div>
@@ -83,11 +84,11 @@
       <button id="mouse-mid-btn" class="mouse-btn mid" type="button">Mid</button>
       <button id="mouse-right-btn" class="mouse-btn" type="button">Right Click</button>
     </div>
-    <div class="touchpad-settings">
+    <div class="pointer-settings">
       <label class="speed-bar">
         <span>Speed</span>
-        <input id="touchpad-speed" type="range" min="0.5" max="3.0" step="0.25" value="1.5">
-        <span id="touchpad-speed-val">1.5x</span>
+        <input id="pointer-speed" type="range" min="0.5" max="3.0" step="0.25" value="1.5">
+        <span id="pointer-speed-val">1.5x</span>
       </label>
       <div class="segmented" role="group" aria-label="Scroll direction">
         <button id="scroll-natural-btn" class="seg-btn active" type="button" aria-pressed="true" data-scroll-mode="natural">Natural</button>
@@ -163,20 +164,20 @@
     <div id="admin-page-host" class="admin-page-host"></div>
   </section>
 
-  <div id="debug-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="debug-modal-title" hidden>
-    <div class="modal-backdrop" data-close="debug-modal"></div>
+  <div id="admin-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="admin-modal-title" hidden>
+    <div class="modal-backdrop" data-close="admin-modal"></div>
     <div class="modal-sheet">
       <div class="modal-header">
-        <h2 id="debug-modal-title">Admin Console</h2>
-        <button class="modal-close" type="button" data-close="debug-modal" aria-label="Close">✕</button>
+        <h2 id="admin-modal-title">Admin Console</h2>
+        <button class="modal-close" type="button" data-close="admin-modal" aria-label="Close">✕</button>
       </div>
       <div id="admin-modal-host" class="admin-modal-host">
         <div id="admin-console-panel" class="admin-console-panel">
-          <div class="debug-toolbar">
-            <span id="debug-status-summary" class="debug-summary">Host diagnostics</span>
+          <div class="admin-toolbar">
+            <span id="admin-status-summary" class="admin-summary">Host diagnostics</span>
             <div class="admin-toolbar-actions">
               <a id="admin-open-full-link" class="mini-btn admin-nav-link" href="admin">Open /admin</a>
-              <button id="debug-refresh-btn" class="mini-btn" type="button">Refresh</button>
+              <button id="admin-refresh-btn" class="mini-btn" type="button">Refresh</button>
             </div>
           </div>
           <div class="segmented admin-tabs" role="tablist" aria-label="Admin Console sections">
@@ -185,14 +186,14 @@
             <button class="seg-btn" type="button" role="tab" aria-selected="false" data-admin-tab="logs">Logs</button>
           </div>
           <div id="admin-tab-status" class="admin-tab-pane">
-            <div id="debug-cards" class="debug-cards">Loading...</div>
-            <details class="debug-raw-wrap">
+            <div id="admin-status-cards" class="admin-cards">Loading...</div>
+            <details class="admin-raw-wrap">
               <summary>Raw JSON</summary>
-              <pre id="debug-raw" class="debug-content"></pre>
+              <pre id="admin-raw" class="admin-content"></pre>
             </details>
           </div>
           <div id="admin-tab-clients" class="admin-tab-pane" hidden>
-            <div id="admin-clients-list" class="debug-cards">Loading...</div>
+            <div id="admin-clients-list" class="admin-cards">Loading...</div>
           </div>
           <div id="admin-tab-logs" class="admin-tab-pane" hidden>
             <div class="logs-toolbar">
@@ -202,6 +203,8 @@
                 <option value="WARNING">WARNING+</option>
                 <option value="ERROR">ERROR</option>
               </select>
+              <input id="admin-log-search" class="log-search-input" type="search" placeholder="Search logs…" aria-label="Filter logs">
+              <button id="admin-logs-export-btn" class="mini-btn" type="button">Download</button>
               <button id="admin-logs-clear-btn" class="mini-btn" type="button">Clear</button>
             </div>
             <div id="admin-logs-feed" class="log-feed" role="log" aria-live="polite">Loading logs...</div>
@@ -213,6 +216,6 @@
 
   <div id="toast" class="toast" role="status" hidden></div>
 
-  <script src="app.js" defer></script>
+  <script type="module" src="app.js"></script>
 </body>
 </html>
