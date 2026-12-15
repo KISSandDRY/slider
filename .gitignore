@@ -24,3 +24,7 @@ htmlcov/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local AI agent skills / hooks
+.agent/
+.agents/
