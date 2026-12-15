@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import struct
 import sys
 from types import SimpleNamespace
 import unittest
@@ -14,6 +15,7 @@ from phone_slider.preview import (
     PreviewCache,
     capture_window_preview,
     compute_signatures_from_image,
+    decode_grayscale_grid,
     encode_rgb24_bmp,
     ncc_similarity,
 )
@@ -192,6 +194,63 @@ class PreviewTests(unittest.TestCase):
         self.assertTrue(ch4)
         assert f4 is not None
         self.assertEqual(f4.version, 3)
+
+    def test_bmp_pnm_validation_and_external_decoder_fallbacks(self) -> None:
+        # Reject compressed or corrupted-offset BMP headers safely.
+        bad_bmp = bytearray(encode_rgb24_bmp(2, 2, b"\x10\x20\x30" * 6))
+        struct.pack_into("<I", bad_bmp, 30, 1)  # BI_RLE8
+        self.assertIsNone(decode_grayscale_grid(bytes(bad_bmp), "image/bmp"))
+
+        bad_off = bytearray(encode_rgb24_bmp(2, 2, b"\x10\x20\x30" * 6))
+        struct.pack_into("<I", bad_off, 10, 12)  # bfOffBits < 54
+        self.assertIsNone(decode_grayscale_grid(bytes(bad_off), "image/bmp"))
+
+        # Top-down 32-bit BGRA BMP (negative height) decodes cleanly.
+        top_down = bytearray(54 + 2 * 1 * 4)
+        top_down[0:2] = b"BM"
+        struct.pack_into("<I", top_down, 10, 54)
+        struct.pack_into("<IiiHHII", top_down, 14, 40, 2, -1, 1, 32, 0, 8)
+        top_down[54:62] = b"\x00\xff\x00\xff\xff\x00\x00\xff"
+        decoded_32 = decode_grayscale_grid(bytes(top_down), "image/bmp")
+        self.assertIsNotNone(decoded_32)
+        assert decoded_32 is not None
+        self.assertEqual(decoded_32[:2], (2, 1))
+
+        # PNM comments + invalid maxval + external djpeg fallback.
+        pnm_comment = b"P5\n# header comment\n2 1\n255\n\x40\x80"
+        self.assertEqual(decode_grayscale_grid(pnm_comment), (2, 1, b"\x40\x80"))
+        self.assertIsNone(decode_grayscale_grid(b"P5\n2 2\n999\n\x00\x00\x00\x00"))
+
+        decoded_ext = decode_grayscale_grid(
+            b"\xff\xd8\xffJPEG",
+            "image/jpeg",
+            which=lambda n: f"/usr/bin/{n}" if n == "djpeg" else None,
+            run=lambda cmd, **_kw: SimpleNamespace(returncode=0, stdout=b"P5\n1 1\n255\n\x7f", stderr=b""),
+        )
+        self.assertEqual(decoded_ext, (1, 1, b"\x7f"))
+
+    def test_preview_cache_throttling_and_force_refresh(self) -> None:
+        calls = 0
+
+        def fake_cap(_win: WindowInfo) -> tuple[bytes, str]:
+            nonlocal calls
+            calls += 1
+            return f"f-{calls}".encode(), "image/jpeg"
+
+        cache = PreviewCache(enabled=True, min_interval_seconds=60.0, capturer=fake_cap)
+        win = WindowInfo(title="Slides")
+        f1, _ = cache.get_preview(win)
+        assert f1 is not None
+        cache.invalidate()
+        # Within min_interval_seconds -> returns stale cached frame without re-capturing.
+        f2, _ = cache.get_preview(win, force=False)
+        self.assertIs(f2, f1)
+        self.assertEqual(calls, 1)
+        # force=True bypasses rate limit.
+        f3, _ = cache.get_preview(win, force=True)
+        assert f3 is not None
+        self.assertEqual(f3.data, b"f-2")
+        self.assertEqual(calls, 2)
 
 
 if __name__ == "__main__":

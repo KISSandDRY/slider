@@ -132,7 +132,7 @@ _BROWSER_MPRIS_HINTS: tuple[str, ...] = (
     "vivaldi",
     "opera",
 )
-_LAST_MPRIS_PLAYER: str | None = None
+_MPRIS_STATE: dict[str, str | None] = {"last_player": None}
 
 
 def _pick_mpris_target(players: Sequence[tuple[str, str]], last_player: str | None) -> str | None:
@@ -160,7 +160,6 @@ def try_linux_mpris_media(
     run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> bool:
     """Dispatch Linux media transport keys via MPRIS (playerctl / busctl) for Firefox/Chromium/players."""
-    global _LAST_MPRIS_PLAYER
     normalized = normalize_combo(keys)
     if len(normalized) != 1 or normalized[0] not in _MPRIS_MEDIA_COMMANDS:
         return False
@@ -183,7 +182,7 @@ def try_linux_mpris_media(
                 parts = line.split("\t", 1)
                 if parts[0].strip():
                     players.append((parts[0].strip(), parts[1].strip() if len(parts) > 1 else ""))
-            target = _pick_mpris_target(players, _LAST_MPRIS_PLAYER)
+            target = _pick_mpris_target(players, _MPRIS_STATE["last_player"])
             cmd = (
                 [playerctl_bin, "--player", target, playerctl_verb]
                 if target
@@ -194,7 +193,7 @@ def try_linux_mpris_media(
             )
             if res.returncode == 0:
                 if target:
-                    _LAST_MPRIS_PLAYER = target
+                    _MPRIS_STATE["last_player"] = target
                 logger.debug(
                     "Dispatched %s via playerctl (target=%s)", playerctl_verb, target or "default"
                 )
@@ -218,7 +217,7 @@ def try_linux_mpris_media(
                 token = line.split(None, 1)[0] if line.strip() else ""
                 if token.startswith("org.mpris.MediaPlayer2.") and not token.endswith(".playerctld"):
                     services.append((token, ""))
-            target_svc = _pick_mpris_target(services, _LAST_MPRIS_PLAYER)
+            target_svc = _pick_mpris_target(services, _MPRIS_STATE["last_player"])
             if target_svc:
                 res = run(
                     [
@@ -237,7 +236,7 @@ def try_linux_mpris_media(
                     check=False,
                 )
                 if res.returncode == 0:
-                    _LAST_MPRIS_PLAYER = target_svc
+                    _MPRIS_STATE["last_player"] = target_svc
                     logger.debug("Dispatched %s via busctl (%s)", dbus_method, target_svc)
                     return True
         except (OSError, subprocess.SubprocessError):

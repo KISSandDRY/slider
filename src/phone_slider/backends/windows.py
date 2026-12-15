@@ -175,13 +175,13 @@ def build_unicode_events(text: str) -> list[INPUT]:
     events: list[INPUT] = []
     for idx in range(0, len(encoded), 2):
         code_unit = int.from_bytes(encoded[idx : idx + 2], "little")
-        for flags in (KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP):
-            events.append(
-                INPUT(
-                    type=INPUT_KEYBOARD,
-                    ki=KEYBDINPUT(wVk=0, wScan=code_unit, dwFlags=flags, time=0, dwExtraInfo=0),
-                )
+        events.extend(
+            INPUT(
+                type=INPUT_KEYBOARD,
+                ki=KEYBDINPUT(wVk=0, wScan=code_unit, dwFlags=flags, time=0, dwExtraInfo=0),
             )
+            for flags in (KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)
+        )
     return events
 
 

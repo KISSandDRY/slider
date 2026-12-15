@@ -111,8 +111,7 @@ def _encode_codewords(payload: bytes, spec: _VersionSpec) -> list[int]:
     bits: list[int] = []
 
     def _append_bits(val: int, length: int) -> None:
-        for shift in range(length - 1, -1, -1):
-            bits.append((val >> shift) & 1)
+        bits.extend((val >> shift) & 1 for shift in range(length - 1, -1, -1))
 
     _append_bits(0b0100, 4)  # Byte mode
     _append_bits(len(payload), 8)
@@ -146,12 +145,9 @@ def _encode_codewords(payload: bytes, spec: _VersionSpec) -> list[int]:
     interleaved: list[int] = []
     max_data_len = max(len(b) for b in blocks_data)
     for col in range(max_data_len):
-        for block in blocks_data:
-            if col < len(block):
-                interleaved.append(block[col])
+        interleaved.extend(block[col] for block in blocks_data if col < len(block))
     for col in range(spec.ec_per_block):
-        for ec in blocks_ec:
-            interleaved.append(ec[col])
+        interleaved.extend(ec[col] for ec in blocks_ec)
     return interleaved
 
 
@@ -243,8 +239,7 @@ def _place_codewords(
     size = len(modules)
     bitstream: list[bool] = []
     for byte in codewords:
-        for shift in range(7, -1, -1):
-            bitstream.append(bool((byte >> shift) & 1))
+        bitstream.extend(bool((byte >> shift) & 1) for shift in range(7, -1, -1))
     bitstream.extend([False] * remainder_bits)
 
     bit_idx = 0

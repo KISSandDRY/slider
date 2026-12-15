@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
 import sys
 from types import SimpleNamespace
 import unittest
@@ -24,6 +25,8 @@ class FirewallTests(unittest.TestCase):
     def test_skipped_on_loopback(self) -> None:
         self.assertIsNone(detect_firewall_advice("127.0.0.1", 41458, platform="linux"))
         self.assertIsNone(detect_firewall_advice("localhost", 41458, platform="win32"))
+        self.assertIsNone(detect_firewall_advice("0.0.0.0", 0, platform="linux"))
+        self.assertIsNone(detect_firewall_advice("0.0.0.0", 70000, platform="linux"))
 
     def test_firewalld_active_gives_temp_tip_without_invoking_firewall_cmd(self) -> None:
         invoked: list[list[str]] = []
@@ -145,6 +148,11 @@ class FirewallTests(unittest.TestCase):
         self.assertIn("New-NetFirewallRule", advice.message)
         self.assertIn("Remove-NetFirewallRule", advice.message)
 
+        mac_advice = detect_firewall_advice("0.0.0.0", 41458, platform="darwin")
+        self.assertIsNotNone(mac_advice)
+        assert mac_advice is not None
+        self.assertEqual(mac_advice.manager, "macos-alf")
+
 
 class TemporaryFirewallPortTests(unittest.TestCase):
     def test_firewalld_auto_open_and_close_via_native_polkit(self) -> None:
@@ -229,6 +237,54 @@ class TemporaryFirewallPortTests(unittest.TestCase):
         self.assertFalse(res.opened)
         self.assertEqual(res.manager, "ufw")
         self.assertIn("sudo ufw allow 41458/tcp", res.fallback_message)
+
+    def test_open_timeout_oserror_and_unsupported_managers(self) -> None:
+        def timeout_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+            if cmd[0].endswith("systemctl"):
+                lines = "\n".join("active" if s == "firewalld" else "inactive" for s in cmd[2:])
+                return SimpleNamespace(returncode=1, stdout=lines + "\n", stderr="")
+            if "GENERAL.CON-UUID" in cmd:
+                return SimpleNamespace(returncode=0, stdout="uuid-1\n", stderr="")
+            if "connection.zone" in cmd:
+                return SimpleNamespace(returncode=0, stdout="bad zone!!\n", stderr="")
+            raise subprocess.TimeoutExpired(cmd, 120)
+
+        s_timeout = TemporaryFirewallPort(
+            "0.0.0.0",
+            41458,
+            platform="linux",
+            which=lambda name: f"/usr/bin/{name}",
+            run=timeout_run,
+            default_iface="wlan0",
+            is_root=False,
+            has_gui=True,
+        )
+        res_t = s_timeout.open()
+        self.assertFalse(res_t.opened)
+        self.assertIn("timed out", res_t.reason)
+
+        s_mac = TemporaryFirewallPort("0.0.0.0", 41458, platform="darwin")
+        res_mac = s_mac.open()
+        self.assertFalse(res_mac.opened)
+        self.assertEqual(res_mac.manager, "macos-alf")
+        self.assertIn("not supported", res_mac.reason)
+
+        s_close_err = TemporaryFirewallPort(
+            "0.0.0.0",
+            41458,
+            platform="linux",
+            which=lambda name: f"/usr/bin/{name}",
+            run=lambda cmd, **_kw: (
+                SimpleNamespace(returncode=1, stdout="\n".join("active" if s == "iptables" else "inactive" for s in cmd[2:]) + "\n", stderr="")
+                if cmd[0].endswith("systemctl")
+                else (_ for _ in ()).throw(OSError("boom"))
+                if "-D" in cmd
+                else SimpleNamespace(returncode=0, stdout="", stderr="")
+            ),
+            is_root=True,
+        )
+        self.assertTrue(s_close_err.open().opened)
+        self.assertFalse(s_close_err.close())
 
 
 if __name__ == "__main__":

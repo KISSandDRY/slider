@@ -227,7 +227,7 @@ def capture_window_preview(
 
 def _parse_pnm_gray(raw: bytes) -> tuple[int, int, bytes] | None:
     """Parse binary PGM (P5) or PPM (P6) bytes into top-down grayscale ``(w, h, pixels)``."""
-    if not (raw.startswith(b"P5") or raw.startswith(b"P6")):
+    if not raw.startswith((b"P5", b"P6")):
         return None
     magic = raw[:2]
     idx = 2
@@ -275,8 +275,16 @@ def _parse_bmp_gray(raw: bytes) -> tuple[int, int, bytes] | None:
     if len(raw) < 54 or not raw.startswith(b"BM"):
         return None
     data_offset = struct.unpack_from("<I", raw, 10)[0]
-    width, raw_height, _planes, bpp = struct.unpack_from("<iiHH", raw, 18)
-    if width <= 0 or raw_height == 0 or bpp not in (24, 32):
+    header_size = struct.unpack_from("<I", raw, 14)[0]
+    width, raw_height, _planes, bpp, compression = struct.unpack_from("<iiHHI", raw, 18)
+    if (
+        data_offset < 54
+        or header_size < 40
+        or compression not in (0, 3)
+        or width <= 0
+        or raw_height == 0
+        or bpp not in (24, 32)
+    ):
         return None
     height = abs(raw_height)
     bottom_up = raw_height > 0

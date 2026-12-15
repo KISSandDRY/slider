@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from phone_slider.backends.base import (
     BackendError,
+    InputBackend,
     normalize_combo,
     run_input_command,
     try_linux_clipboard_type,
@@ -26,6 +27,7 @@ from phone_slider.backends.linux_xdotool import XdotoolBackend, format_xdotool_c
 from phone_slider.backends.linux_ydotool import (
     YdotoolBackend,
     _UInputMouse,
+    candidate_ydotool_sockets,
     is_unix_socket_alive,
     resolve_ydotool_keycodes,
 )
@@ -235,7 +237,7 @@ class BackendTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, stdout="mpd\tPaused\nfirefox\tPlaying\n")
             return subprocess.CompletedProcess(cmd, 0, stdout="")
 
-        with patch("phone_slider.backends.base._LAST_MPRIS_PLAYER", None):
+        with patch.dict("phone_slider.backends.base._MPRIS_STATE", {"last_player": None}):
             handled = try_linux_mpris_media(
                 ["media_play_pause"],
                 which=lambda name: "/usr/bin/playerctl" if name == "playerctl" else None,
@@ -278,7 +280,7 @@ class BackendTests(unittest.TestCase):
                 )
             return subprocess.CompletedProcess(cmd, 0, stdout="")
 
-        with patch("phone_slider.backends.base._LAST_MPRIS_PLAYER", None):
+        with patch.dict("phone_slider.backends.base._MPRIS_STATE", {"last_player": None}):
             handled = try_linux_mpris_media(
                 ["media_next"],
                 which=lambda name: "/usr/bin/busctl" if name == "busctl" else None,
@@ -299,7 +301,7 @@ class BackendTests(unittest.TestCase):
         )
 
         # Returns False cleanly when no MPRIS service is running.
-        with patch("phone_slider.backends.base._LAST_MPRIS_PLAYER", None):
+        with patch.dict("phone_slider.backends.base._MPRIS_STATE", {"last_player": None}):
             self.assertFalse(
                 try_linux_mpris_media(
                     ["media_play_pause"],
@@ -535,6 +537,118 @@ class BackendTests(unittest.TestCase):
             y_backend.move_mouse(3, 4)
             run_ydo.assert_called_once()
         self.assertIsNone(y_backend._uinput_mouse)
+
+    def test_backend_error_edges_and_extended_coverage(self) -> None:
+        with self.assertRaises(BackendError):
+            normalize_combo([])
+        with self.assertRaises(BackendError):
+            normalize_combo(["   "])
+        with self.assertRaises(BackendError):
+            detect_backend_name(platform="plan9")
+
+        class _MinimalBackend(InputBackend):
+            name = "minimal"
+
+            def press_keys(self, keys: object) -> None:
+                return None
+
+        minimal = _MinimalBackend()
+        with minimal as ctx:
+            self.assertIs(ctx, minimal)
+        with self.assertRaises(BackendError):
+            minimal.move_mouse(1, 1)
+        with self.assertRaises(BackendError):
+            minimal.click_mouse("left")
+        with self.assertRaises(BackendError):
+            minimal.scroll_mouse(1)
+        with self.assertRaises(BackendError):
+            minimal.type_text("a")
+
+        # Factory and platform/display-server fallbacks
+        self.assertEqual(detect_backend_name(platform="linux", wayland_display="wl-0", which=lambda _n: None), "ydotool")
+        self.assertEqual(detect_backend_name(platform="linux", session_type="", wayland_display="", x11_display="", which=lambda _n: None), "ydotool")
+        for bname in ("windows", "macos", "ydotool", "xdotool", "wtype"):
+            self.assertEqual(create_backend(bname, auto_ydotoold=False).name, bname)
+
+        # Wtype & Xdotool validation/dispatch edge cases
+        with self.assertRaises(BackendError):
+            build_wtype_args(["ctrl"])
+        with self.assertRaises(BackendError):
+            build_wtype_args(["nonexistent_key"])
+        w = WtypeBackend()
+        w._wtype_bin = "/usr/bin/wtype"
+        w.type_text("")  # no-op
+        with (
+            patch("phone_slider.backends.linux_wtype.try_linux_mpris_media", return_value=False),
+            patch("phone_slider.backends.linux_wtype.run_input_command") as run_w,
+        ):
+            w.press_keys(["right"])
+            run_w.assert_called_once()
+
+        with self.assertRaises(BackendError):
+            format_xdotool_combo(["bad_key"])
+        x = XdotoolBackend()
+        x.set_terminal_focused(True)
+        self.assertEqual(x._paste_keys, ("ctrl", "shift", "v"))
+        x._xdotool_bin = "/usr/bin/xdotool"
+        with patch("phone_slider.backends.linux_xdotool.run_input_command") as run_x:
+            x.move_mouse(0, 0)
+            x.scroll_mouse(0)
+            x.type_text("")
+            run_x.assert_not_called()
+        with self.assertRaises(BackendError):
+            x.click_mouse("thumb")
+
+        # macOS >20 UTF-16 code units chunking and invalid keys
+        with self.assertRaises(BackendError):
+            resolve_macos_events(["ctrl"])
+        with self.assertRaises(BackendError):
+            resolve_macos_events(["bad_mac_key"])
+
+        class _ChunkCG:
+            def __init__(self) -> None:
+                self.chunks: list[int] = []
+
+            def CGEventCreateKeyboardEvent(self, _src: object, _kc: int, is_down: bool) -> int:
+                return 1 if is_down else 2
+
+            def CGEventKeyboardSetUnicodeString(self, _ev: int, count: int, _buf: object) -> None:
+                self.chunks.append(count)
+
+            def CGEventPost(self, _tap: int, _ev: int) -> None:
+                pass
+
+            def CFRelease(self, _ev: int) -> None:
+                pass
+
+        chunk_cg = _ChunkCG()
+        mac_chunk = MacOSBackend(cg=chunk_cg, check_accessibility=False)
+        mac_chunk.type_text("A" * 25)
+        # Each chunk emits down+up => 20,20 for first 20 chars and 5,5 for remainder.
+        self.assertEqual(chunk_cg.chunks, [20, 20, 5, 5])
+
+        # Ydotool socket candidates, unsupported keys, and daemon stop cleanup
+        with patch.dict("os.environ", {"YDOTOOL_SOCKET": "/tmp/custom.sock", "XDG_RUNTIME_DIR": "/run/user/1000"}):
+            cands = candidate_ydotool_sockets()
+            self.assertEqual(cands[0], Path("/tmp/custom.sock"))
+        with self.assertRaises(BackendError):
+            resolve_ydotool_keycodes(["unsupported_key"])
+
+        y_stop = YdotoolBackend(auto_start_daemon=False)
+        tmp_dir = tempfile.TemporaryDirectory()
+        y_stop._temp_dir = tmp_dir
+        y_stop.stop()
+        self.assertIsNone(y_stop._temp_dir)
+
+        # Windows unsupported key & button
+        win_b = WindowsSendInputBackend(user32=_FakeUser32())
+        win_b.move_mouse(0, 0)
+        win_b.scroll_mouse(0)
+        win_b.type_text("")
+        with self.assertRaises(BackendError):
+            win_b.press_keys(["unsupported_win_key"])
+        with self.assertRaises(BackendError):
+            win_b.click_mouse("extra")
 
 
 if __name__ == "__main__":

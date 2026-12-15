@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -11,6 +15,9 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from phone_slider.hotspot import (
+    _LINUX_CONCURRENT_START_SCRIPT,
+    _LINUX_CONCURRENT_STOP_SCRIPT,
+    _LINUX_HOTSPOT_STOP_SCRIPT,
     HotspotSession,
     detect_hotspot_capability,
     format_wifi_qr_payload,
@@ -179,6 +186,121 @@ class HotspotTests(unittest.TestCase):
             res = session.start()
         self.assertFalse(res.started)
         self.assertIn("8 characters", res.reason)
+
+    def test_ssid_validation_and_posix_concurrent_cleanup_on_sh_failure(self) -> None:
+        def fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+            return SimpleNamespace(returncode=0, stdout="wlan0:wifi:disconnected\n", stderr="")
+
+        with patch("phone_slider.hotspot.detect_linux_default_interface", return_value="eth0"):
+            bad_long = HotspotSession(
+                ssid="A" * 33,
+                password="secretpassword",
+                platform="linux",
+                which=lambda name: f"/usr/bin/{name}",
+                run=fake_run,
+            ).start()
+            bad_ctrl = HotspotSession(
+                ssid="Bad\nSSID",
+                password="secretpassword",
+                platform="linux",
+                which=lambda name: f"/usr/bin/{name}",
+                run=fake_run,
+            ).start()
+        self.assertFalse(bad_long.started)
+        self.assertIn("1-32", bad_long.reason)
+        self.assertFalse(bad_ctrl.started)
+
+        sh_bin = shutil.which("sh")
+        if sh_bin:
+            for script in (
+                _LINUX_CONCURRENT_START_SCRIPT,
+                _LINUX_CONCURRENT_STOP_SCRIPT,
+                _LINUX_HOTSPOT_STOP_SCRIPT,
+            ):
+                chk = subprocess.run([sh_bin, "-n", "-c", script], capture_output=True, text=True, check=False)
+                self.assertEqual(chk.returncode, 0, chk.stderr)
+
+            # Simulate `nmcli connection up` failure under POSIX /bin/sh and verify cleanup receives AP_IFACE + CON_NAME.
+            with tempfile.TemporaryDirectory() as tmp:
+                log_file = Path(tmp) / "calls.log"
+                bin_dir = Path(tmp) / "bin"
+                bin_dir.mkdir()
+                (bin_dir / "iw").write_text(
+                    f"#!/bin/sh\necho \"iw $*\" >> '{log_file}'\nexit 0\n",
+                    encoding="utf-8",
+                )
+                (bin_dir / "nmcli").write_text(
+                    f"#!/bin/sh\necho \"nmcli $*\" >> '{log_file}'\n"
+                    f"if [ \"$1\" = \"connection\" ] && [ \"$2\" = \"up\" ]; then exit 1; fi\nexit 0\n",
+                    encoding="utf-8",
+                )
+                (bin_dir / "iw").chmod(0o755)
+                (bin_dir / "nmcli").chmod(0o755)
+                env = os.environ.copy()
+                env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+                res = subprocess.run(
+                    [
+                        sh_bin,
+                        "-c",
+                        _LINUX_CONCURRENT_START_SCRIPT,
+                        "_",
+                        "wlan0",
+                        "ps-ap0",
+                        "phone-slider-ap-test",
+                        "DemoSSID",
+                        "secretpass",
+                        "",
+                        "",
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(res.returncode, 0)
+                logged = log_file.read_text(encoding="utf-8")
+                self.assertIn("nmcli connection delete phone-slider-ap-test", logged)
+                self.assertIn("iw dev ps-ap0 del", logged)
+
+    def test_hotspot_capability_platforms_and_nm_hotspot_lifecycle(self) -> None:
+        self.assertFalse(detect_hotspot_capability(platform="win32", which=lambda _n: None).supported)
+        self.assertTrue(
+            detect_hotspot_capability(
+                platform="win32",
+                which=lambda n: "powershell.exe" if "powershell" in n else None,
+            ).supported
+        )
+        self.assertEqual(detect_hotspot_capability(platform="darwin").mode, "macos_internet_sharing")
+        self.assertEqual(detect_hotspot_capability(platform="freebsd").mode, "unavailable")
+        self.assertEqual(
+            detect_hotspot_capability(platform="linux", which=lambda _n: None).mode,
+            "unavailable",
+        )
+
+        calls: list[list[str]] = []
+
+        def fake_nm_run(cmd: list[str], **_kw: object) -> SimpleNamespace:
+            calls.append(cmd)
+            if "nmcli" in cmd[0] and "device" in cmd:
+                return SimpleNamespace(returncode=0, stdout="wlan0:wifi:disconnected\n", stderr="")
+            if "ip" in cmd[0]:
+                return SimpleNamespace(returncode=0, stdout="7: wlan0 inet 10.42.0.1/24\n", stderr="")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with patch("phone_slider.hotspot.detect_linux_default_interface", return_value="eth0"):
+            session = HotspotSession(
+                ssid="HallSlides",
+                password="secretpassword",
+                platform="linux",
+                which=lambda n: f"/usr/bin/{n}",
+                run=fake_nm_run,
+                is_root=False,
+                has_gui=True,
+            )
+            res = session.start()
+            self.assertTrue(res.started)
+            self.assertEqual(res.ap_ip, "10.42.0.1")
+            self.assertTrue(session.stop())
 
 
 if __name__ == "__main__":

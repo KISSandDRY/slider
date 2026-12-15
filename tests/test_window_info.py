@@ -112,10 +112,12 @@ class WindowInfoTests(unittest.TestCase):
         ):
 
             def fake_x11(cmd: list[str], **_kw: object) -> SimpleNamespace:
-                if "getwindowfocus" in cmd:
+                if "getactivewindow" in cmd:
                     return SimpleNamespace(returncode=0, stdout="12345\n", stderr="")
                 if "getwindowname" in cmd:
                     return SimpleNamespace(returncode=0, stdout="Talk.pdf (1/5)\n", stderr="")
+                if "getwindowpid" in cmd:
+                    return SimpleNamespace(returncode=0, stdout="999\n", stderr="")
                 return SimpleNamespace(
                     returncode=0, stdout='WM_CLASS(STRING) = "okular", "okular"', stderr=""
                 )
@@ -130,6 +132,87 @@ class WindowInfoTests(unittest.TestCase):
             win_x = insp_x.get_active_window()
             self.assertEqual(win_x.icon_key, "pdf")
             self.assertEqual((win_x.parsed_slide, win_x.parsed_total), (1, 5))
+            self.assertEqual((win_x.wid, win_x.pid), (12345, 999))
+
+    def test_x11_and_kde_reject_malformed_or_flag_window_ids(self) -> None:
+        from unittest.mock import patch
+
+        called: list[list[str]] = []
+
+        def bad_x11(cmd: list[str], **_kw: object) -> SimpleNamespace:
+            called.append(cmd)
+            if "getactivewindow" in cmd:
+                return SimpleNamespace(returncode=0, stdout="--help\n", stderr="")
+            return SimpleNamespace(returncode=0, stdout="should-not-run", stderr="")
+
+        with patch.dict(
+            "os.environ",
+            {"DISPLAY": ":0", "SWAYSOCK": "", "HYPRLAND_INSTANCE_SIGNATURE": ""},
+            clear=False,
+        ):
+            insp = WindowInspector(
+                cache_ttl=0.0,
+                platform="linux",
+                which=lambda n: f"/usr/bin/{n}" if n in ("xdotool", "xprop") else None,
+                run=bad_x11,
+            )
+            win = insp.get_active_window()
+        self.assertEqual(win.source, "unavailable")
+        self.assertEqual(len(called), 1)
+
+        def fake_kde(cmd: list[str], **_kw: object) -> SimpleNamespace:
+            if "getactivewindow" in cmd:
+                return SimpleNamespace(returncode=0, stdout="{abc-123}\n", stderr="")
+            if "getwindowname" in cmd:
+                return SimpleNamespace(returncode=0, stdout="Deck.odp - Slide 4 of 10\n", stderr="")
+            return SimpleNamespace(returncode=0, stdout="libreoffice-impress\n", stderr="")
+
+        with patch.dict(
+            "os.environ",
+            {"DISPLAY": "", "SWAYSOCK": "", "HYPRLAND_INSTANCE_SIGNATURE": ""},
+            clear=False,
+        ):
+            insp_kde = WindowInspector(
+                cache_ttl=0.0,
+                platform="linux",
+                which=lambda n: f"/usr/bin/{n}" if n == "kdotool" else None,
+                run=fake_kde,
+            )
+            self.assertEqual(insp_kde.detect_source_name(), "kde (kdotool)")
+            win_kde = insp_kde.get_active_window()
+        self.assertEqual((win_kde.source, win_kde.icon_key), ("kde", "impress"))
+        self.assertEqual((win_kde.parsed_slide, win_kde.parsed_total), (4, 10))
+
+    def test_parsers_and_detect_source_edge_cases(self) -> None:
+        self.assertIsNone(parse_sway_tree_focused("not-json"))
+        self.assertIsNone(parse_hyprctl_activewindow("not-json"))
+        self.assertIsNone(parse_hyprctl_activewindow("{}"))
+        hypr = parse_hyprctl_activewindow(
+            json.dumps(
+                {
+                    "title": "Deck.pptx",
+                    "class": "libreoffice-impress",
+                    "pid": 42,
+                    "at": [10, 20],
+                    "size": [1280, 720],
+                }
+            )
+        )
+        assert hypr is not None
+        self.assertEqual((hypr.pid, hypr.rect), (42, (10, 20, 1280, 720)))
+
+        self.assertEqual(
+            WindowInspector(platform="win32").detect_source_name(),
+            "win32 (GetForegroundWindow)",
+        )
+        self.assertEqual(
+            WindowInspector(platform="darwin", which=lambda _n: None).detect_source_name(),
+            "unavailable",
+        )
+        self.assertEqual(
+            WindowInspector(platform="freebsd", which=lambda _n: None).detect_source_name(),
+            "unavailable",
+        )
 
 
 if __name__ == "__main__":

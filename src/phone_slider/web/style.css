@@ -612,14 +612,12 @@ body:has(#pointer-panel:not([hidden])) .preview-img {
   gap: var(--gap);
 }
 
-.controls[data-profile="remote"] .section-compact,
-.controls[data-profile="touchpad"] .section-compact {
+.controls[data-profile="remote"] .section-compact {
   grid-template-columns: repeat(3, 1fr);
   gap: 8px;
 }
 
-.controls[data-profile="remote"] .btn-compact,
-.controls[data-profile="touchpad"] .btn-compact {
+.controls[data-profile="remote"] .btn-compact {
   min-height: 46px;
   padding: 6px 8px;
   font-size: 0.86rem;
@@ -1116,7 +1114,6 @@ body:has(#pointer-panel:not([hidden])) .preview-img {
 
 body.is-client-muted .controls,
 body.is-client-muted .pointer-panel,
-body.is-client-muted .jump-controls,
 body.is-client-muted .jump-options {
   opacity: 0.55;
 }

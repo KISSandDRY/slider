@@ -304,6 +304,8 @@ class MacOSBackend(InputBackend):
     def type_text(self, text: str) -> None:
         if not text:
             return
+        if self._cg is None:
+            self.start()
         if (
             self._cg is not None
             and hasattr(self._cg, "CGEventKeyboardSetUnicodeString")

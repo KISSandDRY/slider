@@ -147,8 +147,12 @@ def _build_ufw_advice(
     ufw: str,
     *,
     run: CommandRunner,
+    is_root: bool | None = None,
 ) -> FirewallAdvice | None:
-    if hasattr(os, "geteuid") and os.geteuid() == 0:
+    running_as_root = (
+        is_root if is_root is not None else (hasattr(os, "geteuid") and os.geteuid() == 0)
+    )
+    if running_as_root:
         try:
             status = run(
                 [ufw, "status"],
@@ -252,9 +256,10 @@ def detect_firewall_advice(
     which: Callable[[str], str | None] = shutil.which,
     run: CommandRunner = subprocess.run,
     default_iface: str | None = None,
+    is_root: bool | None = None,
 ) -> FirewallAdvice | None:
     """Detect the active firewall and return temporary allow/cleanup commands."""
-    if is_loopback_host(host) or port <= 0:
+    if is_loopback_host(host) or not (1 <= port <= 65535):
         return None
 
     plat = platform if platform is not None else sys.platform
@@ -276,7 +281,7 @@ def detect_firewall_advice(
                 default_iface=iface,
             )
         if "ufw" in active:
-            return _build_ufw_advice(port, available_bins["ufw"], run=run)
+            return _build_ufw_advice(port, available_bins["ufw"], run=run, is_root=is_root)
         if "nftables" in active:
             return _build_nftables_advice(port)
         if "iptables" in active:
@@ -364,6 +369,7 @@ class TemporaryFirewallPort:
             which=self._which,
             run=self._run,
             default_iface=self._default_iface,
+            is_root=self._is_root,
         )
         return self._advice
 

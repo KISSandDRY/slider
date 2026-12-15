@@ -1253,12 +1253,12 @@ class ServerTests(unittest.TestCase):
             )
             srv = create_server(cfg, MockBackend(), trust_store=store, invite_url="https://10.0.0.5:41458/policy-tok/")
             state = srv.state
-            state.client_resolver._mac_lookup = lambda ip: {
+            state.client_resolver._mac_lookup = {
                 "203.0.113.10": "aa:11:22:33:44:10",
                 "203.0.113.20": "aa:11:22:33:44:20",
                 "203.0.113.30": "aa:11:22:33:44:30",
                 "203.0.113.40": "aa:11:22:33:44:40",
-            }.get(ip)
+            }.get
 
             thread = threading.Thread(target=srv.serve_forever, daemon=True)
             thread.start()

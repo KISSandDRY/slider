@@ -403,17 +403,18 @@ class WindowInspector:
         kdotool = self._which("kdotool")
         if kdotool:
             wid = self._run_quiet([kdotool, "getactivewindow"])
-            if wid and wid.strip():
-                title = self._run_quiet([kdotool, "getwindowname", wid.strip()]) or ""
-                app_id = self._run_quiet([kdotool, "getwindowclassname", wid.strip()]) or ""
+            wid_s = wid.strip() if wid else ""
+            if wid_s and not wid_s.startswith("-") and not any(ch.isspace() for ch in wid_s):
+                title = self._run_quiet([kdotool, "getwindowname", wid_s]) or ""
+                app_id = self._run_quiet([kdotool, "getwindowclassname", wid_s]) or ""
                 return _make_window_info(title, app_id, "kde")
 
         xdotool = self._which("xdotool")
         if xdotool and os.environ.get("DISPLAY"):
             wid = self._run_quiet([xdotool, "getactivewindow"])
-            if wid and wid.strip():
-                wid_s = wid.strip()
-                wid_int = int(wid_s) if wid_s.isdigit() else None
+            wid_s = wid.strip() if wid else ""
+            if wid_s.isdigit():
+                wid_int = int(wid_s)
                 title = self._run_quiet([xdotool, "getwindowname", wid_s]) or ""
                 pid_raw = self._run_quiet([xdotool, "getwindowpid", wid_s]) or ""
                 pid_int = int(pid_raw.strip()) if pid_raw.strip().isdigit() else None

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import logging
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -22,24 +23,27 @@ _IP_ADDR_RE = re.compile(r"\binet\s+(\d+\.\d+\.\d+\.\d+)/")
 
 _LINUX_CONCURRENT_START_SCRIPT = """
 set -e
+AP_IFACE="$2"
+CON_NAME="$3"
 cleanup() {
-  nmcli connection delete "$3" >/dev/null 2>&1 || true
-  iw dev "$2" del >/dev/null 2>&1 || true
+  nmcli connection delete "$CON_NAME" >/dev/null 2>&1 || true
+  iw dev "$AP_IFACE" del >/dev/null 2>&1 || true
 }
-iw dev "$1" interface add "$2" type __ap
-trap cleanup ERR
-nmcli device set "$2" managed yes >/dev/null 2>&1 || true
+iw dev "$1" interface add "$AP_IFACE" type __ap
+trap cleanup EXIT
+nmcli device set "$AP_IFACE" managed yes >/dev/null 2>&1 || true
 if [ -n "$6" ] && [ -n "$7" ]; then
-  nmcli connection add type wifi ifname "$2" con-name "$3" autoconnect no \
+  nmcli connection add type wifi ifname "$AP_IFACE" con-name "$CON_NAME" autoconnect no \
     ssid "$4" mode ap ipv4.method shared \
     wifi.band "$6" wifi.channel "$7" \
     wifi-sec.key-mgmt wpa-psk wifi-sec.psk "$5" >/dev/null
 else
-  nmcli connection add type wifi ifname "$2" con-name "$3" autoconnect no \
+  nmcli connection add type wifi ifname "$AP_IFACE" con-name "$CON_NAME" autoconnect no \
     ssid "$4" mode ap ipv4.method shared \
     wifi-sec.key-mgmt wpa-psk wifi-sec.psk "$5" >/dev/null
 fi
-nmcli connection up "$3" >/dev/null
+nmcli connection up "$CON_NAME" >/dev/null
+trap - EXIT
 """.strip()
 
 _LINUX_CONCURRENT_STOP_SCRIPT = """
@@ -460,6 +464,13 @@ class HotspotSession:
                 fallback_advice="Connect your laptop to your phone's hotspot (or USB tethering).",
             )
 
+        ssid_bytes = self._ssid.encode("utf-8")
+        if not ssid_bytes or len(ssid_bytes) > 32 or any(ord(ch) < 32 or ord(ch) == 127 for ch in self._ssid):
+            return HotspotStartResult(
+                started=False,
+                reason="Wi-Fi SSID must be 1-32 UTF-8 bytes without control characters",
+            )
+
         if len(self._password) < 8:
             return HotspotStartResult(
                 started=False,
@@ -500,7 +511,10 @@ class HotspotSession:
             return HotspotStartResult(
                 started=False,
                 reason="No interactive Polkit GUI or TTY sudo prompt available",
-                fallback_advice=f"Run manually: nmcli dev wifi hotspot ifname {wifi_iface} ssid {self._ssid} password <pass>",
+                fallback_advice=(
+                    f"Run manually: nmcli dev wifi hotspot ifname {wifi_iface} "
+                    f"ssid {shlex.quote(self._ssid)} password <pass>"
+                ),
             )
 
         cmd = [
