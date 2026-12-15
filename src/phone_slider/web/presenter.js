@@ -1,86 +1,4 @@
-// Presentation HUD, speaker notes drawer, live preview, SSE sync, and All Slides modal
-
-function attachSwipeDownToClose(modalEl, scrollEl, { haptic, closeModal }) {
-  if (!modalEl) {
-    return;
-  }
-  const sheet = modalEl.querySelector(".modal-sheet");
-  let startX = null;
-  let startY = null;
-  let allowDrag = false;
-
-  const resetDrag = () => {
-    startX = null;
-    startY = null;
-    allowDrag = false;
-    if (sheet) {
-      sheet.style.transform = "";
-      sheet.style.transition = "";
-    }
-  };
-
-  modalEl.addEventListener(
-    "touchstart",
-    (e) => {
-      if (e.touches.length !== 1) {
-        return;
-      }
-      const target = e.target;
-      if (target instanceof HTMLElement && target.closest("input, select")) {
-        allowDrag = false;
-        return;
-      }
-      startX = e.touches[0].clientX;
-      startY = e.touches[0].clientY;
-      allowDrag = !scrollEl || !scrollEl.contains(target) || scrollEl.scrollTop <= 1;
-    },
-    { passive: true }
-  );
-
-  modalEl.addEventListener(
-    "touchmove",
-    (e) => {
-      if (!allowDrag || startY === null || startX === null || e.touches.length !== 1) {
-        return;
-      }
-      const dx = e.touches[0].clientX - startX;
-      const dy = e.touches[0].clientY - startY;
-      if (dy > 8 && dy > Math.abs(dx) * 1.1) {
-        e.preventDefault();
-        if (sheet) {
-          sheet.style.transition = "none";
-          sheet.style.transform = `translateY(${Math.min(dy * 0.55, 160)}px)`;
-        }
-      }
-    },
-    { passive: false }
-  );
-
-  modalEl.addEventListener(
-    "touchend",
-    (e) => {
-      if (startX === null || startY === null || e.changedTouches.length !== 1) {
-        resetDrag();
-        return;
-      }
-      const dx = e.changedTouches[0].clientX - startX;
-      const dy = e.changedTouches[0].clientY - startY;
-      const shouldClose = allowDrag && dy > 55 && dy > Math.abs(dx) * 1.2;
-      if (shouldClose) {
-        startX = null;
-        startY = null;
-        allowDrag = false;
-        haptic();
-        closeModal(modalEl, { fromDrag: true });
-      } else {
-        resetDrag();
-      }
-    },
-    { passive: true }
-  );
-
-  modalEl.addEventListener("touchcancel", resetDrag);
-}
+// Presentation HUD, unified Slides/Notes drawer, live preview, SSE sync, and slide jump
 
 const ICON_SPECS = {
   powerpoint: { color: "#d24726", label: "P" },
@@ -116,9 +34,6 @@ export function createPresenterController({
   const windowAppEl = document.getElementById("window-app");
   const slideCounterEl = document.getElementById("slide-counter");
   const slidesOpenBtn = document.getElementById("slides-open-btn");
-  const notesModal = document.getElementById("notes-modal");
-  const notesSlideBadge = document.getElementById("notes-slide-badge");
-  const speakerNotesBody = document.getElementById("speaker-notes-body");
 
   const previewToggleBtn = document.getElementById("preview-toggle-btn");
   const previewCard = document.getElementById("preview-card");
@@ -128,6 +43,11 @@ export function createPresenterController({
   const previewRefreshBtn = document.getElementById("preview-refresh-btn");
 
   const slidesModal = document.getElementById("slides-modal");
+  const slidesDrawerTabs = document.getElementById("slides-drawer-tabs");
+  const slidesPagerTrack = document.getElementById("slides-pager-track");
+  const notesTabDot = document.getElementById("notes-tab-dot");
+  const notesSlideBadge = document.getElementById("notes-slide-badge");
+  const speakerNotesBody = document.getElementById("speaker-notes-body");
   const slidesGrid = document.getElementById("slides-grid");
   const jumpInput = document.getElementById("jump-input");
   const jumpGoBtn = document.getElementById("jump-go-btn");
@@ -151,6 +71,7 @@ export function createPresenterController({
   let activeBlobUrl = null;
   let lastNoteKey = "";
   let hasNotesForSlide = false;
+  let activeDrawerPane = "slides";
 
   const canShowPreview = () => previewEnabled && (pointerMode || (presentationHud && isPresenting));
 
@@ -158,6 +79,22 @@ export function createPresenterController({
     if (activeBlobUrl) {
       URL.revokeObjectURL(activeBlobUrl);
       activeBlobUrl = null;
+    }
+  }
+
+  function setDrawerPane(pane) {
+    activeDrawerPane = pane === "notes" ? "notes" : "slides";
+    if (slidesDrawerTabs) {
+      slidesDrawerTabs.querySelectorAll("[data-drawer-pane]").forEach((btn) => {
+        const selected = btn.getAttribute("data-drawer-pane") === activeDrawerPane;
+        btn.classList.toggle("active", selected);
+        btn.setAttribute("aria-selected", String(selected));
+      });
+    }
+    if (slidesPagerTrack) {
+      slidesPagerTrack.style.transition = "";
+      slidesPagerTrack.style.transform =
+        activeDrawerPane === "notes" ? "translateX(-50%)" : "translateX(0%)";
     }
   }
 
@@ -190,9 +127,8 @@ export function createPresenterController({
       speakerNotesBody.textContent = hasNotesForSlide ? trimmed : "No speaker notes on this slide.";
       speakerNotesBody.classList.toggle("is-empty", !hasNotesForSlide);
     }
-    const notesBtnDot = document.getElementById("notes-btn-dot");
-    if (notesBtnDot) {
-      notesBtnDot.hidden = !hasNotesForSlide;
+    if (notesTabDot) {
+      notesTabDot.hidden = !hasNotesForSlide;
     }
   }
 
@@ -581,10 +517,12 @@ export function createPresenterController({
     }
   }
 
-  function openSlidesModal(triggerEl) {
+  function openSlidesModal(triggerEl, pane = "slides") {
     if (!presentationHud || !isPresenting) {
       return;
     }
+    setDrawerPane(pane);
+    syncNotesModalUi(latestState);
     slidesGrid.classList.remove("is-entering");
     if (latestState) {
       renderSlidesGrid(latestState);
@@ -592,15 +530,6 @@ export function createPresenterController({
     void slidesGrid.offsetWidth;
     slidesGrid.classList.add("is-entering");
     openModal(slidesModal, triggerEl || slidesOpenBtn);
-    fetchState();
-  }
-
-  function openNotesModal(triggerEl) {
-    if (!presentationHud || pointerMode || !notesModal) {
-      return;
-    }
-    syncNotesModalUi(latestState);
-    openModal(notesModal, triggerEl);
     fetchState();
   }
 
@@ -726,8 +655,137 @@ export function createPresenterController({
   });
   slidesOpenBtn.addEventListener("click", () => openSlidesModal(slidesOpenBtn));
 
-  attachSwipeDownToClose(slidesModal, slidesGrid, { haptic, closeModal });
-  attachSwipeDownToClose(notesModal, speakerNotesBody, { haptic, closeModal });
+  if (slidesDrawerTabs) {
+    slidesDrawerTabs.querySelectorAll("[data-drawer-pane]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const pane = btn.getAttribute("data-drawer-pane");
+        if (pane && pane !== activeDrawerPane) {
+          haptic();
+          setDrawerPane(pane);
+        }
+      });
+    });
+  }
+
+  const slidesSheet = slidesModal.querySelector(".modal-sheet");
+  let startX = null;
+  let startY = null;
+  let dragAxis = null;
+  let allowVerticalDrag = false;
+
+  const resetDrawerGestures = () => {
+    startX = null;
+    startY = null;
+    dragAxis = null;
+    allowVerticalDrag = false;
+    if (slidesSheet) {
+      slidesSheet.style.transform = "";
+      slidesSheet.style.transition = "";
+    }
+    setDrawerPane(activeDrawerPane);
+  };
+
+  slidesModal.addEventListener(
+    "touchstart",
+    (e) => {
+      if (e.touches.length !== 1) {
+        return;
+      }
+      const target = e.target;
+      if (target instanceof HTMLElement && target.closest("input, select")) {
+        startX = null;
+        startY = null;
+        return;
+      }
+      startX = e.touches[0].clientX;
+      startY = e.touches[0].clientY;
+      dragAxis = null;
+      const activeScroll = activeDrawerPane === "slides" ? slidesGrid : speakerNotesBody;
+      allowVerticalDrag = !activeScroll || !activeScroll.contains(target) || activeScroll.scrollTop <= 1;
+    },
+    { passive: true }
+  );
+
+  slidesModal.addEventListener(
+    "touchmove",
+    (e) => {
+      if (startX === null || startY === null || e.touches.length !== 1) {
+        return;
+      }
+      const dx = e.touches[0].clientX - startX;
+      const dy = e.touches[0].clientY - startY;
+      if (dragAxis === null && Math.hypot(dx, dy) >= 8) {
+        if (Math.abs(dx) > Math.abs(dy) * 1.15) {
+          dragAxis = "x";
+        } else if (dy > 0 && allowVerticalDrag) {
+          dragAxis = "y";
+        } else {
+          dragAxis = "scroll";
+        }
+      }
+
+      if (dragAxis === "x" && slidesPagerTrack) {
+        e.preventDefault();
+        const atSlidesEdge = activeDrawerPane === "slides" && dx > 0;
+        const atNotesEdge = activeDrawerPane === "notes" && dx < 0;
+        const effectiveDx = atSlidesEdge || atNotesEdge ? dx * 0.18 : dx;
+        const basePct = activeDrawerPane === "notes" ? -50 : 0;
+        slidesPagerTrack.style.transition = "none";
+        slidesPagerTrack.style.transform = `translateX(calc(${basePct}% + ${effectiveDx}px))`;
+      } else if (dragAxis === "y" && dy > 8) {
+        e.preventDefault();
+        if (slidesSheet) {
+          slidesSheet.style.transition = "none";
+          slidesSheet.style.transform = `translateY(${Math.min(dy * 0.55, 160)}px)`;
+        }
+      }
+    },
+    { passive: false }
+  );
+
+  slidesModal.addEventListener(
+    "touchend",
+    (e) => {
+      if (startX === null || startY === null || e.changedTouches.length !== 1) {
+        resetDrawerGestures();
+        return;
+      }
+      const dx = e.changedTouches[0].clientX - startX;
+      const dy = e.changedTouches[0].clientY - startY;
+      const axis = dragAxis;
+
+      if (axis === "x") {
+        startX = null;
+        startY = null;
+        dragAxis = null;
+        if (activeDrawerPane === "slides" && dx < -48) {
+          haptic();
+          setDrawerPane("notes");
+        } else if (activeDrawerPane === "notes" && dx > 48) {
+          haptic();
+          setDrawerPane("slides");
+        } else {
+          setDrawerPane(activeDrawerPane);
+        }
+        return;
+      }
+
+      const shouldClose = axis === "y" && allowVerticalDrag && dy > 55 && dy > Math.abs(dx) * 1.2;
+      if (shouldClose) {
+        startX = null;
+        startY = null;
+        dragAxis = null;
+        allowVerticalDrag = false;
+        haptic();
+        closeModal(slidesModal, { fromDrag: true });
+      } else {
+        resetDrawerGestures();
+      }
+    },
+    { passive: true }
+  );
+
+  slidesModal.addEventListener("touchcancel", resetDrawerGestures);
 
   jumpGoBtn.addEventListener("click", () => jumpToSlide(jumpInput.value));
   jumpInput.addEventListener("keydown", (e) => {
@@ -761,16 +819,10 @@ export function createPresenterController({
     connectEvents,
     handleBinaryPreview,
     openSlidesModal: () => openSlidesModal(slidesOpenBtn),
-    openNotesModal,
-    hasCurrentNotes: () => hasNotesForSlide,
-    notesModalElement: notesModal,
     hideAll() {
       isPresenting = false;
       presenterBar.hidden = true;
       slidesOpenBtn.hidden = true;
-      if (notesModal && !notesModal.hidden) {
-        closeModal(notesModal);
-      }
       previewToggleBtn.hidden = true;
       previewCard.hidden = true;
       revokeActiveBlob();

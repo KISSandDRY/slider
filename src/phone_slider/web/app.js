@@ -155,7 +155,6 @@ async function postFastMouse(endpoint, payload) {
 function getActiveModal() {
   const candidates = [
     slidesModal,
-    presenterCtrl ? presenterCtrl.notesModalElement : null,
     pointerCtrl ? pointerCtrl.modalElement : null,
     adminCtrl ? adminCtrl.transferModalElement : null,
     adminCtrl ? adminCtrl.inviteModalElement : null,
@@ -204,7 +203,6 @@ function closeModal(modalEl, { fromDrag = false, fromPopstate = false } = {}) {
   }
   const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const sheet = modalEl.querySelector(".modal-sheet");
-  const notesClosed = !presenterCtrl || !presenterCtrl.notesModalElement || presenterCtrl.notesModalElement.hidden;
   const laserClosed = !pointerCtrl || !pointerCtrl.isModalOpen();
   const adminClosed = !adminCtrl || !adminCtrl.isModalOpen();
   if (reduced) {
@@ -214,7 +212,7 @@ function closeModal(modalEl, { fromDrag = false, fromPopstate = false } = {}) {
       sheet.style.transition = "";
     }
     modalEl.hidden = true;
-    if (slidesModal.hidden && notesClosed && laserClosed && adminClosed && lastFocusedTrigger && typeof lastFocusedTrigger.focus === "function") {
+    if (slidesModal.hidden && laserClosed && adminClosed && lastFocusedTrigger && typeof lastFocusedTrigger.focus === "function") {
       const target = lastFocusedTrigger;
       lastFocusedTrigger = null;
       target.focus();
@@ -243,10 +241,9 @@ function closeModal(modalEl, { fromDrag = false, fromPopstate = false } = {}) {
       sheet.style.transform = "";
       sheet.style.transition = "";
     }
-    const stillNotesClosed = !presenterCtrl || !presenterCtrl.notesModalElement || presenterCtrl.notesModalElement.hidden;
     const stillLaserClosed = !pointerCtrl || !pointerCtrl.isModalOpen();
     const stillAdminClosed = !adminCtrl || !adminCtrl.isModalOpen();
-    if (slidesModal.hidden && stillNotesClosed && stillLaserClosed && stillAdminClosed && lastFocusedTrigger && typeof lastFocusedTrigger.focus === "function") {
+    if (slidesModal.hidden && stillLaserClosed && stillAdminClosed && lastFocusedTrigger && typeof lastFocusedTrigger.focus === "function") {
       const target = lastFocusedTrigger;
       lastFocusedTrigger = null;
       target.focus();
@@ -440,40 +437,6 @@ function makeLaserToggleButton() {
   return btn;
 }
 
-function makeNotesToggleButton() {
-  const btn = document.createElement("button");
-  btn.type = "button";
-  btn.id = "notes-open-btn";
-  btn.className = "btn btn-compact btn-notes";
-  btn.setAttribute("aria-label", "Speaker Notes");
-
-  const dot = document.createElement("span");
-  dot.id = "notes-btn-dot";
-  dot.className = "notes-btn-dot";
-  dot.hidden = !presenterCtrl.hasCurrentNotes();
-  dot.setAttribute("aria-hidden", "true");
-  btn.appendChild(dot);
-
-  const iconSpan = document.createElement("span");
-  iconSpan.className = "btn-icon";
-  iconSpan.textContent = "≡";
-  btn.appendChild(iconSpan);
-
-  const labelSpan = document.createElement("span");
-  labelSpan.className = "btn-label";
-  labelSpan.textContent = "Notes";
-  btn.appendChild(labelSpan);
-
-  btn.addEventListener("click", () => {
-    if (Date.now() - lastSwipeAt < 350) {
-      return;
-    }
-    haptic();
-    presenterCtrl.openNotesModal(btn);
-  });
-  return btn;
-}
-
 function makeButton(action) {
   const btn = document.createElement("button");
   btn.type = "button";
@@ -539,7 +502,6 @@ function renderControls(config) {
   const showLaserBtn = Boolean(
     config.presentation_hud && !config.pointer_mode && isMobileTouchDevice()
   );
-  const showNotesBtn = Boolean(config.presentation_hud && !config.pointer_mode);
 
   if (large.length > 0) {
     const largeWrap = document.createElement("div");
@@ -558,13 +520,8 @@ function renderControls(config) {
     compactWrap.className = "section-grid section-compact";
     compact.forEach((a, idx) => {
       compactWrap.appendChild(makeButton(a));
-      if (idx === 0) {
-        if (showLaserBtn) {
-          compactWrap.appendChild(makeLaserToggleButton());
-        }
-        if (showNotesBtn) {
-          compactWrap.appendChild(makeNotesToggleButton());
-        }
+      if (showLaserBtn && idx === 0) {
+        compactWrap.appendChild(makeLaserToggleButton());
       }
     });
     controlsEl.appendChild(compactWrap);

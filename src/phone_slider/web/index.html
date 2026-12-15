@@ -104,49 +104,54 @@
 
   <main id="controls" class="controls" aria-live="polite"></main>
 
-  <div id="slides-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="slides-modal-title" hidden>
+  <div id="slides-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="drawer-tab-slides" hidden>
     <div class="modal-backdrop" data-close="slides-modal"></div>
-    <div class="modal-sheet">
+    <div class="modal-sheet slides-sheet">
       <div class="modal-header">
-        <h2 id="slides-modal-title">All Slides</h2>
+        <div id="slides-drawer-tabs" class="segmented drawer-tabs" role="tablist" aria-label="Presenter drawer view">
+          <button id="drawer-tab-slides" class="seg-btn active" type="button" role="tab" aria-selected="true" data-drawer-pane="slides">All Slides</button>
+          <button id="drawer-tab-notes" class="seg-btn drawer-notes-tab" type="button" role="tab" aria-selected="false" data-drawer-pane="notes">
+            <span>Notes</span>
+            <span id="notes-tab-dot" class="notes-btn-dot" hidden aria-hidden="true"></span>
+          </button>
+        </div>
         <button class="modal-close" type="button" data-close="slides-modal" aria-label="Close">✕</button>
       </div>
-      <div class="jump-bar">
-        <label class="field-group">
-          <span>Go to</span>
-          <input id="jump-input" type="number" min="1" max="9999" inputmode="numeric" value="1">
-        </label>
-        <button id="jump-go-btn" class="mini-btn primary" type="button">Go</button>
-        <label class="field-group">
-          <span>Total</span>
-          <input id="total-input" type="number" min="1" max="9999" inputmode="numeric" placeholder="auto">
-        </label>
-        <button id="total-save-btn" class="mini-btn" type="button">Set</button>
-      </div>
-      <div class="jump-options">
-        <label class="field-inline">
-          <span>Jump mode</span>
-          <select id="jump-mode-select">
-            <option value="digits_enter">Digits + Enter (PowerPoint / Impress / Slides)</option>
-            <option value="relative_steps">Step Arrows (PDF / Image Viewers)</option>
-          </select>
-        </label>
-      </div>
-      <div id="slides-grid" class="slides-grid"></div>
-    </div>
-  </div>
-
-  <div id="notes-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="notes-modal-title" hidden>
-    <div class="modal-backdrop" data-close="notes-modal"></div>
-    <div class="modal-sheet notes-sheet">
-      <div class="modal-header">
-        <div class="notes-header-title">
-          <h2 id="notes-modal-title">Speaker Notes</h2>
-          <span id="notes-slide-badge" class="notes-slide-badge">Slide 1</span>
+      <div class="slides-pager-viewport">
+        <div id="slides-pager-track" class="slides-pager-track">
+          <div id="drawer-pane-slides" class="drawer-pane" role="tabpanel" aria-labelledby="drawer-tab-slides">
+            <div class="jump-bar">
+              <label class="field-group">
+                <span>Go to</span>
+                <input id="jump-input" type="number" min="1" max="9999" inputmode="numeric" value="1">
+              </label>
+              <button id="jump-go-btn" class="mini-btn primary" type="button">Go</button>
+              <label class="field-group">
+                <span>Total</span>
+                <input id="total-input" type="number" min="1" max="9999" inputmode="numeric" placeholder="auto">
+              </label>
+              <button id="total-save-btn" class="mini-btn" type="button">Set</button>
+            </div>
+            <div class="jump-options">
+              <label class="field-inline">
+                <span>Jump mode</span>
+                <select id="jump-mode-select">
+                  <option value="digits_enter">Digits + Enter (PowerPoint / Impress / Slides)</option>
+                  <option value="relative_steps">Step Arrows (PDF / Image Viewers)</option>
+                </select>
+              </label>
+            </div>
+            <div id="slides-grid" class="slides-grid"></div>
+          </div>
+          <div id="drawer-pane-notes" class="drawer-pane" role="tabpanel" aria-labelledby="drawer-tab-notes">
+            <div class="notes-pane-meta">
+              <span id="notes-slide-badge" class="notes-slide-badge">Slide 1</span>
+              <span class="notes-swipe-hint">Swipe ◀ Slides • ▼ Close</span>
+            </div>
+            <div id="speaker-notes-body" class="speaker-notes-body is-empty">No speaker notes on this slide.</div>
+          </div>
         </div>
-        <button class="modal-close" type="button" data-close="notes-modal" aria-label="Close">✕</button>
       </div>
-      <div id="speaker-notes-body" class="speaker-notes-body is-empty">No speaker notes on this slide.</div>
     </div>
   </div>
 

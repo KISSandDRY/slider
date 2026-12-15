@@ -612,11 +612,6 @@ body:has(#pointer-panel:not([hidden])) .preview-img {
   gap: var(--gap);
 }
 
-.controls[data-profile="presentation"] .section-compact {
-  grid-template-columns: repeat(auto-fit, minmax(64px, 1fr));
-  gap: 8px;
-}
-
 .controls[data-profile="remote"] .section-compact,
 .controls[data-profile="touchpad"] .section-compact {
   grid-template-columns: repeat(3, 1fr);
@@ -1140,49 +1135,89 @@ body.is-client-muted .jump-options {
   color: #f87171;
 }
 
-.btn-notes {
-  position: relative;
-  background-color: #253041;
-  border: 1px solid var(--accent-border);
+.slides-sheet {
+  height: 76dvh;
+  max-height: 86vh;
+  min-height: 360px;
 }
 
-.btn-notes .btn-icon {
-  color: var(--accent-text);
+.drawer-tabs {
+  flex: 1;
+  max-width: 240px;
+  gap: 4px;
+}
+
+.drawer-tabs .seg-btn {
+  min-height: 36px;
+  padding: 5px 10px;
+  font-size: 0.84rem;
+}
+
+.drawer-notes-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
 }
 
 .notes-btn-dot {
-  position: absolute;
-  top: 7px;
-  right: 7px;
   width: 7px;
   height: 7px;
   border-radius: 50%;
   background: var(--ok);
+  flex-shrink: 0;
 }
 
 .notes-btn-dot[hidden] {
   display: none;
 }
 
-.notes-sheet {
-  min-height: 38vh;
+.slides-pager-viewport {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
 }
 
-.notes-header-title {
+.slides-pager-track {
+  display: flex;
+  width: 200%;
+  height: 100%;
+  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+}
+
+.drawer-pane {
+  width: 50%;
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 0 1px;
+}
+
+.notes-pane-meta {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 8px;
-  min-width: 0;
+  flex-shrink: 0;
+}
+
+.notes-swipe-hint {
+  font-size: 0.74rem;
+  color: var(--muted);
 }
 
 .notes-slide-badge {
-  font-size: 0.72rem;
+  font-size: 0.74rem;
   font-weight: 700;
   color: var(--accent-text);
   background: var(--accent-soft);
   border: 1px solid var(--accent-border);
   border-radius: 999px;
-  padding: 2px 8px;
+  padding: 3px 9px;
   white-space: nowrap;
 }
 
@@ -1195,8 +1230,7 @@ body.is-client-muted .jump-options {
   line-height: 1.55;
   color: var(--text);
   flex: 1;
-  min-height: 160px;
-  max-height: 58vh;
+  min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
   white-space: pre-wrap;
