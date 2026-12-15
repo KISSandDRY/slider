@@ -289,7 +289,12 @@ class ServerTests(unittest.TestCase):
             state.set_client_muted("203.0.113.11", False)
             self.assertFalse(state.is_client_muted("203.0.113.11"))
             self.assertTrue(state.is_client_muted("203.0.113.12"))
+            state.authorize(self.token, "203.0.113.2", user_agent="Android")
             mute_snap = state.get_admin_snapshot()
+            self.assertEqual(
+                [c["ip"] for c in mute_snap["clients"]],
+                ["127.0.0.1", "203.0.113.2", "203.0.113.10", "203.0.113.11", "203.0.113.12"],
+            )
             self.assertTrue(mute_snap["clients_muted"])
             by_ip_muted = {c["ip"]: c for c in mute_snap["clients"]}
             self.assertFalse(by_ip_muted["203.0.113.11"]["muted"])

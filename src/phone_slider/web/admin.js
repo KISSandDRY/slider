@@ -64,6 +64,8 @@ export function createAdminController({
   const adminLoginError = document.getElementById("admin-login-error");
   const adminDeniedCard = document.getElementById("admin-denied-card");
   const adminClientsListEl = document.getElementById("admin-clients-list");
+  const adminClientFilterEl = document.getElementById("admin-client-filter");
+  const adminClientSearchEl = document.getElementById("admin-client-search");
   const adminMuteAllBtn = document.getElementById("admin-mute-all-btn");
   const adminLogLevelEl = document.getElementById("admin-log-level");
   const adminLogSearchEl = document.getElementById("admin-log-search");
@@ -81,6 +83,7 @@ export function createAdminController({
   let isCurrentAdmin = false;
   let adminMode = "first";
   let clientsMuted = false;
+  let cachedClients = [];
   let cachedLogs = [];
 
   try {
@@ -239,20 +242,49 @@ export function createAdminController({
     }
 
     const clients = Array.isArray(data.clients) ? data.clients : [];
+    cachedClients = clients;
     const clientsTabBtn = adminConsolePanel.querySelector('[data-admin-tab="clients"]');
     if (clientsTabBtn) {
       clientsTabBtn.textContent = `Clients (${clients.length})`;
     }
+    renderFilteredClients();
+  }
+
+  function renderFilteredClients() {
+    const statusFilter = adminClientFilterEl ? adminClientFilterEl.value : "all";
+    const query = (adminClientSearchEl ? adminClientSearchEl.value : "").trim().toLowerCase();
+    const filtered = cachedClients.filter((client) => {
+      if (statusFilter === "muted" && !client.muted) {
+        return false;
+      }
+      if (statusFilter === "banned" && !client.banned) {
+        return false;
+      }
+      if (statusFilter === "active" && (client.muted || client.banned)) {
+        return false;
+      }
+      if (query) {
+        const hay = `${client.ip || ""} ${client.hostname || ""} ${client.mac || ""} ${client.device || ""} ${client.role || ""} ${client.last_action || ""}`.toLowerCase();
+        if (!hay.includes(query)) {
+          return false;
+        }
+      }
+      return true;
+    });
+
     adminClientsListEl.replaceChildren();
-    if (clients.length === 0) {
+    if (filtered.length === 0) {
       const empty = document.createElement("div");
       empty.className = "device-meta";
-      empty.textContent = "No clients recorded yet.";
+      empty.textContent =
+        cachedClients.length === 0
+          ? "No clients recorded yet."
+          : "No clients match the selected filter.";
       adminClientsListEl.appendChild(empty);
       return;
     }
 
-    clients.forEach((client) => {
+    filtered.forEach((client) => {
       const card = document.createElement("div");
       card.className = "device-card";
 
@@ -539,6 +571,12 @@ export function createAdminController({
     });
   });
 
+  if (adminClientFilterEl) {
+    adminClientFilterEl.addEventListener("change", renderFilteredClients);
+  }
+  if (adminClientSearchEl) {
+    adminClientSearchEl.addEventListener("input", renderFilteredClients);
+  }
   adminLogLevelEl.addEventListener("change", () => loadAdminLogs({ reset: true }));
   adminLogSearchEl.addEventListener("input", renderFilteredLogs);
   adminLogsExportBtn.addEventListener("click", () => {

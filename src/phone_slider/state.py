@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from importlib import resources
+import ipaddress
 import logging
 import secrets
 import socket
@@ -796,6 +797,15 @@ class ServerState:
             else:
                 entry["muted"] = False
 
+        def _ip_sort_key(item: dict[str, Any]) -> tuple[int, int, str]:
+            raw_ip = str(item.get("ip", ""))
+            try:
+                addr = ipaddress.ip_address(raw_ip)
+                return (0, addr.version, f"{int(addr):039d}")
+            except ValueError:
+                return (1, 0, raw_ip)
+
+        clients.sort(key=_ip_sort_key)
         muted_count = sum(1 for entry in clients if entry["muted"])
         payload: dict[str, Any] = {
             "version": __version__,

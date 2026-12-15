@@ -225,6 +225,13 @@
           </div>
           <div id="admin-tab-clients" class="admin-tab-pane" hidden>
             <div class="clients-toolbar">
+              <select id="admin-client-filter" class="log-level-select" aria-label="Filter clients by status">
+                <option value="all" selected>All clients</option>
+                <option value="active">Active</option>
+                <option value="muted">Muted</option>
+                <option value="banned">Banned</option>
+              </select>
+              <input id="admin-client-search" class="log-search-input" type="search" placeholder="Search IP / name…" aria-label="Search clients">
               <button id="admin-mute-all-btn" class="mini-btn client-action-btn warn" type="button">Mute All Clients</button>
             </div>
             <div id="admin-clients-list" class="admin-cards">Loading...</div>
