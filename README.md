@@ -13,8 +13,9 @@ A lightweight, secure, cross-platform Wi-Fi remote control that turns your phone
   - Displays the active desktop window title, mini app icon, **event-driven live slide preview** (`Preview` toggle + `↻` refresh, captured only when slides/windows change via SSE + `ETag` caching; powered by `grim` on Wayland, `import` on X11, built-in `BitBlt` on Windows, or `screencapture` on macOS), and a dynamic slide counter (`Slide X` or `Slide X / Y` auto-discovered from LibreOffice, OnlyOffice, PowerPoint COM, PDF viewers, or browser titles), plus a **Jump to Slide** control and an **All Slides** overview grid (opened via tap or **swipe up**).
 - **Desktop Remote Mode (`remote` profile, alias `touchpad`):**
   - Turn your phone screen into a full wireless desktop remote with a large touchpad (low-latency WebSocket + direct kernel `/dev/uinput` mouse streaming on Linux, cursor movement, tap-to-click, two-finger scroll/right-click, **Natural / Regular scroll toggle** via `--scroll-mode`, adjustable cursor speed, and physical click buttons), a **pop-out mobile keyboard** (`⌨ Keys` for multilingual Android/iOS soft-keyboard typing and shortcut chips like `Ctrl+C`/`Alt+Tab`), and quick volume/media/escape controls.
-- **Client Device Telemetry & Parsed Host-Only Debug UI:**
-  - Logs client IP, hostname (non-blocking DNS + DHCP lease lookup), MAC address (ARP/neighbor table), and device/browser hint. The `ⓘ` Debug modal renders structured overview, active window, hotspot, and connected-device cards and is restricted to the host (`127.0.0.1`) by default unless `--allow-client-debug` is passed.
+- **Admin Console & Live Telemetry (`/<token>/admin`):**
+  - Logs client IP, hostname (non-blocking DNS + DHCP lease lookup), MAC address (ARP/neighbor table), and device/browser hint, plus a live in-memory server log stream.
+  - **Two Admin Modes:** **Automatic first-join (default)** grants Admin Console access (`🛡` button and `/<token>/admin`) only to the host (`127.0.0.1`) and the first connected device; or set `--admin-password <secret>` so every friend uses the regular QR link while anyone opening `/<token>/admin` can unlock the Admin Console (with client monitoring, live logs, and non-admin client block/unblock controls).
 - **General & Customizable:**
   - Built-in profiles: `presentation` (default), `remote` (alias `touchpad`), `simple`, `media`, and `navigation`.
   - Custom `.toml` or `.json` layouts with custom buttons, colors, icons, sizes, and key combinations (e.g. `["ctrl", "f5"]`).
@@ -95,8 +96,8 @@ python main.py --hotspot
 # Desktop Remote (touchpad + pop-out phone keyboard + volume/media controls; alias: touchpad)
 python main.py --profile remote --scroll-mode regular
 
-# Allow connected phones to open the in-app Debug Info drawer
-python main.py --allow-client-debug
+# Multi-user remote with password-protected Admin Console at http://<ip>:<port>/<token>/admin
+python main.py --no-ip-lock --admin-password mysecret
 
 # Write detailed debug logs to a file
 python main.py --log-level debug --log-file phone-slider.log

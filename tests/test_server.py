@@ -217,15 +217,150 @@ class ServerTests(unittest.TestCase):
         self.assertTrue(self.server.state.authorize(self.token, "192.168.1.10"))
         self.assertFalse(self.server.state.authorize(self.token, "192.168.1.20"))
 
-    def test_debug_restricted_for_non_loopback_unless_allowed(self) -> None:
-        self.assertTrue(self.server.state.is_debug_allowed("127.0.0.1"))
-        self.assertFalse(self.server.state.is_debug_allowed("192.168.1.50"))
-        self.assertFalse(self.config.to_public_dict(client_ip="192.168.1.50")["show_debug_button"])
-        self.assertTrue(self.config.to_public_dict(client_ip="127.0.0.1")["show_debug_button"])
+    def test_admin_first_join_mode_and_client_blocking(self) -> None:
+        self.assertEqual(self.config.admin_mode, "first")
+        # Host loopback has admin access without claiming the first remote phone slot.
+        self.assertTrue(self.server.state.is_admin_request("127.0.0.1"))
+        self.assertIsNone(self.server.state.admin_ip)
 
-        self.config.allow_client_debug = True
-        self.assertTrue(self.server.state.is_debug_allowed("192.168.1.50"))
-        self.assertTrue(self.config.to_public_dict(client_ip="192.168.1.50")["show_debug_button"])
+        multi_cfg = RemoteConfig(
+            host="127.0.0.1",
+            port=0,
+            token=self.token,
+            profile="remote",
+            lock_ip=False,
+        )
+        from phone_slider.server import ServerState
+
+        state = ServerState(config=multi_cfg, backend=MockBackend())
+        try:
+            self.assertTrue(state.authorize(self.token, "127.0.0.1"))
+            self.assertIsNone(state.admin_ip)
+            self.assertTrue(state.authorize(self.token, "203.0.113.10", user_agent="Android"))
+            self.assertEqual(state.admin_ip, "203.0.113.10")
+            self.assertTrue(state.authorize(self.token, "203.0.113.11", user_agent="iPhone"))
+
+            self.assertTrue(state.is_admin_request("203.0.113.10"))
+            self.assertFalse(state.is_admin_request("203.0.113.11"))
+            self.assertTrue(multi_cfg.to_public_dict(is_admin=True)["is_admin"])
+            self.assertFalse(multi_cfg.to_public_dict(is_admin=False)["is_admin"])
+
+            # Cannot block host loopback or active admin
+            with self.assertRaises(ValueError):
+                state.set_client_blocked("127.0.0.1", True)
+            with self.assertRaises(ValueError):
+                state.set_client_blocked("203.0.113.10", True)
+
+            # Block second client, verify denied, then unblock
+            state.set_client_blocked("203.0.113.11", True)
+            self.assertFalse(state.authorize(self.token, "203.0.113.11"))
+            snapshot = state.get_debug_snapshot()
+            by_ip = {c["ip"]: c for c in snapshot["clients"]}
+            self.assertEqual(by_ip["203.0.113.10"]["role"], "admin")
+            self.assertTrue(by_ip["203.0.113.11"]["blocked"])
+
+            state.set_client_blocked("203.0.113.11", False)
+            self.assertTrue(state.authorize(self.token, "203.0.113.11"))
+        finally:
+            state.close()
+
+    def test_admin_password_mode_login_logs_and_logout(self) -> None:
+        pw_cfg = RemoteConfig(
+            host="127.0.0.1",
+            port=0,
+            token="pw-tok",
+            profile="presentation",
+            lock_ip=False,
+            admin_password="my-admin-pass",
+        )
+        pw_srv = create_server(pw_cfg, MockBackend())
+        pw_port = pw_srv.server_address[1]
+        pw_thread = threading.Thread(target=pw_srv.serve_forever, daemon=True)
+        pw_thread.start()
+
+        def req(
+            method: str,
+            path: str,
+            *,
+            body: bytes | None = None,
+            headers: dict[str, str] | None = None,
+        ) -> tuple[int, dict[str, str], bytes]:
+            conn = http.client.HTTPConnection("127.0.0.1", pw_port, timeout=3)
+            try:
+                conn.request(method, path, body=body, headers=headers or {})
+                resp = conn.getresponse()
+                return resp.status, {k.lower(): v for k, v in resp.getheaders()}, resp.read()
+            finally:
+                conn.close()
+
+        try:
+            # /admin page & trailing asset routes serve cleanly
+            st, _, html = req("GET", "/pw-tok/admin")
+            self.assertEqual(st, 200)
+            self.assertIn(b"admin-login-card", html)
+            st, _, js = req("GET", "/pw-tok/admin/app.js")
+            self.assertEqual(st, 200)
+            self.assertIn(b"/api/admin/login", js)
+
+            # Admin endpoints require cookie session even on loopback in password mode
+            st, _, raw_cfg = req("GET", "/pw-tok/api/config")
+            self.assertEqual(st, 200)
+            cfg_data = json.loads(raw_cfg)
+            self.assertFalse(cfg_data["is_admin"])
+            self.assertTrue(cfg_data["requires_admin_login"])
+            self.assertNotIn("my-admin-pass", raw_cfg.decode())
+
+            st, _, _ = req("GET", "/pw-tok/api/admin/state")
+            self.assertEqual(st, 403)
+            st, _, _ = req("GET", "/pw-tok/api/admin/logs")
+            self.assertEqual(st, 403)
+
+            # Wrong password fails with 403, then login succeeds with Set-Cookie
+            st, _, _ = req(
+                "POST",
+                "/pw-tok/api/admin/login",
+                body=json.dumps({"password": "wrong"}).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st, 403)
+
+            st, hdrs, _ = req(
+                "POST",
+                "/pw-tok/api/admin/login",
+                body=json.dumps({"password": "my-admin-pass"}).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st, 200)
+            set_cookie = hdrs["set-cookie"]
+            self.assertIn("HttpOnly", set_cookie)
+            self.assertIn("SameSite=Strict", set_cookie)
+            cookie_pair = set_cookie.split(";", 1)[0]
+
+            # Authorized admin fetches state, logs (including the login/failed warning), and clears logs
+            st, _, raw_state = req("GET", "/pw-tok/api/admin/state", headers={"Cookie": cookie_pair})
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(raw_state)["admin_mode"], "password")
+
+            st, _, raw_logs = req(
+                "GET", "/pw-tok/api/admin/logs?level=ALL", headers={"Cookie": cookie_pair}
+            )
+            self.assertEqual(st, 200)
+            logs_data = json.loads(raw_logs)
+            self.assertTrue(logs_data["ok"])
+            self.assertGreaterEqual(len(logs_data["entries"]), 1)
+
+            st, _, _ = req("POST", "/pw-tok/api/admin/logs/clear", headers={"Cookie": cookie_pair})
+            self.assertEqual(st, 200)
+
+            # Logout revokes session cookie
+            st, _, _ = req("POST", "/pw-tok/api/admin/logout", headers={"Cookie": cookie_pair})
+            self.assertEqual(st, 200)
+            st, _, _ = req("GET", "/pw-tok/api/admin/state", headers={"Cookie": cookie_pair})
+            self.assertEqual(st, 403)
+        finally:
+            pw_srv.shutdown()
+            pw_srv.server_close()
+            pw_thread.join(timeout=2)
 
     def test_backend_error_returns_500(self) -> None:
         self.server.state.backend = _FailingBackend()

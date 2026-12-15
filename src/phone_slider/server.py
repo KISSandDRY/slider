@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable
 import contextlib
 from dataclasses import dataclass, field
 import hashlib
 from http import HTTPStatus
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 import json
@@ -64,6 +66,75 @@ def _window_fingerprint(win: WindowInfo) -> tuple[str, str, int | None, int | No
     return (win.app_id, win.title, win.parsed_slide, win.parsed_total)
 
 
+class LogBufferHandler(logging.Handler):
+    """Thread-safe bounded in-memory log ring buffer for the Admin Console."""
+
+    def __init__(self, maxlen: int = 400) -> None:
+        super().__init__()
+        self._lock = threading.Lock()
+        self._entries: deque[dict[str, Any]] = deque(maxlen=maxlen)
+        self._seq = 0
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = record.getMessage()
+        except Exception:
+            self.handleError(record)
+            return
+        ts = time.strftime("%H:%M:%S", time.localtime(record.created))
+        short_name = record.name.removeprefix("phone_slider.")
+        with self._lock:
+            self._seq += 1
+            self._entries.append(
+                {
+                    "seq": self._seq,
+                    "ts": ts,
+                    "level": record.levelname,
+                    "levelno": record.levelno,
+                    "logger": short_name,
+                    "message": msg,
+                }
+            )
+
+    @property
+    def count(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    def snapshot(
+        self,
+        *,
+        since: int = 0,
+        min_level: str = "ALL",
+        limit: int = 200,
+    ) -> tuple[list[dict[str, Any]], int]:
+        level_map = {
+            "ALL": logging.NOTSET,
+            "DEBUG": logging.DEBUG,
+            "INFO": logging.INFO,
+            "WARNING": logging.WARNING,
+            "ERROR": logging.ERROR,
+        }
+        threshold = level_map.get(min_level.upper(), logging.NOTSET)
+        capped = max(1, min(400, limit))
+        with self._lock:
+            latest = self._seq
+            items = [
+                entry
+                for entry in self._entries
+                if entry["seq"] > since and entry["levelno"] >= threshold
+            ]
+        if len(items) > capped:
+            items = items[-capped:]
+        return items, latest
+
+    def clear(self) -> int:
+        with self._lock:
+            cleared = len(self._entries)
+            self._entries.clear()
+            return cleared
+
+
 @dataclass
 class ServerState:
     """Thread-safe shared state, event bus, and caches across HTTP handler threads."""
@@ -90,7 +161,13 @@ class ServerState:
     _actions_by_id: dict[str, ActionConfig] = field(init=False)
     _assets: dict[str, bytes] = field(init=False)
     _ws_lock: threading.Lock = field(default_factory=threading.Lock)
-    _ws_sockets: set[socket.socket] = field(default_factory=set)
+    _ws_sockets: dict[socket.socket, str] = field(default_factory=dict)
+    _admin_lock: threading.Lock = field(default_factory=threading.Lock)
+    admin_ip: str | None = None
+    _admin_sessions: set[str] = field(default_factory=set)
+    _admin_failures: dict[str, list[float]] = field(default_factory=dict)
+    _blocked_ips: set[str] = field(default_factory=set)
+    log_buffer: LogBufferHandler = field(default_factory=LogBufferHandler)
     _mouse_cond: threading.Condition = field(default_factory=threading.Condition)
     _pending_dx: int = 0
     _pending_dy: int = 0
@@ -114,6 +191,7 @@ class ServerState:
             "app.js": _load_web_asset("app.js"),
             "favicon.svg": _load_web_asset("favicon.svg"),
         }
+        logging.getLogger("phone_slider").addHandler(self.log_buffer)
 
     def ensure_desktop_watcher(self) -> None:
         """Start the lightweight desktop metadata watcher once a presentation client subscribes."""
@@ -229,10 +307,11 @@ class ServerState:
     def close(self) -> None:
         """Stop background watcher/timers, wake SSE subscribers, and free caches."""
         self._stop_event.set()
+        logging.getLogger("phone_slider").removeHandler(self.log_buffer)
         with self._mouse_cond:
             self._mouse_cond.notify_all()
         with self._ws_lock:
-            sockets = list(self._ws_sockets)
+            sockets = list(self._ws_sockets.keys())
             self._ws_sockets.clear()
         for sock in sockets:
             with contextlib.suppress(OSError):
@@ -249,13 +328,13 @@ class ServerState:
         if self.presentation is not None:
             self.presentation.close()
 
-    def register_ws(self, sock: socket.socket) -> None:
+    def register_ws(self, sock: socket.socket, client_ip: str = "") -> None:
         with self._ws_lock:
-            self._ws_sockets.add(sock)
+            self._ws_sockets[sock] = client_ip
 
     def unregister_ws(self, sock: socket.socket) -> None:
         with self._ws_lock:
-            self._ws_sockets.discard(sock)
+            self._ws_sockets.pop(sock, None)
 
     def ensure_mouse_worker(self) -> None:
         """Start the coalescing mouse/scroll dispatcher thread once on demand."""
@@ -304,28 +383,45 @@ class ServerState:
         *,
         user_agent: str = "",
     ) -> bool:
-        """Verify URL token in constant time and enforce optional first-IP lock."""
+        """Verify URL token in constant time, blocklist check, IP lock, and first-admin role."""
         if not token_segment or not secrets.compare_digest(token_segment, self.config.token):
             return False
 
-        if not self.config.lock_ip:
-            self.client_resolver.observe(client_ip, user_agent=user_agent)
-            return True
-
-        newly_locked = False
         with self._ip_lock:
-            if self.authorized_ip is None:
-                self.authorized_ip = client_ip
-                newly_locked = True
-            allowed = client_ip == self.authorized_ip
+            if client_ip in self._blocked_ips:
+                return False
 
-        if allowed:
-            identity = self.client_resolver.observe(client_ip, user_agent=user_agent)
-            if newly_locked:
-                logger.info("Remote locked to device: %s", identity.format_log_tag())
-                if self.on_client_locked is not None:
-                    self.on_client_locked(identity.format_log_tag())
-        return allowed
+            if self.config.lock_ip:
+                newly_locked = False
+                if self.authorized_ip is None:
+                    self.authorized_ip = client_ip
+                    newly_locked = True
+                allowed = client_ip == self.authorized_ip
+            else:
+                newly_locked = False
+                allowed = True
+
+        if not allowed:
+            return False
+
+        identity = self.client_resolver.observe(client_ip, user_agent=user_agent)
+        if newly_locked:
+            logger.info("Remote locked to device: %s", identity.format_log_tag())
+            if self.on_client_locked is not None:
+                self.on_client_locked(identity.format_log_tag())
+
+        if self.config.admin_mode == "first" and not is_loopback_host(client_ip):
+            assigned_admin = False
+            with self._admin_lock:
+                if self.admin_ip is None:
+                    self.admin_ip = client_ip
+                    assigned_admin = True
+            if assigned_admin:
+                logger.info(
+                    "Admin role assigned to first connected device: %s",
+                    identity.format_log_tag(),
+                )
+        return True
 
     def get_action(self, action_id: str) -> ActionConfig | None:
         return self._actions_by_id.get(action_id)
@@ -401,8 +497,106 @@ class ServerState:
         self.notify_state_changed(invalidate_preview=not use_deck_thumb, delay_preview_s=0.18)
         return new_slide
 
-    def is_debug_allowed(self, client_ip: str) -> bool:
-        return bool(self.config.allow_client_debug or is_loopback_host(client_ip))
+    def _extract_admin_cookie(self, cookie_header: str) -> str:
+        if not cookie_header:
+            return ""
+        jar: SimpleCookie = SimpleCookie()
+        with contextlib.suppress(Exception):
+            jar.load(cookie_header)
+        morsel = jar.get("ps_admin")
+        return morsel.value if morsel is not None else ""
+
+    def _has_valid_admin_cookie(self, cookie_header: str) -> bool:
+        tok = self._extract_admin_cookie(cookie_header)
+        if not tok:
+            return False
+        with self._admin_lock:
+            sessions = list(self._admin_sessions)
+        # Iterate all active tokens cleanly without short-circuiting.
+        matched = False
+        for session in sessions:
+            if secrets.compare_digest(tok, session):
+                matched = True
+        return matched
+
+    def is_admin_request(self, client_ip: str, cookie_header: str = "") -> bool:
+        """Return True when the caller is authorized to access Admin Console endpoints."""
+        with self._ip_lock:
+            if client_ip in self._blocked_ips:
+                return False
+        if self.config.admin_mode == "password":
+            return self._has_valid_admin_cookie(cookie_header)
+        return is_loopback_host(client_ip) or (self.admin_ip is not None and client_ip == self.admin_ip)
+
+    def attempt_admin_login(self, client_ip: str, password: str) -> tuple[bool, int, str]:
+        """Verify preset admin password with rate limiting and return session token or error."""
+        expected = self.config.admin_password
+        if self.config.admin_mode != "password" or not expected:
+            return False, int(HTTPStatus.BAD_REQUEST), "Password admin mode is not enabled."
+        now = time.monotonic()
+        with self._admin_lock:
+            recent = [t for t in self._admin_failures.get(client_ip, []) if now - t < 30.0]
+            if recent:
+                self._admin_failures[client_ip] = recent
+            else:
+                self._admin_failures.pop(client_ip, None)
+            if len(recent) >= 5:
+                return (
+                    False,
+                    int(HTTPStatus.TOO_MANY_REQUESTS),
+                    "Too many failed attempts. Wait 30 seconds before retrying.",
+                )
+
+            if secrets.compare_digest(password, expected):
+                self._admin_failures.pop(client_ip, None)
+                session_tok = secrets.token_urlsafe(32)
+                self._admin_sessions.add(session_tok)
+                ok = True
+            else:
+                recent.append(now)
+                self._admin_failures[client_ip] = recent
+                session_tok = ""
+                ok = False
+
+        if ok:
+            logger.info("Admin console unlocked for %s", client_ip)
+            return True, int(HTTPStatus.OK), session_tok
+        logger.warning("Failed admin password attempt from %s", client_ip)
+        return False, int(HTTPStatus.FORBIDDEN), "Invalid admin password."
+
+    def revoke_admin_session(self, cookie_header: str) -> None:
+        tok = self._extract_admin_cookie(cookie_header)
+        if not tok:
+            return
+        with self._admin_lock:
+            for existing in list(self._admin_sessions):
+                if secrets.compare_digest(tok, existing):
+                    self._admin_sessions.discard(existing)
+
+    def set_client_blocked(self, target_ip: str, blocked: bool) -> None:
+        """Block or unblock a non-admin LAN client IP and drop any open WebSockets."""
+        ip = target_ip.strip()
+        if not ip:
+            raise ValueError("Target client IP is required.")
+        if blocked:
+            if is_loopback_host(ip):
+                raise ValueError("Cannot block host loopback address.")
+            if self.admin_ip is not None and ip == self.admin_ip:
+                raise ValueError("Cannot block the active Admin device.")
+        with self._ip_lock:
+            if blocked:
+                self._blocked_ips.add(ip)
+            else:
+                self._blocked_ips.discard(ip)
+        if blocked:
+            with self._ws_lock:
+                victim_socks = [sock for sock, s_ip in self._ws_sockets.items() if s_ip == ip]
+            for sock in victim_socks:
+                with contextlib.suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+                with contextlib.suppress(OSError):
+                    sock.close()
+        logger.warning("Client %s %s by admin", ip, "blocked" if blocked else "unblocked")
 
     def queue_mouse_move(
         self, dx: int, dy: int, *, client_ip: str = "unknown", user_agent: str = ""
@@ -487,19 +681,41 @@ class ServerState:
 
     def get_debug_snapshot(self) -> dict[str, Any]:
         window = self.window_inspector.get_active_window()
+        with self._ip_lock:
+            blocked_snapshot = set(self._blocked_ips)
+        with self._ws_lock:
+            ws_count = len(self._ws_sockets)
+        with self._admin_lock:
+            admin_sessions = len(self._admin_sessions)
+        clients = self.client_resolver.snapshot_all()
+        for entry in clients:
+            c_ip = str(entry.get("ip", ""))
+            entry["blocked"] = c_ip in blocked_snapshot
+            if is_loopback_host(c_ip):
+                entry["role"] = "host"
+            elif self.config.admin_mode == "first" and self.admin_ip and c_ip == self.admin_ip:
+                entry["role"] = "admin"
+            else:
+                entry["role"] = "client"
+
         payload: dict[str, Any] = {
             "version": __version__,
             "platform": sys.platform,
             "profile": self.config.profile,
             "backend": self.backend.name,
+            "admin_mode": self.config.admin_mode,
+            "admin_ip": self.admin_ip,
+            "admin_sessions": admin_sessions,
             "lock_ip": self.config.lock_ip,
             "authorized_ip": self.authorized_ip,
             "uptime_s": round(max(0.0, time.time() - self.started_at), 1),
             "sse_subscribers": self.event_bus.subscriber_count,
-            "ws_clients": len(self._ws_sockets),
+            "ws_clients": ws_count,
+            "blocked_count": len(blocked_snapshot),
+            "log_count": self.log_buffer.count,
             "window_source": self.window_inspector.detect_source_name(),
             "window": window.to_public_dict(),
-            "clients": self.client_resolver.snapshot_all(),
+            "clients": clients,
         }
         if self.config.presentation_hud and self.presentation is not None:
             payload["presentation"] = {
@@ -603,6 +819,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         send_body: bool = True,
         cache_control: str = "no-store",
         etag: str | None = None,
+        extra_headers: dict[str, str] | None = None,
     ) -> None:
         try:
             self.send_response(status)
@@ -611,6 +828,9 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", cache_control)
             if etag is not None:
                 self.send_header("ETag", etag)
+            if extra_headers:
+                for hdr_k, hdr_v in extra_headers.items():
+                    self.send_header(hdr_k, hdr_v)
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Security-Policy", _CSP_HEADER)
@@ -630,9 +850,32 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
-    def _send_json(self, status: HTTPStatus, payload: dict[str, Any], *, send_body: bool = True) -> None:
+    def _send_json(
+        self,
+        status: HTTPStatus | int,
+        payload: dict[str, Any],
+        *,
+        send_body: bool = True,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
         encoded = json.dumps(payload).encode("utf-8")
-        self._send_bytes(status, encoded, "application/json; charset=utf-8", send_body=send_body)
+        self._send_bytes(
+            HTTPStatus(status),
+            encoded,
+            "application/json; charset=utf-8",
+            send_body=send_body,
+            extra_headers=extra_headers,
+        )
+
+    def _require_admin(self, *, send_body: bool = True) -> bool:
+        if self.server.state.is_admin_request(self.client_address[0], self.headers.get("Cookie", "")):
+            return True
+        self._send_json(
+            HTTPStatus.FORBIDDEN,
+            {"ok": False, "error": "Admin access required."},
+            send_body=send_body,
+        )
+        return False
 
     def _send_forbidden(self, *, send_body: bool = True) -> None:
         self._send_bytes(
@@ -678,9 +921,15 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_api_get(self, subpath: list[str], query: str, *, send_body: bool) -> None:
         if subpath == ["api", "config"]:
+            is_admin = self.server.state.is_admin_request(
+                self.client_address[0], self.headers.get("Cookie", "")
+            )
             self._send_json(
                 HTTPStatus.OK,
-                self.server.state.config.to_public_dict(client_ip=self.client_address[0]),
+                self.server.state.config.to_public_dict(
+                    client_ip=self.client_address[0],
+                    is_admin=is_admin,
+                ),
                 send_body=send_body,
             )
             return
@@ -749,15 +998,33 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if subpath == ["api", "debug"]:
-            if not self.server.state.is_debug_allowed(self.client_address[0]):
-                self._send_json(
-                    HTTPStatus.FORBIDDEN,
-                    {"ok": False, "error": "Debug info is restricted to the host machine."},
-                    send_body=send_body,
-                )
+        if subpath in (["api", "debug"], ["api", "admin", "state"]):
+            if not self._require_admin(send_body=send_body):
                 return
             self._send_json(HTTPStatus.OK, self.server.state.get_debug_snapshot(), send_body=send_body)
+            return
+
+        if subpath == ["api", "admin", "logs"]:
+            if not self._require_admin(send_body=send_body):
+                return
+            qs = parse_qs(query)
+            try:
+                since = int(qs.get("since", ["0"])[0])
+            except ValueError:
+                since = 0
+            try:
+                limit = int(qs.get("limit", ["200"])[0])
+            except ValueError:
+                limit = 200
+            level = qs.get("level", ["ALL"])[0]
+            entries, latest_seq = self.server.state.log_buffer.snapshot(
+                since=since, min_level=level, limit=limit
+            )
+            self._send_json(
+                HTTPStatus.OK,
+                {"ok": True, "entries": entries, "latest_seq": latest_seq},
+                send_body=send_body,
+            )
             return
 
         if (
@@ -838,6 +1105,25 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if subpath == ["admin"]:
+            self._send_bytes(
+                HTTPStatus.OK,
+                self.server.state._assets["index.html"],
+                "text/html; charset=utf-8",
+                send_body=send_body,
+            )
+            return
+
+        if len(subpath) == 2 and subpath[0] == "admin" and subpath[1] in STATIC_MIME_TYPES:
+            filename = subpath[1]
+            self._send_bytes(
+                HTTPStatus.OK,
+                self.server.state._assets[filename],
+                STATIC_MIME_TYPES[filename],
+                send_body=send_body,
+            )
+            return
+
         if len(subpath) == 1 and subpath[0] in STATIC_MIME_TYPES:
             filename = subpath[0]
             self._send_bytes(
@@ -892,7 +1178,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         def send_json(data: dict[str, Any]) -> None:
             send_frame(OP_TEXT, json.dumps(data).encode("utf-8"))
 
-        state.register_ws(self.connection)
+        state.register_ws(self.connection, client_ip)
         logger.debug("WebSocket connected from %s", client_ip)
         try:
             while not state._stop_event.is_set():
@@ -966,6 +1252,72 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 return
         except BackendError as exc:
             send_json({"t": "err", "error": str(exc)})
+
+    def _handle_admin_post(self, tail: list[str], client_ip: str) -> None:
+        token = self.server.state.config.token
+        if tail == ["login"]:
+            body = self._read_json_body()
+            if body is None or not isinstance(body.get("password"), str):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST, {"ok": False, "error": "'password' must be a string"}
+                )
+                return
+            ok, status, val = self.server.state.attempt_admin_login(client_ip, body["password"])
+            if not ok:
+                self._send_json(status, {"ok": False, "error": val})
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {"ok": True, "is_admin": True},
+                extra_headers={
+                    "Set-Cookie": f"ps_admin={val}; HttpOnly; SameSite=Strict; Path=/{token}"
+                },
+            )
+            return
+
+        if tail == ["logout"]:
+            self.server.state.revoke_admin_session(self.headers.get("Cookie", ""))
+            self._send_json(
+                HTTPStatus.OK,
+                {"ok": True},
+                extra_headers={
+                    "Set-Cookie": f"ps_admin=; HttpOnly; SameSite=Strict; Path=/{token}; Max-Age=0"
+                },
+            )
+            return
+
+        if not self._require_admin():
+            return
+
+        if tail == ["logs", "clear"]:
+            cleared = self.server.state.log_buffer.clear()
+            self._send_json(HTTPStatus.OK, {"ok": True, "cleared": cleared})
+            return
+
+        if tail == ["clients", "block"]:
+            body = self._read_json_body()
+            if (
+                body is None
+                or not isinstance(body.get("ip"), str)
+                or not isinstance(body.get("blocked"), bool)
+            ):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error": 'Expected JSON {"ip": str, "blocked": bool}'},
+                )
+                return
+            try:
+                self.server.state.set_client_blocked(body["ip"], body["blocked"])
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {"ok": True, "state": self.server.state.get_debug_snapshot()},
+            )
+            return
+
+        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Unknown admin endpoint"})
 
     def _handle_mouse_post(self, endpoint: str, client_ip: str, user_agent: str) -> None:
         body = self._read_json_body()
@@ -1135,6 +1487,10 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
 
         client_ip = self.client_address[0]
         user_agent = self.headers.get("User-Agent", "")
+
+        if len(subpath) >= 2 and subpath[0] == "api" and subpath[1] == "admin":
+            self._handle_admin_post(subpath[2:], client_ip)
+            return
 
         if len(subpath) == 3 and subpath[0] == "api" and subpath[1] == "mouse":
             self._handle_mouse_post(subpath[2], client_ip, user_agent)

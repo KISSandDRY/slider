@@ -1,5 +1,6 @@
 (() => {
-  const basePath = window.location.pathname.replace(/\/+$/, "");
+  const isAdminRoute = /\/admin\/?$/.test(window.location.pathname);
+  const basePath = window.location.pathname.replace(/\/admin\/?$/, "").replace(/\/+$/, "");
   const controlsEl = document.getElementById("controls");
   const titleEl = document.getElementById("remote-title");
   const statusDot = document.getElementById("status-dot");
@@ -47,6 +48,23 @@
 
   const debugBtn = document.getElementById("debug-btn");
   const debugModal = document.getElementById("debug-modal");
+  const adminPage = document.getElementById("admin-page");
+  const adminPageHost = document.getElementById("admin-page-host");
+  const adminModalHost = document.getElementById("admin-modal-host");
+  const adminConsolePanel = document.getElementById("admin-console-panel");
+  const adminBackLink = document.getElementById("admin-back-link");
+  const adminDeniedBack = document.getElementById("admin-denied-back");
+  const adminOpenFullLink = document.getElementById("admin-open-full-link");
+  const adminLogoutBtn = document.getElementById("admin-logout-btn");
+  const adminLoginCard = document.getElementById("admin-login-card");
+  const adminLoginForm = document.getElementById("admin-login-form");
+  const adminPassInput = document.getElementById("admin-pass-input");
+  const adminLoginError = document.getElementById("admin-login-error");
+  const adminDeniedCard = document.getElementById("admin-denied-card");
+  const adminClientsListEl = document.getElementById("admin-clients-list");
+  const adminLogLevelEl = document.getElementById("admin-log-level");
+  const adminLogsClearBtn = document.getElementById("admin-logs-clear-btn");
+  const adminLogsFeedEl = document.getElementById("admin-logs-feed");
   const debugSummaryEl = document.getElementById("debug-status-summary");
   const debugCardsEl = document.getElementById("debug-cards");
   const debugRawEl = document.getElementById("debug-raw");
@@ -73,6 +91,11 @@
   let lastSwipeAt = 0;
   let lastFocusedTrigger = null;
   let lastPreviewKey = "";
+  let adminPollTimer = null;
+  let adminLastLogSeq = 0;
+  let activeAdminTab = "status";
+  let isCurrentAdmin = false;
+  let adminMode = "first";
   const modalCloseTimers = new WeakMap();
 
   const ICON_SPECS = {
@@ -313,6 +336,9 @@
     if (modalEl.hidden || modalEl.classList.contains("is-closing")) {
       return;
     }
+    if (modalEl === debugModal && !isAdminRoute) {
+      stopAdminPolling();
+    }
     const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     const sheet = modalEl.querySelector(".modal-sheet");
     if (reduced) {
@@ -529,8 +555,31 @@
     return grid;
   }
 
+  async function toggleClientBlock(ip, shouldBlock) {
+    try {
+      const resp = await fetch(`${basePath}/api/admin/clients/block`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ip, blocked: shouldBlock }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        showToast(data.error || `HTTP ${resp.status}`);
+        return;
+      }
+      if (data.state) {
+        renderDebugUI(data.state);
+      } else {
+        loadDebugInfo();
+      }
+      showToast(shouldBlock ? `Blocked ${ip}` : `Unblocked ${ip}`);
+    } catch (_) {
+      showToast("Failed to update client status");
+    }
+  }
+
   function renderDebugUI(data) {
-    debugSummaryEl.textContent = `v${data.version || "?"} • ${data.profile || "?"} • ${data.backend || "?"}`;
+    debugSummaryEl.textContent = `v${data.version || "?"} • ${data.profile || "?"} • ${data.backend || "?"} • ${data.admin_mode || "first"}`;
     debugRawEl.textContent = JSON.stringify(data, null, 2);
     debugCardsEl.replaceChildren();
 
@@ -541,9 +590,13 @@
           ["Profile", data.profile],
           ["Backend", data.backend],
           ["Platform", data.platform],
+          ["Admin Mode", data.admin_mode === "password" ? "Password" : "First Join"],
           ["Uptime", `${data.uptime_s ?? 0}s`],
           ["IP Lock", data.lock_ip ? data.authorized_ip || "Waiting" : "Disabled"],
+          ["WS Clients", data.ws_clients ?? 0],
           ["SSE Clients", data.sse_subscribers ?? 0],
+          ["Blocked IPs", data.blocked_count ?? 0],
+          ["Log Lines", data.log_count ?? 0],
         ])
       )
     );
@@ -579,13 +632,16 @@
     }
 
     const clients = Array.isArray(data.clients) ? data.clients : [];
-    const clientWrap = document.createElement("div");
-    clientWrap.className = "debug-cards";
+    const clientsTabBtn = adminConsolePanel.querySelector('[data-admin-tab="clients"]');
+    if (clientsTabBtn) {
+      clientsTabBtn.textContent = `Clients (${clients.length})`;
+    }
+    adminClientsListEl.replaceChildren();
     if (clients.length === 0) {
       const empty = document.createElement("div");
       empty.className = "device-meta";
       empty.textContent = "No clients recorded yet.";
-      clientWrap.appendChild(empty);
+      adminClientsListEl.appendChild(empty);
     } else {
       clients.forEach((client) => {
         const card = document.createElement("div");
@@ -596,11 +652,28 @@
         const ipEl = document.createElement("span");
         ipEl.className = "device-ip";
         ipEl.textContent = client.hostname ? `${client.hostname} (${client.ip})` : client.ip;
+
+        const badges = document.createElement("div");
+        badges.className = "device-badges";
+        if (client.role && client.role !== "client") {
+          const roleBadge = document.createElement("span");
+          roleBadge.className = `device-badge role-${client.role}`;
+          roleBadge.textContent = client.role === "host" ? "Host" : "Admin";
+          badges.appendChild(roleBadge);
+        }
+        if (client.blocked) {
+          const blkBadge = document.createElement("span");
+          blkBadge.className = "device-badge is-blocked";
+          blkBadge.textContent = "Blocked";
+          badges.appendChild(blkBadge);
+        }
         const badge = document.createElement("span");
         badge.className = "device-badge";
         badge.textContent = client.device || "Browser";
+        badges.appendChild(badge);
+
         topRow.appendChild(ipEl);
-        topRow.appendChild(badge);
+        topRow.appendChild(badges);
         card.appendChild(topRow);
 
         const meta = document.createElement("div");
@@ -609,17 +682,92 @@
         const actText = client.last_action ? `Last: ${client.last_action}` : "No actions yet";
         meta.textContent = `${macText} • ${actText} • ${client.requests} reqs • ${client.last_seen_ago_s}s ago`;
         card.appendChild(meta);
-        clientWrap.appendChild(card);
+
+        if (client.role === "client") {
+          const actionsRow = document.createElement("div");
+          actionsRow.className = "device-actions";
+          const blockBtn = document.createElement("button");
+          blockBtn.type = "button";
+          blockBtn.className = `mini-btn client-action-btn${client.blocked ? "" : " danger"}`;
+          blockBtn.textContent = client.blocked ? "Unblock" : "Block client";
+          blockBtn.addEventListener("click", () => {
+            toggleClientBlock(client.ip, !client.blocked);
+          });
+          actionsRow.appendChild(blockBtn);
+          card.appendChild(actionsRow);
+        }
+        adminClientsListEl.appendChild(card);
       });
     }
-    debugCardsEl.appendChild(makeDebugSection(`Connected Devices (${clients.length})`, clientWrap));
   }
 
-  async function loadDebugInfo() {
-    debugCardsEl.textContent = "Loading...";
+  async function loadAdminLogs({ reset = false } = {}) {
+    if (reset) {
+      adminLastLogSeq = 0;
+      adminLogsFeedEl.replaceChildren();
+    }
     try {
-      const resp = await fetch(`${basePath}/api/debug`);
-      const data = await resp.json();
+      const level = encodeURIComponent(adminLogLevelEl.value || "ALL");
+      const resp = await fetch(`${basePath}/api/admin/logs?since=${adminLastLogSeq}&level=${level}&limit=250`);
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        if (reset) {
+          adminLogsFeedEl.textContent = data.error || `HTTP ${resp.status}`;
+        }
+        return;
+      }
+      if (typeof data.latest_seq === "number") {
+        adminLastLogSeq = Math.max(adminLastLogSeq, data.latest_seq);
+      }
+      const entries = Array.isArray(data.entries) ? data.entries : [];
+      if (reset && entries.length === 0) {
+        adminLogsFeedEl.textContent = "No matching log entries yet.";
+        return;
+      }
+      if (entries.length === 0) {
+        return;
+      }
+      if (adminLogsFeedEl.firstChild && adminLogsFeedEl.firstChild.nodeType === Node.TEXT_NODE) {
+        adminLogsFeedEl.replaceChildren();
+      }
+      const nearBottom =
+        adminLogsFeedEl.scrollHeight - adminLogsFeedEl.scrollTop - adminLogsFeedEl.clientHeight < 40;
+      entries.forEach((entry) => {
+        const line = document.createElement("div");
+        line.className = "log-line";
+        const tsEl = document.createElement("span");
+        tsEl.className = "log-ts";
+        tsEl.textContent = entry.ts || "";
+        const lvlEl = document.createElement("span");
+        lvlEl.className = `log-lvl log-lvl-${entry.level || "INFO"}`;
+        lvlEl.textContent = `[${entry.level || "INFO"}]`;
+        const msgEl = document.createElement("span");
+        msgEl.textContent = `${entry.logger ? `${entry.logger}: ` : ""}${entry.message || ""}`;
+        line.appendChild(tsEl);
+        line.appendChild(lvlEl);
+        line.appendChild(msgEl);
+        adminLogsFeedEl.appendChild(line);
+      });
+      while (adminLogsFeedEl.children.length > 400) {
+        adminLogsFeedEl.removeChild(adminLogsFeedEl.firstChild);
+      }
+      if (reset || nearBottom) {
+        adminLogsFeedEl.scrollTop = adminLogsFeedEl.scrollHeight;
+      }
+    } catch (_) {
+      if (reset) {
+        adminLogsFeedEl.textContent = "Failed to load logs.";
+      }
+    }
+  }
+
+  async function loadDebugInfo({ includeLogs = false } = {}) {
+    if (!debugCardsEl.children.length) {
+      debugCardsEl.textContent = "Loading...";
+    }
+    try {
+      const resp = await fetch(`${basePath}/api/admin/state`);
+      const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
         debugCardsEl.textContent = data.error || `HTTP ${resp.status}`;
         debugRawEl.textContent = "";
@@ -627,7 +775,91 @@
       }
       renderDebugUI(data);
     } catch (_) {
-      debugCardsEl.textContent = "Failed to fetch debug info.";
+      debugCardsEl.textContent = "Failed to fetch admin telemetry.";
+    }
+    if (includeLogs || activeAdminTab === "logs") {
+      await loadAdminLogs({ reset: adminLastLogSeq === 0 });
+    }
+  }
+
+  function setAdminTab(tabName) {
+    activeAdminTab = tabName;
+    adminConsolePanel.querySelectorAll("[data-admin-tab]").forEach((btn) => {
+      const selected = btn.getAttribute("data-admin-tab") === tabName;
+      btn.classList.toggle("active", selected);
+      btn.setAttribute("aria-selected", String(selected));
+    });
+    document.getElementById("admin-tab-status").hidden = tabName !== "status";
+    document.getElementById("admin-tab-clients").hidden = tabName !== "clients";
+    document.getElementById("admin-tab-logs").hidden = tabName !== "logs";
+    if (tabName === "logs") {
+      loadAdminLogs({ reset: adminLastLogSeq === 0 });
+    }
+  }
+
+  function startAdminPolling() {
+    stopAdminPolling();
+    adminPollTimer = setInterval(() => {
+      if (document.visibilityState !== "visible") {
+        return;
+      }
+      if (!isAdminRoute && debugModal.hidden) {
+        return;
+      }
+      loadDebugInfo({ includeLogs: activeAdminTab === "logs" });
+    }, 2000);
+  }
+
+  function stopAdminPolling() {
+    clearInterval(adminPollTimer);
+    adminPollTimer = null;
+  }
+
+  function mountAdminPanel(targetHost) {
+    if (adminConsolePanel.parentElement !== targetHost) {
+      targetHost.appendChild(adminConsolePanel);
+    }
+  }
+
+  function renderAdminRoute(config) {
+    isCurrentAdmin = Boolean(config.is_admin);
+    adminMode = config.admin_mode || "first";
+    titleEl.textContent = "Admin Console";
+    document.title = "Admin Console";
+    swipeHintEl.hidden = true;
+    previewToggleBtn.hidden = true;
+    kbdToggleBtn.hidden = true;
+    debugBtn.hidden = true;
+    presenterBar.hidden = true;
+    previewCard.hidden = true;
+    touchpadPanel.hidden = true;
+    controlsEl.hidden = true;
+    adminPage.hidden = false;
+    adminOpenFullLink.hidden = true;
+    adminBackLink.href = `${basePath}/`;
+    adminDeniedBack.href = `${basePath}/`;
+
+    if (isCurrentAdmin) {
+      adminLoginCard.hidden = true;
+      adminDeniedCard.hidden = true;
+      adminPageHost.hidden = false;
+      adminLogoutBtn.hidden = adminMode !== "password";
+      mountAdminPanel(adminPageHost);
+      loadDebugInfo({ includeLogs: true });
+      startAdminPolling();
+      return;
+    }
+
+    stopAdminPolling();
+    adminPageHost.hidden = true;
+    adminLogoutBtn.hidden = true;
+    if (adminMode === "password") {
+      adminLoginCard.hidden = false;
+      adminDeniedCard.hidden = true;
+      adminPassInput.focus();
+    } else {
+      adminLoginCard.hidden = true;
+      adminDeniedCard.hidden = false;
     }
   }
 
@@ -797,7 +1029,11 @@
       kbdDrawer.hidden = true;
       kbdToggleBtn.setAttribute("aria-pressed", "false");
     }
-    debugBtn.hidden = !Boolean(config.show_debug_button);
+    isCurrentAdmin = Boolean(config.is_admin);
+    adminMode = config.admin_mode || "first";
+    debugBtn.hidden = !isCurrentAdmin;
+    adminPage.hidden = true;
+    controlsEl.hidden = false;
     touchpadPanel.hidden = !touchpadMode;
     controlsEl.classList.toggle("compact-footer", touchpadMode);
     updatePreviewVisibility();
@@ -1254,10 +1490,15 @@
         throw new Error(`Config load failed (${resp.status})`);
       }
       const config = await resp.json();
-      renderControls(config);
-      setStatus("connected");
-      connectEvents();
-      connectControlSocket();
+      if (isAdminRoute) {
+        renderAdminRoute(config);
+        setStatus("connected");
+      } else {
+        renderControls(config);
+        setStatus("connected");
+        connectEvents();
+        connectControlSocket();
+      }
     } catch (err) {
       setStatus("error");
       showToast(err.message || "Failed to connect");
@@ -1375,10 +1616,73 @@
   });
 
   debugBtn.addEventListener("click", () => {
+    adminOpenFullLink.hidden = false;
+    adminOpenFullLink.href = `${basePath}/admin`;
+    mountAdminPanel(adminModalHost);
     openModal(debugModal, debugBtn);
-    loadDebugInfo();
+    loadDebugInfo({ includeLogs: true });
+    startAdminPolling();
   });
-  debugRefreshBtn.addEventListener("click", loadDebugInfo);
+  debugRefreshBtn.addEventListener("click", () => loadDebugInfo({ includeLogs: true }));
+
+  adminConsolePanel.querySelectorAll("[data-admin-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const tab = btn.getAttribute("data-admin-tab");
+      if (tab) {
+        setAdminTab(tab);
+      }
+    });
+  });
+
+  adminLogLevelEl.addEventListener("change", () => loadAdminLogs({ reset: true }));
+  adminLogsClearBtn.addEventListener("click", async () => {
+    try {
+      const resp = await fetch(`${basePath}/api/admin/logs/clear`, { method: "POST" });
+      if (resp.ok) {
+        adminLastLogSeq = 0;
+        adminLogsFeedEl.textContent = "Logs cleared.";
+      }
+    } catch (_) {
+      showToast("Failed to clear logs");
+    }
+  });
+
+  adminLoginForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    adminLoginError.hidden = true;
+    try {
+      const resp = await fetch(`${basePath}/api/admin/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: adminPassInput.value }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        adminLoginError.textContent = data.error || `HTTP ${resp.status}`;
+        adminLoginError.hidden = false;
+        return;
+      }
+      adminPassInput.value = "";
+      const cfgResp = await fetch(`${basePath}/api/config`);
+      if (cfgResp.ok) {
+        renderAdminRoute(await cfgResp.json());
+      }
+    } catch (_) {
+      adminLoginError.textContent = "Connection lost";
+      adminLoginError.hidden = false;
+    }
+  });
+
+  adminLogoutBtn.addEventListener("click", async () => {
+    try {
+      await fetch(`${basePath}/api/admin/logout`, { method: "POST" });
+    } catch (_) {}
+    stopAdminPolling();
+    const cfgResp = await fetch(`${basePath}/api/config`);
+    if (cfgResp.ok) {
+      renderAdminRoute(await cfgResp.json());
+    }
+  });
 
   document.querySelectorAll("[data-close]").forEach((el) => {
     el.addEventListener("click", () => {

@@ -22,6 +22,7 @@ from .config import (
     DEFAULT_PORT,
     PROFILE_ALIASES,
     PROFILES,
+    VALID_ADMIN_MODES,
     VALID_JUMP_MODES,
     VALID_SCROLL_MODES,
     ConfigError,
@@ -93,10 +94,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable live active-window slide preview capture in the phone UI.",
     )
     parser.add_argument(
-        "--allow-client-debug",
-        action="store_true",
+        "--admin-mode",
+        choices=sorted(VALID_ADMIN_MODES),
         default=None,
-        help="Trust connected phone clients to view the in-app Debug Info drawer (/api/debug).",
+        help="Admin Console access mode: 'first' (default: host + first device to join) or 'password' (unlock /<token>/admin via --admin-password).",
+    )
+    parser.add_argument(
+        "--admin-password",
+        default=None,
+        help="Preset password required to unlock the /<token>/admin console (automatically sets --admin-mode password).",
     )
     parser.add_argument(
         "--host",
@@ -290,7 +296,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             jump_mode=args.jump_mode,
             scroll_mode=args.scroll_mode,
             deck_path=args.deck,
-            allow_client_debug=True if args.allow_client_debug else None,
+            admin_mode=args.admin_mode,
+            admin_password=args.admin_password,
             enable_preview=False if args.no_preview else None,
         )
     except ConfigError as exc:
@@ -317,14 +324,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     logger.debug(
-        "Mode debug: platform=%s session=%s profile=%s hud=%s touchpad=%s preview=%s client_debug=%s backend=%s jump_mode=%s slides=%s window_source=%s",
+        "Mode debug: platform=%s session=%s profile=%s hud=%s touchpad=%s preview=%s admin_mode=%s backend=%s jump_mode=%s slides=%s window_source=%s",
         sys.platform,
         os.environ.get("XDG_SESSION_TYPE", ""),
         config.profile,
         config.presentation_hud,
         config.touchpad_mode,
         config.enable_preview,
-        config.allow_client_debug,
+        config.admin_mode,
         config.backend,
         presentation_state.jump_mode,
         presentation_state.total_slides,
@@ -436,6 +443,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             print("Security: URL token + automatic lock to first connected IP.")
         else:
             print("Security: URL token only (--no-ip-lock enabled).")
+        if config.admin_mode == "password":
+            print(f"Admin Console: {url}admin (protected by preset admin password)")
+        else:
+            print(f"Admin Console: {url}admin (automatic: host + first connected device)")
 
         if not args.no_qr:
             qr = render_terminal_qr(url)

@@ -19,6 +19,7 @@ VALID_COLOR_RE = re.compile(r"^[a-zA-Z0-9#(),.% -]{1,40}$")
 VALID_SIZES = frozenset({"large", "normal", "compact"})
 VALID_JUMP_MODES = frozenset({"digits_enter", "relative_steps"})
 VALID_SCROLL_MODES = frozenset({"natural", "regular"})
+VALID_ADMIN_MODES = frozenset({"first", "password"})
 
 
 class ConfigError(ValueError):
@@ -175,7 +176,8 @@ class RemoteConfig:
     deck_path: str | None = None
     presentation_hud: bool | None = None
     touchpad_mode: bool | None = None
-    allow_client_debug: bool = False
+    admin_mode: str = "first"
+    admin_password: str | None = None
     enable_preview: bool = True
 
     def __post_init__(self) -> None:
@@ -199,6 +201,16 @@ class RemoteConfig:
             raise ConfigError(
                 f"Invalid scroll_mode {self.scroll_mode!r}; expected one of {sorted(VALID_SCROLL_MODES)}."
             )
+        if self.admin_password is not None and not self.admin_password.strip():
+            raise ConfigError("admin_password must be a non-empty string.")
+        if self.admin_password and self.admin_mode == "first":
+            self.admin_mode = "password"
+        if self.admin_mode not in VALID_ADMIN_MODES:
+            raise ConfigError(
+                f"Invalid admin_mode {self.admin_mode!r}; expected one of {sorted(VALID_ADMIN_MODES)}."
+            )
+        if self.admin_mode == "password" and not self.admin_password:
+            raise ConfigError("'admin_mode = password' requires a non-empty 'admin_password'.")
 
         self.profile = PROFILE_ALIASES.get(self.profile, self.profile)
         profile_def = get_profile(self.profile)
@@ -235,8 +247,13 @@ class RemoteConfig:
         """Return a mapping of action id -> ActionConfig."""
         return {action.id: action for action in self.actions}
 
-    def to_public_dict(self, *, client_ip: str = "") -> dict[str, Any]:
-        """Serialize UI-facing configuration (never exposing the auth token)."""
+    def to_public_dict(self, *, client_ip: str = "", is_admin: bool | None = None) -> dict[str, Any]:
+        """Serialize UI-facing configuration (never exposing auth token or admin password)."""
+        resolved_admin = (
+            bool(is_admin)
+            if is_admin is not None
+            else (self.admin_mode == "first" and bool(client_ip) and is_loopback_host(client_ip))
+        )
         return {
             "title": self.title,
             "profile": self.profile,
@@ -244,9 +261,9 @@ class RemoteConfig:
             "touchpad_mode": bool(self.touchpad_mode),
             "scroll_mode": self.scroll_mode,
             "enable_preview": bool(self.enable_preview),
-            "show_debug_button": bool(
-                self.allow_client_debug or (client_ip and is_loopback_host(client_ip))
-            ),
+            "admin_mode": self.admin_mode,
+            "is_admin": resolved_admin,
+            "requires_admin_login": bool(self.admin_mode == "password" and not resolved_admin),
             "actions": [action.to_public_dict() for action in self.actions],
             "swipe": {
                 "left": self.swipe_left_action,
@@ -334,7 +351,8 @@ def build_config(
     jump_mode: str | None = None,
     scroll_mode: str | None = None,
     deck_path: str | None = None,
-    allow_client_debug: bool | None = None,
+    admin_mode: str | None = None,
+    admin_password: str | None = None,
     enable_preview: bool | None = None,
 ) -> RemoteConfig:
     """Build a validated RemoteConfig from defaults, optional file, and CLI overrides."""
@@ -387,11 +405,12 @@ def build_config(
         deck_path=deck_path if deck_path is not None else raw.get("deck_path"),
         presentation_hud=raw.get("presentation_hud"),
         touchpad_mode=raw.get("touchpad_mode"),
-        allow_client_debug=(
-            allow_client_debug
-            if allow_client_debug is not None
-            else bool(raw.get("allow_client_debug", False))
+        admin_mode=(
+            admin_mode
+            if admin_mode is not None
+            else str(raw.get("admin_mode", "password" if admin_password else "first"))
         ),
+        admin_password=(admin_password if admin_password is not None else raw.get("admin_password")),
         enable_preview=(
             enable_preview if enable_preview is not None else bool(raw.get("enable_preview", True))
         ),

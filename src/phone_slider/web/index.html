@@ -19,7 +19,7 @@
       <span id="swipe-hint" class="swipe-hint" hidden>Swipe ◀ / ▶</span>
       <button id="preview-toggle-btn" class="text-pill" type="button" aria-pressed="false" hidden>Preview</button>
       <button id="kbd-toggle-btn" class="text-pill" type="button" aria-pressed="false" hidden>⌨ Keys</button>
-      <button id="debug-btn" class="icon-pill" type="button" title="Debug Info" aria-label="Debug Info" hidden>ⓘ</button>
+      <button id="debug-btn" class="icon-pill" type="button" title="Admin Console" aria-label="Admin Console" hidden>🛡</button>
     </div>
   </header>
 
@@ -130,22 +130,84 @@
     </div>
   </div>
 
+  <section id="admin-page" class="admin-page" hidden>
+    <div class="admin-page-bar">
+      <a id="admin-back-link" class="mini-btn admin-nav-link" href="./">← Remote</a>
+      <button id="admin-logout-btn" class="mini-btn" type="button" hidden>Log out</button>
+    </div>
+
+    <div id="admin-login-card" class="admin-auth-card" hidden>
+      <h2>Admin Console Login</h2>
+      <p class="admin-auth-desc">Enter the preset admin password to inspect connected clients, live logs, and server controls.</p>
+      <form id="admin-login-form" class="admin-login-form">
+        <input
+          id="admin-pass-input"
+          class="kbd-input"
+          type="password"
+          autocomplete="current-password"
+          placeholder="Admin password"
+          aria-label="Admin password"
+          required
+        >
+        <button id="admin-login-submit" class="mini-btn primary" type="submit">Unlock Console</button>
+      </form>
+      <div id="admin-login-error" class="admin-auth-error" hidden></div>
+    </div>
+
+    <div id="admin-denied-card" class="admin-auth-card" hidden>
+      <h2>Admin Access Restricted</h2>
+      <p class="admin-auth-desc">In automatic mode, Admin Console access is restricted to the host machine and the first connected device.</p>
+      <a id="admin-denied-back" class="mini-btn primary admin-nav-link" href="./">Back to Remote</a>
+    </div>
+
+    <div id="admin-page-host" class="admin-page-host"></div>
+  </section>
+
   <div id="debug-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="debug-modal-title" hidden>
     <div class="modal-backdrop" data-close="debug-modal"></div>
     <div class="modal-sheet">
       <div class="modal-header">
-        <h2 id="debug-modal-title">Debug & Connected Devices</h2>
+        <h2 id="debug-modal-title">Admin Console</h2>
         <button class="modal-close" type="button" data-close="debug-modal" aria-label="Close">✕</button>
       </div>
-      <div class="debug-toolbar">
-        <span id="debug-status-summary" class="debug-summary">Host diagnostics</span>
-        <button id="debug-refresh-btn" class="mini-btn" type="button">Refresh</button>
+      <div id="admin-modal-host" class="admin-modal-host">
+        <div id="admin-console-panel" class="admin-console-panel">
+          <div class="debug-toolbar">
+            <span id="debug-status-summary" class="debug-summary">Host diagnostics</span>
+            <div class="admin-toolbar-actions">
+              <a id="admin-open-full-link" class="mini-btn admin-nav-link" href="admin">Open /admin</a>
+              <button id="debug-refresh-btn" class="mini-btn" type="button">Refresh</button>
+            </div>
+          </div>
+          <div class="segmented admin-tabs" role="tablist" aria-label="Admin Console sections">
+            <button class="seg-btn active" type="button" role="tab" aria-selected="true" data-admin-tab="status">Status</button>
+            <button class="seg-btn" type="button" role="tab" aria-selected="false" data-admin-tab="clients">Clients</button>
+            <button class="seg-btn" type="button" role="tab" aria-selected="false" data-admin-tab="logs">Logs</button>
+          </div>
+          <div id="admin-tab-status" class="admin-tab-pane">
+            <div id="debug-cards" class="debug-cards">Loading...</div>
+            <details class="debug-raw-wrap">
+              <summary>Raw JSON</summary>
+              <pre id="debug-raw" class="debug-content"></pre>
+            </details>
+          </div>
+          <div id="admin-tab-clients" class="admin-tab-pane" hidden>
+            <div id="admin-clients-list" class="debug-cards">Loading...</div>
+          </div>
+          <div id="admin-tab-logs" class="admin-tab-pane" hidden>
+            <div class="logs-toolbar">
+              <select id="admin-log-level" class="log-level-select" aria-label="Minimum log level">
+                <option value="ALL">All levels</option>
+                <option value="INFO" selected>INFO+</option>
+                <option value="WARNING">WARNING+</option>
+                <option value="ERROR">ERROR</option>
+              </select>
+              <button id="admin-logs-clear-btn" class="mini-btn" type="button">Clear</button>
+            </div>
+            <div id="admin-logs-feed" class="log-feed" role="log" aria-live="polite">Loading logs...</div>
+          </div>
+        </div>
       </div>
-      <div id="debug-cards" class="debug-cards">Loading...</div>
-      <details class="debug-raw-wrap">
-        <summary>Raw JSON</summary>
-        <pre id="debug-raw" class="debug-content"></pre>
-      </details>
     </div>
   </div>
 

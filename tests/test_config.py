@@ -105,6 +105,25 @@ size = "large"
         self.assertTrue(cfg.touchpad_mode)
         self.assertEqual(cfg.to_public_dict()["profile"], "remote")
 
+    def test_admin_modes_and_password_validation(self) -> None:
+        default_cfg = RemoteConfig()
+        self.assertEqual(default_cfg.admin_mode, "first")
+        self.assertIsNone(default_cfg.admin_password)
+
+        pw_cfg = RemoteConfig(admin_password="super-secret-pass")
+        self.assertEqual(pw_cfg.admin_mode, "password")
+        public = pw_cfg.to_public_dict(client_ip="127.0.0.1")
+        self.assertEqual(public["admin_mode"], "password")
+        self.assertFalse(public["is_admin"])
+        self.assertTrue(public["requires_admin_login"])
+        self.assertNotIn("super-secret-pass", json_repr := repr(public))
+        self.assertNotIn("admin_password", json_repr)
+
+        with self.assertRaises(ConfigError):
+            RemoteConfig(admin_mode="password")
+        with self.assertRaises(ConfigError):
+            RemoteConfig(admin_password="   ")
+
 
 if __name__ == "__main__":
     unittest.main()
