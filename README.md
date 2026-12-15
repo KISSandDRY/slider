@@ -10,7 +10,7 @@ A lightweight, secure, cross-platform Wi-Fi remote control that turns your phone
   - **Linux (X11):** Uses `xdotool`.
   - **macOS:** Uses native CoreGraphics `CGEvent` via `ctypes` (with `osascript` fallback for media/volume keys).
 - **Rich Presentation Mode (`presentation` profile):**
-  - Displays the active desktop window title, mini app icon, **event-driven live slide preview** (`Preview` toggle + `↻` refresh, captured only when slides/windows change via SSE + `ETag` caching; powered by `grim` on Wayland, `import` on X11, built-in `BitBlt` on Windows, or `screencapture` on macOS), and a dynamic slide counter (`Slide X` or `Slide X / Y` auto-discovered from LibreOffice, OnlyOffice, PowerPoint COM, PDF viewers, or browser titles), plus a **Jump to Slide** control and an **All Slides** overview grid.
+  - Displays the active desktop window title, mini app icon, **event-driven live slide preview** (`Preview` toggle + `↻` refresh, captured only when slides/windows change via SSE + `ETag` caching; powered by `grim` on Wayland, `import` on X11, built-in `BitBlt` on Windows, or `screencapture` on macOS), and a dynamic slide counter (`Slide X` or `Slide X / Y` auto-discovered from LibreOffice, OnlyOffice, PowerPoint COM, PDF viewers, or browser titles), plus a **Jump to Slide** control and an **All Slides** overview grid (opened via tap or **swipe up**).
 - **Touchpad Mouse Mode (`touchpad` profile):**
   - Turn your phone screen into a wireless touchpad with cursor movement, tap-to-click, two-finger scroll/right-click, **Natural / Regular scroll toggle** (`--scroll-mode`), adjustable cursor speed, and physical click buttons.
 - **Client Device Telemetry & Parsed Host-Only Debug UI:**
@@ -19,7 +19,7 @@ A lightweight, secure, cross-platform Wi-Fi remote control that turns your phone
   - Built-in profiles: `presentation` (default), `simple`, `media`, and `navigation`.
   - Custom `.toml` or `.json` layouts with custom buttons, colors, icons, sizes, and key combinations (e.g. `["ctrl", "f5"]`).
 - **Mobile-first Web UI:**
-  - Responsive touch buttons, swipe left/right gestures, haptic vibration, connection status indicator, and screen wake lock.
+  - Responsive touch buttons, swipe left/right/up gestures, haptic vibration, connection status indicator, and screen wake lock.
 - **Security:**
   - Random per-session URL token verified with constant-time comparison (`secrets.compare_digest`).
   - Automatic first-device IP lock (optional `--no-ip-lock`).
