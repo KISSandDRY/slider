@@ -304,6 +304,7 @@ export function createPresenterController({
     if (presentingChanged && onPresentingChange) {
       onPresentingChange(isPresenting);
     }
+    presenterBar.hidden = !isPresenting;
     slidesOpenBtn.hidden = !isPresenting;
 
     const win = state.window || {};
@@ -439,10 +440,12 @@ export function createPresenterController({
           } else {
             if (!pointerMode && presentationHud && data.is_presenting === false) {
               isPresenting = false;
+              presenterBar.hidden = true;
               slidesOpenBtn.hidden = true;
               updatePreviewVisibility();
             } else if (!pointerMode && presentationHud && data.is_presenting === true) {
               isPresenting = true;
+              presenterBar.hidden = false;
               updatePreviewVisibility();
               if (data.preview_source === "deck" && data.thumbs_ready && data.current_slide) {
                 loadPreviewFrame(data.preview_version, { deckSlide: data.current_slide });
@@ -590,7 +593,7 @@ export function createPresenterController({
       presentationHud = Boolean(config.presentation_hud);
       pointerMode = Boolean(config.pointer_mode);
       previewEnabled = Boolean(config.enable_preview);
-      presenterBar.hidden = !presentationHud;
+      presenterBar.hidden = !(presentationHud && isPresenting);
       slidesOpenBtn.hidden = !(presentationHud && isPresenting);
       updatePreviewVisibility();
     },
