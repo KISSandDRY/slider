@@ -18,6 +18,7 @@ from phone_slider.config import RemoteConfig
 from phone_slider.presentation import PresentationDeck, PresentationState, SlideInfo
 from phone_slider.preview import PreviewCache
 from phone_slider.server import create_server
+from phone_slider.window_info import WindowInfo
 
 
 class _FailingBackend(MockBackend):
@@ -258,6 +259,45 @@ class ServerTests(unittest.TestCase):
                 headers={"If-None-Match": etag},
             )
             self.assertEqual(status2, 304)
+
+    def test_trigger_outside_presentation_preserves_slide_counter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            thumb = Path(tmp) / "slide-01.jpg"
+            thumb.write_bytes(b"JPG")
+            deck = PresentationDeck(
+                source_path=Path(tmp) / "Talk.pptx",
+                deck_type="pptx",
+                slides=[
+                    SlideInfo(number=1, title="One", thumbnail_path=thumb),
+                    SlideInfo(number=2, title="Two", thumbnail_path=thumb),
+                ],
+                thumbs_ready=True,
+            )
+            self.server.state.presentation = PresentationState(deck=deck, auto_discover=False)
+
+            current_win = WindowInfo(title="bash", icon_key="terminal", source="sway")
+            self.server.state.window_inspector.get_active_window = lambda force_refresh=False: (
+                current_win
+            )
+
+            status, _, _ = self._request("POST", f"/{self.token}/api/trigger/next")
+            self.assertEqual(status, 200)
+            self.assertEqual(self.backend.history, [["right"]])
+            # Counter must NOT increment while terminal is focused
+            self.assertEqual(self.server.state.presentation.current_slide, 1)
+
+            status, _, raw = self._request("GET", f"/{self.token}/api/state")
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(raw)["preview_source"], "live")
+
+            current_win = WindowInfo(
+                title="Talk.pptx — LibreOffice Impress", icon_key="impress", source="sway"
+            )
+            status, _, _ = self._request("POST", f"/{self.token}/api/trigger/next")
+            self.assertEqual(status, 200)
+            self.assertEqual(self.server.state.presentation.current_slide, 2)
+            status, _, raw = self._request("GET", f"/{self.token}/api/state")
+            self.assertEqual(json.loads(raw)["preview_source"], "deck")
 
 
 if __name__ == "__main__":

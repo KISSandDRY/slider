@@ -10,7 +10,13 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider.preview import PreviewCache, capture_window_preview, encode_rgb24_bmp
+from phone_slider.preview import (
+    PreviewCache,
+    capture_window_preview,
+    compute_signatures_from_image,
+    encode_rgb24_bmp,
+    ncc_similarity,
+)
 from phone_slider.window_info import WindowInfo
 
 
@@ -86,6 +92,30 @@ class PreviewTests(unittest.TestCase):
         cache.clear()
         disabled = PreviewCache(enabled=False, capturer=fake_cap)
         self.assertEqual(disabled.get_preview(win), (None, False))
+
+    def test_bmp_visual_signature_and_ncc_match(self) -> None:
+        def make_pattern_bmp(kind: str) -> bytes:
+            w, h = 32, 18
+            buf = bytearray(w * h * 3)
+            for y in range(h):
+                for x in range(w):
+                    is_bar = (
+                        (kind == "top" and y < 5)
+                        or (kind == "bottom" and y >= h - 5)
+                        or (kind == "right" and x >= w - 8)
+                    )
+                    val = 230 if is_bar else 20
+                    idx = (y * w + x) * 3
+                    buf[idx] = buf[idx + 1] = buf[idx + 2] = val
+            return encode_rgb24_bmp(w, h, bytes(buf))
+
+        top_sig = compute_signatures_from_image(make_pattern_bmp("top"), "image/bmp")
+        bot_sig = compute_signatures_from_image(make_pattern_bmp("bottom"), "image/bmp")
+        right_sig = compute_signatures_from_image(make_pattern_bmp("right"), "image/bmp")
+        assert top_sig is not None and bot_sig is not None and right_sig is not None
+        self.assertGreater(ncc_similarity(top_sig[0], top_sig[0]), 0.99)
+        self.assertLess(ncc_similarity(top_sig[0], bot_sig[0]), 0.3)
+        self.assertLess(ncc_similarity(top_sig[0], right_sig[0]), 0.3)
 
 
 if __name__ == "__main__":

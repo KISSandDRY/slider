@@ -72,6 +72,7 @@ class ServerState:
     _preview_timer: threading.Timer | None = None
     _stop_event: threading.Event = field(default_factory=threading.Event)
     _watcher_started: bool = False
+    _was_in_presentation: bool = False
     _last_win_fp: tuple[str, str, int | None, int | None] | None = None
     _actions_by_id: dict[str, ActionConfig] = field(init=False)
     _assets: dict[str, bytes] = field(init=False)
@@ -104,6 +105,20 @@ class ServerState:
             self._watcher_started = True
         threading.Thread(target=self._desktop_watcher_loop, daemon=True).start()
 
+    def _resync_slide_from_capture(self, win: WindowInfo) -> None:
+        """Capture one frame and visually match it to restore ``current_slide``."""
+        if (
+            self.presentation is None
+            or self.preview_cache is None
+            or not self.preview_cache.enabled
+            or win.parsed_slide is not None
+            or not self.presentation.matches_active_window(win)
+        ):
+            return
+        frame, _ = self.preview_cache.get_preview(win, force=True)
+        if frame is not None:
+            self.presentation.identify_slide_from_image(frame.data, frame.content_type)
+
     def _desktop_watcher_loop(self) -> None:
         """Poll window metadata at 1.5s intervals only while SSE subscribers exist.
 
@@ -116,21 +131,28 @@ class ServerState:
             win = self.window_inspector.get_active_window(force_refresh=True)
             fp = _window_fingerprint(win)
             if fp == self._last_win_fp:
-                # On Windows PowerPoint Slide Show, slide transitions may leave title unchanged.
-                if (
-                    self.presentation is not None
-                    and sys.platform == "win32"
-                    and win.icon_key == "powerpoint"
-                ):
-                    self.presentation.sync_from_window(win)
+                if self.presentation is not None:
+                    self._was_in_presentation = self.presentation.matches_active_window(win)
+                    # On Windows PowerPoint Slide Show, slide transitions may leave title unchanged.
+                    if sys.platform == "win32" and win.icon_key == "powerpoint":
+                        self.presentation.sync_from_window(win)
                 continue
             self._last_win_fp = fp
+            now_matched = False
             if self.presentation is not None:
                 self.presentation.sync_from_window(win)
-            self.notify_state_changed(invalidate_preview=True, delay_preview_s=0.0)
+                now_matched = self.presentation.matches_active_window(win)
+                if now_matched and not self._was_in_presentation and win.parsed_slide is None:
+                    self._resync_slide_from_capture(win)
+                self._was_in_presentation = now_matched
+            self.notify_state_changed(invalidate_preview=not now_matched, delay_preview_s=0.0)
 
     def _on_presentation_async_update(self) -> None:
-        self.notify_state_changed(invalidate_preview=True, delay_preview_s=0.05)
+        win = self.window_inspector.get_active_window()
+        matched = bool(self.presentation and self.presentation.matches_active_window(win))
+        if matched and win.parsed_slide is None and sys.platform != "win32":
+            self._resync_slide_from_capture(win)
+        self.notify_state_changed(invalidate_preview=not matched, delay_preview_s=0.05)
 
     def _state_event_payload(self, win: WindowInfo, preview_ver: int) -> dict[str, Any]:
         pres = self.presentation
@@ -249,11 +271,15 @@ class ServerState:
         )
         slide_tag = ""
         if self.config.presentation_hud and self.presentation is not None:
-            cur = self.presentation.apply_action(action.id)
-            tot = self.presentation.total_slides
-            slide_tag = f" [slide={cur}/{tot}]" if tot else f" [slide={cur}]"
             win = self.window_inspector.get_active_window()
+            if self.presentation.should_track_action(win):
+                cur = self.presentation.apply_action(action.id)
+                tot = self.presentation.total_slides
+                slide_tag = f" [slide={cur}/{tot}]" if tot else f" [slide={cur}]"
+            else:
+                slide_tag = " [outside presentation]"
             use_deck_thumb = self.presentation.matches_active_window(win)
+            self._was_in_presentation = use_deck_thumb
             self.notify_state_changed(invalidate_preview=not use_deck_thumb, delay_preview_s=0.15)
 
         logger.info(
@@ -548,6 +574,16 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                     send_body=send_body,
                 )
                 return
+            if (
+                force
+                and self.server.state.presentation is not None
+                and window.parsed_slide is None
+                and self.server.state.presentation.matches_active_window(window)
+                and self.server.state.presentation.identify_slide_from_image(
+                    frame.data, frame.content_type
+                )
+            ):
+                self.server.state.notify_state_changed(invalidate_preview=False)
             self._send_bytes(
                 HTTPStatus.OK,
                 frame.data,

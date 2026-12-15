@@ -22,6 +22,7 @@ from phone_slider.presentation import (
     load_deck,
     probe_windows_powerpoint,
 )
+from phone_slider.preview import encode_rgb24_bmp
 from phone_slider.window_info import WindowInfo
 
 
@@ -185,6 +186,46 @@ class PresentationTests(unittest.TestCase):
             self.assertFalse(
                 state.matches_active_window(WindowInfo(title="YouTube — Firefox", icon_key="browser"))
             )
+            self.assertFalse(state.should_track_action(WindowInfo(title="foot", icon_key="terminal")))
+            self.assertTrue(
+                state.should_track_action(
+                    WindowInfo(title="ElectroHub.pptx — LibreOffice Impress", icon_key="impress")
+                )
+            )
+            state.close()
+
+    def test_identify_slide_from_image_restores_real_slide(self) -> None:
+        def make_slide_bmp(slide_idx: int) -> bytes:
+            w, h = 32, 18
+            buf = bytearray(w * h * 3)
+            for y in range(h):
+                for x in range(w):
+                    bright = (
+                        (slide_idx == 1 and y < 6)
+                        or (slide_idx == 2 and y >= h - 6)
+                        or (slide_idx == 3 and x >= w - 10)
+                    )
+                    v = 240 if bright else 25
+                    i = (y * w + x) * 3
+                    buf[i] = buf[i + 1] = buf[i + 2] = v
+            return encode_rgb24_bmp(w, h, bytes(buf))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            slides = []
+            for idx in (1, 2, 3):
+                p = Path(tmp) / f"slide-0{idx}.bmp"
+                p.write_bytes(make_slide_bmp(idx))
+                slides.append(SlideInfo(number=idx, title=f"S{idx}", thumbnail_path=p))
+            deck = PresentationDeck(
+                source_path=Path(tmp) / "Deck.pptx",
+                deck_type="pptx",
+                slides=slides,
+                thumbs_ready=True,
+            )
+            state = PresentationState(deck=deck, auto_discover=False, current_slide=1)
+            matched = state.identify_slide_from_image(make_slide_bmp(3), "image/bmp")
+            self.assertEqual(matched, 3)
+            self.assertEqual(state.current_slide, 3)
             state.close()
 
 

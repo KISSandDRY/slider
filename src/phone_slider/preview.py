@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import logging
+import math
 import os
 from pathlib import Path
 import shutil
@@ -210,6 +211,200 @@ def capture_window_preview(
                 return None
 
     return None
+
+
+def _parse_pnm_gray(raw: bytes) -> tuple[int, int, bytes] | None:
+    """Parse binary PGM (P5) or PPM (P6) bytes into top-down grayscale ``(w, h, pixels)``."""
+    if not (raw.startswith(b"P5") or raw.startswith(b"P6")):
+        return None
+    magic = raw[:2]
+    idx = 2
+    tokens: list[bytes] = []
+    n = len(raw)
+    while len(tokens) < 3 and idx < n:
+        ch = raw[idx : idx + 1]
+        if ch in b" \t\r\n":
+            idx += 1
+        elif ch == b"#":
+            nl = raw.find(b"\n", idx)
+            if nl == -1:
+                return None
+            idx = nl + 1
+        else:
+            start = idx
+            while idx < n and raw[idx : idx + 1] not in b" \t\r\n#":
+                idx += 1
+            tokens.append(raw[start:idx])
+    if len(tokens) < 3 or idx >= n:
+        return None
+    # Consume exactly one whitespace separator after maxval before pixel raster.
+    if raw[idx : idx + 1] in b" \t\r\n":
+        idx += 1
+    try:
+        w, h, maxval = int(tokens[0]), int(tokens[1]), int(tokens[2])
+    except ValueError:
+        return None
+    if w <= 0 or h <= 0 or maxval <= 0 or maxval > 255:
+        return None
+    pixel_count = w * h
+    if magic == b"P5":
+        if len(raw) - idx < pixel_count:
+            return None
+        return w, h, raw[idx : idx + pixel_count]
+    if len(raw) - idx < pixel_count * 3:
+        return None
+    rgb = raw[idx : idx + pixel_count * 3]
+    gray = bytes((rgb[i] * 77 + rgb[i + 1] * 150 + rgb[i + 2] * 29) >> 8 for i in range(0, len(rgb), 3))
+    return w, h, gray
+
+
+def _parse_bmp_gray(raw: bytes) -> tuple[int, int, bytes] | None:
+    """Parse uncompressed 24/32-bit BMP into top-down grayscale ``(w, h, pixels)``."""
+    if len(raw) < 54 or not raw.startswith(b"BM"):
+        return None
+    data_offset = struct.unpack_from("<I", raw, 10)[0]
+    width, raw_height, _planes, bpp = struct.unpack_from("<iiHH", raw, 18)
+    if width <= 0 or raw_height == 0 or bpp not in (24, 32):
+        return None
+    height = abs(raw_height)
+    bottom_up = raw_height > 0
+    bytes_per_px = bpp // 8
+    row_stride = ((width * bytes_per_px + 3) // 4) * 4
+    if len(raw) < data_offset + row_stride * height:
+        return None
+    gray = bytearray(width * height)
+    for row_idx in range(height):
+        src_row = (height - 1 - row_idx) if bottom_up else row_idx
+        row_start = data_offset + src_row * row_stride
+        dst_start = row_idx * width
+        for col in range(width):
+            px = row_start + col * bytes_per_px
+            b, g, r = raw[px], raw[px + 1], raw[px + 2]
+            gray[dst_start + col] = (r * 77 + g * 150 + b * 29) >> 8
+    return width, height, bytes(gray)
+
+
+def decode_grayscale_grid(
+    data: bytes,
+    content_type: str = "",
+    *,
+    which: Callable[[str], str | None] = shutil.which,
+    run: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
+) -> tuple[int, int, bytes] | None:
+    """Decode BMP/PNM/JPEG/PNG bytes into top-down ``(width, height, gray_bytes)``."""
+    if not data:
+        return None
+    if content_type == "image/bmp" or data.startswith(b"BM"):
+        return _parse_bmp_gray(data)
+    if data.startswith((b"P5", b"P6")):
+        return _parse_pnm_gray(data)
+
+    candidates: list[list[str]] = []
+    if data.startswith(b"\xff\xd8"):
+        djpeg = which("djpeg")
+        if djpeg:
+            candidates.append([djpeg, "-grayscale", "-scale", "1/4"])
+    for tool_name in ("magick", "convert"):
+        tool = which(tool_name)
+        if tool:
+            candidates.append([tool, "-", "-colorspace", "Gray", "-resize", "48x36!", "pgm:-"])
+            break
+    ffmpeg = which("ffmpeg")
+    if ffmpeg:
+        candidates.append(
+            [
+                ffmpeg,
+                "-v",
+                "error",
+                "-i",
+                "pipe:0",
+                "-vf",
+                "scale=48:36,format=gray",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "pgm",
+                "pipe:1",
+            ]
+        )
+
+    for cmd in candidates:
+        try:
+            res = run(cmd, input=data, capture_output=True, timeout=2.0, check=False)
+            if res.stdout.startswith((b"P5", b"P6")):
+                parsed = _parse_pnm_gray(res.stdout)
+                if parsed is not None:
+                    return parsed
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return None
+
+
+def compute_image_signature(
+    gray: bytes,
+    width: int,
+    height: int,
+    *,
+    crop: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0),
+    cols: int = 16,
+    rows: int = 9,
+) -> tuple[float, ...]:
+    """Compute a normalized zero-mean unit L2 grayscale vector for visual matching."""
+    x0 = max(0, min(width - 1, int(width * crop[0])))
+    y0 = max(0, min(height - 1, int(height * crop[1])))
+    x1 = max(x0 + 1, min(width, int(width * crop[2])))
+    y1 = max(y0 + 1, min(height, int(height * crop[3])))
+    cw = x1 - x0
+    ch = y1 - y0
+
+    cells: list[float] = []
+    for r in range(rows):
+        sy0 = y0 + (r * ch) // rows
+        sy1 = max(sy0 + 1, y0 + ((r + 1) * ch) // rows)
+        for c in range(cols):
+            sx0 = x0 + (c * cw) // cols
+            sx1 = max(sx0 + 1, x0 + ((c + 1) * cw) // cols)
+            total = 0
+            count = 0
+            for yy in range(sy0, sy1):
+                base = yy * width
+                for xx in range(sx0, sx1):
+                    total += gray[base + xx]
+                    count += 1
+            cells.append(total / max(1, count))
+
+    mean = sum(cells) / len(cells)
+    centered = [v - mean for v in cells]
+    norm = math.sqrt(sum(v * v for v in centered))
+    if norm < 1e-6:
+        # Preserve flat-color luminance level cleanly if image has near-zero contrast.
+        lvl = (mean / 255.0) - 0.5
+        return (lvl,) * len(centered)
+    return tuple(v / norm for v in centered)
+
+
+def compute_signatures_from_image(
+    data: bytes, content_type: str = ""
+) -> tuple[tuple[float, ...], tuple[float, ...]] | None:
+    """Return ``(full_frame_sig, center_canvas_sig)`` for slide visual identification."""
+    decoded = decode_grayscale_grid(data, content_type)
+    if decoded is None:
+        return None
+    w, h, gray = decoded
+    full_sig = compute_image_signature(gray, w, h)
+    center_sig = compute_image_signature(gray, w, h, crop=(0.18, 0.14, 0.84, 0.88))
+    return full_sig, center_sig
+
+
+def ncc_similarity(sig_a: Sequence[float], sig_b: Sequence[float]) -> float:
+    """Return cosine/NCC similarity in ``[-1.0, 1.0]`` between equal-length signatures."""
+    if len(sig_a) != len(sig_b) or not sig_a:
+        return -1.0
+    norm_a = math.sqrt(sum(x * x for x in sig_a))
+    norm_b = math.sqrt(sum(x * x for x in sig_b))
+    if norm_a < 1e-6 or norm_b < 1e-6:
+        return -1.0
+    return sum(a * b for a, b in zip(sig_a, sig_b, strict=False)) / (norm_a * norm_b)
 
 
 class PreviewCache:

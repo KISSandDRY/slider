@@ -20,6 +20,7 @@ import zipfile
 
 from .backends.base import InputBackend
 from .config import VALID_JUMP_MODES
+from .preview import compute_signatures_from_image, ncc_similarity
 from .window_info import WindowInfo
 
 logger = logging.getLogger(__name__)
@@ -83,11 +84,29 @@ class PresentationDeck:
     thumbs_ready: bool = False
     thumbs_loading: bool = False
     on_thumbs_ready: Callable[[], None] | None = None
+    _signatures: list[tuple[float, ...] | None] = field(default_factory=list)
     _closed: threading.Event = field(default_factory=threading.Event)
 
     @property
     def total_slides(self) -> int:
         return len(self.slides)
+
+    def get_signatures(self) -> list[tuple[float, ...] | None]:
+        """Return cached normalized visual signatures aligned with ``slides``."""
+        if self._closed.is_set():
+            return []
+        if len(self._signatures) != len(self.slides):
+            sigs: list[tuple[float, ...] | None] = []
+            for idx in range(1, len(self.slides) + 1):
+                raw = self.get_thumbnail_bytes(idx)
+                if raw is None:
+                    sigs.append(None)
+                    continue
+                ctype = "image/bmp" if raw.startswith(b"BM") else "image/jpeg"
+                res = compute_signatures_from_image(raw, ctype)
+                sigs.append(res[0] if res is not None else None)
+            self._signatures = sigs
+        return self._signatures
 
     def get_thumbnail_bytes(self, slide_number: int) -> bytes | None:
         if self._closed.is_set() or not (1 <= slide_number <= len(self.slides)):
@@ -607,14 +626,12 @@ class PresentationState:
         if deck is not None:
             deck.close()
 
-    def matches_active_window(self, window: WindowInfo | None) -> bool:
-        """Return True when the focused desktop window still matches our rendered deck slides."""
-        with self._lock:
-            deck = self.deck
-            cur = self.current_slide
-            auto_path = self._auto_deck_path
-        if deck is None or not deck.thumbs_ready or deck.get_thumbnail_bytes(cur) is None:
-            return False
+    @staticmethod
+    def _window_matches_deck_context(
+        deck: PresentationDeck,
+        auto_path: Path | None,
+        window: WindowInfo | None,
+    ) -> bool:
         if window is None:
             return True
         title_lower = (window.title or "").lower()
@@ -634,6 +651,62 @@ class PresentationState:
             and not window.app_id
             and auto_path is None
         )
+
+    def matches_active_window(self, window: WindowInfo | None) -> bool:
+        """Return True when the focused desktop window still matches our rendered deck slides."""
+        with self._lock:
+            deck = self.deck
+            cur = self.current_slide
+            auto_path = self._auto_deck_path
+        if deck is None or not deck.thumbs_ready or deck.get_thumbnail_bytes(cur) is None:
+            return False
+        return self._window_matches_deck_context(deck, auto_path, window)
+
+    def should_track_action(self, window: WindowInfo | None) -> bool:
+        """Return False when a deck is loaded and focus moved away from it."""
+        if window is None or (window.source == "unavailable" and not window.title and not window.app_id):
+            return True
+        with self._lock:
+            deck = self.deck
+            auto_path = self._auto_deck_path
+        if deck is not None:
+            return self._window_matches_deck_context(deck, auto_path, window)
+        return True
+
+    def identify_slide_from_image(self, data: bytes, content_type: str = "") -> int | None:
+        """Visually match a live window capture against deck thumbnails to restore current_slide."""
+        with self._lock:
+            deck = self.deck
+        if deck is None or not deck.thumbs_ready:
+            return None
+        sigs = deck.get_signatures()
+        captured = compute_signatures_from_image(data, content_type)
+        if captured is None:
+            return None
+        full_sig, center_sig = captured
+
+        scores: list[tuple[float, int]] = []
+        for idx, slide_sig in enumerate(sigs, start=1):
+            if slide_sig is None:
+                continue
+            sim = max(ncc_similarity(full_sig, slide_sig), ncc_similarity(center_sig, slide_sig))
+            scores.append((sim, idx))
+        if not scores:
+            return None
+        scores.sort(reverse=True)
+        best_score, best_slide = scores[0]
+        second_score = scores[1][0] if len(scores) > 1 else -1.0
+        if best_score < 0.68:
+            return None
+        if len(scores) > 1 and (best_score - second_score) < 0.03 and best_score < 0.90:
+            return None
+
+        with self._lock:
+            self.current_slide = best_slide
+        logger.info(
+            "Restored current slide to #%d via visual match (score=%.3f)", best_slide, best_score
+        )
+        return best_slide
 
     def to_public_dict(
         self, *, window: WindowInfo | None = None, preview_available: bool = False
