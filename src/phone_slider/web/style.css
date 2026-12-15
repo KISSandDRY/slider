@@ -726,7 +726,7 @@ body {
 
 .modal.modal-top .modal-sheet {
   border-radius: 0 0 20px 20px;
-  height: calc(100dvh - 56px);
+  height: calc(100dvh - 86px);
   max-height: 100dvh;
   padding-bottom: 12px;
   transform: translateY(-100%);
