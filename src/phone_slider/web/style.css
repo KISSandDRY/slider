@@ -726,6 +726,9 @@ body {
 
 .modal.modal-top .modal-sheet {
   border-radius: 0 0 20px 20px;
+  height: calc(100dvh - 10px);
+  max-height: 100dvh;
+  padding-bottom: max(14px, env(safe-area-inset-bottom, 14px));
   transform: translateY(-100%);
 }
 
@@ -1119,7 +1122,8 @@ body.is-client-muted .jump-options {
 
 .laser-surface {
   border-color: rgba(239, 68, 68, 0.42);
-  min-height: 44vh;
+  flex: 1;
+  min-height: 0;
 }
 
 .drawer-handle {
