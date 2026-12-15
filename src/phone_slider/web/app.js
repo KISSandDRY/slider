@@ -15,7 +15,7 @@
 
   const previewToggleBtn = document.getElementById("preview-toggle-btn");
   const previewCard = document.getElementById("preview-card");
-  const previewImg = document.getElementById("preview-img");
+  let previewImg = null;
   const previewEmpty = document.getElementById("preview-empty");
   const previewRefreshBtn = document.getElementById("preview-refresh-btn");
 
@@ -60,6 +60,7 @@
   let touchStartX = null;
   let touchStartY = null;
   let lastSwipeAt = 0;
+  let lastFocusedTrigger = null;
 
   const ICON_SPECS = {
     powerpoint: { color: "#d24726", label: "P" },
@@ -97,6 +98,8 @@
     scrollMode = mode === "regular" ? "regular" : "natural";
     scrollNaturalBtn.classList.toggle("active", scrollMode === "natural");
     scrollRegularBtn.classList.toggle("active", scrollMode === "regular");
+    scrollNaturalBtn.setAttribute("aria-pressed", String(scrollMode === "natural"));
+    scrollRegularBtn.setAttribute("aria-pressed", String(scrollMode === "regular"));
     if (persist) {
       try {
         localStorage.setItem(SCROLL_PREF_KEY, scrollMode);
@@ -131,6 +134,28 @@
     windowIconEl.replaceChildren(svg);
   }
 
+  function ensurePreviewImg() {
+    if (previewImg) {
+      return previewImg;
+    }
+    const img = document.createElement("img");
+    img.id = "preview-img";
+    img.className = "preview-img";
+    img.alt = "Live slide preview";
+    img.hidden = true;
+    img.addEventListener("load", () => {
+      img.hidden = false;
+      previewEmpty.hidden = true;
+    });
+    img.addEventListener("error", () => {
+      img.hidden = true;
+      previewEmpty.hidden = false;
+    });
+    previewCard.insertBefore(img, previewEmpty);
+    previewImg = img;
+    return img;
+  }
+
   function loadPreviewFrame(version, { force = false } = {}) {
     if (!presentationHud || !previewEnabled || !previewVisible) {
       return;
@@ -142,23 +167,14 @@
       lastPreviewVersion = version;
     }
     const qs = force ? `force=1&t=${Date.now()}` : `v=${lastPreviewVersion}`;
-    previewImg.src = `${basePath}/api/preview?${qs}`;
+    ensurePreviewImg().src = `${basePath}/api/preview?${qs}`;
   }
-
-  previewImg.addEventListener("load", () => {
-    previewImg.hidden = false;
-    previewEmpty.hidden = true;
-  });
-
-  previewImg.addEventListener("error", () => {
-    previewImg.hidden = true;
-    previewEmpty.hidden = false;
-  });
 
   function updatePreviewVisibility() {
     const show = presentationHud && previewEnabled && previewVisible;
     previewCard.hidden = !show;
     previewToggleBtn.classList.toggle("active", show);
+    previewToggleBtn.setAttribute("aria-pressed", String(show));
     if (show) {
       loadPreviewFrame(latestState ? latestState.preview_version : undefined, { force: lastPreviewVersion < 0 });
     }
@@ -198,11 +214,47 @@
     }
   }
 
+  function openModal(modalEl, triggerEl) {
+    lastFocusedTrigger = triggerEl || document.activeElement;
+    modalEl.hidden = false;
+    const sheet = modalEl.querySelector(".modal-sheet");
+    const firstFocusable = sheet
+      ? sheet.querySelector('button, [href], input, select, textarea, summary, [tabindex]:not([tabindex="-1"])')
+      : null;
+    if (firstFocusable && typeof firstFocusable.focus === "function") {
+      firstFocusable.focus();
+    }
+  }
+
+  function closeModal(modalEl) {
+    if (modalEl.hidden) {
+      return;
+    }
+    modalEl.hidden = true;
+    if (slidesModal.hidden && debugModal.hidden && lastFocusedTrigger && typeof lastFocusedTrigger.focus === "function") {
+      const target = lastFocusedTrigger;
+      lastFocusedTrigger = null;
+      target.focus();
+    }
+  }
+
   function renderSlidesGrid(state) {
     const slides = Array.isArray(state.slides) ? state.slides : [];
     const cur = state.current_slide || 1;
-    slidesGrid.innerHTML = "";
+    const deckSig = slides
+      .map((s) => `${s.number}:${s.has_thumbnail ? 1 : 0}:${s.title || ""}`)
+      .join("|");
 
+    if (slidesGrid.dataset.deckSig === deckSig && slidesGrid.children.length === slides.length) {
+      Array.from(slidesGrid.children).forEach((card, idx) => {
+        const num = slides[idx] ? slides[idx].number : idx + 1;
+        card.classList.toggle("current", num === cur);
+      });
+      return;
+    }
+
+    slidesGrid.dataset.deckSig = deckSig;
+    const frag = document.createDocumentFragment();
     slides.forEach((slide) => {
       const card = document.createElement("button");
       card.type = "button";
@@ -229,10 +281,11 @@
 
       card.addEventListener("click", async () => {
         await jumpToSlide(slide.number);
-        slidesModal.hidden = true;
+        closeModal(slidesModal);
       });
-      slidesGrid.appendChild(card);
+      frag.appendChild(card);
     });
+    slidesGrid.replaceChildren(frag);
   }
 
   async function fetchState() {
@@ -569,20 +622,59 @@
     let accumDy = 0;
     let scrollAccum = 0;
     let rafScheduled = false;
+    let moveInFlight = false;
+    let scrollInFlight = false;
+
+    function resetTouchState() {
+      activeFingers = 0;
+      maxFingers = 0;
+      movedTotal = 0;
+      accumDx = 0;
+      accumDy = 0;
+      scrollAccum = 0;
+    }
+
+    async function drainMove() {
+      if (moveInFlight) {
+        return;
+      }
+      moveInFlight = true;
+      try {
+        while (Math.round(accumDx) !== 0 || Math.round(accumDy) !== 0) {
+          const dx = Math.round(accumDx);
+          const dy = Math.round(accumDy);
+          accumDx -= dx;
+          accumDy -= dy;
+          await postMouse("move", { dx, dy });
+        }
+      } finally {
+        moveInFlight = false;
+      }
+    }
+
+    async function drainScroll() {
+      if (scrollInFlight) {
+        return;
+      }
+      scrollInFlight = true;
+      try {
+        while (Math.trunc(scrollAccum) !== 0) {
+          const scrollSteps = Math.trunc(scrollAccum);
+          scrollAccum -= scrollSteps;
+          await postMouse("scroll", { dy: scrollSteps });
+        }
+      } finally {
+        scrollInFlight = false;
+      }
+    }
 
     function flushDeltas() {
       rafScheduled = false;
-      const dx = Math.round(accumDx);
-      const dy = Math.round(accumDy);
-      accumDx -= dx;
-      accumDy -= dy;
-      if (dx !== 0 || dy !== 0) {
-        postMouse("move", { dx, dy });
+      if (Math.round(accumDx) !== 0 || Math.round(accumDy) !== 0) {
+        drainMove();
       }
-      const scrollSteps = Math.trunc(scrollAccum);
-      if (scrollSteps !== 0) {
-        scrollAccum -= scrollSteps;
-        postMouse("scroll", { dy: scrollSteps });
+      if (Math.trunc(scrollAccum) !== 0) {
+        drainScroll();
       }
     }
 
@@ -656,6 +748,9 @@
       },
       { passive: false }
     );
+
+    touchpadSurface.addEventListener("touchcancel", resetTouchState);
+    window.addEventListener("blur", resetTouchState);
 
     mouseLeftBtn.addEventListener("click", () => {
       haptic();
@@ -770,7 +865,7 @@
     if (latestState) {
       renderSlidesGrid(latestState);
     }
-    slidesModal.hidden = false;
+    openModal(slidesModal, slidesOpenBtn);
     fetchState();
   });
 
@@ -793,7 +888,7 @@
   });
 
   debugBtn.addEventListener("click", () => {
-    debugModal.hidden = false;
+    openModal(debugModal, debugBtn);
     loadDebugInfo();
   });
   debugRefreshBtn.addEventListener("click", loadDebugInfo);
@@ -803,7 +898,7 @@
       const targetId = el.getAttribute("data-close");
       const target = targetId ? document.getElementById(targetId) : null;
       if (target) {
-        target.hidden = true;
+        closeModal(target);
       }
     });
   });
@@ -856,10 +951,29 @@
   );
 
   document.addEventListener("keydown", (e) => {
-    if (!slidesModal.hidden || !debugModal.hidden) {
+    const activeModal = !slidesModal.hidden ? slidesModal : !debugModal.hidden ? debugModal : null;
+    if (activeModal) {
       if (e.key === "Escape") {
-        slidesModal.hidden = true;
-        debugModal.hidden = true;
+        closeModal(activeModal);
+        return;
+      }
+      if (e.key === "Tab") {
+        const focusables = Array.from(
+          activeModal.querySelectorAll(
+            '.modal-sheet button:not([disabled]), .modal-sheet input:not([disabled]), .modal-sheet select:not([disabled]), .modal-sheet summary, .modal-sheet [tabindex]:not([tabindex="-1"])'
+          )
+        ).filter((el) => el.offsetParent !== null);
+        if (focusables.length > 0) {
+          const first = focusables[0];
+          const last = focusables[focusables.length - 1];
+          if (e.shiftKey && (document.activeElement === first || !activeModal.contains(document.activeElement))) {
+            e.preventDefault();
+            last.focus();
+          } else if (!e.shiftKey && document.activeElement === last) {
+            e.preventDefault();
+            first.focus();
+          }
+        }
       }
       return;
     }

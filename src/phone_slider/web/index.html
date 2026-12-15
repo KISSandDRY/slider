@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#0f1115">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <title>Phone Slider</title>
@@ -16,7 +16,7 @@
     </div>
     <div class="topbar-actions">
       <span id="swipe-hint" class="swipe-hint" hidden>Swipe ◀ / ▶</span>
-      <button id="preview-toggle-btn" class="text-pill" type="button" hidden>Preview</button>
+      <button id="preview-toggle-btn" class="text-pill" type="button" aria-pressed="false" hidden>Preview</button>
       <button id="debug-btn" class="icon-pill" type="button" title="Debug Info" aria-label="Debug Info" hidden>ⓘ</button>
     </div>
   </header>
@@ -36,7 +36,6 @@
   </section>
 
   <section id="preview-card" class="preview-card" hidden>
-    <img id="preview-img" class="preview-img" alt="Live slide preview">
     <div id="preview-empty" class="preview-empty" hidden>Preview unavailable for current window</div>
     <button id="preview-refresh-btn" class="preview-refresh-btn" type="button" title="Refresh preview" aria-label="Refresh preview">↻</button>
   </section>
@@ -60,8 +59,8 @@
         <span id="touchpad-speed-val">1.5x</span>
       </label>
       <div class="segmented" role="group" aria-label="Scroll direction">
-        <button id="scroll-natural-btn" class="seg-btn active" type="button" data-scroll-mode="natural">Natural</button>
-        <button id="scroll-regular-btn" class="seg-btn" type="button" data-scroll-mode="regular">Regular</button>
+        <button id="scroll-natural-btn" class="seg-btn active" type="button" aria-pressed="true" data-scroll-mode="natural">Natural</button>
+        <button id="scroll-regular-btn" class="seg-btn" type="button" aria-pressed="false" data-scroll-mode="regular">Regular</button>
       </div>
     </div>
   </section>
