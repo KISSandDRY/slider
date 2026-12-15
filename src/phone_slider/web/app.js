@@ -3,6 +3,7 @@
   const controlsEl = document.getElementById("controls");
   const titleEl = document.getElementById("remote-title");
   const statusDot = document.getElementById("status-dot");
+  const statusTextEl = document.getElementById("status-text");
   const swipeHintEl = document.getElementById("swipe-hint");
   const toastEl = document.getElementById("toast");
 
@@ -77,6 +78,10 @@
 
   function setStatus(state) {
     statusDot.className = `status-dot ${state}`;
+    if (statusTextEl) {
+      statusTextEl.textContent =
+        state === "connected" ? "Connected" : state === "error" ? "Connection error" : "Connecting";
+    }
   }
 
   function showToast(message) {
