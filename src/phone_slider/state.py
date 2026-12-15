@@ -168,31 +168,50 @@ class ServerState:
             fp = _window_fingerprint(win)
             if fp == self._last_win_fp:
                 if self.presentation is not None:
-                    self._was_in_presentation = self.presentation.matches_active_window(win)
-                    if sys.platform == "win32" and win.icon_key == "powerpoint":
+                    now_presenting = self.presentation.is_active_presentation(win)
+                    self._was_in_presentation = (
+                        now_presenting and self.presentation.matches_active_window(win)
+                    )
+                    if now_presenting and sys.platform == "win32" and win.icon_key == "powerpoint":
                         self.presentation.sync_from_window(win)
                 continue
             self._last_win_fp = fp
+            now_presenting = False
             now_matched = False
             if self.presentation is not None:
-                self.presentation.sync_from_window(win)
-                now_matched = self.presentation.matches_active_window(win)
-                if now_matched and not self._was_in_presentation and win.parsed_slide is None:
-                    self._resync_slide_from_capture(win)
+                now_presenting = self.presentation.is_active_presentation(win)
+                if now_presenting:
+                    self.presentation.sync_from_window(win)
+                    now_matched = self.presentation.matches_active_window(win)
+                    if now_matched and not self._was_in_presentation and win.parsed_slide is None:
+                        self._resync_slide_from_capture(win)
                 self._was_in_presentation = now_matched
-            self.notify_state_changed(invalidate_preview=not now_matched, delay_preview_s=0.0)
+            self.notify_state_changed(
+                invalidate_preview=now_presenting and not now_matched,
+                delay_preview_s=0.0,
+            )
 
     def _on_presentation_async_update(self) -> None:
         win = self.window_inspector.get_active_window()
-        matched = bool(self.presentation and self.presentation.matches_active_window(win))
+        is_presenting = bool(self.presentation and self.presentation.is_active_presentation(win))
+        matched = bool(
+            is_presenting and self.presentation and self.presentation.matches_active_window(win)
+        )
         if matched and win.parsed_slide is None and sys.platform != "win32":
             self._resync_slide_from_capture(win)
-        self.notify_state_changed(invalidate_preview=not matched, delay_preview_s=0.05)
+        self.notify_state_changed(
+            invalidate_preview=is_presenting and not matched,
+            delay_preview_s=0.05,
+        )
 
     def _state_event_payload(self, win: WindowInfo, preview_ver: int) -> dict[str, Any]:
         pres = self.presentation
-        preview_source = "deck" if (pres and pres.matches_active_window(win)) else "live"
+        is_presenting = bool(pres and pres.is_active_presentation(win))
+        preview_source = (
+            "deck" if (is_presenting and pres and pres.matches_active_window(win)) else "live"
+        )
         return {
+            "is_presenting": is_presenting,
             "preview_version": preview_ver,
             "preview_source": preview_source,
             "thumbs_ready": bool(pres and pres.deck and pres.deck.thumbs_ready),
@@ -229,6 +248,10 @@ class ServerState:
                 self._last_win_fp = fp
                 if self.presentation is not None:
                     self.presentation.sync_from_window(latest_win)
+            if self.presentation is not None and not self.presentation.is_active_presentation(
+                latest_win
+            ):
+                return
             new_ver = self.preview_cache.invalidate()
             self.event_bus.publish("state", self._state_event_payload(latest_win, new_ver))
             self.event_bus.publish("preview", {"preview_version": new_ver})
@@ -407,15 +430,19 @@ class ServerState:
         slide_tag = ""
         if self.config.presentation_hud and self.presentation is not None:
             win = self.window_inspector.get_active_window()
-            if self.presentation.should_track_action(win):
+            is_presenting = self.presentation.is_active_presentation(win)
+            if is_presenting and self.presentation.should_track_action(win):
                 cur = self.presentation.apply_action(action.id)
                 tot = self.presentation.total_slides
                 slide_tag = f" [slide={cur}/{tot}]" if tot else f" [slide={cur}]"
             else:
                 slide_tag = " [outside presentation]"
-            use_deck_thumb = self.presentation.matches_active_window(win)
+            use_deck_thumb = is_presenting and self.presentation.matches_active_window(win)
             self._was_in_presentation = use_deck_thumb
-            self.notify_state_changed(invalidate_preview=not use_deck_thumb, delay_preview_s=0.15)
+            self.notify_state_changed(
+                invalidate_preview=is_presenting and not use_deck_thumb,
+                delay_preview_s=0.15,
+            )
 
         logger.info(
             "Action %r (%s) triggered by %s%s in %.1f ms",
@@ -454,8 +481,12 @@ class ServerState:
             elapsed_ms,
         )
         win = self.window_inspector.get_active_window()
-        use_deck_thumb = self.presentation.matches_active_window(win)
-        self.notify_state_changed(invalidate_preview=not use_deck_thumb, delay_preview_s=0.18)
+        is_presenting = self.presentation.is_active_presentation(win)
+        use_deck_thumb = is_presenting and self.presentation.matches_active_window(win)
+        self.notify_state_changed(
+            invalidate_preview=is_presenting and not use_deck_thumb,
+            delay_preview_s=0.18,
+        )
         return new_slide
 
     def _extract_admin_cookie(self, cookie_header: str) -> str:

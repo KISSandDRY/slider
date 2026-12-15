@@ -31,6 +31,11 @@ _PDFINFO_PAGES_RE = re.compile(r"^Pages:\s+(\d+)", re.MULTILINE)
 _DECK_EXTENSIONS = (".pptx", ".odp", ".pdf")
 _PRESENTATION_APP_ICONS = frozenset({"powerpoint", "impress", "onlyoffice", "keynote", "pdf", "slides"})
 _DECK_FILENAME_RE = re.compile(r"([\w .()-]+\.(?:pptx|odp|pdf))", re.IGNORECASE)
+_BROWSER_PRESENTATION_RE = re.compile(
+    r"\b(?:google\s+slides|powerpoint|libreoffice\s+impress|onlyoffice|canva|prezi|pitch|reveal\.js|speaker\s*deck)\b"
+    r"|\bslides?\s+\d+\s*(?:of|/)\s*\d+\b",
+    re.IGNORECASE,
+)
 
 _WINDOWS_POWERPOINT_PROBE_PS = """
 $ErrorActionPreference = 'SilentlyContinue'
@@ -484,6 +489,8 @@ class PresentationState:
         platform: str | None = None,
     ) -> None:
         """Incorporate title slide numbers and trigger non-blocking app/deck discovery."""
+        if not self.is_active_presentation(window):
+            return
         with self._lock:
             if window.parsed_slide is not None:
                 if window.parsed_total is not None and (not self._locked_total or self.deck is None):
@@ -652,8 +659,32 @@ class PresentationState:
             and auto_path is None
         )
 
+    def is_active_presentation(self, window: WindowInfo | None) -> bool:
+        """Return True only when a genuine presentation app or deck tab is in focus."""
+        if window is None:
+            return False
+        if window.icon_key in _PRESENTATION_APP_ICONS:
+            return True
+        if window.icon_key in ("browser", "window"):
+            if window.parsed_slide is not None:
+                return True
+            title = window.title or ""
+            if _DECK_FILENAME_RE.search(title) or _BROWSER_PRESENTATION_RE.search(title):
+                return True
+            with self._lock:
+                deck = self.deck
+            if deck is not None:
+                title_lower = title.lower()
+                return (
+                    deck.source_path.stem.lower() in title_lower
+                    or deck.source_path.name.lower() in title_lower
+                )
+        return False
+
     def matches_active_window(self, window: WindowInfo | None) -> bool:
         """Return True when the focused desktop window still matches our rendered deck slides."""
+        if not self.is_active_presentation(window):
+            return False
         with self._lock:
             deck = self.deck
             cur = self.current_slide
@@ -663,9 +694,9 @@ class PresentationState:
         return self._window_matches_deck_context(deck, auto_path, window)
 
     def should_track_action(self, window: WindowInfo | None) -> bool:
-        """Return False when a deck is loaded and focus moved away from it."""
-        if window is None or (window.source == "unavailable" and not window.title and not window.app_id):
-            return True
+        """Return True only when a genuine presentation (matching loaded deck, if any) is focused."""
+        if not self.is_active_presentation(window):
+            return False
         with self._lock:
             deck = self.deck
             auto_path = self._auto_deck_path
@@ -711,9 +742,16 @@ class PresentationState:
     def to_public_dict(
         self, *, window: WindowInfo | None = None, preview_available: bool = False
     ) -> dict[str, Any]:
-        preview_source = "deck" if self.matches_active_window(window) else "live"
+        is_presenting = self.is_active_presentation(window)
+        preview_source = "deck" if (is_presenting and self.matches_active_window(window)) else "live"
         with self._lock:
-            if self.deck is not None:
+            if not is_presenting:
+                slides: list[dict[str, Any]] = []
+                deck_name = self.deck.source_path.name if self.deck is not None else None
+                thumbs_ready = bool(self.deck.thumbs_ready) if self.deck is not None else False
+                thumbs_loading = bool(self.deck.thumbs_loading) if self.deck is not None else False
+                known_total = self.deck.total_slides if self.deck is not None else self.total_slides
+            elif self.deck is not None:
                 slides = [s.to_public_dict() for s in self.deck.slides]
                 deck_name = self.deck.source_path.name
                 thumbs_ready = self.deck.thumbs_ready
@@ -740,13 +778,14 @@ class PresentationState:
                 known_total = None
 
             return {
+                "is_presenting": is_presenting,
                 "current_slide": self.current_slide,
                 "total_slides": known_total,
                 "jump_mode": self.jump_mode,
                 "deck_name": deck_name,
                 "thumbs_ready": thumbs_ready,
                 "thumbs_loading": thumbs_loading,
-                "preview_available": preview_available,
+                "preview_available": preview_available and is_presenting,
                 "preview_source": preview_source,
                 "slides": slides,
                 "window": window.to_public_dict()

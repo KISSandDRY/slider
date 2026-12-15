@@ -38,10 +38,22 @@ class ServerTests(unittest.TestCase):
             profile="presentation",
             lock_ip=True,
         )
+        self.capture_calls = 0
+
+        def _fake_capture(_win: WindowInfo) -> tuple[bytes, str]:
+            self.capture_calls += 1
+            return (b"JPGDATA", "image/jpeg")
+
         self.server = create_server(
             self.config,
             self.backend,
-            preview_cache=PreviewCache(enabled=True, capturer=lambda _w: (b"JPGDATA", "image/jpeg")),
+            preview_cache=PreviewCache(enabled=True, capturer=_fake_capture),
+        )
+        self.server.state.window_inspector.get_active_window = lambda force_refresh=False: WindowInfo(
+            title="Demo.pptx — LibreOffice Impress",
+            app_id="impress",
+            icon_key="impress",
+            source="test",
         )
         self.port = self.server.server_address[1]
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -528,7 +540,9 @@ class ServerTests(unittest.TestCase):
 
             status, _, raw = self._request("GET", f"/{self.token}/api/state")
             self.assertEqual(status, 200)
-            self.assertEqual(json.loads(raw)["preview_source"], "live")
+            out_state = json.loads(raw)
+            self.assertEqual(out_state["preview_source"], "live")
+            self.assertFalse(out_state["is_presenting"])
 
             current_win = WindowInfo(
                 title="Talk.pptx — LibreOffice Impress", icon_key="impress", source="sway"
@@ -537,7 +551,55 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertEqual(self.server.state.presentation.current_slide, 2)
             status, _, raw = self._request("GET", f"/{self.token}/api/state")
-            self.assertEqual(json.loads(raw)["preview_source"], "deck")
+            in_state = json.loads(raw)
+            self.assertEqual(in_state["preview_source"], "deck")
+            self.assertTrue(in_state["is_presenting"])
+
+    def test_non_presentation_window_skips_preview_and_slides(self) -> None:
+        current_win = WindowInfo(
+            title="Video - YouTube — Mozilla Firefox",
+            app_id="firefox",
+            icon_key="browser",
+            source="sway",
+        )
+        self.server.state.window_inspector.get_active_window = lambda force_refresh=False: current_win
+
+        status, _, raw = self._request("GET", f"/{self.token}/api/state")
+        self.assertEqual(status, 200)
+        state_data = json.loads(raw)
+        self.assertFalse(state_data["is_presenting"])
+        self.assertFalse(state_data["preview_available"])
+        self.assertEqual(state_data["slides"], [])
+
+        status, _, _ = self._request("GET", f"/{self.token}/api/preview")
+        self.assertEqual(status, 404)
+        self.assertEqual(self.capture_calls, 0)
+
+        status, _, _ = self._request("POST", f"/{self.token}/api/trigger/next")
+        self.assertEqual(status, 200)
+        self.assertEqual(self.backend.history, [["right"]])
+        assert self.server.state.presentation is not None
+        self.assertEqual(self.server.state.presentation.current_slide, 1)
+        self.assertEqual(self.capture_calls, 0)
+
+        # Switch to a genuine presentation tab in Chrome
+        current_win = WindowInfo(
+            title="Q4 Roadmap - Google Slides — Google Chrome",
+            app_id="google-chrome",
+            icon_key="browser",
+            source="sway",
+        )
+        status, _, raw = self._request("GET", f"/{self.token}/api/state")
+        self.assertEqual(status, 200)
+        active_state = json.loads(raw)
+        self.assertTrue(active_state["is_presenting"])
+        self.assertTrue(active_state["preview_available"])
+        self.assertGreater(len(active_state["slides"]), 0)
+
+        status, _, preview_bytes = self._request("GET", f"/{self.token}/api/preview")
+        self.assertEqual(status, 200)
+        self.assertEqual(preview_bytes, b"JPGDATA")
+        self.assertEqual(self.capture_calls, 1)
 
     def test_keyboard_type_and_key_endpoints(self) -> None:
         status, _, raw = self._request(

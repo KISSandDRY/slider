@@ -228,6 +228,32 @@ class PresentationTests(unittest.TestCase):
             self.assertEqual(state.current_slide, 3)
             state.close()
 
+    def test_is_active_presentation_filters_non_presentation_windows(self) -> None:
+        state = PresentationState(auto_discover=False)
+        for win in (
+            WindowInfo(title="Talk — LibreOffice Impress", icon_key="impress", source="sway"),
+            WindowInfo(title="Slides.pptx — PowerPoint", icon_key="powerpoint", source="win32"),
+            WindowInfo(title="paper.pdf", icon_key="pdf", source="sway"),
+            WindowInfo(title="Pitch - Google Slides — Google Chrome", icon_key="browser", source="sway"),
+            WindowInfo(title="deck.pdf — Mozilla Firefox", icon_key="browser", source="sway"),
+        ):
+            self.assertTrue(state.is_active_presentation(win), f"Expected presenting for {win!r}")
+
+        for win in (
+            None,
+            WindowInfo(source="unavailable"),
+            WindowInfo(title="foot", icon_key="terminal", source="sway"),
+            WindowInfo(title="app.py - Code", icon_key="editor", source="sway"),
+            WindowInfo(title="YouTube — Mozilla Firefox", icon_key="browser", source="sway"),
+        ):
+            self.assertFalse(state.is_active_presentation(win), f"Expected non-presenting for {win!r}")
+
+        state.sync_from_window(
+            WindowInfo(title="[3/9] tmux", icon_key="terminal", parsed_slide=3, parsed_total=9)
+        )
+        self.assertEqual(state.current_slide, 1)
+        self.assertIsNone(state.total_slides)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -63,15 +63,32 @@ const isWsOpen = () => Boolean(controlWs && controlWs.readyState === WebSocket.O
 
 let adminCtrl = null;
 
+function getActiveModal() {
+  if (!slidesModal.hidden && !slidesModal.classList.contains("is-closing")) {
+    return slidesModal;
+  }
+  const adminModalEl = adminCtrl ? adminCtrl.modalElement : null;
+  if (adminModalEl && !adminModalEl.hidden && !adminModalEl.classList.contains("is-closing")) {
+    return adminModalEl;
+  }
+  return null;
+}
+
 function openModal(modalEl, triggerEl) {
   const prevTimer = modalCloseTimers.get(modalEl);
   if (prevTimer) {
     clearTimeout(prevTimer);
     modalCloseTimers.delete(modalEl);
   }
+  const wasClosed = modalEl.hidden || modalEl.classList.contains("is-closing");
   lastFocusedTrigger = triggerEl || document.activeElement;
   modalEl.classList.remove("is-closing");
   modalEl.hidden = false;
+  if (wasClosed && !isAdminRoute && modalEl.id) {
+    if (!(history.state && history.state.psModal === modalEl.id)) {
+      history.pushState({ psModal: modalEl.id }, "");
+    }
+  }
   const sheet = modalEl.querySelector(".modal-sheet");
   if (sheet) {
     sheet.style.transform = "";
@@ -87,9 +104,12 @@ function openModal(modalEl, triggerEl) {
   }
 }
 
-function closeModal(modalEl, { fromDrag = false } = {}) {
+function closeModal(modalEl, { fromDrag = false, fromPopstate = false } = {}) {
   if (modalEl.hidden || modalEl.classList.contains("is-closing")) {
     return;
+  }
+  if (!fromPopstate && !isAdminRoute && modalEl.id && history.state && history.state.psModal === modalEl.id) {
+    history.back();
   }
   if (adminCtrl && modalEl === adminCtrl.modalElement && !isAdminRoute) {
     adminCtrl.stopPolling();
@@ -388,7 +408,12 @@ document.addEventListener(
         const btn = controlsEl.querySelector(`[data-action-id="${CSS.escape(targetAction)}"]`);
         triggerAction(targetAction, btn);
       }
-    } else if (presenterCtrl.isHudEnabled() && dy < -70 && Math.abs(dy) > Math.abs(dx) * 1.6) {
+    } else if (
+      presenterCtrl.isHudEnabled() &&
+      presenterCtrl.isPresenting() &&
+      dy < -70 &&
+      Math.abs(dy) > Math.abs(dx) * 1.6
+    ) {
       lastSwipeAt = Date.now();
       haptic();
       presenterCtrl.openSlidesModal();
@@ -402,14 +427,18 @@ document.addEventListener("touchcancel", () => {
   touchStartY = null;
 });
 
+window.addEventListener("popstate", () => {
+  if (isAdminRoute) {
+    return;
+  }
+  const activeModal = getActiveModal();
+  if (activeModal) {
+    closeModal(activeModal, { fromPopstate: true });
+  }
+});
+
 document.addEventListener("keydown", (e) => {
-  const adminModalEl = adminCtrl.modalElement;
-  const activeModal =
-    !slidesModal.hidden && !slidesModal.classList.contains("is-closing")
-      ? slidesModal
-      : !adminModalEl.hidden && !adminModalEl.classList.contains("is-closing")
-        ? adminModalEl
-        : null;
+  const activeModal = getActiveModal();
   if (activeModal) {
     if (e.key === "Escape") {
       closeModal(activeModal);
