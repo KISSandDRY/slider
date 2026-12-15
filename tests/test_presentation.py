@@ -431,10 +431,10 @@ class PresentationTests(unittest.TestCase):
                     (
                         '<p:notes xmlns:p="http://p" xmlns:a="http://a">'
                         "<p:cSld><p:spTree>"
-                        "<p:sp><p:nvSpPr><p:nvPr><p:ph type=\"body\"/></p:nvPr></p:nvSpPr>"
+                        '<p:sp><p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr>'
                         "<p:txBody><a:p><a:r><a:t>Greet audience</a:t></a:r></a:p>"
                         "<a:p><a:r><a:t>Pause on KPI</a:t></a:r></a:p></p:txBody></p:sp>"
-                        "<p:sp><p:nvSpPr><p:nvPr><p:ph type=\"sldNum\"/></p:nvPr></p:nvSpPr>"
+                        '<p:sp><p:nvSpPr><p:nvPr><p:ph type="sldNum"/></p:nvPr></p:nvSpPr>'
                         "<p:txBody><a:p><a:r><a:t>1</a:t></a:r></a:p></p:txBody></p:sp>"
                         "</p:spTree></p:cSld></p:notes>"
                     ),
@@ -462,7 +462,7 @@ class PresentationTests(unittest.TestCase):
                 'xmlns:text="urn:t" xmlns:presentation="urn:p">'
                 "<office:body><office:presentation>"
                 '<draw:page draw:name="">'
-                '<presentation:notes>'
+                "<presentation:notes>"
                 '<draw:frame presentation:class="notes"><draw:text-box>'
                 "<text:p>Explain diagram</text:p><text:p>Mention SLA</text:p>"
                 "</draw:text-box></draw:frame>"

@@ -55,6 +55,7 @@ def encode_binary_preview_packet(frame: PreviewFrame) -> bytes:
     code = _MIME_TO_BINARY_CODE.get(frame.content_type, 0)
     return _BINARY_PREVIEW_MAGIC + bytes([code]) + int(frame.version).to_bytes(4, "big") + frame.data
 
+
 WEB_ASSET_FILES: tuple[str, ...] = (
     "index.html",
     "style.css",
@@ -158,9 +159,7 @@ class ServerState:
     _assets: dict[str, bytes] = field(init=False)
     _ws_lock: threading.Lock = field(default_factory=threading.Lock)
     _ws_sockets: dict[socket.socket, str] = field(default_factory=dict)
-    _ws_frame_senders: dict[socket.socket, Callable[[int, bytes], None]] = field(
-        default_factory=dict
-    )
+    _ws_frame_senders: dict[socket.socket, Callable[[int, bytes], None]] = field(default_factory=dict)
     _sse_clients: dict[int, str] = field(default_factory=dict)
     _stream_started_seq: dict[int, int] = field(default_factory=dict)
     _http_last_seen: dict[str, tuple[float, int]] = field(default_factory=dict)
@@ -465,9 +464,7 @@ class ServerState:
             "preview_source": preview_source,
             "deck_id": matched_deck.deck_id if matched_deck is not None else 0,
             "deck_name": matched_deck.source_path.name if matched_deck is not None else None,
-            "current_notes": (
-                pres.get_current_notes(win) if (hud and pres is not None) else ""
-            ),
+            "current_notes": (pres.get_current_notes(win) if (hud and pres is not None) else ""),
             "thumbs_ready": bool(matched_deck and matched_deck.thumbs_ready),
             "current_slide": pres.current_slide if (hud and pres) else 1,
             "total_slides": pres.total_slides if (hud and pres) else None,

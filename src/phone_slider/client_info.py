@@ -171,6 +171,7 @@ def lookup_mac_address(
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=1.5,
             check=False,
         )

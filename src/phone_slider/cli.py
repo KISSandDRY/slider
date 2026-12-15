@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+import contextlib
 import importlib.util
 import logging
 import os
@@ -317,8 +318,18 @@ def run_doctor(*, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> int:
     return 0
 
 
+def _configure_safe_stdio() -> None:
+    """Keep console encoding intact while replacing unencodable Unicode chars on legacy consoles."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            with contextlib.suppress(AttributeError, ValueError, OSError):
+                reconfigure(errors="replace")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint."""
+    _configure_safe_stdio()
     parser = build_parser()
     args = parser.parse_args(argv)
     _configure_logging(level_name=args.log_level, verbose=args.verbose, log_file=args.log_file)
@@ -407,9 +418,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     trust_store: TrustStore | None = None
     if config.use_trust_store:
         trust_store = (
-            TrustStore(config.trust_store_path)
-            if config.trust_store_path
-            else TrustStore.default()
+            TrustStore(config.trust_store_path) if config.trust_store_path else TrustStore.default()
         )
 
     try:

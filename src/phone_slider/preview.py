@@ -15,8 +15,9 @@ import sys
 import tempfile
 import threading
 import time
+from typing import Any
 
-from .window_info import WindowInfo
+from .window_info import WindowInfo, _enable_windows_dpi_awareness
 
 logger = logging.getLogger(__name__)
 
@@ -70,15 +71,80 @@ def encode_rgb24_bmp(width: int, height: int, bottom_up_bgr: bytes) -> bytes:
     return file_header + info_header + bottom_up_bgr
 
 
-def _capture_windows_foreground_bmp(window: WindowInfo, *, max_width: int = 480) -> bytes | None:
-    if sys.platform != "win32":
+def _configure_win32_gdi_apis(user32: Any, gdi32: Any) -> None:
+    """Bind explicit Win32 ctypes argtypes/restype to prevent 64-bit HDC/HBITMAP truncation."""
+    import ctypes
+    from ctypes import wintypes
+
+    user32.GetForegroundWindow.argtypes = ()
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+    user32.GetWindowRect.restype = wintypes.BOOL
+    user32.GetDC.argtypes = (wintypes.HWND,)
+    user32.GetDC.restype = wintypes.HDC
+    user32.ReleaseDC.argtypes = (wintypes.HWND, wintypes.HDC)
+    user32.ReleaseDC.restype = ctypes.c_int
+
+    gdi32.CreateCompatibleDC.argtypes = (wintypes.HDC,)
+    gdi32.CreateCompatibleDC.restype = wintypes.HDC
+    gdi32.CreateDIBSection.argtypes = (
+        wintypes.HDC,
+        ctypes.c_void_p,
+        wintypes.UINT,
+        ctypes.POINTER(ctypes.c_void_p),
+        wintypes.HANDLE,
+        wintypes.DWORD,
+    )
+    gdi32.CreateDIBSection.restype = wintypes.HBITMAP
+    gdi32.SelectObject.argtypes = (wintypes.HDC, wintypes.HGDIOBJ)
+    gdi32.SelectObject.restype = wintypes.HGDIOBJ
+    gdi32.SetStretchBltMode.argtypes = (wintypes.HDC, ctypes.c_int)
+    gdi32.SetStretchBltMode.restype = ctypes.c_int
+    gdi32.StretchBlt.argtypes = (
+        wintypes.HDC,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.HDC,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.DWORD,
+    )
+    gdi32.StretchBlt.restype = wintypes.BOOL
+    gdi32.DeleteObject.argtypes = (wintypes.HGDIOBJ,)
+    gdi32.DeleteObject.restype = wintypes.BOOL
+    gdi32.DeleteDC.argtypes = (wintypes.HDC,)
+    gdi32.DeleteDC.restype = wintypes.BOOL
+
+
+def _capture_windows_foreground_bmp(
+    window: WindowInfo,
+    *,
+    max_width: int = 480,
+    platform: str | None = None,
+    user32: Any | None = None,
+    gdi32: Any | None = None,
+) -> bytes | None:
+    plat = platform if platform is not None else sys.platform
+    if plat != "win32":
         return None
     try:
         import ctypes
         from ctypes import wintypes
 
-        user32 = ctypes.WinDLL("user32", use_last_error=False)
-        gdi32 = ctypes.WinDLL("gdi32", use_last_error=False)
+        if user32 is None:
+            if sys.platform != "win32":
+                return None
+            user32 = ctypes.WinDLL("user32", use_last_error=False)
+        if gdi32 is None:
+            if sys.platform != "win32":
+                return None
+            gdi32 = ctypes.WinDLL("gdi32", use_last_error=False)
+        _enable_windows_dpi_awareness(user32)
+        _configure_win32_gdi_apis(user32, gdi32)
 
         hwnd = window.wid or user32.GetForegroundWindow()
         if not hwnd:
@@ -137,7 +203,7 @@ def _capture_windows_foreground_bmp(window: WindowInfo, *, max_width: int = 480)
         old_obj = gdi32.SelectObject(mem_dc, hbmp)
         try:
             gdi32.SetStretchBltMode(mem_dc, 4)  # HALFTONE
-            gdi32.StretchBlt(
+            ok = gdi32.StretchBlt(
                 mem_dc,
                 0,
                 0,
@@ -150,6 +216,8 @@ def _capture_windows_foreground_bmp(window: WindowInfo, *, max_width: int = 480)
                 src_h,
                 0x00CC0020,  # SRCCOPY
             )
+            if not ok:
+                return None
             row_stride = (dst_w * 3 + 3) & ~3
             raw = ctypes.string_at(bits_ptr, row_stride * dst_h)
             return encode_rgb24_bmp(dst_w, dst_h, raw)

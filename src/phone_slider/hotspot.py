@@ -59,6 +59,7 @@ nmcli connection delete "$1" >/dev/null 2>&1 || true
 
 _WINDOWS_TETHER_START_PS = """
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
   $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
@@ -417,6 +418,8 @@ class HotspotSession:
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=20,
                 check=False,
             )
@@ -465,7 +468,11 @@ class HotspotSession:
             )
 
         ssid_bytes = self._ssid.encode("utf-8")
-        if not ssid_bytes or len(ssid_bytes) > 32 or any(ord(ch) < 32 or ord(ch) == 127 for ch in self._ssid):
+        if (
+            not ssid_bytes
+            or len(ssid_bytes) > 32
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in self._ssid)
+        ):
             return HotspotStartResult(
                 started=False,
                 reason="Wi-Fi SSID must be 1-32 UTF-8 bytes without control characters",

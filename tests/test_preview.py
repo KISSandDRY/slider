@@ -225,7 +225,9 @@ class PreviewTests(unittest.TestCase):
             b"\xff\xd8\xffJPEG",
             "image/jpeg",
             which=lambda n: f"/usr/bin/{n}" if n == "djpeg" else None,
-            run=lambda cmd, **_kw: SimpleNamespace(returncode=0, stdout=b"P5\n1 1\n255\n\x7f", stderr=b""),
+            run=lambda cmd, **_kw: SimpleNamespace(
+                returncode=0, stdout=b"P5\n1 1\n255\n\x7f", stderr=b""
+            ),
         )
         self.assertEqual(decoded_ext, (1, 1, b"\x7f"))
 

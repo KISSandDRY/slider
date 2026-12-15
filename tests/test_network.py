@@ -61,7 +61,9 @@ class NetworkTests(unittest.TestCase):
 
         with (
             patch("phone_slider.network.detect_linux_default_interface", return_value="wlan0"),
-            patch("fcntl.ioctl", return_value=b"\x00" * 20 + socket.inet_aton("192.168.1.42") + b"\x00" * 8),
+            patch(
+                "fcntl.ioctl", return_value=b"\x00" * 20 + socket.inet_aton("192.168.1.42") + b"\x00" * 8
+            ),
         ):
             self.assertEqual(_detect_linux_route_ip(), "192.168.1.42")
 
@@ -85,7 +87,9 @@ class NetworkTests(unittest.TestCase):
 
             # Long URL exceeding built-in Version 9 (>230 bytes) returns None when qrencode absent.
             with patch("phone_slider.network.shutil.which", return_value=None):
-                self.assertIsNone(render_terminal_qr("http://example.com/" + "a" * 240, unicode_blocks=False))
+                self.assertIsNone(
+                    render_terminal_qr("http://example.com/" + "a" * 240, unicode_blocks=False)
+                )
 
     def test_detect_local_ip_socket_and_getaddrinfo_fallback(self) -> None:
         mock_sock = unittest.mock.MagicMock()

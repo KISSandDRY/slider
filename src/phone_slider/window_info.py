@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import contextlib
 from dataclasses import dataclass
 import json
 import logging
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -229,15 +229,75 @@ def parse_xprop_wm_class(raw_xprop: str) -> str:
     return match[-1] if match else ""
 
 
-def _query_windows_foreground() -> WindowInfo | None:
-    if sys.platform != "win32":
+def _enable_windows_dpi_awareness(user32: Any) -> None:
+    """Opt into Per-Monitor V2 DPI awareness so Win32 window rects match physical screen pixels."""
+    import ctypes
+    from ctypes import wintypes
+
+    with contextlib.suppress(AttributeError, OSError):
+        if hasattr(user32, "SetProcessDpiAwarenessContext"):
+            user32.SetProcessDpiAwarenessContext.argtypes = (ctypes.c_void_p,)
+            user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
+            if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+                return
+        if hasattr(user32, "SetProcessDPIAware"):
+            user32.SetProcessDPIAware.argtypes = ()
+            user32.SetProcessDPIAware.restype = wintypes.BOOL
+            user32.SetProcessDPIAware()
+
+
+def _configure_win32_inspector_apis(user32: Any, kernel32: Any) -> None:
+    """Bind explicit Win32 ctypes argtypes/restype to prevent 64-bit HANDLE/HWND truncation."""
+    import ctypes
+    from ctypes import wintypes
+
+    user32.GetForegroundWindow.argtypes = ()
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetWindowTextLengthW.argtypes = (wintypes.HWND,)
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+    user32.GetWindowTextW.restype = ctypes.c_int
+    user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+    user32.GetWindowRect.restype = wintypes.BOOL
+
+    kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.QueryFullProcessImageNameW.argtypes = (
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    )
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+
+def _query_windows_foreground(
+    *,
+    platform: str | None = None,
+    user32: Any | None = None,
+    kernel32: Any | None = None,
+) -> WindowInfo | None:
+    plat = platform if platform is not None else sys.platform
+    if plat != "win32":
         return None
     try:
         import ctypes
         from ctypes import wintypes
 
-        user32 = ctypes.WinDLL("user32", use_last_error=False)
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=False)
+        if user32 is None:
+            if sys.platform != "win32":
+                return None
+            user32 = ctypes.WinDLL("user32", use_last_error=False)
+        if kernel32 is None:
+            if sys.platform != "win32":
+                return None
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=False)
+        _enable_windows_dpi_awareness(user32)
+        _configure_win32_inspector_apis(user32, kernel32)
 
         hwnd = user32.GetForegroundWindow()
         if not hwnd:
@@ -268,7 +328,8 @@ def _query_windows_foreground() -> WindowInfo | None:
                     exe_buf = ctypes.create_unicode_buffer(512)
                     size = wintypes.DWORD(512)
                     if kernel32.QueryFullProcessImageNameW(handle, 0, exe_buf, ctypes.byref(size)):
-                        app_id = Path(exe_buf.value).name
+                        # Use PureWindowsPath semantics when exe path has Windows separators on non-Windows hosts.
+                        app_id = exe_buf.value.replace("\\", "/").rsplit("/", 1)[-1]
                 finally:
                     kernel32.CloseHandle(handle)
 

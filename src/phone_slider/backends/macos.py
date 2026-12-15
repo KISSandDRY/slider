@@ -56,6 +56,7 @@ MACOS_KEYCODES: dict[str, int] = {
     "space": 0x31,
     "backspace": 0x33,
     "escape": 0x35,
+    "insert": 0x72,
     "delete": 0x75,
     "super": 0x37,
     "shift": 0x38,

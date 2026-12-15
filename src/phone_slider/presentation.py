@@ -45,6 +45,7 @@ _BROWSER_PRESENTATION_RE = re.compile(
 
 _WINDOWS_POWERPOINT_PROBE_PS = """
 $ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ppt = [Runtime.InteropServices.Marshal]::GetActiveObject('PowerPoint.Application')
 if ($ppt) {
   $pres = $ppt.ActivePresentation
@@ -195,11 +196,7 @@ def _extract_pptx_notes_text(xml_bytes: bytes) -> str:
             continue
         for para in shape.iter():
             if para.tag.endswith("}p") or para.tag == "p":
-                runs = [
-                    t.text
-                    for t in para.iter()
-                    if (t.tag.endswith("}t") or t.tag == "t") and t.text
-                ]
+                runs = [t.text for t in para.iter() if (t.tag.endswith("}t") or t.tag == "t") and t.text]
                 line = "".join(runs).strip()
                 if line:
                     lines.append(line)
@@ -423,6 +420,28 @@ def _render_pdf_thumbnails(
     logger.debug("Generated %d slide thumbnails from %s", len(generated), pdf_path.name)
 
 
+def _find_soffice(
+    which: Callable[[str], str | None],
+    *,
+    platform: str | None = None,
+) -> str | None:
+    """Locate LibreOffice headless binary on PATH or standard Windows install paths."""
+    found = which("libreoffice") or which("soffice")
+    if found:
+        return found
+    plat = platform if platform is not None else sys.platform
+    if plat == "win32":
+        for env_var in ("ProgramFiles", "ProgramFiles(x86)"):
+            root = os.environ.get(env_var)
+            if not root:
+                continue
+            for exe_name in ("soffice.com", "soffice.exe"):
+                candidate = Path(root) / "LibreOffice" / "program" / exe_name
+                if candidate.is_file():
+                    return str(candidate)
+    return None
+
+
 def load_deck(
     path: str | Path,
     *,
@@ -464,7 +483,7 @@ def load_deck(
                     return
                 pdf_for_thumbs: Path | None = deck_path if suffix == ".pdf" else None
                 if pdf_for_thumbs is None:
-                    soffice = which("libreoffice") or which("soffice")
+                    soffice = _find_soffice(which)
                     if soffice and deck._thumb_dir is not None:
                         try:
                             res = run(
@@ -480,6 +499,7 @@ def load_deck(
                                 stdin=subprocess.DEVNULL,
                                 capture_output=True,
                                 text=True,
+                                errors="replace",
                                 timeout=45,
                                 check=False,
                             )
@@ -617,6 +637,8 @@ def probe_windows_powerpoint(
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=2.0,
             check=False,
         )
@@ -634,7 +656,11 @@ def probe_windows_powerpoint(
     cur = int(parsed["CUR"]) if parsed.get("CUR", "").isdigit() else None
     tot = int(parsed["TOTAL"]) if parsed.get("TOTAL", "").isdigit() else None
     raw_path = parsed.get("PATH", "")
-    deck_path = Path(raw_path) if raw_path and Path(raw_path).is_file() else None
+    deck_path = (
+        Path(raw_path)
+        if raw_path and not raw_path.startswith(("http://", "https://")) and Path(raw_path).is_file()
+        else None
+    )
     if cur is None and tot is None and deck_path is None:
         return None
     return AppSlideProbe(current_slide=cur, total_slides=tot, deck_path=deck_path)

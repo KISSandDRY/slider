@@ -458,15 +458,11 @@ def build_config(
         enable_preview=(
             enable_preview if enable_preview is not None else bool(raw.get("enable_preview", True))
         ),
-        join_policy=(
-            join_policy if join_policy is not None else str(raw.get("join_policy", "allow"))
-        ),
+        join_policy=(join_policy if join_policy is not None else str(raw.get("join_policy", "allow"))),
         trust_store_path=(
             trust_store_path if trust_store_path is not None else raw.get("trust_store_path")
         ),
         use_trust_store=(
-            use_trust_store
-            if use_trust_store is not None
-            else bool(raw.get("use_trust_store", True))
+            use_trust_store if use_trust_store is not None else bool(raw.get("use_trust_store", True))
         ),
     )

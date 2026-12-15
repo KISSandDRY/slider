@@ -275,7 +275,12 @@ class TemporaryFirewallPortTests(unittest.TestCase):
             platform="linux",
             which=lambda name: f"/usr/bin/{name}",
             run=lambda cmd, **_kw: (
-                SimpleNamespace(returncode=1, stdout="\n".join("active" if s == "iptables" else "inactive" for s in cmd[2:]) + "\n", stderr="")
+                SimpleNamespace(
+                    returncode=1,
+                    stdout="\n".join("active" if s == "iptables" else "inactive" for s in cmd[2:])
+                    + "\n",
+                    stderr="",
+                )
                 if cmd[0].endswith("systemctl")
                 else (_ for _ in ()).throw(OSError("boom"))
                 if "-D" in cmd

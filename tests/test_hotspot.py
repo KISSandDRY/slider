@@ -217,7 +217,9 @@ class HotspotTests(unittest.TestCase):
                 _LINUX_CONCURRENT_STOP_SCRIPT,
                 _LINUX_HOTSPOT_STOP_SCRIPT,
             ):
-                chk = subprocess.run([sh_bin, "-n", "-c", script], capture_output=True, text=True, check=False)
+                chk = subprocess.run(
+                    [sh_bin, "-n", "-c", script], capture_output=True, text=True, check=False
+                )
                 self.assertEqual(chk.returncode, 0, chk.stderr)
 
             # Simulate `nmcli connection up` failure under POSIX /bin/sh and verify cleanup receives AP_IFACE + CON_NAME.
@@ -231,7 +233,7 @@ class HotspotTests(unittest.TestCase):
                 )
                 (bin_dir / "nmcli").write_text(
                     f"#!/bin/sh\necho \"nmcli $*\" >> '{log_file}'\n"
-                    f"if [ \"$1\" = \"connection\" ] && [ \"$2\" = \"up\" ]; then exit 1; fi\nexit 0\n",
+                    f'if [ "$1" = "connection" ] && [ "$2" = "up" ]; then exit 1; fi\nexit 0\n',
                     encoding="utf-8",
                 )
                 (bin_dir / "iw").chmod(0o755)

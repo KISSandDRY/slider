@@ -108,7 +108,9 @@ class TrustStore:
             return
         payload: dict[str, Any] = {
             "version": 1,
-            "devices": [dev.to_public_dict() for dev in sorted(self._devices.values(), key=lambda d: d.mac)],
+            "devices": [
+                dev.to_public_dict() for dev in sorted(self._devices.values(), key=lambda d: d.mac)
+            ],
         }
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -163,7 +165,4 @@ class TrustStore:
 
     def list_devices(self) -> list[dict[str, str]]:
         with self._lock:
-            return [
-                dev.to_public_dict()
-                for dev in sorted(self._devices.values(), key=lambda d: d.mac)
-            ]
+            return [dev.to_public_dict() for dev in sorted(self._devices.values(), key=lambda d: d.mac)]

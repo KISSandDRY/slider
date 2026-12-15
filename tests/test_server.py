@@ -1251,7 +1251,9 @@ class ServerTests(unittest.TestCase):
                 admin_mode="first",
                 join_policy="allow",
             )
-            srv = create_server(cfg, MockBackend(), trust_store=store, invite_url="https://10.0.0.5:41458/policy-tok/")
+            srv = create_server(
+                cfg, MockBackend(), trust_store=store, invite_url="https://10.0.0.5:41458/policy-tok/"
+            )
             state = srv.state
             state.client_resolver._mac_lookup = {
                 "203.0.113.10": "aa:11:22:33:44:10",

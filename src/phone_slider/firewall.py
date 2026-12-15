@@ -149,9 +149,7 @@ def _build_ufw_advice(
     run: CommandRunner,
     is_root: bool | None = None,
 ) -> FirewallAdvice | None:
-    running_as_root = (
-        is_root if is_root is not None else (hasattr(os, "geteuid") and os.geteuid() == 0)
-    )
+    running_as_root = is_root if is_root is not None else (hasattr(os, "geteuid") and os.geteuid() == 0)
     if running_as_root:
         try:
             status = run(
@@ -289,7 +287,8 @@ def detect_firewall_advice(
         return None
 
     if plat == "win32":
-        return _build_windows_advice(port, which("powershell") or "powershell")
+        ps = which("powershell") or which("powershell.exe") or which("pwsh") or "powershell"
+        return _build_windows_advice(port, ps)
 
     if plat == "darwin":
         fw_bin = "/usr/libexec/ApplicationFirewall/socketfilterfw"

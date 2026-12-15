@@ -565,8 +565,20 @@ class BackendTests(unittest.TestCase):
             minimal.type_text("a")
 
         # Factory and platform/display-server fallbacks
-        self.assertEqual(detect_backend_name(platform="linux", wayland_display="wl-0", which=lambda _n: None), "ydotool")
-        self.assertEqual(detect_backend_name(platform="linux", session_type="", wayland_display="", x11_display="", which=lambda _n: None), "ydotool")
+        self.assertEqual(
+            detect_backend_name(platform="linux", wayland_display="wl-0", which=lambda _n: None),
+            "ydotool",
+        )
+        self.assertEqual(
+            detect_backend_name(
+                platform="linux",
+                session_type="",
+                wayland_display="",
+                x11_display="",
+                which=lambda _n: None,
+            ),
+            "ydotool",
+        )
         for bname in ("windows", "macos", "ydotool", "xdotool", "wtype"):
             self.assertEqual(create_backend(bname, auto_ydotoold=False).name, bname)
 
@@ -628,7 +640,9 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(chunk_cg.chunks, [20, 20, 5, 5])
 
         # Ydotool socket candidates, unsupported keys, and daemon stop cleanup
-        with patch.dict("os.environ", {"YDOTOOL_SOCKET": "/tmp/custom.sock", "XDG_RUNTIME_DIR": "/run/user/1000"}):
+        with patch.dict(
+            "os.environ", {"YDOTOOL_SOCKET": "/tmp/custom.sock", "XDG_RUNTIME_DIR": "/run/user/1000"}
+        ):
             cands = candidate_ydotool_sockets()
             self.assertEqual(cands[0], Path("/tmp/custom.sock"))
         with self.assertRaises(BackendError):

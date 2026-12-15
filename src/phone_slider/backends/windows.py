@@ -45,6 +45,8 @@ EXTENDED_VKS = frozenset(
         0x26,  # VK_UP
         0x27,  # VK_RIGHT
         0x28,  # VK_DOWN
+        0x2D,  # VK_INSERT
+        0x2E,  # VK_DELETE
         0x5B,  # VK_LWIN
         0xAD,  # VK_VOLUME_MUTE
         0xAE,  # VK_VOLUME_DOWN
@@ -72,6 +74,7 @@ WIN32_VK_CODES: dict[str, int] = {
     "up": 0x26,
     "right": 0x27,
     "down": 0x28,
+    "insert": 0x2D,
     "delete": 0x2E,
     "super": 0x5B,
     "mute": 0xAD,

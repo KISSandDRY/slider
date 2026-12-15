@@ -121,9 +121,7 @@ class PhoneSliderHTTPServer(ThreadingHTTPServer):
 
     def handle_error(self, request: object, client_address: tuple[str, int] | object) -> None:
         exc = sys.exc_info()[1]
-        if isinstance(
-            exc, ConnectionResetError | BrokenPipeError | TimeoutError | ssl.SSLError | EOFError
-        ):
+        if isinstance(exc, ConnectionError | TimeoutError | ssl.SSLError | EOFError):
             logger.debug("Client socket disconnected (%s): %s", client_address, exc)
             return
         logger.debug("Unhandled socket error from %s", client_address, exc_info=True)
@@ -916,9 +914,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
             try:
-                snap = self.server.state.trust_client(
-                    mac=raw_mac, ip=raw_ip, trusted=body["trusted"]
-                )
+                snap = self.server.state.trust_client(mac=raw_mac, ip=raw_ip, trusted=body["trusted"])
             except ValueError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                 return
