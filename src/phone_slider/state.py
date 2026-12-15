@@ -114,6 +114,7 @@ class ServerState:
     _token_failures: dict[str, list[float]] = field(default_factory=dict)
     _banned_ips: set[str] = field(default_factory=set)
     _muted_ips: set[str] = field(default_factory=set)
+    _unmuted_ips: set[str] = field(default_factory=set)
     clients_muted: bool = False
     log_buffer: LogBufferHandler = field(default_factory=LogBufferHandler)
     _mouse_cond: threading.Condition = field(default_factory=threading.Condition)
@@ -188,7 +189,7 @@ class ServerState:
                         self._resync_slide_from_capture(win)
                 self._was_in_presentation = now_matched
             self.notify_state_changed(
-                invalidate_preview=now_presenting and not now_matched,
+                invalidate_preview=not now_matched,
                 delay_preview_s=0.0,
             )
 
@@ -201,7 +202,7 @@ class ServerState:
         if matched and win.parsed_slide is None and sys.platform != "win32":
             self._resync_slide_from_capture(win)
         self.notify_state_changed(
-            invalidate_preview=is_presenting and not matched,
+            invalidate_preview=not matched,
             delay_preview_s=0.05,
         )
 
@@ -213,6 +214,8 @@ class ServerState:
         )
         return {
             "is_presenting": is_presenting,
+            "admin_ip": self.admin_ip,
+            "clients_muted": self.clients_muted,
             "preview_version": preview_ver,
             "preview_source": preview_source,
             "thumbs_ready": bool(pres and pres.deck and pres.deck.thumbs_ready),
@@ -249,10 +252,6 @@ class ServerState:
                 self._last_win_fp = fp
                 if self.presentation is not None:
                     self.presentation.sync_from_window(latest_win)
-            if self.presentation is not None and not self.presentation.is_active_presentation(
-                latest_win
-            ):
-                return
             new_ver = self.preview_cache.invalidate()
             self.event_bus.publish("state", self._state_event_payload(latest_win, new_ver))
             self.event_bus.publish("preview", {"preview_version": new_ver})
@@ -408,9 +407,10 @@ class ServerState:
         with self._ip_lock:
             individually_muted = client_ip in self._muted_ips
             all_muted = self.clients_muted
+            explicitly_unmuted = client_ip in self._unmuted_ips
         if individually_muted:
             return True
-        if not all_muted:
+        if not all_muted or explicitly_unmuted:
             return False
         return not self.is_admin_request(client_ip, cookie_header)
 
@@ -447,7 +447,7 @@ class ServerState:
             use_deck_thumb = is_presenting and self.presentation.matches_active_window(win)
             self._was_in_presentation = use_deck_thumb
             self.notify_state_changed(
-                invalidate_preview=is_presenting and not use_deck_thumb,
+                invalidate_preview=not use_deck_thumb,
                 delay_preview_s=0.15,
             )
 
@@ -491,7 +491,7 @@ class ServerState:
         is_presenting = self.presentation.is_active_presentation(win)
         use_deck_thumb = is_presenting and self.presentation.matches_active_window(win)
         self.notify_state_changed(
-            invalidate_preview=is_presenting and not use_deck_thumb,
+            invalidate_preview=not use_deck_thumb,
             delay_preview_s=0.18,
         )
         return new_slide
@@ -600,15 +600,7 @@ class ServerState:
         if banned:
             self._drop_ws_for_ip(ip)
         logger.warning("Client %s %s by admin", ip, "banned" if banned else "unbanned")
-
-    def kick_client(self, target_ip: str) -> None:
-        """Disconnect open WebSockets and clear IP lock for *target_ip* (allows reconnecting)."""
-        ip = self._validate_target_client(target_ip, verb="kick")
-        dropped = self._drop_ws_for_ip(ip)
-        with self._ip_lock:
-            if self.authorized_ip == ip:
-                self.authorized_ip = None
-        logger.info("Client %s kicked by admin (ws_closed=%d)", ip, dropped)
+        self.notify_state_changed(invalidate_preview=False)
 
     def set_client_muted(self, target_ip: str, muted: bool) -> None:
         """Mute or unmute input commands from *target_ip* without disconnecting UI view."""
@@ -616,10 +608,16 @@ class ServerState:
         if not ip:
             raise ValueError("Target client IP is required.")
         with self._ip_lock:
-            if muted:
-                self._muted_ips.add(ip)
+            if self.clients_muted:
+                if muted:
+                    self._unmuted_ips.discard(ip)
+                else:
+                    self._unmuted_ips.add(ip)
             else:
-                self._muted_ips.discard(ip)
+                if muted:
+                    self._muted_ips.add(ip)
+                else:
+                    self._muted_ips.discard(ip)
         logger.info("Client %s %s by admin", ip, "muted" if muted else "unmuted")
         self.notify_state_changed(invalidate_preview=False)
 
@@ -627,8 +625,8 @@ class ServerState:
         """Globally mute or unmute all non-admin clients (view-only mode)."""
         with self._ip_lock:
             self.clients_muted = muted
-            if not muted:
-                self._muted_ips.clear()
+            self._muted_ips.clear()
+            self._unmuted_ips.clear()
         logger.info(
             "All non-admin clients %s by admin",
             "muted (view-only mode)" if muted else "unmuted",
@@ -642,6 +640,7 @@ class ServerState:
             self.authorized_ip = None
         if prev:
             logger.info("Released IP lock (was %s)", prev)
+            self.notify_state_changed(invalidate_preview=False)
         return prev
 
     def transfer_admin(self, target_ip: str) -> None:
@@ -655,10 +654,12 @@ class ServerState:
             if ip in self._banned_ips:
                 raise ValueError("Unban the client before transferring Admin role.")
             self._muted_ips.discard(ip)
+            self._unmuted_ips.discard(ip)
         with self._admin_lock:
             prev = self.admin_ip
             self.admin_ip = ip
         logger.info("Admin role transferred from %s to %s", prev or "none", ip)
+        self.notify_state_changed(invalidate_preview=False)
 
     def queue_mouse_move(
         self, dx: int, dy: int, *, client_ip: str = "unknown", user_agent: str = ""
@@ -747,6 +748,7 @@ class ServerState:
         with self._ip_lock:
             banned_snapshot = set(self._banned_ips)
             muted_snapshot = set(self._muted_ips)
+            unmuted_snapshot = set(self._unmuted_ips)
             all_muted = self.clients_muted
         with self._ws_lock:
             ws_count = len(self._ws_sockets)
@@ -762,9 +764,14 @@ class ServerState:
                 entry["role"] = "admin"
             else:
                 entry["role"] = "client"
-            entry["muted"] = (c_ip in muted_snapshot) or (all_muted and entry["role"] == "client")
+            if entry["role"] == "client":
+                entry["muted"] = (
+                    (c_ip not in unmuted_snapshot) if all_muted else (c_ip in muted_snapshot)
+                )
+            else:
+                entry["muted"] = False
 
-        muted_count = sum(1 for entry in clients if entry["muted"]) if all_muted else len(muted_snapshot)
+        muted_count = sum(1 for entry in clients if entry["muted"])
         payload: dict[str, Any] = {
             "version": __version__,
             "platform": sys.platform,

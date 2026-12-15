@@ -785,7 +785,7 @@ class PresentationState:
                 "deck_name": deck_name,
                 "thumbs_ready": thumbs_ready,
                 "thumbs_loading": thumbs_loading,
-                "preview_available": preview_available and is_presenting,
+                "preview_available": preview_available,
                 "preview_source": preview_source,
                 "slides": slides,
                 "window": window.to_public_dict()

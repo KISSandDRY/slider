@@ -214,6 +214,11 @@ const presenterCtrl = createPresenterController({
       setBlackScreenState(false);
     }
   },
+  onAdminChange(isAdmin) {
+    if (adminCtrl) {
+      adminCtrl.setAdminStatus(isAdmin);
+    }
+  },
 });
 
 const pointerCtrl = createPointerController({
@@ -235,6 +240,7 @@ adminCtrl = createAdminController({
   basePath,
   isAdminRoute,
   openModal,
+  closeModal,
   showToast,
   titleEl,
   controlsEl,
@@ -384,6 +390,14 @@ function makeButton(action) {
   return btn;
 }
 
+function isMobileTouchDevice() {
+  if (window.matchMedia && window.matchMedia("(pointer: coarse)").matches) {
+    return true;
+  }
+  const ua = navigator.userAgent || "";
+  return /Android|iPhone|iPad|iPod|Mobile/i.test(ua) && (navigator.maxTouchPoints || 0) > 0;
+}
+
 function renderControls(config) {
   titleEl.textContent = config.title || "Remote";
   document.title = titleEl.textContent;
@@ -404,7 +418,9 @@ function renderControls(config) {
   const large = actions.filter((a) => a.size === "large");
   const normal = actions.filter((a) => !a.size || a.size === "normal");
   const compact = actions.filter((a) => a.size === "compact");
-  const showLaserBtn = Boolean(config.presentation_hud && !config.pointer_mode);
+  const showLaserBtn = Boolean(
+    config.presentation_hud && !config.pointer_mode && isMobileTouchDevice()
+  );
 
   if (large.length > 0) {
     const largeWrap = document.createElement("div");
@@ -529,6 +545,7 @@ document.addEventListener(
       presenterCtrl.openSlidesModal();
     } else if (
       presenterCtrl.isHudEnabled() &&
+      isMobileTouchDevice() &&
       dy > 70 &&
       Math.abs(dy) > Math.abs(dx) * 1.6
     ) {

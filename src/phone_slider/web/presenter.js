@@ -22,6 +22,7 @@ export function createPresenterController({
   haptic,
   onMutedChange,
   onPresentingChange,
+  onAdminChange,
 }) {
   const presenterBar = document.getElementById("presenter-bar");
   const windowIconEl = document.getElementById("window-icon");
@@ -114,7 +115,7 @@ export function createPresenterController({
   }
 
   function loadPreviewFrame(version, { force = false, deckSlide = null } = {}) {
-    if (!presentationHud || !previewEnabled || !previewVisible || !isPresenting) {
+    if (!presentationHud || !previewEnabled || !previewVisible) {
       return;
     }
     if (!force && deckSlide !== null) {
@@ -179,9 +180,9 @@ export function createPresenterController({
   }
 
   function updatePreviewVisibility() {
-    const show = presentationHud && previewEnabled && previewVisible && isPresenting;
+    const show = presentationHud && previewEnabled && previewVisible;
     previewCard.hidden = !show;
-    previewToggleBtn.hidden = !(presentationHud && previewEnabled && isPresenting);
+    previewToggleBtn.hidden = !(presentationHud && previewEnabled);
     previewToggleBtn.classList.toggle("active", show);
     previewToggleBtn.setAttribute("aria-pressed", String(show));
     if (show) {
@@ -266,6 +267,9 @@ export function createPresenterController({
     if (onMutedChange && state.client_muted !== undefined) {
       onMutedChange(Boolean(state.client_muted));
     }
+    if (onAdminChange && state.is_admin !== undefined) {
+      onAdminChange(Boolean(state.is_admin));
+    }
     if (!presentationHud) {
       return;
     }
@@ -277,7 +281,7 @@ export function createPresenterController({
       onPresentingChange(isPresenting);
     }
     slidesOpenBtn.hidden = !isPresenting;
-    previewToggleBtn.hidden = !(presentationHud && previewEnabled && isPresenting);
+    previewToggleBtn.hidden = !(presentationHud && previewEnabled);
 
     const win = state.window || {};
     renderWindowIcon(win.icon_key || "window");
@@ -292,37 +296,30 @@ export function createPresenterController({
         : `Slide ${cur}`
       : "No presentation";
 
-    if (!isPresenting) {
-      lastPreviewKey = "";
-      if (!slidesModal.hidden && !slidesModal.classList.contains("is-closing")) {
-        closeModal(slidesModal);
-      }
-      updatePreviewVisibility();
-      return;
+    if (!isPresenting && !slidesModal.hidden && !slidesModal.classList.contains("is-closing")) {
+      closeModal(slidesModal);
     }
 
-    if (document.activeElement !== jumpInput) {
-      jumpInput.value = String(cur);
-    }
-    if (document.activeElement !== totalInput) {
-      totalInput.value = tot ? String(tot) : "";
-    }
-    if (state.jump_mode) {
-      jumpModeSelect.value = state.jump_mode;
+    if (isPresenting) {
+      if (document.activeElement !== jumpInput) {
+        jumpInput.value = String(cur);
+      }
+      if (document.activeElement !== totalInput) {
+        totalInput.value = tot ? String(tot) : "";
+      }
+      if (state.jump_mode) {
+        jumpModeSelect.value = state.jump_mode;
+      }
+      if (!slidesModal.hidden) {
+        renderSlidesGrid(state);
+      }
     }
 
     updatePreviewVisibility();
     syncPreviewForState(state);
-
-    if (!slidesModal.hidden) {
-      renderSlidesGrid(state);
-    }
   }
 
   async function fetchState() {
-    if (!presentationHud) {
-      return;
-    }
     try {
       const resp = await fetch(`${basePath}/api/state`);
       if (!resp.ok) {
@@ -402,9 +399,6 @@ export function createPresenterController({
   }
 
   function connectEvents() {
-    if (!presentationHud) {
-      return;
-    }
     if (eventSource) {
       eventSource.close();
       eventSource = null;
@@ -420,15 +414,11 @@ export function createPresenterController({
           if (data.window) {
             renderPresenterState(data);
           } else {
-            if (data.is_presenting === false) {
+            if (presentationHud && data.is_presenting === false) {
               isPresenting = false;
-              lastPreviewKey = "";
               slidesOpenBtn.hidden = true;
-              updatePreviewVisibility();
-            } else {
-              if (data.is_presenting === true) {
-                isPresenting = true;
-              }
+            } else if (presentationHud && data.is_presenting === true) {
+              isPresenting = true;
               if (data.preview_source === "deck" && data.thumbs_ready && data.current_slide) {
                 loadPreviewFrame(data.preview_version, { deckSlide: data.current_slide });
               }
@@ -440,7 +430,7 @@ export function createPresenterController({
       });
       es.addEventListener("preview", (evt) => {
         try {
-          if (!isPresenting) {
+          if (!presentationHud) {
             return;
           }
           const data = JSON.parse(evt.data);
@@ -453,6 +443,10 @@ export function createPresenterController({
       es.onerror = () => {
         setStatus("error");
       };
+      return;
+    }
+
+    if (!presentationHud) {
       return;
     }
 
@@ -572,6 +566,7 @@ export function createPresenterController({
       previewEnabled = Boolean(config.enable_preview);
       presenterBar.hidden = !presentationHud;
       slidesOpenBtn.hidden = !(presentationHud && isPresenting);
+      previewToggleBtn.hidden = !(presentationHud && previewEnabled);
       updatePreviewVisibility();
     },
     isHudEnabled: () => presentationHud,

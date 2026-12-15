@@ -346,10 +346,12 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             return
 
         if subpath == ["api", "state"]:
+            cookie_hdr = self.headers.get("Cookie", "")
+            client_ip = self.client_address[0]
             snap = self.server.state.get_presentation_snapshot()
-            snap["client_muted"] = self.server.state.is_client_muted(
-                self.client_address[0], self.headers.get("Cookie", "")
-            )
+            snap["client_muted"] = self.server.state.is_client_muted(client_ip, cookie_hdr)
+            snap["is_admin"] = self.server.state.is_admin_request(client_ip, cookie_hdr)
+            snap["admin_ip"] = self.server.state.admin_ip
             self._send_json(HTTPStatus.OK, snap, send_body=send_body)
             return
 
@@ -367,14 +369,6 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             qs = parse_qs(query)
             force = qs.get("force", ["0"])[0] in ("1", "true")
             window = self.server.state.window_inspector.get_active_window()
-            pres = self.server.state.presentation
-            if pres is not None and not pres.is_active_presentation(window):
-                self._send_json(
-                    HTTPStatus.NOT_FOUND,
-                    {"ok": False, "error": "No presentation in focus"},
-                    send_body=send_body,
-                )
-                return
             frame, not_modified = cache.get_preview(
                 window,
                 force=force,
@@ -740,22 +734,17 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                 return
-            self._send_json(HTTPStatus.OK, {"ok": True, "state": self.server.state.get_admin_snapshot()})
-            return
-
-        if tail == ["clients", "kick"]:
-            body = self._read_json_body()
-            if body is None or not isinstance(body.get("ip"), str):
-                self._send_json(
-                    HTTPStatus.BAD_REQUEST, {"ok": False, "error": 'Expected JSON {"ip": str}'}
-                )
-                return
-            try:
-                self.server.state.kick_client(body["ip"])
-            except ValueError as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-                return
-            self._send_json(HTTPStatus.OK, {"ok": True, "state": self.server.state.get_admin_snapshot()})
+            caller_is_admin = self.server.state.is_admin_request(
+                self.client_address[0], self.headers.get("Cookie", "")
+            )
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "caller_is_admin": caller_is_admin,
+                    "state": self.server.state.get_admin_snapshot(),
+                },
+            )
             return
 
         if tail == ["clients", "mute-all"]:

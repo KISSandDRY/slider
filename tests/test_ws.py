@@ -223,7 +223,7 @@ class WebSocketTests(unittest.TestCase):
             finally:
                 ws3.close()
 
-            # Kicking/banning an IP terminates its active WebSocket socket immediately
+            # Banning an IP terminates its active WebSocket socket immediately
             ws4 = connect_ws()
             try:
                 wait_reg = time.monotonic() + 1.0
@@ -232,7 +232,7 @@ class WebSocketTests(unittest.TestCase):
                 with server.state._ws_lock:
                     for sock in list(server.state._ws_sockets):
                         server.state._ws_sockets[sock] = "198.51.100.88"
-                server.state.kick_client("198.51.100.88")
+                server.state.set_client_banned("198.51.100.88", True)
                 ws4.settimeout(1.0)
                 self.assertEqual(ws4.recv(1024), b"")
             finally:

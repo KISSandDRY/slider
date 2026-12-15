@@ -234,7 +234,7 @@ class ServerTests(unittest.TestCase):
         self.assertTrue(self.server.state.authorize(self.token, "192.168.1.10"))
         self.assertFalse(self.server.state.authorize(self.token, "192.168.1.20"))
 
-    def test_admin_first_join_ban_kick_mute_and_transfer(self) -> None:
+    def test_admin_first_join_ban_mute_and_transfer(self) -> None:
         self.assertEqual(self.config.admin_mode, "first")
         # Host loopback has admin access without claiming the first remote phone slot.
         self.assertTrue(self.server.state.is_admin_request("127.0.0.1"))
@@ -262,11 +262,10 @@ class ServerTests(unittest.TestCase):
             self.assertTrue(multi_cfg.to_public_dict(is_admin=True)["is_admin"])
             self.assertFalse(multi_cfg.to_public_dict(is_admin=False)["is_admin"])
 
-            # Cannot ban, kick, or mute host loopback or active admin
+            # Cannot ban or mute host loopback or active admin
             for fn in (
                 lambda ip: state.set_client_banned(ip, True),
                 lambda ip: state.set_client_muted(ip, True),
-                state.kick_client,
             ):
                 with self.assertRaises(ValueError):
                     fn("127.0.0.1")
@@ -279,24 +278,29 @@ class ServerTests(unittest.TestCase):
             state.set_client_muted("203.0.113.11", False)
             self.assertFalse(state.is_client_muted("203.0.113.11"))
 
-            # Global mute-all locks non-admin clients to view-only while keeping admin active
+            # Global mute-all locks non-admin clients to view-only, and allows selective per-client unmute
+            state.authorize(self.token, "203.0.113.12", user_agent="iPhone")
             state.set_all_clients_muted(True)
             self.assertTrue(state.is_client_muted("203.0.113.11"))
+            self.assertTrue(state.is_client_muted("203.0.113.12"))
             self.assertFalse(state.is_client_muted("203.0.113.10"))
             self.assertFalse(state.is_client_muted("127.0.0.1"))
+
+            state.set_client_muted("203.0.113.11", False)
+            self.assertFalse(state.is_client_muted("203.0.113.11"))
+            self.assertTrue(state.is_client_muted("203.0.113.12"))
             mute_snap = state.get_admin_snapshot()
             self.assertTrue(mute_snap["clients_muted"])
             by_ip_muted = {c["ip"]: c for c in mute_snap["clients"]}
-            self.assertTrue(by_ip_muted["203.0.113.11"]["muted"])
+            self.assertFalse(by_ip_muted["203.0.113.11"]["muted"])
+            self.assertTrue(by_ip_muted["203.0.113.12"]["muted"])
             self.assertFalse(by_ip_muted["203.0.113.10"]["muted"])
+            state.set_client_muted("203.0.113.11", True)
+            self.assertTrue(state.is_client_muted("203.0.113.11"))
+
             state.set_all_clients_muted(False)
             self.assertFalse(state.is_client_muted("203.0.113.11"))
-
-            # Kick clears lock and permits rejoin
-            state.authorized_ip = "203.0.113.11"
-            state.kick_client("203.0.113.11")
-            self.assertIsNone(state.authorized_ip)
-            self.assertTrue(state.authorize(self.token, "203.0.113.11"))
+            self.assertFalse(state.is_client_muted("203.0.113.12"))
 
             # Ban second client, verify denied, then unban and transfer admin
             state.set_client_banned("203.0.113.11", True)
@@ -468,7 +472,7 @@ class ServerTests(unittest.TestCase):
 
         for endpoint, body, expected_status in (
             ("clients/mute", {"ip": "198.51.100.6", "muted": True}, 200),
-            ("clients/kick", {"ip": "198.51.100.6"}, 200),
+            ("clients/kick", {"ip": "198.51.100.6"}, 404),
             ("clients/ban", {"ip": "198.51.100.6", "banned": True}, 200),
             ("clients/ban", {"ip": "198.51.100.6", "banned": False}, 200),
             ("transfer", {"ip": "198.51.100.6"}, 200),
@@ -568,7 +572,7 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(in_state["preview_source"], "deck")
             self.assertTrue(in_state["is_presenting"])
 
-    def test_non_presentation_window_skips_preview_and_slides(self) -> None:
+    def test_non_presentation_window_hides_slides_but_keeps_preview(self) -> None:
         current_win = WindowInfo(
             title="Video - YouTube — Mozilla Firefox",
             app_id="firefox",
@@ -581,19 +585,19 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 200)
         state_data = json.loads(raw)
         self.assertFalse(state_data["is_presenting"])
-        self.assertFalse(state_data["preview_available"])
+        self.assertTrue(state_data["preview_available"])
         self.assertEqual(state_data["slides"], [])
 
-        status, _, _ = self._request("GET", f"/{self.token}/api/preview")
-        self.assertEqual(status, 404)
-        self.assertEqual(self.capture_calls, 0)
+        status, _, preview_bytes = self._request("GET", f"/{self.token}/api/preview")
+        self.assertEqual(status, 200)
+        self.assertEqual(preview_bytes, b"JPGDATA")
+        self.assertEqual(self.capture_calls, 1)
 
         status, _, _ = self._request("POST", f"/{self.token}/api/trigger/next")
         self.assertEqual(status, 200)
         self.assertEqual(self.backend.history, [["right"]])
         assert self.server.state.presentation is not None
         self.assertEqual(self.server.state.presentation.current_slide, 1)
-        self.assertEqual(self.capture_calls, 0)
 
         # Switch to a genuine presentation tab in Chrome
         current_win = WindowInfo(
@@ -608,11 +612,6 @@ class ServerTests(unittest.TestCase):
         self.assertTrue(active_state["is_presenting"])
         self.assertTrue(active_state["preview_available"])
         self.assertGreater(len(active_state["slides"]), 0)
-
-        status, _, preview_bytes = self._request("GET", f"/{self.token}/api/preview")
-        self.assertEqual(status, 200)
-        self.assertEqual(preview_bytes, b"JPGDATA")
-        self.assertEqual(self.capture_calls, 1)
 
     def test_keyboard_type_and_key_endpoints(self) -> None:
         status, _, raw = self._request(

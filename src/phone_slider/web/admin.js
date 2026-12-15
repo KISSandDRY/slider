@@ -1,4 +1,4 @@
-// Admin Console UI: /admin auth route, status/clients/logs tabs, kick/ban/mute, and log export
+// Admin Console UI: /admin auth route, status/clients/logs tabs, ban/mute, and log export
 
 const ADMIN_TAB_KEY = "phone_slider_admin_tab";
 
@@ -42,6 +42,7 @@ export function createAdminController({
   basePath,
   isAdminRoute,
   openModal,
+  closeModal,
   showToast,
   titleEl,
   controlsEl,
@@ -89,7 +90,27 @@ export function createAdminController({
     }
   } catch (_) {}
 
-  async function postAdmin(path, body, successToast) {
+  function setAdminStatus(isAdmin) {
+    const next = Boolean(isAdmin);
+    if (next === isCurrentAdmin) {
+      return;
+    }
+    isCurrentAdmin = next;
+    if (!isAdminRoute) {
+      adminBtn.hidden = !isCurrentAdmin;
+      if (!isCurrentAdmin && !adminModal.hidden) {
+        stopPolling();
+        if (closeModal) {
+          closeModal(adminModal);
+        }
+      }
+    }
+  }
+
+  async function postAdmin(path, body, successToast, triggerBtn = null) {
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+    }
     try {
       const resp = await fetch(`${basePath}/api/admin/${path}`, {
         method: "POST",
@@ -101,7 +122,14 @@ export function createAdminController({
         showToast(data.error || `HTTP ${resp.status}`);
         return null;
       }
-      if (data.state) {
+      if (data.caller_is_admin === false) {
+        setAdminStatus(false);
+        if (isAdminRoute) {
+          adminPageHost.hidden = true;
+          adminDeniedCard.hidden = false;
+          stopPolling();
+        }
+      } else if (data.state) {
         renderAdminState(data.state);
       } else {
         loadAdminState();
@@ -113,6 +141,10 @@ export function createAdminController({
     } catch (_) {
       showToast("Admin action failed");
       return null;
+    } finally {
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+      }
     }
   }
 
@@ -270,25 +302,19 @@ export function createAdminController({
         const actionsRow = document.createElement("div");
         actionsRow.className = "device-actions";
 
-        if (!clientsMuted) {
-          const muteBtn = document.createElement("button");
-          muteBtn.type = "button";
-          muteBtn.className = `mini-btn client-action-btn${client.muted ? "" : " warn"}`;
-          muteBtn.textContent = client.muted ? "Unmute" : "Mute";
-          muteBtn.addEventListener("click", () => {
-            postAdmin("clients/mute", { ip: client.ip, muted: !client.muted }, `${client.muted ? "Unmuted" : "Muted"} ${client.ip}`);
-          });
-          actionsRow.appendChild(muteBtn);
-        }
-
-        const kickBtn = document.createElement("button");
-        kickBtn.type = "button";
-        kickBtn.className = "mini-btn client-action-btn";
-        kickBtn.textContent = "Kick";
-        kickBtn.addEventListener("click", () => {
-          postAdmin("clients/kick", { ip: client.ip }, `Kicked ${client.ip}`);
+        const muteBtn = document.createElement("button");
+        muteBtn.type = "button";
+        muteBtn.className = `mini-btn client-action-btn${client.muted ? "" : " warn"}`;
+        muteBtn.textContent = client.muted ? "Unmute" : "Mute";
+        muteBtn.addEventListener("click", () => {
+          postAdmin(
+            "clients/mute",
+            { ip: client.ip, muted: !client.muted },
+            `${client.muted ? "Unmuted" : "Muted"} ${client.ip}`,
+            muteBtn
+          );
         });
-        actionsRow.appendChild(kickBtn);
+        actionsRow.appendChild(muteBtn);
 
         if (adminMode === "first" && !client.banned) {
           const makeAdminBtn = document.createElement("button");
@@ -296,7 +322,7 @@ export function createAdminController({
           makeAdminBtn.className = "mini-btn client-action-btn";
           makeAdminBtn.textContent = "Make Admin";
           makeAdminBtn.addEventListener("click", () => {
-            postAdmin("transfer", { ip: client.ip }, `Admin transferred to ${client.ip}`);
+            postAdmin("transfer", { ip: client.ip }, `Admin transferred to ${client.ip}`, makeAdminBtn);
           });
           actionsRow.appendChild(makeAdminBtn);
         }
@@ -306,7 +332,12 @@ export function createAdminController({
         banBtn.className = `mini-btn client-action-btn${client.banned ? "" : " danger"}`;
         banBtn.textContent = client.banned ? "Unban" : "Ban";
         banBtn.addEventListener("click", () => {
-          postAdmin("clients/ban", { ip: client.ip, banned: !client.banned }, `${client.banned ? "Unbanned" : "Banned"} ${client.ip}`);
+          postAdmin(
+            "clients/ban",
+            { ip: client.ip, banned: !client.banned },
+            `${client.banned ? "Unbanned" : "Banned"} ${client.ip}`,
+            banBtn
+          );
         });
         actionsRow.appendChild(banBtn);
 
@@ -600,6 +631,7 @@ export function createAdminController({
       adminPage.hidden = true;
       controlsEl.hidden = false;
     },
+    setAdminStatus,
     renderAdminRoute,
     stopPolling,
     isModalOpen: () => !adminModal.hidden,
