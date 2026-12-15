@@ -59,6 +59,7 @@ export function createPresenterController({
   let previewVisible = true;
   let lastPreviewVersion = -1;
   let lastPreviewKey = "";
+  let lastDeckId = 0;
   let latestState = null;
 
   const canShowPreview = () => previewEnabled && (pointerMode || (presentationHud && isPresenting));
@@ -121,7 +122,7 @@ export function createPresenterController({
     return img;
   }
 
-  function loadPreviewFrame(version, { force = false, deckSlide = null } = {}) {
+  function loadPreviewFrame(version, { force = false, deckSlide = null, deckId = 0 } = {}) {
     if (!canShowPreview() || !previewVisible) {
       return;
     }
@@ -129,7 +130,8 @@ export function createPresenterController({
       return;
     }
     if (!force && deckSlide !== null) {
-      const key = `deck:${deckSlide}`;
+      const resolvedDeckId = deckId || 0;
+      const key = `deck:${resolvedDeckId}:${deckSlide}`;
       if (key === lastPreviewKey) {
         return;
       }
@@ -139,7 +141,8 @@ export function createPresenterController({
       if (previewSpinner) {
         previewSpinner.hidden = false;
       }
-      img.src = `${basePath}/api/slides/${deckSlide}/thumb`;
+      const deckQuery = resolvedDeckId ? `?d=${encodeURIComponent(resolvedDeckId)}` : "";
+      img.src = `${basePath}/api/slides/${deckSlide}/thumb${deckQuery}`;
       if (img.complete && img.naturalWidth > 0) {
         previewCard.classList.remove("is-loading");
         previewCard.classList.add("is-loaded");
@@ -192,7 +195,10 @@ export function createPresenterController({
       state.thumbs_ready &&
       state.current_slide
     ) {
-      loadPreviewFrame(state.preview_version, { deckSlide: state.current_slide });
+      loadPreviewFrame(state.preview_version, {
+        deckSlide: state.current_slide,
+        deckId: state.deck_id || 0,
+      });
     } else if (force || state.preview_version !== undefined) {
       loadPreviewFrame(state.preview_version, { force });
     }
@@ -227,9 +233,11 @@ export function createPresenterController({
   function renderSlidesGrid(state) {
     const slides = Array.isArray(state.slides) ? state.slides : [];
     const cur = state.current_slide || 1;
+    const deckId = state.deck_id || 0;
+    const deckName = state.deck_name || "";
     const thumbsLoading = Boolean(state.thumbs_loading);
     const deckSig =
-      `${thumbsLoading ? 1 : 0}|` +
+      `${deckId}|${deckName}|${thumbsLoading ? 1 : 0}|` +
       slides.map((s) => `${s.number}:${s.has_thumbnail ? 1 : 0}:${s.title || ""}`).join("|");
 
     if (slidesGrid.dataset.deckSig === deckSig && slidesGrid.children.length === slides.length) {
@@ -241,6 +249,7 @@ export function createPresenterController({
     }
 
     slidesGrid.dataset.deckSig = deckSig;
+    const deckQuery = deckId ? `?d=${encodeURIComponent(deckId)}` : "";
     const frag = document.createDocumentFragment();
     slides.forEach((slide, idx) => {
       const card = document.createElement("button");
@@ -264,7 +273,7 @@ export function createPresenterController({
             wrap.classList.remove("is-loading");
             wrap.hidden = true;
           });
-          img.src = `${basePath}/api/slides/${slide.number}/thumb`;
+          img.src = `${basePath}/api/slides/${slide.number}/thumb${deckQuery}`;
           if (img.complete && img.naturalWidth > 0) {
             wrap.classList.remove("is-loading");
             wrap.classList.add("is-loaded");
@@ -343,6 +352,15 @@ export function createPresenterController({
 
     if (!isPresenting && !slidesModal.hidden && !slidesModal.classList.contains("is-closing")) {
       closeModal(slidesModal);
+    }
+
+    const nextDeckId = state.deck_id || 0;
+    const nextDeckName = state.deck_name || "";
+    if (nextDeckId !== lastDeckId || nextDeckName !== (slidesGrid.dataset.deckName || "")) {
+      lastDeckId = nextDeckId;
+      slidesGrid.dataset.deckName = nextDeckName;
+      slidesGrid.dataset.deckSig = "";
+      slidesGrid.replaceChildren();
     }
 
     if (isPresenting) {
@@ -482,6 +500,12 @@ export function createPresenterController({
               presenterBar.hidden = false;
               if (latestState) {
                 latestState.is_presenting = true;
+                if (data.deck_id !== undefined) {
+                  latestState.deck_id = data.deck_id;
+                }
+                if (data.deck_name !== undefined) {
+                  latestState.deck_name = data.deck_name;
+                }
                 if (data.preview_source !== undefined) {
                   latestState.preview_source = data.preview_source;
                 }
@@ -494,6 +518,11 @@ export function createPresenterController({
                 if (data.preview_version !== undefined) {
                   latestState.preview_version = data.preview_version;
                 }
+              }
+              if ((data.deck_id || 0) !== lastDeckId) {
+                lastDeckId = data.deck_id || 0;
+                slidesGrid.dataset.deckSig = "";
+                slidesGrid.replaceChildren();
               }
               updatePreviewVisibility();
               if (!isBlacked) {

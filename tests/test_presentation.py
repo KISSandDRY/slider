@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -312,6 +313,84 @@ class PresentationTests(unittest.TestCase):
             self.assertEqual(state.current_slide, 2)
             self.assertFalse(state.needs_visual_sync)
             state.close()
+
+    def test_find_open_deck_in_linux_proc_prefers_matching_window_title(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            decks = root / "decks"
+            decks.mkdir()
+            alpha = decks / "Alpha.pptx"
+            beta = decks / "Beta.odp"
+            gamma = decks / "Gamma.odp"
+            for p in (alpha, beta, gamma):
+                p.write_bytes(b"zip")
+            proc_fd = root / "proc" / "4242" / "fd"
+            proc_fd.mkdir(parents=True)
+            os.symlink(str(alpha), proc_fd / "10")
+            os.symlink(str(beta), proc_fd / "11")
+            os.symlink(str(decks / ".~lock.Gamma.odp#"), proc_fd / "12")
+
+            self.assertEqual(
+                find_open_deck_in_linux_proc(
+                    4242, proc_root=root / "proc", preferred_title="Beta.odp — LibreOffice Impress"
+                ),
+                beta,
+            )
+            self.assertEqual(
+                find_open_deck_in_linux_proc(
+                    4242, proc_root=root / "proc", preferred_title="Presenting: Gamma"
+                ),
+                gamma,
+            )
+            self.assertIsNone(
+                find_open_deck_in_linux_proc(
+                    4242, proc_root=root / "proc", preferred_title="Unopened.pptx — LibreOffice"
+                )
+            )
+
+    def test_switching_between_two_decks_uses_cache_and_isolates_public_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p1 = root / "Pres1.pptx"
+            p2 = root / "Pres2.pptx"
+            for path, count in ((p1, 2), (p2, 4)):
+                with zipfile.ZipFile(path, "w") as zf:
+                    for idx in range(1, count + 1):
+                        zf.writestr(
+                            f"ppt/slides/slide{idx}.xml",
+                            f'<p:sld xmlns:p="http://p" xmlns:a="http://a"><a:t>{path.stem} {idx}</a:t></p:sld>',
+                        )
+
+            state = PresentationState(auto_discover=True)
+            try:
+                state._apply_probe(AppSlideProbe(deck_path=p1))
+                assert state.deck is not None
+                d1 = state.deck
+                state.apply_action("next")
+                self.assertEqual(state.current_slide, 2)
+
+                # Switch to Pres2 -> resets slide to 1, marks visual sync needed, new deck_id
+                state._apply_probe(AppSlideProbe(deck_path=p2))
+                assert state.deck is not None
+                d2 = state.deck
+                self.assertNotEqual(d1.deck_id, d2.deck_id)
+                self.assertEqual(state.current_slide, 1)
+                self.assertEqual(state.total_slides, 4)
+                self.assertTrue(state.needs_visual_sync)
+
+                # Different unmatched presentation hides Pres2's deck/slides
+                other_win = WindowInfo(title="Google Slides — Firefox", icon_key="browser")
+                pub_other = state.to_public_dict(window=other_win)
+                self.assertEqual(pub_other["deck_id"], 0)
+                self.assertIsNone(pub_other["deck_name"])
+                self.assertEqual(pub_other["preview_source"], "live")
+
+                # Switch back to Pres1 -> hits deck cache cleanly without re-creating object
+                state._apply_probe(AppSlideProbe(deck_path=p1))
+                self.assertIs(state.deck, d1)
+                self.assertEqual(state.total_slides, 2)
+            finally:
+                state.close()
 
 
 if __name__ == "__main__":

@@ -1074,6 +1074,60 @@ class ServerTests(unittest.TestCase):
                 srv.state.close()
                 srv.server_close()
 
+    def test_multi_deck_thumb_cache_isolation_and_window_mismatch_404(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            t1 = root / "d1.jpg"
+            t2 = root / "d2.jpg"
+            t1.write_bytes(b"DECK1_JPG")
+            t2.write_bytes(b"DECK2_JPG")
+            deck1 = PresentationDeck(
+                source_path=root / "First.odp",
+                deck_type="odp",
+                slides=[SlideInfo(number=1, title="First", thumbnail_path=t1)],
+                thumbs_ready=True,
+            )
+            deck2 = PresentationDeck(
+                source_path=root / "Second.odp",
+                deck_type="odp",
+                slides=[SlideInfo(number=1, title="Second", thumbnail_path=t2)],
+                thumbs_ready=True,
+            )
+            pres = PresentationState(deck=deck1, auto_discover=False)
+            pres._auto_deck_path = deck1.source_path
+            self.server.state.presentation = pres
+            current_win = WindowInfo(
+                title="First.odp — LibreOffice Impress", icon_key="impress", source="sway"
+            )
+            self.server.state.window_inspector.get_active_window = lambda force_refresh=False: (
+                current_win
+            )
+
+            st, hdrs, body = self._request("GET", f"/{self.token}/api/slides/1/thumb?d={deck1.deck_id}")
+            self.assertEqual(st, 200)
+            self.assertEqual(body, b"DECK1_JPG")
+            self.assertIn(f"-{deck1.deck_id}-1", hdrs.get("etag", ""))
+
+            # Stale deck id query param is rejected even if cached by another client
+            st_stale, _, _ = self._request("GET", f"/{self.token}/api/slides/1/thumb?d={deck2.deck_id}")
+            self.assertEqual(st_stale, 404)
+
+            # Focusing a different presentation hides deck1 from /api/state and /api/slides/*/thumb
+            current_win = WindowInfo(
+                title="Second.odp — LibreOffice Impress", icon_key="impress", source="sway"
+            )
+            st_state, _, raw_state = self._request("GET", f"/{self.token}/api/state")
+            self.assertEqual(st_state, 200)
+            st_json = json.loads(raw_state)
+            self.assertEqual(st_json["deck_id"], 0)
+            self.assertFalse(st_json["thumbs_ready"])
+            self.assertEqual(st_json["preview_source"], "live")
+
+            st_mismatch, _, _ = self._request(
+                "GET", f"/{self.token}/api/slides/1/thumb?d={deck1.deck_id}"
+            )
+            self.assertEqual(st_mismatch, 404)
+
 
 if __name__ == "__main__":
     unittest.main()

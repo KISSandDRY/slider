@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+import itertools
 import logging
 import os
 from pathlib import Path
@@ -62,6 +63,22 @@ if ($ppt) {
 """.strip()
 
 
+_DECK_ID_LOCK = threading.Lock()
+_DECK_ID_COUNTER = itertools.count(1)
+
+
+def _next_deck_id() -> int:
+    with _DECK_ID_LOCK:
+        return next(_DECK_ID_COUNTER)
+
+
+def _deck_mtime_ns(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
 class DeckError(ValueError):
     """Raised when a presentation deck file cannot be read or parsed."""
 
@@ -93,6 +110,7 @@ class PresentationDeck:
     thumbs_ready: bool = False
     thumbs_loading: bool = False
     on_thumbs_ready: Callable[[], None] | None = None
+    deck_id: int = field(default_factory=_next_deck_id)
     _signatures: list[tuple[tuple[float, ...], tuple[float, ...]] | None] = field(default_factory=list)
     _closed: threading.Event = field(default_factory=threading.Event)
 
@@ -348,15 +366,17 @@ def load_deck(
     return deck
 
 
-def find_open_deck_in_linux_proc(pid: int, *, proc_root: Path = Path("/proc")) -> Path | None:
-    """Inspect a Linux process's cmdline and open fds for an active ``.pptx``/``.odp``/``.pdf`` file."""
-    if pid <= 0:
-        return None
-    proc_dir = proc_root / str(pid)
-    if not proc_dir.is_dir():
-        return None
+def _collect_proc_deck_candidates(proc_dir: Path) -> list[Path]:
+    seen: dict[Path, None] = {}
 
-    # 1. Check open file descriptors (catches LibreOffice, OnlyOffice, Okular, Evince, Zathura).
+    def _add(p: Path) -> None:
+        if p.name.lower().endswith(_DECK_EXTENSIONS) and "phone-slider-" not in str(p):
+            try:
+                if p.is_file():
+                    seen.setdefault(p, None)
+            except OSError:
+                pass
+
     fd_dir = proc_dir / "fd"
     if fd_dir.is_dir():
         try:
@@ -365,25 +385,72 @@ def find_open_deck_in_linux_proc(pid: int, *, proc_root: Path = Path("/proc")) -
                     target = os.readlink(fd_entry)
                 except OSError:
                     continue
-                if target.lower().endswith(_DECK_EXTENSIONS) and "phone-slider-" not in target:
-                    candidate = Path(target)
-                    if candidate.is_file():
-                        return candidate
+                target_path = Path(target)
+                name = target_path.name
+                if name.startswith(".~lock.") and name.endswith("#"):
+                    real_name = name[len(".~lock.") : -1]
+                    _add(target_path.parent / real_name)
+                else:
+                    _add(target_path)
         except OSError:
             pass
 
-    # 2. Check process command line arguments (catches files passed on launch and closed after read).
     cmdline_file = proc_dir / "cmdline"
     try:
         raw = cmdline_file.read_bytes()
         for arg in raw.decode("utf-8", errors="ignore").split("\x00"):
             if arg.lower().endswith(_DECK_EXTENSIONS):
-                candidate = Path(arg)
-                if candidate.is_file():
-                    return candidate
+                _add(Path(arg))
     except OSError:
         pass
-    return None
+    return list(seen.keys())
+
+
+def find_open_deck_in_linux_proc(
+    pid: int,
+    *,
+    proc_root: Path = Path("/proc"),
+    preferred_title: str = "",
+    search_dirs: tuple[Path, ...] = (),
+) -> Path | None:
+    """Inspect a Linux process's fds/cmdline for an open deck matching *preferred_title*."""
+    if pid <= 0:
+        return None
+    proc_dir = proc_root / str(pid)
+    if not proc_dir.is_dir():
+        return None
+
+    candidates = _collect_proc_deck_candidates(proc_dir)
+    if preferred_title:
+        title_lower = preferred_title.lower()
+        scored: list[tuple[int, int, Path]] = []
+        for cand in candidates:
+            name_lower = cand.name.lower()
+            stem_lower = cand.stem.lower()
+            if name_lower and name_lower in title_lower:
+                scored.append((2, len(name_lower), cand))
+            elif stem_lower and len(stem_lower) >= 2 and stem_lower in title_lower:
+                scored.append((1, len(stem_lower), cand))
+        if scored:
+            scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            return scored[0][2]
+
+        named = _DECK_FILENAME_RE.search(preferred_title)
+        if named:
+            named_file = named.group(1)
+            extra_dirs = [*search_dirs, *(c.parent for c in candidates), Path.cwd()]
+            checked: set[Path] = set()
+            for folder in extra_dirs:
+                if folder in checked:
+                    continue
+                checked.add(folder)
+                probe_path = folder / named_file
+                if probe_path.is_file():
+                    return probe_path
+            # Window explicitly names a different deck file than the open candidates.
+            return None
+
+    return candidates[0] if candidates else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -447,7 +514,12 @@ class PresentationState:
     _locked_total: bool = False
     _needs_visual_sync: bool = False
     _auto_deck_path: Path | None = None
+    _deck_cache: dict[Path, tuple[int, PresentationDeck]] = field(default_factory=dict)
     _last_probe_at: float = 0.0
+    _last_probe_win_key: tuple[str, int | None] | None = None
+    _pending_probe_window: WindowInfo | None = None
+    _pending_probe_plat: str = ""
+    _unmatched_win_key: tuple[str, str] | None = None
     _probing: bool = False
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -500,15 +572,31 @@ class PresentationState:
         """Incorporate title slide numbers and trigger non-blocking app/deck discovery."""
         if not self.is_active_presentation(window):
             return
+        plat = platform if platform is not None else sys.platform
+        win_key = (window.title, window.pid)
         with self._lock:
+            deck_matches = self.deck is not None and self._window_matches_deck_context(
+                self.deck, self._auto_deck_path, window
+            )
             if window.parsed_slide is not None:
-                if window.parsed_total is not None and (not self._locked_total or self.deck is None):
+                if window.parsed_total is not None and (not self._locked_total or not deck_matches):
                     self.total_slides = max(1, window.parsed_total)
                 max_bound = self.total_slides or window.parsed_slide
                 self.current_slide = max(
                     1, min(window.parsed_slide, max(max_bound, window.parsed_slide))
                 )
                 self._needs_visual_sync = False
+                self._unmatched_win_key = None
+            elif not deck_matches and (self.deck is not None or self._unmatched_win_key is not None):
+                unmatched_key = (window.title, window.app_id)
+                if unmatched_key != self._unmatched_win_key:
+                    self._unmatched_win_key = unmatched_key
+                    self.current_slide = 1
+                    if not self._locked_total:
+                        self.total_slides = window.parsed_total
+                    self._needs_visual_sync = False
+            elif deck_matches:
+                self._unmatched_win_key = None
 
             if not self.auto_discover or (
                 self._locked_total and self.deck is not None and self._auto_deck_path is None
@@ -516,12 +604,19 @@ class PresentationState:
                 return
 
             now = time.monotonic()
-            if self._probing or (now - self._last_probe_at) < 0.8:
+            window_switched = win_key != self._last_probe_win_key or not deck_matches
+            if self._probing:
+                if win_key != self._last_probe_win_key:
+                    self._pending_probe_window = window
+                    self._pending_probe_plat = plat
+                return
+            if not window_switched and (now - self._last_probe_at) < 0.8:
                 return
             self._probing = True
             self._last_probe_at = now
+            self._last_probe_win_key = win_key
+            self._pending_probe_window = None
 
-        plat = platform if platform is not None else sys.platform
         threading.Thread(
             target=self._discover_async,
             args=(window, plat),
@@ -529,10 +624,24 @@ class PresentationState:
         ).start()
 
     def _discover_async(self, window: WindowInfo, plat: str) -> None:
+        next_req: tuple[WindowInfo, str] | None = None
         try:
             probe: AppSlideProbe | None = None
             if plat.startswith("linux") and window.pid:
-                found = find_open_deck_in_linux_proc(window.pid)
+                with self._lock:
+                    search_dirs = tuple(
+                        dict.fromkeys(
+                            [
+                                *(p.parent for p in self._deck_cache),
+                                *([self._auto_deck_path.parent] if self._auto_deck_path else []),
+                            ]
+                        )
+                    )
+                found = find_open_deck_in_linux_proc(
+                    window.pid,
+                    preferred_title=window.title,
+                    search_dirs=search_dirs,
+                )
                 if found is not None:
                     probe = AppSlideProbe(deck_path=found)
             elif plat == "win32" and window.icon_key == "powerpoint":
@@ -543,16 +652,33 @@ class PresentationState:
         finally:
             with self._lock:
                 self._probing = False
+                if self._pending_probe_window is not None:
+                    pw = self._pending_probe_window
+                    pp = self._pending_probe_plat or plat
+                    self._pending_probe_window = None
+                    self._pending_probe_plat = ""
+                    self._probing = True
+                    self._last_probe_at = time.monotonic()
+                    self._last_probe_win_key = (pw.title, pw.pid)
+                    next_req = (pw, pp)
+        if next_req is not None:
+            threading.Thread(
+                target=self._discover_async,
+                args=next_req,
+                daemon=True,
+            ).start()
 
     def _apply_probe(self, probe: AppSlideProbe) -> None:
         new_deck: PresentationDeck | None = None
-        old_auto_deck: PresentationDeck | None = None
+        evicted_deck: PresentationDeck | None = None
+        swapped_from_cache = False
 
         with self._lock:
             prev_state = (self.current_slide, self.total_slides, self._auto_deck_path)
+            deck_changed = probe.deck_path is not None and probe.deck_path != self._auto_deck_path
             need_deck = (
                 probe.deck_path is not None
-                and probe.deck_path != self._auto_deck_path
+                and deck_changed
                 and (self.deck is None or self._auto_deck_path is not None)
             )
             if probe.total_slides is not None and (
@@ -562,28 +688,53 @@ class PresentationState:
             if probe.current_slide is not None and probe.current_slide >= 1:
                 self.current_slide = probe.current_slide
                 self._needs_visual_sync = False
-            elif need_deck and not self._locked_total:
+            elif need_deck:
+                self.current_slide = 1
                 self._needs_visual_sync = True
 
         if need_deck and probe.deck_path is not None:
-            try:
-                new_deck = load_deck(probe.deck_path)
-            except DeckError:
-                new_deck = None
+            mtime = _deck_mtime_ns(probe.deck_path)
+            with self._lock:
+                cached = self._deck_cache.get(probe.deck_path)
+                if cached is not None and cached[0] == mtime and not cached[1]._closed.is_set():
+                    new_deck = cached[1]
+                    swapped_from_cache = True
+            if new_deck is None:
+                try:
+                    new_deck = load_deck(probe.deck_path)
+                except DeckError:
+                    new_deck = None
 
-        if new_deck is not None:
+        if new_deck is not None and probe.deck_path is not None:
+            mtime = _deck_mtime_ns(probe.deck_path)
             with self._lock:
                 if self.deck is None or self._auto_deck_path is not None:
-                    old_auto_deck = self.deck
+                    old_entry = self._deck_cache.get(probe.deck_path)
+                    if old_entry is not None and old_entry[1] is not new_deck:
+                        evicted_deck = old_entry[1]
+                    self._deck_cache.pop(probe.deck_path, None)
+                    self._deck_cache[probe.deck_path] = (mtime, new_deck)
+                    while len(self._deck_cache) > 4:
+                        oldest_path, (_mt, oldest_deck) = next(iter(self._deck_cache.items()))
+                        if oldest_deck is self.deck or oldest_deck is new_deck:
+                            break
+                        self._deck_cache.pop(oldest_path)
+                        evicted_deck = evicted_deck or oldest_deck
                     new_deck.on_thumbs_ready = self._notify_thumbs_ready
                     self.deck = new_deck
                     self._auto_deck_path = probe.deck_path
                     self.total_slides = new_deck.total_slides
-                    self.current_slide = max(1, min(self.current_slide, self.total_slides))
+                    if probe.current_slide is not None and probe.current_slide >= 1:
+                        self.current_slide = max(1, min(probe.current_slide, self.total_slides))
+                        self._needs_visual_sync = False
+                    else:
+                        self.current_slide = 1
+                        self._needs_visual_sync = True
+                    self._unmatched_win_key = None
                     new_deck = None
-            if old_auto_deck is not None:
-                old_auto_deck.close()
-        if new_deck is not None:
+            if evicted_deck is not None and evicted_deck is not self.deck:
+                evicted_deck.close()
+        if new_deck is not None and not swapped_from_cache:
             new_deck.close()
 
         with self._lock:
@@ -646,8 +797,22 @@ class PresentationState:
         with self._lock:
             deck = self.deck
             self.deck = None
-        if deck is not None:
-            deck.close()
+            cached_decks = [d for _mt, d in self._deck_cache.values()]
+            self._deck_cache.clear()
+        seen_ids: set[int] = set()
+        for item in [deck, *cached_decks]:
+            if item is not None and id(item) not in seen_ids:
+                seen_ids.add(id(item))
+                item.close()
+
+    def window_matches_loaded_deck(self, window: WindowInfo | None) -> bool:
+        """Return True if *self.deck* corresponds to the currently focused presentation window."""
+        with self._lock:
+            deck = self.deck
+            auto_path = self._auto_deck_path
+        if deck is None:
+            return False
+        return self._window_matches_deck_context(deck, auto_path, window)
 
     @staticmethod
     def _window_matches_deck_context(
@@ -815,14 +980,23 @@ class PresentationState:
             else "live"
         )
         with self._lock:
+            deck_matches_win = self.deck is not None and self._window_matches_deck_context(
+                self.deck, self._auto_deck_path, window
+            )
             if not is_presenting:
                 slides: list[dict[str, Any]] = []
-                deck_name = self.deck.source_path.name if self.deck is not None else None
-                thumbs_ready = bool(self.deck.thumbs_ready) if self.deck is not None else False
-                thumbs_loading = bool(self.deck.thumbs_loading) if self.deck is not None else False
-                known_total = self.deck.total_slides if self.deck is not None else self.total_slides
-            elif self.deck is not None:
+                deck_id = 0
+                deck_name = None
+                thumbs_ready = False
+                thumbs_loading = False
+                known_total = (
+                    self.deck.total_slides
+                    if (self.deck is not None and deck_matches_win)
+                    else self.total_slides
+                )
+            elif self.deck is not None and deck_matches_win:
                 slides = [s.to_public_dict() for s in self.deck.slides]
+                deck_id = self.deck.deck_id
                 deck_name = self.deck.source_path.name
                 thumbs_ready = self.deck.thumbs_ready
                 thumbs_loading = self.deck.thumbs_loading
@@ -832,6 +1006,7 @@ class PresentationState:
                     {"number": i, "title": f"Slide {i}", "has_thumbnail": False}
                     for i in range(1, self.total_slides + 1)
                 ]
+                deck_id = 0
                 deck_name = None
                 thumbs_ready = False
                 thumbs_loading = False
@@ -842,6 +1017,7 @@ class PresentationState:
                     {"number": i, "title": f"Slide {i}", "has_thumbnail": False}
                     for i in range(1, display_count + 1)
                 ]
+                deck_id = 0
                 deck_name = None
                 thumbs_ready = False
                 thumbs_loading = False
@@ -853,6 +1029,7 @@ class PresentationState:
                 "current_slide": self.current_slide,
                 "total_slides": known_total,
                 "jump_mode": self.jump_mode,
+                "deck_id": deck_id,
                 "deck_name": deck_name,
                 "thumbs_ready": thumbs_ready,
                 "thumbs_loading": thumbs_loading,

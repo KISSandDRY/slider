@@ -338,6 +338,8 @@ class ServerState:
         pres = self.presentation
         hud = bool(self.config.presentation_hud)
         is_presenting = bool(hud and pres and pres.is_active_presentation(win))
+        deck_matches = bool(is_presenting and pres is not None and pres.window_matches_loaded_deck(win))
+        matched_deck = pres.deck if (deck_matches and pres is not None) else None
         preview_source = (
             "deck"
             if (
@@ -356,7 +358,9 @@ class ServerState:
             "pending_transfer": self.get_pending_transfer_public(),
             "preview_version": preview_ver,
             "preview_source": preview_source,
-            "thumbs_ready": bool(hud and pres and pres.deck and pres.deck.thumbs_ready),
+            "deck_id": matched_deck.deck_id if matched_deck is not None else 0,
+            "deck_name": matched_deck.source_path.name if matched_deck is not None else None,
+            "thumbs_ready": bool(matched_deck and matched_deck.thumbs_ready),
             "current_slide": pres.current_slide if (hud and pres) else 1,
             "total_slides": pres.total_slides if (hud and pres) else None,
         }
@@ -1159,6 +1163,7 @@ class ServerState:
                 "current_slide": 1,
                 "total_slides": None,
                 "jump_mode": self.config.jump_mode,
+                "deck_id": 0,
                 "deck_name": None,
                 "thumbs_ready": False,
                 "thumbs_loading": False,

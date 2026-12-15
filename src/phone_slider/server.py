@@ -468,8 +468,28 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 return
             pres = self.server.state.presentation
             deck = pres.deck if pres else None
-            thumb = deck.get_thumbnail_bytes(slide_num) if deck else None
-            if thumb is None or deck is None:
+            qs_deck = parse_qs(query).get("d", [""])[0]
+            if (
+                pres is None
+                or deck is None
+                or (qs_deck.isdigit() and int(qs_deck) > 0 and int(qs_deck) != deck.deck_id)
+            ):
+                self._send_json(
+                    HTTPStatus.NOT_FOUND,
+                    {"ok": False, "error": "Thumbnail not available"},
+                    send_body=send_body,
+                )
+                return
+            window = self.server.state.window_inspector.get_active_window()
+            if pres._auto_deck_path is not None and not pres.window_matches_loaded_deck(window):
+                self._send_json(
+                    HTTPStatus.NOT_FOUND,
+                    {"ok": False, "error": "Thumbnail not available"},
+                    send_body=send_body,
+                )
+                return
+            thumb = deck.get_thumbnail_bytes(slide_num)
+            if thumb is None:
                 self._send_json(
                     HTTPStatus.NOT_FOUND,
                     {"ok": False, "error": "Thumbnail not available"},
@@ -477,7 +497,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
             deck_tag = hashlib.sha256(str(deck.source_path).encode("utf-8")).hexdigest()[:12]
-            etag = f'"{deck_tag}-{slide_num}"'
+            etag = f'"{deck_tag}-{deck.deck_id}-{slide_num}"'
             if etag in (self.headers.get("If-None-Match") or ""):
                 self._send_not_modified(etag, cache_control="private, max-age=300")
                 return
