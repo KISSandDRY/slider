@@ -1070,3 +1070,62 @@ body.is-client-muted .jump-controls,
 body.is-client-muted .jump-options {
   opacity: 0.55;
 }
+
+.btn-combo-start-black.is-started {
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.16), 0 6px 18px rgba(0, 0, 0, 0.28);
+}
+
+.btn-laser {
+  background-color: #2b3242;
+  box-shadow: inset 0 0 0 1px rgba(239, 68, 68, 0.35), 0 6px 18px rgba(0, 0, 0, 0.28);
+}
+
+.btn-laser .btn-icon {
+  color: #f87171;
+}
+
+.btn-laser.is-active {
+  background-color: #991b1b;
+  box-shadow: 0 0 0 2px rgba(248, 113, 113, 0.55), 0 6px 18px rgba(153, 27, 27, 0.38);
+}
+
+.btn-laser.is-active .btn-icon {
+  color: #ffffff;
+}
+
+.laser-hint-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #fca5a5;
+  font-weight: 600;
+}
+
+.laser-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #ef4444;
+  box-shadow: 0 0 8px rgba(239, 68, 68, 0.9);
+}
+
+.pointer-panel[data-laser="true"] .pointer-surface {
+  border-color: rgba(239, 68, 68, 0.45);
+  min-height: 165px;
+}
+
+body.laser-active .preview-card,
+body.laser-active .preview-img {
+  max-height: 112px;
+}
+
+body.laser-active .section-large {
+  flex: 0 0 auto;
+  flex-direction: row;
+}
+
+body.laser-active .btn-large {
+  min-height: 54px;
+  padding: 8px 12px;
+  font-size: clamp(1.1rem, 3.6vw, 1.5rem);
+}

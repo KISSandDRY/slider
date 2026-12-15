@@ -11,9 +11,13 @@ export function createPointerController({
   showToast,
   haptic,
   onMutedChange,
+  onLaserChange,
 }) {
   const pointerPanel = document.getElementById("pointer-panel");
   const pointerSurface = document.getElementById("pointer-surface");
+  const pointerHintEl = pointerSurface ? pointerSurface.querySelector(".pointer-hint") : null;
+  const mouseButtonsEl = pointerPanel ? pointerPanel.querySelector(".mouse-buttons") : null;
+  const scrollSegEl = pointerPanel ? pointerPanel.querySelector('[aria-label="Scroll direction"]') : null;
   const kbdToggleBtn = document.getElementById("kbd-toggle-btn");
   const kbdDrawer = document.getElementById("kbd-drawer");
   const kbdInput = document.getElementById("kbd-input");
@@ -29,7 +33,32 @@ export function createPointerController({
   const scrollRegularBtn = document.getElementById("scroll-regular-btn");
 
   let pointerMode = false;
+  let laserActive = false;
   let scrollMode = "natural";
+
+  function updatePanelVisibility() {
+    const active = pointerMode || laserActive;
+    const isLaserOnly = laserActive && !pointerMode;
+    pointerPanel.hidden = !active;
+    pointerPanel.dataset.laser = isLaserOnly ? "true" : "false";
+    if (mouseButtonsEl) {
+      mouseButtonsEl.hidden = isLaserOnly;
+    }
+    if (scrollSegEl) {
+      scrollSegEl.hidden = isLaserOnly;
+    }
+    if (pointerHintEl) {
+      if (isLaserOnly) {
+        pointerHintEl.innerHTML =
+          '<span class="laser-hint-title"><span class="laser-dot" aria-hidden="true"></span>Laser Pointer — Drag to point on slide</span>' +
+          "<span>Tap: Click • Use Prev / Next below</span>";
+      } else {
+        pointerHintEl.innerHTML =
+          "<span>Drag: Move cursor</span>" +
+          "<span>Tap: Left click • 2-finger tap: Right • 2-finger drag: Scroll</span>";
+      }
+    }
+  }
 
   function setScrollMode(mode, { persist = true } = {}) {
     scrollMode = mode === "regular" ? "regular" : "natural";
@@ -455,6 +484,7 @@ export function createPointerController({
   return {
     applyConfig(config) {
       pointerMode = Boolean(config.pointer_mode);
+      laserActive = false;
       let savedScroll = null;
       let savedSpeed = null;
       try {
@@ -469,12 +499,31 @@ export function createPointerController({
         kbdDrawer.hidden = true;
         kbdToggleBtn.setAttribute("aria-pressed", "false");
       }
-      pointerPanel.hidden = !pointerMode;
+      updatePanelVisibility();
+      if (onLaserChange) {
+        onLaserChange(false);
+      }
     },
-    isEnabled: () => pointerMode,
+    setLaserActive(active) {
+      const next = Boolean(active) && !pointerMode;
+      if (laserActive === next) {
+        return;
+      }
+      laserActive = next;
+      updatePanelVisibility();
+      if (onLaserChange) {
+        onLaserChange(laserActive);
+      }
+    },
+    isLaserActive: () => laserActive,
+    isEnabled: () => pointerMode || laserActive,
     hideAll() {
+      laserActive = false;
       kbdToggleBtn.hidden = true;
       pointerPanel.hidden = true;
+      if (onLaserChange) {
+        onLaserChange(false);
+      }
     },
   };
 }

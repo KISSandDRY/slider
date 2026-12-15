@@ -21,6 +21,7 @@ export function createPresenterController({
   showToast,
   haptic,
   onMutedChange,
+  onPresentingChange,
 }) {
   const presenterBar = document.getElementById("presenter-bar");
   const windowIconEl = document.getElementById("window-icon");
@@ -269,7 +270,12 @@ export function createPresenterController({
       return;
     }
 
-    isPresenting = Boolean(state.is_presenting);
+    const nextPresenting = Boolean(state.is_presenting);
+    const presentingChanged = nextPresenting !== isPresenting;
+    isPresenting = nextPresenting;
+    if (presentingChanged && onPresentingChange) {
+      onPresentingChange(isPresenting);
+    }
     slidesOpenBtn.hidden = !isPresenting;
     previewToggleBtn.hidden = !(presentationHud && previewEnabled && isPresenting);
 

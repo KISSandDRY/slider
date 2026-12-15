@@ -16,6 +16,42 @@ const slidesModal = document.getElementById("slides-modal");
 
 let toastTimer = null;
 let clientMuted = false;
+let slideShowPhase = "ready";
+let comboBtnEl = null;
+let comboStartColor = "#37474f";
+let comboBlankColor = "#424242";
+let laserBtnEl = null;
+
+function setSlideShowPhase(phase) {
+  slideShowPhase = phase;
+  if (!comboBtnEl) {
+    return;
+  }
+  const iconEl = comboBtnEl.querySelector(".btn-icon");
+  const labelEl = comboBtnEl.querySelector(".btn-label");
+  comboBtnEl.classList.remove("is-started", "is-blacked");
+  if (phase === "blacked") {
+    if (iconEl) iconEl.textContent = "☀";
+    if (labelEl) labelEl.textContent = "Unblack";
+    comboBtnEl.style.backgroundColor = "#b45309";
+    comboBtnEl.classList.add("is-started", "is-blacked");
+    comboBtnEl.setAttribute("aria-pressed", "true");
+    comboBtnEl.dataset.actionId = "blank";
+  } else if (phase === "live") {
+    if (iconEl) iconEl.textContent = "■";
+    if (labelEl) labelEl.textContent = "Black";
+    comboBtnEl.style.backgroundColor = comboBlankColor;
+    comboBtnEl.classList.add("is-started");
+    comboBtnEl.setAttribute("aria-pressed", "false");
+    comboBtnEl.dataset.actionId = "blank";
+  } else {
+    if (iconEl) iconEl.textContent = "▶";
+    if (labelEl) labelEl.textContent = "Start";
+    comboBtnEl.style.backgroundColor = comboStartColor;
+    comboBtnEl.setAttribute("aria-pressed", "false");
+    comboBtnEl.dataset.actionId = "start";
+  }
+}
 
 function setMutedState(muted) {
   clientMuted = Boolean(muted);
@@ -181,6 +217,11 @@ const presenterCtrl = createPresenterController({
   showToast,
   haptic,
   onMutedChange: setMutedState,
+  onPresentingChange(active) {
+    if (!active && slideShowPhase !== "ready") {
+      setSlideShowPhase("ready");
+    }
+  },
 });
 
 const pointerCtrl = createPointerController({
@@ -191,6 +232,17 @@ const pointerCtrl = createPointerController({
   showToast,
   haptic,
   onMutedChange: setMutedState,
+  onLaserChange(active) {
+    document.body.classList.toggle("laser-active", active);
+    controlsEl.classList.toggle("compact-footer", pointerCtrl.isEnabled());
+    if (laserBtnEl) {
+      laserBtnEl.classList.toggle("is-active", active);
+      laserBtnEl.setAttribute("aria-pressed", String(active));
+    }
+    if (active) {
+      connectControlSocket();
+    }
+  },
 });
 
 adminCtrl = createAdminController({
@@ -264,19 +316,82 @@ async function triggerAction(actionId, buttonEl) {
         setStatus("error");
       }
       showToast((data && data.error) || `HTTP ${resp.status}`);
-      return;
+      return false;
     }
     if (clientMuted) {
       setMutedState(false);
     }
     setStatus("connected");
+    if (actionId === "exit") {
+      setSlideShowPhase("ready");
+    }
     if (presenterCtrl.isHudEnabled() && !presenterCtrl.hasEventSource()) {
       presenterCtrl.fetchState();
     }
+    return true;
   } catch (_) {
     setStatus("error");
     showToast("Connection lost");
+    return false;
   }
+}
+
+function makeStartBlackComboButton(startAction, blankAction) {
+  comboStartColor = startAction.color || "#37474f";
+  comboBlankColor = blankAction.color || "#424242";
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "btn btn-compact btn-combo-start-black";
+  btn.dataset.actionCombo = "start-blank";
+
+  const iconSpan = document.createElement("span");
+  iconSpan.className = "btn-icon";
+  btn.appendChild(iconSpan);
+
+  const labelSpan = document.createElement("span");
+  labelSpan.className = "btn-label";
+  btn.appendChild(labelSpan);
+
+  comboBtnEl = btn;
+  setSlideShowPhase("ready");
+
+  btn.addEventListener("click", async () => {
+    if (Date.now() - lastSwipeAt < 350) {
+      return;
+    }
+    const targetAction = slideShowPhase === "ready" ? "start" : "blank";
+    const nextPhase = slideShowPhase === "ready" ? "live" : slideShowPhase === "live" ? "blacked" : "live";
+    const ok = await triggerAction(targetAction, btn);
+    if (ok) {
+      setSlideShowPhase(nextPhase);
+    }
+  });
+  return btn;
+}
+
+function makeLaserToggleButton() {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.id = "laser-toggle-btn";
+  btn.className = "btn btn-compact btn-laser";
+  btn.setAttribute("aria-pressed", "false");
+
+  const iconSpan = document.createElement("span");
+  iconSpan.className = "btn-icon";
+  iconSpan.textContent = "◉";
+  btn.appendChild(iconSpan);
+
+  const labelSpan = document.createElement("span");
+  labelSpan.className = "btn-label";
+  labelSpan.textContent = "Laser";
+  btn.appendChild(labelSpan);
+
+  btn.addEventListener("click", () => {
+    haptic();
+    pointerCtrl.setLaserActive(!pointerCtrl.isLaserActive());
+  });
+  laserBtnEl = btn;
+  return btn;
 }
 
 function makeButton(action) {
@@ -319,11 +434,16 @@ function renderControls(config) {
   controlsEl.classList.toggle("compact-footer", pointerCtrl.isEnabled());
 
   controlsEl.innerHTML = "";
+  comboBtnEl = null;
+  laserBtnEl = null;
   controlsEl.dataset.profile = config.profile || "";
   const actions = Array.isArray(config.actions) ? config.actions : [];
   const large = actions.filter((a) => a.size === "large");
   const normal = actions.filter((a) => !a.size || a.size === "normal");
   const compact = actions.filter((a) => a.size === "compact");
+  const startAct = compact.find((a) => a.id === "start");
+  const blankAct = compact.find((a) => a.id === "blank");
+  const combineStartBlank = Boolean(config.presentation_hud && !config.pointer_mode && startAct && blankAct);
 
   if (large.length > 0) {
     const largeWrap = document.createElement("div");
@@ -340,7 +460,15 @@ function renderControls(config) {
   if (compact.length > 0) {
     const compactWrap = document.createElement("div");
     compactWrap.className = "section-grid section-compact";
-    compact.forEach((a) => compactWrap.appendChild(makeButton(a)));
+    if (combineStartBlank) {
+      compactWrap.appendChild(makeStartBlackComboButton(startAct, blankAct));
+      compactWrap.appendChild(makeLaserToggleButton());
+      compact
+        .filter((a) => a.id !== "start" && a.id !== "blank")
+        .forEach((a) => compactWrap.appendChild(makeButton(a)));
+    } else {
+      compact.forEach((a) => compactWrap.appendChild(makeButton(a)));
+    }
     controlsEl.appendChild(compactWrap);
   }
 }
