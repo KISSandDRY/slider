@@ -28,6 +28,8 @@ _PPTX_SLIDE_RE = re.compile(r"^ppt/slides/slide(\d+)\.xml$")
 _PDF_PAGE_RE = re.compile(rb"/Type\s*/Page\b(?!s)")
 _PDFINFO_PAGES_RE = re.compile(r"^Pages:\s+(\d+)", re.MULTILINE)
 _DECK_EXTENSIONS = (".pptx", ".odp", ".pdf")
+_PRESENTATION_APP_ICONS = frozenset({"powerpoint", "impress", "onlyoffice", "keynote", "pdf", "slides"})
+_DECK_FILENAME_RE = re.compile(r"([\w .()-]+\.(?:pptx|odp|pdf))", re.IGNORECASE)
 
 _WINDOWS_POWERPOINT_PROBE_PS = """
 $ErrorActionPreference = 'SilentlyContinue'
@@ -605,9 +607,38 @@ class PresentationState:
         if deck is not None:
             deck.close()
 
+    def matches_active_window(self, window: WindowInfo | None) -> bool:
+        """Return True when the focused desktop window still matches our rendered deck slides."""
+        with self._lock:
+            deck = self.deck
+            cur = self.current_slide
+            auto_path = self._auto_deck_path
+        if deck is None or not deck.thumbs_ready or deck.get_thumbnail_bytes(cur) is None:
+            return False
+        if window is None:
+            return True
+        title_lower = (window.title or "").lower()
+        stem_lower = deck.source_path.stem.lower()
+        named = _DECK_FILENAME_RE.search(window.title or "")
+        if named:
+            found_stem = Path(named.group(1)).stem.lower()
+            if found_stem != stem_lower and stem_lower not in title_lower:
+                return False
+        if window.icon_key in _PRESENTATION_APP_ICONS:
+            return True
+        if window.icon_key == "browser":
+            return stem_lower in title_lower or deck.source_path.name.lower() in title_lower
+        return bool(
+            window.source == "unavailable"
+            and not window.title
+            and not window.app_id
+            and auto_path is None
+        )
+
     def to_public_dict(
         self, *, window: WindowInfo | None = None, preview_available: bool = False
     ) -> dict[str, Any]:
+        preview_source = "deck" if self.matches_active_window(window) else "live"
         with self._lock:
             if self.deck is not None:
                 slides = [s.to_public_dict() for s in self.deck.slides]
@@ -643,6 +674,7 @@ class PresentationState:
                 "thumbs_ready": thumbs_ready,
                 "thumbs_loading": thumbs_loading,
                 "preview_available": preview_available,
+                "preview_source": preview_source,
                 "slides": slides,
                 "window": window.to_public_dict()
                 if window is not None

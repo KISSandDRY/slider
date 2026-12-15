@@ -132,6 +132,17 @@ class ServerState:
     def _on_presentation_async_update(self) -> None:
         self.notify_state_changed(invalidate_preview=True, delay_preview_s=0.05)
 
+    def _state_event_payload(self, win: WindowInfo, preview_ver: int) -> dict[str, Any]:
+        pres = self.presentation
+        preview_source = "deck" if (pres and pres.matches_active_window(win)) else "live"
+        return {
+            "preview_version": preview_ver,
+            "preview_source": preview_source,
+            "thumbs_ready": bool(pres and pres.deck and pres.deck.thumbs_ready),
+            "current_slide": pres.current_slide if pres else 1,
+            "total_slides": pres.total_slides if pres else None,
+        }
+
     def notify_state_changed(
         self,
         *,
@@ -142,14 +153,8 @@ class ServerState:
         if self._stop_event.is_set():
             return
         preview_ver = self.preview_cache.version if self.preview_cache else 0
-        self.event_bus.publish(
-            "state",
-            {
-                "preview_version": preview_ver,
-                "current_slide": self.presentation.current_slide if self.presentation else 1,
-                "total_slides": self.presentation.total_slides if self.presentation else None,
-            },
-        )
+        win = self.window_inspector.get_active_window()
+        self.event_bus.publish("state", self._state_event_payload(win, preview_ver))
         if not invalidate_preview or self.preview_cache is None or not self.preview_cache.enabled:
             return
 
@@ -161,21 +166,14 @@ class ServerState:
         def _invalidate() -> None:
             if self._stop_event.is_set() or self.preview_cache is None:
                 return
-            win = self.window_inspector.get_active_window(force_refresh=True)
-            fp = _window_fingerprint(win)
+            latest_win = self.window_inspector.get_active_window(force_refresh=True)
+            fp = _window_fingerprint(latest_win)
             if fp != self._last_win_fp:
                 self._last_win_fp = fp
                 if self.presentation is not None:
-                    self.presentation.sync_from_window(win)
+                    self.presentation.sync_from_window(latest_win)
             new_ver = self.preview_cache.invalidate()
-            self.event_bus.publish(
-                "state",
-                {
-                    "preview_version": new_ver,
-                    "current_slide": self.presentation.current_slide if self.presentation else 1,
-                    "total_slides": self.presentation.total_slides if self.presentation else None,
-                },
-            )
+            self.event_bus.publish("state", self._state_event_payload(latest_win, new_ver))
             self.event_bus.publish("preview", {"preview_version": new_ver})
 
         with self._timer_lock:
@@ -254,7 +252,9 @@ class ServerState:
             cur = self.presentation.apply_action(action.id)
             tot = self.presentation.total_slides
             slide_tag = f" [slide={cur}/{tot}]" if tot else f" [slide={cur}]"
-            self.notify_state_changed(invalidate_preview=True, delay_preview_s=0.15)
+            win = self.window_inspector.get_active_window()
+            use_deck_thumb = self.presentation.matches_active_window(win)
+            self.notify_state_changed(invalidate_preview=not use_deck_thumb, delay_preview_s=0.15)
 
         logger.info(
             "Action %r (%s) triggered by %s%s in %.1f ms",
@@ -292,7 +292,9 @@ class ServerState:
             identity.format_log_tag(),
             elapsed_ms,
         )
-        self.notify_state_changed(invalidate_preview=True, delay_preview_s=0.18)
+        win = self.window_inspector.get_active_window()
+        use_deck_thumb = self.presentation.matches_active_window(win)
+        self.notify_state_changed(invalidate_preview=not use_deck_thumb, delay_preview_s=0.18)
         return new_slide
 
     def is_debug_allowed(self, client_ip: str) -> bool:

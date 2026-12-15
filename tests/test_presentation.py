@@ -15,7 +15,9 @@ from phone_slider.backends.mock import MockBackend
 from phone_slider.presentation import (
     AppSlideProbe,
     DeckError,
+    PresentationDeck,
     PresentationState,
+    SlideInfo,
     find_open_deck_in_linux_proc,
     load_deck,
     probe_windows_powerpoint,
@@ -151,6 +153,38 @@ class PresentationTests(unittest.TestCase):
             assert deck.on_thumbs_ready is not None
             deck.on_thumbs_ready()
             self.assertEqual(calls, 1)
+            state.close()
+
+    def test_matches_active_window_for_deck_vs_other_app(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            thumb = Path(tmp) / "slide-01.jpg"
+            thumb.write_bytes(b"JPG")
+            deck = PresentationDeck(
+                source_path=Path(tmp) / "ElectroHub.pptx",
+                deck_type="pptx",
+                slides=[SlideInfo(number=1, title="Cover", thumbnail_path=thumb)],
+                thumbs_ready=True,
+            )
+            state = PresentationState(deck=deck, auto_discover=False)
+            self.assertTrue(
+                state.matches_active_window(
+                    WindowInfo(title="ElectroHub.pptx — LibreOffice Impress", icon_key="impress")
+                )
+            )
+            self.assertTrue(
+                state.matches_active_window(
+                    WindowInfo(title="ElectroHub.pptx — Mozilla Firefox", icon_key="browser")
+                )
+            )
+            self.assertFalse(
+                state.matches_active_window(
+                    WindowInfo(title="OtherTalk.pptx — LibreOffice Impress", icon_key="impress")
+                )
+            )
+            self.assertFalse(state.matches_active_window(WindowInfo(title="foot", icon_key="terminal")))
+            self.assertFalse(
+                state.matches_active_window(WindowInfo(title="YouTube — Firefox", icon_key="browser"))
+            )
             state.close()
 
 

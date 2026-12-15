@@ -63,6 +63,8 @@
   let touchStartY = null;
   let lastSwipeAt = 0;
   let lastFocusedTrigger = null;
+  let lastPreviewKey = "";
+  const modalCloseTimers = new WeakMap();
 
   const ICON_SPECS = {
     powerpoint: { color: "#d24726", label: "P" },
@@ -171,16 +173,39 @@
     return img;
   }
 
-  function loadPreviewFrame(version, { force = false } = {}) {
+  function loadPreviewFrame(version, { force = false, deckSlide = null } = {}) {
     if (!presentationHud || !previewEnabled || !previewVisible) {
       return;
     }
-    if (!force && version !== undefined && version === lastPreviewVersion) {
+    if (!force && deckSlide !== null) {
+      const key = `deck:${deckSlide}`;
+      if (key === lastPreviewKey) {
+        return;
+      }
+      lastPreviewKey = key;
+      const img = ensurePreviewImg();
+      const targetSrc = `${basePath}/api/slides/${deckSlide}/thumb`;
+      previewCard.classList.add("is-loading");
+      if (previewSpinner) {
+        previewSpinner.hidden = false;
+      }
+      img.src = targetSrc;
+      if (img.complete && img.naturalWidth > 0) {
+        previewCard.classList.remove("is-loading");
+        previewCard.classList.add("is-loaded");
+        if (previewSpinner) {
+          previewSpinner.hidden = true;
+        }
+      }
+      return;
+    }
+    if (!force && version !== undefined && version === lastPreviewVersion && lastPreviewKey === `live:${version}`) {
       return;
     }
     if (version !== undefined) {
       lastPreviewVersion = version;
     }
+    lastPreviewKey = force ? `force:${Date.now()}` : `live:${lastPreviewVersion}`;
     previewCard.classList.add("is-loading");
     if (previewSpinner) {
       previewSpinner.hidden = false;
@@ -197,13 +222,25 @@
     }
   }
 
+  function syncPreviewForState(state, { force = false } = {}) {
+    if (!state) {
+      loadPreviewFrame(undefined, { force: force || lastPreviewVersion < 0 });
+      return;
+    }
+    if (!force && state.preview_source === "deck" && state.thumbs_ready && state.current_slide) {
+      loadPreviewFrame(state.preview_version, { deckSlide: state.current_slide });
+    } else if (force || state.preview_version !== undefined) {
+      loadPreviewFrame(state.preview_version, { force });
+    }
+  }
+
   function updatePreviewVisibility() {
     const show = presentationHud && previewEnabled && previewVisible;
     previewCard.hidden = !show;
     previewToggleBtn.classList.toggle("active", show);
     previewToggleBtn.setAttribute("aria-pressed", String(show));
     if (show) {
-      loadPreviewFrame(latestState ? latestState.preview_version : undefined, { force: lastPreviewVersion < 0 });
+      syncPreviewForState(latestState, { force: !latestState && lastPreviewVersion < 0 });
     }
   }
 
@@ -232,9 +269,7 @@
       jumpModeSelect.value = state.jump_mode;
     }
 
-    if (state.preview_version !== undefined) {
-      loadPreviewFrame(state.preview_version);
-    }
+    syncPreviewForState(state);
 
     if (!slidesModal.hidden) {
       renderSlidesGrid(state);
@@ -242,9 +277,21 @@
   }
 
   function openModal(modalEl, triggerEl) {
+    const prevTimer = modalCloseTimers.get(modalEl);
+    if (prevTimer) {
+      clearTimeout(prevTimer);
+      modalCloseTimers.delete(modalEl);
+    }
     lastFocusedTrigger = triggerEl || document.activeElement;
+    modalEl.classList.remove("is-closing");
     modalEl.hidden = false;
     const sheet = modalEl.querySelector(".modal-sheet");
+    if (sheet) {
+      sheet.style.transform = "";
+      sheet.style.transition = "";
+      void sheet.offsetHeight;
+    }
+    modalEl.classList.add("is-open");
     const firstFocusable = sheet
       ? sheet.querySelector('button, [href], input, select, textarea, summary, [tabindex]:not([tabindex="-1"])')
       : null;
@@ -253,16 +300,55 @@
     }
   }
 
-  function closeModal(modalEl) {
-    if (modalEl.hidden) {
+  function closeModal(modalEl, { fromDrag = false } = {}) {
+    if (modalEl.hidden || modalEl.classList.contains("is-closing")) {
       return;
     }
-    modalEl.hidden = true;
-    if (slidesModal.hidden && debugModal.hidden && lastFocusedTrigger && typeof lastFocusedTrigger.focus === "function") {
-      const target = lastFocusedTrigger;
-      lastFocusedTrigger = null;
-      target.focus();
+    const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const sheet = modalEl.querySelector(".modal-sheet");
+    if (reduced) {
+      modalEl.classList.remove("is-open", "is-closing");
+      if (sheet) {
+        sheet.style.transform = "";
+        sheet.style.transition = "";
+      }
+      modalEl.hidden = true;
+      if (slidesModal.hidden && debugModal.hidden && lastFocusedTrigger && typeof lastFocusedTrigger.focus === "function") {
+        const target = lastFocusedTrigger;
+        lastFocusedTrigger = null;
+        target.focus();
+      }
+      return;
     }
+
+    modalEl.classList.add("is-closing");
+    modalEl.classList.remove("is-open");
+    if (sheet) {
+      sheet.style.transition = "";
+      if (fromDrag) {
+        requestAnimationFrame(() => {
+          sheet.style.transform = "";
+        });
+      } else {
+        sheet.style.transform = "";
+      }
+    }
+
+    const timer = setTimeout(() => {
+      modalCloseTimers.delete(modalEl);
+      modalEl.hidden = true;
+      modalEl.classList.remove("is-closing");
+      if (sheet) {
+        sheet.style.transform = "";
+        sheet.style.transition = "";
+      }
+      if (slidesModal.hidden && debugModal.hidden && lastFocusedTrigger && typeof lastFocusedTrigger.focus === "function") {
+        const target = lastFocusedTrigger;
+        lastFocusedTrigger = null;
+        target.focus();
+      }
+    }, 230);
+    modalCloseTimers.set(modalEl, timer);
   }
 
   function openSlidesModal(triggerEl) {
@@ -864,6 +950,9 @@
           if (data.window) {
             renderPresenterState(data);
           } else {
+            if (data.preview_source === "deck" && data.thumbs_ready && data.current_slide) {
+              loadPreviewFrame(data.preview_version, { deckSlide: data.current_slide });
+            }
             fetchState();
           }
           setStatus("connected");
@@ -872,6 +961,9 @@
       es.addEventListener("preview", (evt) => {
         try {
           const data = JSON.parse(evt.data);
+          if (latestState && latestState.preview_source === "deck" && latestState.thumbs_ready) {
+            return;
+          }
           loadPreviewFrame(data.preview_version);
         } catch (_) {}
       });
@@ -984,10 +1076,14 @@
       const dx = e.changedTouches[0].clientX - modalStartX;
       const dy = e.changedTouches[0].clientY - modalStartY;
       const shouldClose = allowModalSwipeDown && dy > 55 && dy > Math.abs(dx) * 1.2;
-      resetModalDrag();
       if (shouldClose) {
+        modalStartX = null;
+        modalStartY = null;
+        allowModalSwipeDown = false;
         haptic();
-        closeModal(slidesModal);
+        closeModal(slidesModal, { fromDrag: true });
+      } else {
+        resetModalDrag();
       }
     },
     { passive: true }
@@ -1103,7 +1199,12 @@
   });
 
   document.addEventListener("keydown", (e) => {
-    const activeModal = !slidesModal.hidden ? slidesModal : !debugModal.hidden ? debugModal : null;
+    const activeModal =
+      !slidesModal.hidden && !slidesModal.classList.contains("is-closing")
+        ? slidesModal
+        : !debugModal.hidden && !debugModal.classList.contains("is-closing")
+          ? debugModal
+          : null;
     if (activeModal) {
       if (e.key === "Escape") {
         closeModal(activeModal);
