@@ -1131,9 +1131,11 @@ class ServerTests(unittest.TestCase):
     def test_security_csrf_transfer_rate_limit_and_profile_guards(self) -> None:
         from phone_slider.state import MAX_ADMIN_FAILURES, ServerState, TransferRateLimitError
 
-        # 1. Cross-origin POSTs must be rejected (403) without invoking backend
+        # 1. Cross-origin / scheme-mismatched POSTs must be rejected (403) without invoking backend
         for hdrs in (
             {"Origin": "https://evil.example"},
+            {"Origin": f"https://127.0.0.1:{self.port}"},
+            {"Origin": "null"},
             {"Sec-Fetch-Site": "cross-site"},
         ):
             st, _, _ = self._request("POST", f"/{self.token}/api/trigger/next", headers=hdrs)

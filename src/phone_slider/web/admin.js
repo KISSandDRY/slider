@@ -802,7 +802,7 @@ export function createAdminController({
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
-        if (resp.status === 403 && transferError) {
+        if ((resp.status === 403 || resp.status === 429) && transferError) {
           transferError.textContent = data.error || "Incorrect transfer password.";
           transferError.hidden = false;
           if (transferPassInput && !transferPassInput.hidden) {

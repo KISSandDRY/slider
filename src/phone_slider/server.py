@@ -244,7 +244,13 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         if not origin:
             return True
         host_hdr = (self.headers.get("Host") or "").strip()
-        return bool(host_hdr and urlsplit(origin).netloc.lower() == host_hdr.lower())
+        parsed_origin = urlsplit(origin)
+        expected_scheme = "https" if self.server.is_tls else "http"
+        return bool(
+            host_hdr
+            and parsed_origin.scheme.lower() == expected_scheme
+            and parsed_origin.netloc.lower() == host_hdr.lower()
+        )
 
     def _send_not_modified(self, etag: str, *, cache_control: str = "no-store") -> None:
         with contextlib.suppress(BrokenPipeError, ConnectionResetError, ssl.SSLError, OSError):
