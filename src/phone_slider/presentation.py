@@ -224,7 +224,11 @@ def _render_pdf_thumbnails(
         logger.debug("pdftoppm execution failed: %s", exc)
         return
 
-    generated = sorted(Path(deck._thumb_dir.name).glob("slide-*.jpg"))
+    def _thumb_sort_key(path: Path) -> tuple[int, str]:
+        suffix_num = path.stem.rsplit("-", 1)[-1]
+        return (int(suffix_num) if suffix_num.isdigit() else 0, path.name)
+
+    generated = sorted(Path(deck._thumb_dir.name).glob("slide-*.jpg"), key=_thumb_sort_key)
     for slide, jpg in zip(deck.slides, generated, strict=False):
         slide.thumbnail_path = jpg
     deck.thumbs_ready = bool(generated)
@@ -293,6 +297,8 @@ def load_deck(
                             converted = Path(deck._thumb_dir.name) / f"{deck_path.stem}.pdf"
                             if converted.is_file():
                                 pdf_for_thumbs = converted
+                            else:
+                                pdf_for_thumbs = next(Path(deck._thumb_dir.name).glob("*.pdf"), None)
                     except (OSError, subprocess.SubprocessError):
                         pdf_for_thumbs = None
             if pdf_for_thumbs is not None and not deck._closed.is_set():

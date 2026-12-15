@@ -6,6 +6,7 @@ import http.client
 import json
 from pathlib import Path
 import sys
+import tempfile
 import threading
 import unittest
 
@@ -14,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from phone_slider.backends.base import BackendError
 from phone_slider.backends.mock import MockBackend
 from phone_slider.config import RemoteConfig
+from phone_slider.presentation import PresentationDeck, PresentationState, SlideInfo
 from phone_slider.preview import PreviewCache
 from phone_slider.server import create_server
 
@@ -229,6 +231,33 @@ class ServerTests(unittest.TestCase):
         status, _, raw = self._request("POST", f"/{self.token}/api/trigger/next")
         self.assertEqual(status, 500)
         self.assertIn("Simulated failure", json.loads(raw)["error"])
+
+    def test_slide_thumbnail_with_unicode_deck_filename(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            thumb = Path(tmp) / "slide-01.jpg"
+            thumb.write_bytes(b"\xff\xd8\xff\xe0JPEGDATA")
+            deck = PresentationDeck(
+                source_path=Path(tmp) / "Презентація — ElectroHub.pptx",
+                deck_type="pptx",
+                slides=[SlideInfo(number=1, title="Титульний слайд", thumbnail_path=thumb)],
+                thumbs_ready=True,
+            )
+            self.server.state.presentation = PresentationState(deck=deck, auto_discover=False)
+            status, headers, body = self._request("GET", f"/{self.token}/api/slides/1/thumb")
+            self.assertEqual(status, 200)
+            self.assertEqual(body, b"\xff\xd8\xff\xe0JPEGDATA")
+            self.assertEqual(headers.get("content-type"), "image/jpeg")
+            etag = headers.get("etag")
+            self.assertIsNotNone(etag)
+            assert etag is not None
+            etag.encode("ascii")
+
+            status2, _, _ = self._request(
+                "GET",
+                f"/{self.token}/api/slides/1/thumb",
+                headers={"If-None-Match": etag},
+            )
+            self.assertEqual(status2, 304)
 
 
 if __name__ == "__main__":

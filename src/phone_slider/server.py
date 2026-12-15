@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+import hashlib
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
@@ -590,7 +591,8 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                     send_body=send_body,
                 )
                 return
-            etag = f'"{deck.source_path.name}-{slide_num}"'
+            deck_tag = hashlib.sha256(str(deck.source_path).encode("utf-8")).hexdigest()[:12]
+            etag = f'"{deck_tag}-{slide_num}"'
             if etag in (self.headers.get("If-None-Match") or ""):
                 self._send_not_modified(etag, cache_control="private, max-age=300")
                 return
