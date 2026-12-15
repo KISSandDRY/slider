@@ -10,13 +10,18 @@ from importlib import resources
 import json
 import logging
 import secrets
+import sys
 import threading
 import time
 from typing import Any
 from urllib.parse import urlsplit
 
+from . import __version__
 from .backends.base import BackendError, InputBackend
+from .client_info import ClientResolver
 from .config import ActionConfig, RemoteConfig
+from .presentation import DeckError, PresentationState
+from .window_info import WindowInspector
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +30,8 @@ STATIC_MIME_TYPES: dict[str, str] = {
     "app.js": "application/javascript; charset=utf-8",
     "favicon.svg": "image/svg+xml; charset=utf-8",
 }
+
+MAX_JSON_BODY_BYTES = 4096
 
 
 def _load_web_asset(filename: str) -> bytes:
@@ -38,7 +45,12 @@ class ServerState:
     config: RemoteConfig
     backend: InputBackend
     on_client_locked: Callable[[str], None] | None = None
+    client_resolver: ClientResolver = field(default_factory=ClientResolver)
+    window_inspector: WindowInspector = field(default_factory=WindowInspector)
+    presentation: PresentationState | None = None
+    hotspot_info: dict[str, Any] | None = None
     authorized_ip: str | None = None
+    started_at: float = field(default_factory=time.time)
     _ip_lock: threading.Lock = field(default_factory=threading.Lock)
     _input_lock: threading.Lock = field(default_factory=threading.Lock)
     _actions_by_id: dict[str, ActionConfig] = field(init=False)
@@ -46,6 +58,12 @@ class ServerState:
 
     def __post_init__(self) -> None:
         self._actions_by_id = self.config.action_map()
+        if self.presentation is None:
+            self.presentation = PresentationState(
+                total_slides=self.config.total_slides,
+                current_slide=self.config.initial_slide,
+                jump_mode=self.config.jump_mode,
+            )
         self._assets = {
             "index.html": _load_web_asset("index.html"),
             "style.css": _load_web_asset("style.css"),
@@ -53,12 +71,19 @@ class ServerState:
             "favicon.svg": _load_web_asset("favicon.svg"),
         }
 
-    def authorize(self, token_segment: str, client_ip: str) -> bool:
+    def authorize(
+        self,
+        token_segment: str,
+        client_ip: str,
+        *,
+        user_agent: str = "",
+    ) -> bool:
         """Verify URL token in constant time and enforce optional first-IP lock."""
         if not token_segment or not secrets.compare_digest(token_segment, self.config.token):
             return False
 
         if not self.config.lock_ip:
+            self.client_resolver.observe(client_ip, user_agent=user_agent)
             return True
 
         newly_locked = False
@@ -68,28 +93,107 @@ class ServerState:
                 newly_locked = True
             allowed = client_ip == self.authorized_ip
 
-        if newly_locked:
-            logger.info("Remote locked to device IP: %s", client_ip)
-            if self.on_client_locked is not None:
-                self.on_client_locked(client_ip)
+        if allowed:
+            identity = self.client_resolver.observe(client_ip, user_agent=user_agent)
+            if newly_locked:
+                logger.info("Remote locked to device: %s", identity.format_log_tag())
+                if self.on_client_locked is not None:
+                    self.on_client_locked(identity.format_log_tag())
         return allowed
 
     def get_action(self, action_id: str) -> ActionConfig | None:
         return self._actions_by_id.get(action_id)
 
-    def trigger_action(self, action: ActionConfig, *, client_ip: str = "unknown") -> float:
+    def trigger_action(
+        self,
+        action: ActionConfig,
+        *,
+        client_ip: str = "unknown",
+        user_agent: str = "",
+    ) -> float:
         start = time.perf_counter()
         with self._input_lock:
             self.backend.press_keys(action.keys)
         elapsed_ms = (time.perf_counter() - start) * 1000.0
+
+        identity = self.client_resolver.observe(
+            client_ip,
+            user_agent=user_agent,
+            action_id=action.id,
+        )
+        slide_tag = ""
+        if self.config.presentation_hud and self.presentation is not None:
+            cur = self.presentation.apply_action(action.id)
+            slide_tag = f" [slide={cur}/{self.presentation.total_slides}]"
+
         logger.info(
-            "Action %r (%s) triggered by %s in %.1f ms",
+            "Action %r (%s) triggered by %s%s in %.1f ms",
             action.id,
             "+".join(action.keys),
-            client_ip,
+            identity.format_log_tag(),
+            slide_tag,
             elapsed_ms,
         )
         return elapsed_ms
+
+    def jump_to_slide(
+        self,
+        target: int,
+        *,
+        client_ip: str = "unknown",
+        user_agent: str = "",
+    ) -> int:
+        assert self.presentation is not None
+        start = time.perf_counter()
+        with self._input_lock:
+            new_slide = self.presentation.jump_to_slide(target, self.backend)
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        identity = self.client_resolver.observe(
+            client_ip,
+            user_agent=user_agent,
+            action_id=f"jump:{target}",
+        )
+        logger.info(
+            "Jump to slide %d/%d (%s) triggered by %s in %.1f ms",
+            new_slide,
+            self.presentation.total_slides,
+            self.presentation.jump_mode,
+            identity.format_log_tag(),
+            elapsed_ms,
+        )
+        return new_slide
+
+    def get_presentation_snapshot(self, *, force_window_refresh: bool = False) -> dict[str, Any]:
+        assert self.presentation is not None
+        window = self.window_inspector.get_active_window(force_refresh=force_window_refresh)
+        self.presentation.sync_from_window(window)
+        return self.presentation.to_public_dict(window=window)
+
+    def get_debug_snapshot(self) -> dict[str, Any]:
+        window = self.window_inspector.get_active_window()
+        payload: dict[str, Any] = {
+            "version": __version__,
+            "platform": sys.platform,
+            "profile": self.config.profile,
+            "backend": self.backend.name,
+            "lock_ip": self.config.lock_ip,
+            "authorized_ip": self.authorized_ip,
+            "uptime_s": round(max(0.0, time.time() - self.started_at), 1),
+            "window_source": self.window_inspector.detect_source_name(),
+            "window": window.to_public_dict(),
+            "clients": self.client_resolver.snapshot_all(),
+        }
+        if self.config.presentation_hud and self.presentation is not None:
+            payload["presentation"] = {
+                "current_slide": self.presentation.current_slide,
+                "total_slides": self.presentation.total_slides,
+                "jump_mode": self.presentation.jump_mode,
+                "deck": self.presentation.deck.source_path.name if self.presentation.deck else None,
+                "thumbs_ready": self.presentation.deck.thumbs_ready if self.presentation.deck else False,
+            }
+        if self.hotspot_info:
+            payload["hotspot"] = self.hotspot_info
+        return payload
 
 
 class PhoneSliderHTTPServer(ThreadingHTTPServer):
@@ -121,10 +225,26 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         if not segments:
             return None
         client_ip = self.client_address[0]
-        if not self.server.state.authorize(segments[0], client_ip):
+        user_agent = self.headers.get("User-Agent", "")
+        if not self.server.state.authorize(segments[0], client_ip, user_agent=user_agent):
             logger.warning("Rejected unauthorized %s %s from %s", self.command, raw_path, client_ip)
             return None
         return segments[1:]
+
+    def _read_json_body(self) -> dict[str, Any] | None:
+        raw_len = self.headers.get("Content-Length", "0")
+        try:
+            length = int(raw_len)
+        except ValueError:
+            return None
+        if length <= 0 or length > MAX_JSON_BODY_BYTES:
+            return {} if length == 0 else None
+        raw = self.rfile.read(length)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return None
+        return data if isinstance(data, dict) else None
 
     def _send_bytes(
         self,
@@ -177,7 +297,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             return
 
         if not subpath:
-            if not urlsplit(self.path).path.endswith("/"):
+            if not raw_path.endswith("/"):
                 self.send_response(HTTPStatus.FOUND)
                 self.send_header("Location", f"/{self.server.state.config.token}/")
                 self.send_header("Cache-Control", "no-store")
@@ -214,6 +334,36 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if subpath == ["api", "state"]:
+            self._send_json(
+                HTTPStatus.OK,
+                self.server.state.get_presentation_snapshot(),
+                send_body=send_body,
+            )
+            return
+
+        if subpath == ["api", "debug"]:
+            self._send_json(
+                HTTPStatus.OK,
+                self.server.state.get_debug_snapshot(),
+                send_body=send_body,
+            )
+            return
+
+        if len(subpath) == 4 and subpath[0] == "api" and subpath[1] == "slides" and subpath[3] == "thumb":
+            try:
+                slide_num = int(subpath[2])
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid slide number"}, send_body=send_body)
+                return
+            pres = self.server.state.presentation
+            thumb = pres.deck.get_thumbnail_bytes(slide_num) if pres and pres.deck else None
+            if thumb is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Thumbnail not available"}, send_body=send_body)
+                return
+            self._send_bytes(HTTPStatus.OK, thumb, "image/jpeg", send_body=send_body)
+            return
+
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"}, send_body=send_body)
 
     def do_GET(self) -> None:
@@ -226,6 +376,65 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         subpath = self._parse_authorized_subpath()
         if subpath is None:
             self._send_forbidden()
+            return
+
+        client_ip = self.client_address[0]
+        user_agent = self.headers.get("User-Agent", "")
+
+        if subpath == ["api", "jump"]:
+            body = self._read_json_body()
+            if body is None or "slide" not in body:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Expected JSON {\"slide\": N}"})
+                return
+            raw_slide = body.get("slide")
+            if isinstance(raw_slide, bool) or not isinstance(raw_slide, int):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "'slide' must be an integer"})
+                return
+            try:
+                if "jump_mode" in body and self.server.state.presentation is not None:
+                    self.server.state.presentation.set_jump_mode(str(body["jump_mode"]))
+                new_slide = self.server.state.jump_to_slide(
+                    raw_slide,
+                    client_ip=client_ip,
+                    user_agent=user_agent,
+                )
+            except DeckError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+            except BackendError as exc:
+                logger.error("Backend error jumping to slide %s: %s", raw_slide, exc)
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+                return
+
+            payload = self.server.state.get_presentation_snapshot()
+            payload["ok"] = True
+            payload["current_slide"] = new_slide
+            self._send_json(HTTPStatus.OK, payload)
+            return
+
+        if subpath == ["api", "state"]:
+            body = self._read_json_body()
+            if body is None:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON payload"})
+                return
+            pres = self.server.state.presentation
+            assert pres is not None
+            try:
+                cur = body.get("current_slide")
+                tot = body.get("total_slides")
+                if cur is not None and (isinstance(cur, bool) or not isinstance(cur, int)):
+                    raise DeckError("'current_slide' must be an integer.")
+                if tot is not None and (isinstance(tot, bool) or not isinstance(tot, int)):
+                    raise DeckError("'total_slides' must be an integer.")
+                pres.update_bounds(current_slide=cur, total_slides=tot)
+                if "jump_mode" in body:
+                    pres.set_jump_mode(str(body["jump_mode"]))
+            except DeckError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+            payload = self.server.state.get_presentation_snapshot()
+            payload["ok"] = True
+            self._send_json(HTTPStatus.OK, payload)
             return
 
         action_id: str | None = None
@@ -249,7 +458,11 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            self.server.state.trigger_action(action, client_ip=self.client_address[0])
+            self.server.state.trigger_action(
+                action,
+                client_ip=client_ip,
+                user_agent=user_agent,
+            )
         except BackendError as exc:
             logger.error("Backend error for action %s: %s", action_id, exc)
             self._send_json(
@@ -264,7 +477,11 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
 
-        self._send_json(HTTPStatus.OK, {"ok": True, "action": action_id})
+        response_payload: dict[str, Any] = {"ok": True, "action": action_id}
+        if self.server.state.config.presentation_hud and self.server.state.presentation is not None:
+            response_payload["current_slide"] = self.server.state.presentation.current_slide
+            response_payload["total_slides"] = self.server.state.presentation.total_slides
+        self._send_json(HTTPStatus.OK, response_payload)
 
     def log_message(self, format: str, *args: object) -> None:
         logger.debug("%s - %s", self.address_string(), format % args)
@@ -275,11 +492,15 @@ def create_server(
     backend: InputBackend,
     *,
     on_client_locked: Callable[[str], None] | None = None,
+    presentation: PresentationState | None = None,
+    window_inspector: WindowInspector | None = None,
 ) -> PhoneSliderHTTPServer:
     """Create a configured ``PhoneSliderHTTPServer`` instance."""
     state = ServerState(
         config=config,
         backend=backend,
         on_client_locked=on_client_locked,
+        presentation=presentation,
+        window_inspector=window_inspector or WindowInspector(),
     )
     return PhoneSliderHTTPServer((config.host, config.port), state)

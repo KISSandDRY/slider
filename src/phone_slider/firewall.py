@@ -290,6 +290,18 @@ def detect_firewall_advice(
     if plat == "win32":
         return _build_windows_advice(port, which("powershell") or "powershell")
 
+    if plat == "darwin":
+        fw_bin = "/usr/libexec/ApplicationFirewall/socketfilterfw"
+        return FirewallAdvice(
+            manager="macos-alf",
+            state="active",
+            message=(
+                "[TIP] On macOS, if incoming connections are blocked by Application Firewall, "
+                "allow Python in System Settings -> Network -> Firewall (or run):\n"
+                f"  sudo {fw_bin} --add {sys.executable} && sudo {fw_bin} --unblockapp {sys.executable}"
+            ),
+        )
+
     return None
 
 

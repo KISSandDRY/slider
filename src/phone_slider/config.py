@@ -15,6 +15,7 @@ DEFAULT_PORT = 41458
 VALID_ACTION_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
 VALID_COLOR_RE = re.compile(r"^[a-zA-Z0-9#(),.% -]{1,40}$")
 VALID_SIZES = frozenset({"large", "normal", "compact"})
+VALID_JUMP_MODES = frozenset({"digits_enter", "relative_steps"})
 
 
 class ConfigError(ValueError):
@@ -136,14 +137,29 @@ class RemoteConfig:
     actions: tuple[ActionConfig, ...] = ()
     swipe_left_action: str | None = None
     swipe_right_action: str | None = None
+    total_slides: int = 20
+    initial_slide: int = 1
+    jump_mode: str = "digits_enter"
+    deck_path: str | None = None
+    presentation_hud: bool | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.port, bool) or not (0 <= self.port <= 65535):
             raise ConfigError(f"Port must be between 0 and 65535, got {self.port!r}.")
         if not self.token or any(c.isspace() or c in "/?#&" for c in self.token):
             raise ConfigError("Token must be a non-empty URL-safe string without '/', '?', '#', or whitespace.")
+        if isinstance(self.total_slides, bool) or not (1 <= self.total_slides <= 9999):
+            raise ConfigError(f"total_slides must be between 1 and 9999, got {self.total_slides!r}.")
+        if isinstance(self.initial_slide, bool) or not (1 <= self.initial_slide <= 9999):
+            raise ConfigError(f"initial_slide must be between 1 and 9999, got {self.initial_slide!r}.")
+        if self.jump_mode not in VALID_JUMP_MODES:
+            raise ConfigError(
+                f"Invalid jump_mode {self.jump_mode!r}; expected one of {sorted(VALID_JUMP_MODES)}."
+            )
 
         profile_def = get_profile(self.profile)
+        if self.presentation_hud is None:
+            self.presentation_hud = self.profile == "presentation"
         if self.title is None or not self.title.strip():
             self.title = profile_def.title
         if not self.actions:
@@ -178,6 +194,7 @@ class RemoteConfig:
         return {
             "title": self.title,
             "profile": self.profile,
+            "presentation_hud": bool(self.presentation_hud),
             "actions": [action.to_public_dict() for action in self.actions],
             "swipe": {
                 "left": self.swipe_left_action,
@@ -258,6 +275,10 @@ def build_config(
     profile: str | None = None,
     backend: str | None = None,
     auto_ydotoold: bool | None = None,
+    total_slides: int | None = None,
+    initial_slide: int | None = None,
+    jump_mode: str | None = None,
+    deck_path: str | None = None,
 ) -> RemoteConfig:
     """Build a validated RemoteConfig from defaults, optional file, and CLI overrides."""
     raw: dict[str, Any] = {}
@@ -306,4 +327,9 @@ def build_config(
         actions=actions,
         swipe_left_action=swipe_left,
         swipe_right_action=swipe_right,
+        total_slides=total_slides if total_slides is not None else raw.get("total_slides", 20),
+        initial_slide=initial_slide if initial_slide is not None else raw.get("initial_slide", 1),
+        jump_mode=jump_mode if jump_mode is not None else str(raw.get("jump_mode", "digits_enter")),
+        deck_path=deck_path if deck_path is not None else raw.get("deck_path"),
+        presentation_hud=raw.get("presentation_hud"),
     )

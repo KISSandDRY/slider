@@ -1,0 +1,334 @@
+"""Cross-platform active window inspection (title, app id, mini-icon key, and slide hint)."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+_TITLE_SLIDE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b(?:Slide|Page)\s+(\d{1,4})\s*(?:of|/)\s*(\d{1,4})\b", re.IGNORECASE),
+    re.compile(r"[\(\[]\s*(\d{1,4})\s*/\s*(\d{1,4})\s*[\)\]]"),
+    re.compile(r"(?:^|\s)(\d{1,4})\s*/\s*(\d{1,4})(?:\s*[-—|:]|\s*$)"),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class WindowInfo:
+    """Snapshot of the currently focused desktop window."""
+
+    title: str = ""
+    app_id: str = ""
+    icon_key: str = "window"
+    parsed_slide: int | None = None
+    parsed_total: int | None = None
+    source: str = "unavailable"
+
+    def to_public_dict(self) -> dict[str, Any]:
+        return {
+            "title": self.title,
+            "app_id": self.app_id,
+            "icon_key": self.icon_key,
+            "parsed_slide": self.parsed_slide,
+            "parsed_total": self.parsed_total,
+            "source": self.source,
+        }
+
+
+def parse_slide_numbers_from_title(title: str) -> tuple[int | None, int | None]:
+    """Extract ``(current_slide, total_slides)`` from common document/slide window titles."""
+    if not title:
+        return None, None
+    for pattern in _TITLE_SLIDE_PATTERNS:
+        match = pattern.search(title)
+        if not match:
+            continue
+        cur = int(match.group(1))
+        total = int(match.group(2))
+        if 1 <= cur <= total <= 9999:
+            return cur, total
+    return None, None
+
+
+def infer_icon_key(app_id: str, title: str = "") -> str:
+    """Map a desktop app identifier or window title to a UI mini-icon key."""
+    haystack = f"{app_id} {title}".lower()
+    if any(k in haystack for k in ("powerpnt", "powerpoint")):
+        return "powerpoint"
+    if any(k in haystack for k in ("impress", "libreoffice", "soffice")):
+        return "impress"
+    if "keynote" in haystack:
+        return "keynote"
+    if any(k in haystack for k in ("google slides", "slides -", "presentation", "canva")):
+        return "slides"
+    if any(k in haystack for k in ("okular", "evince", "zathura", "mupdf", "acrobat", "foxit", "sumatra", ".pdf")):
+        return "pdf"
+    if any(k in haystack for k in ("firefox", "chromium", "chrome", "brave", "safari", "msedge", "edge")):
+        return "browser"
+    if any(k in haystack for k in ("foot", "kitty", "alacritty", "wezterm", "iterm", "terminal", "powershell", "cmd.exe", "windowsterminal", "konsole")):
+        return "terminal"
+    if any(k in haystack for k in ("code", "vscode", "neovim", "nvim", "vim", "emacs", "pycharm")):
+        return "editor"
+    return "window"
+
+
+def _make_window_info(title: str, app_id: str, source: str) -> WindowInfo:
+    clean_title = title.strip()
+    clean_app = app_id.strip()
+    slide, total = parse_slide_numbers_from_title(clean_title)
+    return WindowInfo(
+        title=clean_title,
+        app_id=clean_app,
+        icon_key=infer_icon_key(clean_app, clean_title),
+        parsed_slide=slide,
+        parsed_total=total,
+        source=source,
+    )
+
+
+def parse_sway_tree_focused(tree_json: str) -> WindowInfo | None:
+    """Parse ``swaymsg -t get_tree`` JSON to locate the focused window."""
+    try:
+        data = json.loads(tree_json)
+    except json.JSONDecodeError:
+        return None
+
+    def _walk(node: dict[str, Any]) -> dict[str, Any] | None:
+        if node.get("focused"):
+            return node
+        for key in ("nodes", "floating_nodes"):
+            for child in node.get(key, ()) or ():
+                if isinstance(child, dict):
+                    found = _walk(child)
+                    if found is not None:
+                        return found
+        return None
+
+    if not isinstance(data, dict):
+        return None
+    focused = _walk(data)
+    if focused is None:
+        return None
+    title = str(focused.get("name") or "")
+    app_id = str(focused.get("app_id") or "")
+    if not app_id:
+        win_props = focused.get("window_properties") or {}
+        if isinstance(win_props, dict):
+            app_id = str(win_props.get("class") or win_props.get("instance") or "")
+    return _make_window_info(title, app_id, "sway")
+
+
+def parse_hyprctl_activewindow(raw_json: str) -> WindowInfo | None:
+    """Parse ``hyprctl activewindow -j`` output."""
+    try:
+        data = json.loads(raw_json)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    title = str(data.get("title") or "")
+    app_id = str(data.get("class") or data.get("initialClass") or "")
+    if not title and not app_id:
+        return None
+    return _make_window_info(title, app_id, "hyprland")
+
+
+def parse_xprop_wm_class(raw_xprop: str) -> str:
+    """Extract the application class from ``xprop -id <wid> WM_CLASS``."""
+    match = re.findall(r'"([^"]+)"', raw_xprop)
+    return match[-1] if match else ""
+
+
+def _query_windows_foreground() -> WindowInfo | None:
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=False)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=False)
+
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return None
+
+        length = int(user32.GetWindowTextLengthW(hwnd))
+        title = ""
+        if length > 0:
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            title = buf.value
+
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        app_id = ""
+        if pid.value:
+            process_query_limited = 0x1000
+            handle = kernel32.OpenProcess(process_query_limited, False, pid.value)
+            if handle:
+                try:
+                    exe_buf = ctypes.create_unicode_buffer(512)
+                    size = wintypes.DWORD(512)
+                    if kernel32.QueryFullProcessImageNameW(handle, 0, exe_buf, ctypes.byref(size)):
+                        app_id = Path(exe_buf.value).name
+                finally:
+                    kernel32.CloseHandle(handle)
+
+        return _make_window_info(title, app_id, "win32")
+    except Exception:
+        return None
+
+
+class WindowInspector:
+    """Cross-platform cached reader for the currently focused desktop window."""
+
+    def __init__(
+        self,
+        *,
+        cache_ttl: float = 0.5,
+        platform: str | None = None,
+        which: Callable[[str], str | None] = shutil.which,
+        run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    ) -> None:
+        self._cache_ttl = cache_ttl
+        self._platform = platform if platform is not None else sys.platform
+        self._which = which
+        self._run = run
+        self._lock = threading.Lock()
+        self._cached: WindowInfo = WindowInfo()
+        self._cached_at: float = 0.0
+
+    def detect_source_name(self) -> str:
+        """Return the name of the active window inspection strategy for ``--doctor``."""
+        if self._platform == "win32":
+            return "win32 (GetForegroundWindow)"
+        if self._platform == "darwin":
+            return "osascript (System Events)" if self._which("osascript") else "unavailable"
+        if self._platform.startswith("linux"):
+            if os.environ.get("SWAYSOCK") and self._which("swaymsg"):
+                return "sway (swaymsg)"
+            if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and self._which("hyprctl"):
+                return "hyprland (hyprctl)"
+            if self._which("swaymsg"):
+                return "sway (swaymsg)"
+            if self._which("hyprctl"):
+                return "hyprland (hyprctl)"
+            if os.environ.get("DISPLAY") and self._which("xdotool"):
+                return "x11 (xdotool)"
+            if self._which("kdotool"):
+                return "kde (kdotool)"
+        return "unavailable"
+
+    def get_active_window(self, *, force_refresh: bool = False) -> WindowInfo:
+        """Return the active window info, using a short TTL cache to avoid IPC overhead."""
+        now = time.monotonic()
+        with self._lock:
+            if not force_refresh and (now - self._cached_at) < self._cache_ttl:
+                return self._cached
+
+        info = self._probe_uncached() or WindowInfo()
+        with self._lock:
+            self._cached = info
+            self._cached_at = time.monotonic()
+        return info
+
+    def _run_quiet(self, cmd: list[str], *, timeout: float = 1.0) -> str | None:
+        try:
+            res = self._run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            if res.returncode == 0:
+                return res.stdout
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return None
+
+    def _probe_uncached(self) -> WindowInfo | None:
+        if self._platform == "win32":
+            return _query_windows_foreground()
+
+        if self._platform == "darwin":
+            osascript = self._which("osascript")
+            if not osascript:
+                return None
+            script = (
+                'tell application "System Events"\n'
+                "set frontApp to first application process whose frontmost is true\n"
+                "set appName to name of frontApp\n"
+                'set winTitle to ""\n'
+                "try\n"
+                "set winTitle to name of front window of frontApp\n"
+                "end try\n"
+                'return appName & linefeed & winTitle\n'
+                "end tell"
+            )
+            out = self._run_quiet([osascript, "-e", script], timeout=1.5)
+            if out is None:
+                return None
+            lines = out.splitlines()
+            app_id = lines[0] if lines else ""
+            title = lines[1] if len(lines) > 1 else ""
+            return _make_window_info(title, app_id, "macos")
+
+        if self._platform.startswith("linux"):
+            return self._probe_linux()
+
+        return None
+
+    def _probe_linux(self) -> WindowInfo | None:
+        swaymsg = self._which("swaymsg")
+        if swaymsg and (os.environ.get("SWAYSOCK") or os.environ.get("XDG_CURRENT_DESKTOP", "").lower().startswith("sway")):
+            out = self._run_quiet([swaymsg, "-t", "get_tree"])
+            if out:
+                parsed = parse_sway_tree_focused(out)
+                if parsed is not None:
+                    return parsed
+
+        hyprctl = self._which("hyprctl")
+        if hyprctl and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+            out = self._run_quiet([hyprctl, "activewindow", "-j"])
+            if out:
+                parsed = parse_hyprctl_activewindow(out)
+                if parsed is not None:
+                    return parsed
+
+        kdotool = self._which("kdotool")
+        if kdotool:
+            wid = self._run_quiet([kdotool, "getactivewindow"])
+            if wid and wid.strip():
+                title = self._run_quiet([kdotool, "getwindowname", wid.strip()]) or ""
+                app_id = self._run_quiet([kdotool, "getwindowclassname", wid.strip()]) or ""
+                return _make_window_info(title, app_id, "kde")
+
+        xdotool = self._which("xdotool")
+        if xdotool and os.environ.get("DISPLAY"):
+            wid = self._run_quiet([xdotool, "getactivewindow"])
+            if wid and wid.strip():
+                wid_s = wid.strip()
+                title = self._run_quiet([xdotool, "getwindowname", wid_s]) or ""
+                app_id = ""
+                xprop = self._which("xprop")
+                if xprop:
+                    raw_prop = self._run_quiet([xprop, "-id", wid_s, "WM_CLASS"]) or ""
+                    app_id = parse_xprop_wm_class(raw_prop)
+                return _make_window_info(title, app_id, "x11")
+
+        return None

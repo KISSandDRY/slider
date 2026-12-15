@@ -243,6 +243,14 @@ def detect_hotspot_capability(
             summary="Windows Mobile Hotspot (WinRT NetworkOperatorTetheringManager; adapter-dependent)",
         )
 
+    if plat == "darwin":
+        return HotspotCapability(
+            platform="darwin",
+            supported=False,
+            mode="macos_internet_sharing",
+            summary="macOS: enable Internet Sharing in System Settings -> General -> Sharing (or use phone hotspot).",
+        )
+
     if not plat.startswith("linux"):
         return HotspotCapability(
             platform=plat,

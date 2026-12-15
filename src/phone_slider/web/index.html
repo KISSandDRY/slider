@@ -14,10 +14,73 @@
       <span id="status-dot" class="status-dot connecting" aria-hidden="true"></span>
       <h1 id="remote-title">Remote</h1>
     </div>
-    <span id="swipe-hint" class="swipe-hint" hidden>Swipe ◀ / ▶</span>
+    <div class="topbar-actions">
+      <span id="swipe-hint" class="swipe-hint" hidden>Swipe ◀ / ▶</span>
+      <button id="debug-btn" class="icon-pill" type="button" title="Debug Info" aria-label="Debug Info">ⓘ</button>
+    </div>
   </header>
 
+  <section id="presenter-bar" class="presenter-bar" hidden>
+    <div class="window-meta">
+      <span id="window-icon" class="window-icon" aria-hidden="true"></span>
+      <div class="window-text">
+        <div id="window-title" class="window-title">Active window</div>
+        <div id="window-app" class="window-app">Detecting...</div>
+      </div>
+    </div>
+    <button id="slides-open-btn" class="slides-pill" type="button">
+      <span id="slide-counter">Slide 1 / 20</span>
+      <span class="slides-pill-sub">All</span>
+    </button>
+  </section>
+
   <main id="controls" class="controls" aria-live="polite"></main>
+
+  <div id="slides-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="slides-modal-title" hidden>
+    <div class="modal-backdrop" data-close="slides-modal"></div>
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <h2 id="slides-modal-title">All Slides</h2>
+        <button class="modal-close" type="button" data-close="slides-modal" aria-label="Close">✕</button>
+      </div>
+      <div class="jump-bar">
+        <label class="field-group">
+          <span>Go to</span>
+          <input id="jump-input" type="number" min="1" max="9999" inputmode="numeric" value="1">
+        </label>
+        <button id="jump-go-btn" class="mini-btn primary" type="button">Go</button>
+        <label class="field-group">
+          <span>Total</span>
+          <input id="total-input" type="number" min="1" max="9999" inputmode="numeric" value="20">
+        </label>
+        <button id="total-save-btn" class="mini-btn" type="button">Set</button>
+      </div>
+      <div class="jump-options">
+        <label class="field-inline">
+          <span>Jump mode</span>
+          <select id="jump-mode-select">
+            <option value="digits_enter">Digits + Enter (PowerPoint / Impress / Slides)</option>
+            <option value="relative_steps">Step Arrows (PDF / Image Viewers)</option>
+          </select>
+        </label>
+      </div>
+      <div id="slides-grid" class="slides-grid"></div>
+    </div>
+  </div>
+
+  <div id="debug-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="debug-modal-title" hidden>
+    <div class="modal-backdrop" data-close="debug-modal"></div>
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <h2 id="debug-modal-title">Debug & Connected Devices</h2>
+        <button class="modal-close" type="button" data-close="debug-modal" aria-label="Close">✕</button>
+      </div>
+      <div class="debug-toolbar">
+        <button id="debug-refresh-btn" class="mini-btn" type="button">Refresh</button>
+      </div>
+      <pre id="debug-content" class="debug-content">Loading...</pre>
+    </div>
+  </div>
 
   <div id="toast" class="toast" role="status" hidden></div>
 

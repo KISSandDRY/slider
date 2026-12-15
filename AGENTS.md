@@ -10,16 +10,20 @@ pyproject.toml                  # PEP 621/735 package & dependency metadata, GPL
 src/phone_slider/
 ├── _priv.py                    # Shared privilege-elevation helpers (root/Admin/Polkit/pkexec/sudo)
 ├── cli.py                      # Argparse CLI, logging setup, --doctor diagnostics, lifecycle
+├── client_info.py              # Non-blocking IP -> hostname, MAC & User-Agent cache
 ├── config.py                   # ActionConfig/RemoteConfig, built-in profiles, TOML/JSON loader
-├── firewall.py                 # Cross-distro Linux & Windows firewall advisor + TemporaryFirewallPort
+├── firewall.py                 # Cross-distro Linux, Windows & macOS firewall advisor
 ├── hotspot.py                  # Temporary Wi-Fi hotspot w/ internet passthrough & capability checks
 ├── network.py                  # Default interface/LAN IP detection (/proc/net/route + fallbacks) & QR
+├── presentation.py             # .pptx/.odp/.pdf deck parser, thumbnails & jump-to-slide state
 ├── qr.py                       # Pure-Python ISO/IEC 18004 QR encoder (Versions 1-9, Unicode/ASCII)
 ├── server.py                   # ThreadingHTTPServer, constant-time auth, IP lock, API & web assets
+├── window_info.py              # Active window title/app/slide inspector (Linux/Windows/macOS)
 ├── backends/
 │   ├── base.py                 # InputBackend ABC, BackendError, key normalization, run_input_command
 │   ├── factory.py              # OS / display-server auto-detection
 │   ├── windows.py              # Pure ctypes Win32 SendInput (KEYBDINPUT/INPUT union)
+│   ├── macos.py                # Pure ctypes CoreGraphics CGEvent + osascript media keys
 │   ├── linux_ydotool.py        # Wayland/universal ydotool + auto-managed ydotoold daemon
 │   ├── linux_xdotool.py        # X11 xdotool
 │   ├── linux_wtype.py          # Wayland wtype
@@ -36,7 +40,8 @@ tests/                          # Standard-library unittest suite (zero external
    - Keep functions single-purpose with early returns. Extract shared helpers rather than duplicating privilege-elevation or HTTP response logic.
 3. **Explicit domain errors:** Raise `ConfigError` for invalid user configuration and `BackendError` for input-dispatch or daemon failures. Never swallow backend errors silently or return HTTP 2xx when key injection fails.
 4. **Thread safety:** `ServerState` serves concurrent requests under `ThreadingHTTPServer`. Protect `authorized_ip` updates with `_ip_lock` and serialize OS input injection with `_input_lock`.
-5. **Cross-platform parity:** Keep canonical key names in `backends/base.py` consistent across Windows (`windows.py`) and Linux (`linux_ydotool.py`, `linux_xdotool.py`, `linux_wtype.py`). Verify Win32 `ctypes` `INPUT` struct sizes (`40` bytes on 64-bit, `28` bytes on 32-bit) in tests.
+5. **Cross-platform parity:** Keep canonical key names in `backends/base.py` consistent across Windows (`windows.py`), macOS (`macos.py`), and Linux (`linux_ydotool.py`, `linux_xdotool.py`, `linux_wtype.py`). Verify Win32 `ctypes` `INPUT` struct sizes (`40` bytes on 64-bit, `28` bytes on 32-bit) in tests.
+6. **Non-blocking request hot path:** Never run slow synchronous DNS (`gethostbyaddr`) or heavy IPC synchronously inside `do_POST` without caching/TTL. `ClientResolver` enriches hostnames in a background thread and `WindowInspector` caches for `0.5s`.
 
 ## Security, Privacy & Firewall Invariants
 

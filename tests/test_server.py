@@ -43,14 +43,21 @@ class ServerTests(unittest.TestCase):
         self.server.server_close()
         self.thread.join(timeout=2)
 
-    def _request(self, method: str, path: str) -> tuple[int, dict[str, str], bytes]:
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: bytes | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
         try:
-            conn.request(method, path)
+            conn.request(method, path, body=body, headers=headers or {})
             resp = conn.getresponse()
-            body = resp.read()
-            headers = {k.lower(): v for k, v in resp.getheaders()}
-            return resp.status, headers, body
+            resp_body = resp.read()
+            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, resp_headers, resp_body
         finally:
             conn.close()
 
@@ -106,12 +113,40 @@ class ServerTests(unittest.TestCase):
 
         status, _, raw = self._request("POST", f"/{self.token}/api/trigger/next")
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(raw), {"ok": True, "action": "next"})
+        trigger_data = json.loads(raw)
+        self.assertTrue(trigger_data["ok"])
+        self.assertEqual(trigger_data["action"], "next")
+        self.assertEqual(trigger_data["current_slide"], 2)
+
+        status, _, raw = self._request("GET", f"/{self.token}/api/state")
+        self.assertEqual(status, 200)
+        state_data = json.loads(raw)
+        self.assertEqual(state_data["current_slide"], 2)
+        self.assertEqual(state_data["total_slides"], 20)
+
+        status, _, raw = self._request(
+            "POST",
+            f"/{self.token}/api/jump",
+            body=json.dumps({"slide": 12}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["current_slide"], 12)
+
+        status, _, raw = self._request("GET", f"/{self.token}/api/debug")
+        self.assertEqual(status, 200)
+        debug_data = json.loads(raw)
+        self.assertEqual(debug_data["profile"], "presentation")
+        self.assertNotIn(self.token, raw.decode())
+        self.assertGreaterEqual(len(debug_data["clients"]), 1)
 
         status, _, _ = self._request("POST", f"/{self.token}/prev")
         self.assertEqual(status, 204)
 
-        self.assertEqual(self.backend.history, [["right"], ["left"]])
+        self.assertEqual(
+            self.backend.history,
+            [["right"], ["1"], ["2"], ["enter"], ["left"]],
+        )
 
     def test_unknown_action_returns_404(self) -> None:
         status, _, _ = self._request("POST", f"/{self.token}/api/trigger/nonexistent")

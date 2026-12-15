@@ -1,0 +1,200 @@
+"""macOS input backend using CoreGraphics ``CGEvent`` via ``ctypes`` (plus ``osascript`` for media keys)."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+import ctypes
+import ctypes.util
+import logging
+import subprocess
+import sys
+from typing import Any
+
+from .base import MODIFIER_KEYS, BackendError, InputBackend, normalize_combo, run_input_command
+
+logger = logging.getLogger(__name__)
+
+# Carbon/CoreGraphics virtual keycodes (<HIToolbox/Events.h>)
+MACOS_KEYCODES: dict[str, int] = {
+    "a": 0x00,
+    "s": 0x01,
+    "d": 0x02,
+    "f": 0x03,
+    "h": 0x04,
+    "g": 0x05,
+    "z": 0x06,
+    "x": 0x07,
+    "c": 0x08,
+    "v": 0x09,
+    "b": 0x0B,
+    "q": 0x0C,
+    "w": 0x0D,
+    "e": 0x0E,
+    "r": 0x0F,
+    "y": 0x10,
+    "t": 0x11,
+    "1": 0x12,
+    "2": 0x13,
+    "3": 0x14,
+    "4": 0x15,
+    "6": 0x16,
+    "5": 0x17,
+    "9": 0x19,
+    "7": 0x1A,
+    "8": 0x1C,
+    "0": 0x1D,
+    "o": 0x1F,
+    "u": 0x20,
+    "i": 0x22,
+    "p": 0x23,
+    "enter": 0x24,
+    "l": 0x25,
+    "j": 0x26,
+    "k": 0x28,
+    "n": 0x2D,
+    "m": 0x2E,
+    "tab": 0x30,
+    "space": 0x31,
+    "backspace": 0x33,
+    "escape": 0x35,
+    "super": 0x37,
+    "shift": 0x38,
+    "alt": 0x3A,
+    "ctrl": 0x3B,
+    "f5": 0x60,
+    "f6": 0x61,
+    "f7": 0x62,
+    "f3": 0x63,
+    "f8": 0x64,
+    "f9": 0x65,
+    "f11": 0x67,
+    "f10": 0x6D,
+    "f12": 0x6F,
+    "home": 0x73,
+    "page_up": 0x74,
+    "end": 0x77,
+    "f4": 0x76,
+    "f2": 0x78,
+    "page_down": 0x79,
+    "f1": 0x7A,
+    "left": 0x7B,
+    "right": 0x7C,
+    "down": 0x7D,
+    "up": 0x7E,
+}
+
+# CGEventFlags masks
+MACOS_MODIFIER_FLAGS: dict[str, int] = {
+    "shift": 0x00020000,  # kCGEventFlagMaskShift
+    "ctrl": 0x00040000,   # kCGEventFlagMaskControl
+    "alt": 0x00080000,    # kCGEventFlagMaskAlternate
+    "super": 0x00100000,  # kCGEventFlagMaskCommand
+}
+
+# Media / volume keys handled reliably via AppleScript / System Events
+MACOS_MEDIA_SCRIPTS: dict[str, str] = {
+    "volume_up": "set volume output volume ((output volume of (get volume settings)) + 6) --",
+    "volume_down": "set volume output volume ((output volume of (get volume settings)) - 6) --",
+    "mute": "set volume output muted (not (output muted of (get volume settings)))",
+    "media_play_pause": 'tell application "System Events" to key code 100',
+    "media_next": 'tell application "System Events" to key code 101',
+    "media_prev": 'tell application "System Events" to key code 98',
+}
+
+_K_CG_HID_EVENT_TAP = 0
+
+
+def resolve_macos_events(keys: Sequence[str]) -> tuple[list[tuple[int, bool, int]], list[str]]:
+    """Convert canonical keys into ``(keycode, key_down, flags)`` steps or media AppleScripts."""
+    normalized = normalize_combo(keys)
+    if len(normalized) == 1 and normalized[0] in MACOS_MEDIA_SCRIPTS:
+        return [], [MACOS_MEDIA_SCRIPTS[normalized[0]]]
+
+    modifiers = [k for k in normalized if k in MODIFIER_KEYS]
+    non_modifiers = [k for k in normalized if k not in MODIFIER_KEYS]
+    if not non_modifiers:
+        raise BackendError(f"macOS backend requires at least one non-modifier key: {keys!r}")
+
+    flags = 0
+    for mod in modifiers:
+        flags |= MACOS_MODIFIER_FLAGS[mod]
+
+    steps: list[tuple[int, bool, int]] = []
+    for key in non_modifiers:
+        try:
+            keycode = MACOS_KEYCODES[key]
+        except KeyError as exc:
+            raise BackendError(f"Unsupported key for macOS backend: {key!r}") from exc
+        steps.append((keycode, True, flags))
+        steps.append((keycode, False, flags))
+    return steps, []
+
+
+def is_macos_accessibility_trusted() -> bool:
+    """Return True if the current process holds macOS Accessibility permission."""
+    if sys.platform != "darwin":
+        return False
+    lib_path = ctypes.util.find_library("ApplicationServices")
+    if not lib_path:
+        return True
+    try:
+        app_services = ctypes.CDLL(lib_path)
+        app_services.AXIsProcessTrusted.restype = ctypes.c_bool
+        return bool(app_services.AXIsProcessTrusted())
+    except OSError:
+        return True
+
+
+class MacOSBackend(InputBackend):
+    """macOS input backend using CoreGraphics ``CGEvent`` (with ``osascript`` for media keys)."""
+
+    name = "macos"
+
+    def __init__(self, cg: Any | None = None, *, check_accessibility: bool = True) -> None:
+        self._cg = cg
+        self._check_accessibility = check_accessibility
+
+    def start(self) -> None:
+        if self._cg is not None:
+            return
+        if sys.platform != "darwin":
+            raise BackendError("macOS backend can only run on macOS (darwin).")
+
+        if self._check_accessibility and not is_macos_accessibility_trusted():
+            raise BackendError(
+                "macOS Accessibility permission is required for keyboard control. "
+                "Grant access in System Settings -> Privacy & Security -> Accessibility."
+            )
+
+        cg_path = ctypes.util.find_library("CoreGraphics")
+        if not cg_path:
+            raise BackendError("Could not locate CoreGraphics framework on macOS.")
+        cg = ctypes.CDLL(cg_path)
+        cg.CGEventCreateKeyboardEvent.argtypes = (ctypes.c_void_p, ctypes.c_uint16, ctypes.c_bool)
+        cg.CGEventCreateKeyboardEvent.restype = ctypes.c_void_p
+        cg.CGEventSetFlags.argtypes = (ctypes.c_void_p, ctypes.c_uint64)
+        cg.CGEventPost.argtypes = (ctypes.c_uint32, ctypes.c_void_p)
+        cg.CFRelease.argtypes = (ctypes.c_void_p,)
+        self._cg = cg
+
+    def press_keys(self, keys: Sequence[str]) -> None:
+        steps, media_scripts = resolve_macos_events(keys)
+        if media_scripts:
+            for script in media_scripts:
+                run_input_command(["osascript", "-e", script], tool_name="osascript")
+            return
+
+        if self._cg is None:
+            self.start()
+        assert self._cg is not None
+
+        for keycode, is_down, flags in steps:
+            event = self._cg.CGEventCreateKeyboardEvent(None, keycode, is_down)
+            if not event:
+                raise BackendError(f"CGEventCreateKeyboardEvent failed for keycode {keycode}.")
+            try:
+                self._cg.CGEventSetFlags(event, flags)
+                self._cg.CGEventPost(_K_CG_HID_EVENT_TAP, event)
+            finally:
+                self._cg.CFRelease(event)
+        logger.debug("CGEvent dispatched %d events for keys=%s", len(steps), list(keys))

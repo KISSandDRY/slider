@@ -1,0 +1,84 @@
+"""Tests for slide deck parsing (.pptx/.odp/.pdf) and PresentationState jumps."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+import zipfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from phone_slider.backends.mock import MockBackend  # noqa: E402
+from phone_slider.presentation import DeckError, PresentationState, load_deck  # noqa: E402
+from phone_slider.window_info import WindowInfo  # noqa: E402
+
+
+class PresentationTests(unittest.TestCase):
+    def test_load_pptx_extracts_slide_count_and_titles(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pptx_path = Path(tmp) / "talk.pptx"
+            with zipfile.ZipFile(pptx_path, "w") as zf:
+                zf.writestr(
+                    "ppt/slides/slide1.xml",
+                    '<p:sld xmlns:p="http://p" xmlns:a="http://a"><a:t>Welcome</a:t></p:sld>',
+                )
+                zf.writestr(
+                    "ppt/slides/slide2.xml",
+                    '<p:sld xmlns:p="http://p" xmlns:a="http://a"><a:t>Architecture</a:t></p:sld>',
+                )
+
+            deck = load_deck(pptx_path, render_thumbnails=False)
+            self.assertEqual(deck.total_slides, 2)
+            self.assertEqual(deck.slides[0].title, "Welcome")
+            self.assertEqual(deck.slides[1].title, "Architecture")
+
+    def test_load_odp_extracts_slide_count_and_names(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            odp_path = Path(tmp) / "slides.odp"
+            xml = (
+                '<office:document-content xmlns:office="urn:o" xmlns:draw="urn:d" xmlns:text="urn:t">'
+                '<office:body><office:presentation>'
+                '<draw:page draw:name="Intro"><text:p>Hello</text:p></draw:page>'
+                '<draw:page draw:name="Summary"><text:p>Bye</text:p></draw:page>'
+                '</office:presentation></office:body></office:document-content>'
+            )
+            with zipfile.ZipFile(odp_path, "w") as zf:
+                zf.writestr("content.xml", xml)
+
+            deck = load_deck(odp_path, render_thumbnails=False)
+            self.assertEqual(deck.total_slides, 2)
+            self.assertEqual(deck.slides[0].title, "Intro")
+            self.assertEqual(deck.slides[1].title, "Summary")
+
+    def test_load_pdf_page_count_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf_path = Path(tmp) / "deck.pdf"
+            pdf_path.write_bytes(b"%PDF-1.4\n1 0 obj << /Type /Pages /Count 3 >>\n2 0 obj << /Type /Page >>\n3 0 obj << /Type /Page >>\n4 0 obj << /Type /Page >>\n")
+            deck = load_deck(pdf_path, render_thumbnails=False, which=lambda _: None)
+            self.assertEqual(deck.total_slides, 3)
+
+    def test_jump_digits_enter_and_relative_steps(self) -> None:
+        mock = MockBackend()
+        state = PresentationState(total_slides=25, current_slide=2, jump_mode="digits_enter")
+        self.assertEqual(state.jump_to_slide(14, mock), 14)
+        self.assertEqual(mock.history, [["1"], ["4"], ["enter"]])
+
+        mock.history.clear()
+        state.set_jump_mode("relative_steps")
+        self.assertEqual(state.jump_to_slide(11, mock), 11)
+        self.assertEqual(mock.history, [["left"], ["left"], ["left"]])
+
+        with self.assertRaises(DeckError):
+            state.jump_to_slide(500, mock)
+
+    def test_sync_from_window_updates_slide_bounds(self) -> None:
+        state = PresentationState(total_slides=20, current_slide=1)
+        state.sync_from_window(WindowInfo(title="Deck.pdf (8 / 32)", parsed_slide=8, parsed_total=32))
+        self.assertEqual(state.current_slide, 8)
+        self.assertEqual(state.total_slides, 32)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -10,10 +10,11 @@ from .base import BackendError, InputBackend
 from .linux_wtype import WtypeBackend
 from .linux_xdotool import XdotoolBackend
 from .linux_ydotool import YdotoolBackend
+from .macos import MacOSBackend
 from .mock import MockBackend
 from .windows import WindowsSendInputBackend
 
-AVAILABLE_BACKENDS = ("auto", "windows", "ydotool", "xdotool", "wtype", "mock")
+AVAILABLE_BACKENDS = ("auto", "windows", "macos", "ydotool", "xdotool", "wtype", "mock")
 
 
 def detect_backend_name(
@@ -28,6 +29,8 @@ def detect_backend_name(
     plat = platform if platform is not None else sys.platform
     if plat == "win32":
         return "windows"
+    if plat == "darwin":
+        return "macos"
 
     if plat.startswith("linux"):
         sess = (session_type if session_type is not None else os.environ.get("XDG_SESSION_TYPE", "")).lower()
@@ -66,6 +69,8 @@ def create_backend(name: str = "auto", *, auto_ydotoold: bool = True) -> InputBa
     selected = detect_backend_name() if name == "auto" else name
     if selected == "windows":
         return WindowsSendInputBackend()
+    if selected == "macos":
+        return MacOSBackend()
     if selected == "ydotool":
         return YdotoolBackend(auto_start_daemon=auto_ydotoold)
     if selected == "xdotool":

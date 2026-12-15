@@ -21,6 +21,7 @@ from phone_slider.backends.linux_ydotool import (  # noqa: E402
     is_unix_socket_alive,
     resolve_ydotool_keycodes,
 )
+from phone_slider.backends.macos import MacOSBackend, resolve_macos_events  # noqa: E402
 from phone_slider.backends.mock import MockBackend  # noqa: E402
 from phone_slider.backends.windows import (  # noqa: E402
     INPUT,
@@ -111,6 +112,7 @@ class BackendTests(unittest.TestCase):
 
     def test_backend_auto_detection(self) -> None:
         self.assertEqual(detect_backend_name(platform="win32"), "windows")
+        self.assertEqual(detect_backend_name(platform="darwin"), "macos")
         self.assertEqual(
             detect_backend_name(
                 platform="linux",
@@ -156,6 +158,37 @@ class BackendTests(unittest.TestCase):
             with self.assertRaises(BackendError) as ctx:
                 run_input_command(["xdotool", "key", "Left"], tool_name="xdotool")
             self.assertIn("bad display", str(ctx.exception))
+
+    def test_macos_backend_events_and_dispatch(self) -> None:
+        steps, scripts = resolve_macos_events(["super", "left"])
+        self.assertEqual(scripts, [])
+        self.assertEqual(steps, [(0x7B, True, 0x00100000), (0x7B, False, 0x00100000)])
+
+        _, media = resolve_macos_events(["volume_up"])
+        self.assertEqual(len(media), 1)
+
+        class _FakeCG:
+            def __init__(self) -> None:
+                self.posted: list[tuple[int, int]] = []
+                self.released = 0
+
+            def CGEventCreateKeyboardEvent(self, _src: object, keycode: int, is_down: bool) -> int:
+                return (keycode << 1) | int(is_down) + 1
+
+            def CGEventSetFlags(self, _ev: int, flags: int) -> None:
+                pass
+
+            def CGEventPost(self, tap: int, ev: int) -> None:
+                self.posted.append((tap, ev))
+
+            def CFRelease(self, _ev: int) -> None:
+                self.released += 1
+
+        cg = _FakeCG()
+        backend = MacOSBackend(cg=cg, check_accessibility=False)
+        backend.press_keys(["right"])
+        self.assertEqual(len(cg.posted), 2)
+        self.assertEqual(cg.released, 2)
 
 
 if __name__ == "__main__":

@@ -6,11 +6,46 @@
   const swipeHintEl = document.getElementById("swipe-hint");
   const toastEl = document.getElementById("toast");
 
+  const presenterBar = document.getElementById("presenter-bar");
+  const windowIconEl = document.getElementById("window-icon");
+  const windowTitleEl = document.getElementById("window-title");
+  const windowAppEl = document.getElementById("window-app");
+  const slideCounterEl = document.getElementById("slide-counter");
+  const slidesOpenBtn = document.getElementById("slides-open-btn");
+
+  const slidesModal = document.getElementById("slides-modal");
+  const slidesGrid = document.getElementById("slides-grid");
+  const jumpInput = document.getElementById("jump-input");
+  const jumpGoBtn = document.getElementById("jump-go-btn");
+  const totalInput = document.getElementById("total-input");
+  const totalSaveBtn = document.getElementById("total-save-btn");
+  const jumpModeSelect = document.getElementById("jump-mode-select");
+
+  const debugBtn = document.getElementById("debug-btn");
+  const debugModal = document.getElementById("debug-modal");
+  const debugContent = document.getElementById("debug-content");
+  const debugRefreshBtn = document.getElementById("debug-refresh-btn");
+
   let toastTimer = null;
+  let statePollTimer = null;
   let swipeConfig = { left: null, right: null };
+  let presentationHud = false;
+  let latestState = null;
   let touchStartX = null;
   let touchStartY = null;
   let lastSwipeAt = 0;
+
+  const ICON_SPECS = {
+    powerpoint: { color: "#d24726", label: "P" },
+    impress: { color: "#e65100", label: "I" },
+    keynote: { color: "#0284c7", label: "K" },
+    slides: { color: "#eab308", label: "S" },
+    pdf: { color: "#dc2626", label: "PDF" },
+    browser: { color: "#2563eb", label: "W" },
+    terminal: { color: "#16a34a", label: ">_" },
+    editor: { color: "#7c3aed", label: "{}" },
+    window: { color: "#475569", label: "□" },
+  };
 
   function setStatus(state) {
     statusDot.className = `status-dot ${state}`;
@@ -28,6 +63,173 @@
   function haptic() {
     if (typeof navigator.vibrate === "function") {
       navigator.vibrate(20);
+    }
+  }
+
+  function renderWindowIcon(iconKey) {
+    const spec = ICON_SPECS[iconKey] || ICON_SPECS.window;
+    const svgNS = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+
+    const rect = document.createElementNS(svgNS, "rect");
+    rect.setAttribute("width", "24");
+    rect.setAttribute("height", "24");
+    rect.setAttribute("rx", "6");
+    rect.setAttribute("fill", spec.color);
+    svg.appendChild(rect);
+
+    const text = document.createElementNS(svgNS, "text");
+    text.setAttribute("x", "12");
+    text.setAttribute("y", "16");
+    text.setAttribute("text-anchor", "middle");
+    text.setAttribute("fill", "#ffffff");
+    text.setAttribute("font-family", "sans-serif");
+    text.setAttribute("font-weight", "700");
+    text.setAttribute("font-size", spec.label.length > 2 ? "8.5" : "11");
+    text.textContent = spec.label;
+    svg.appendChild(text);
+
+    windowIconEl.replaceChildren(svg);
+  }
+
+  function renderPresenterState(state) {
+    latestState = state;
+    if (!presentationHud || !state) {
+      return;
+    }
+
+    const win = state.window || {};
+    renderWindowIcon(win.icon_key || "window");
+    windowTitleEl.textContent = win.title || state.deck_name || "No active window";
+    windowAppEl.textContent = win.app_id || (state.deck_name ? `Deck: ${state.deck_name}` : "Ready");
+
+    const cur = state.current_slide || 1;
+    const tot = state.total_slides || 1;
+    slideCounterEl.textContent = `Slide ${cur} / ${tot}`;
+    if (document.activeElement !== jumpInput) {
+      jumpInput.value = String(cur);
+    }
+    if (document.activeElement !== totalInput) {
+      totalInput.value = String(tot);
+    }
+    if (state.jump_mode) {
+      jumpModeSelect.value = state.jump_mode;
+    }
+
+    if (!slidesModal.hidden) {
+      renderSlidesGrid(state);
+    }
+  }
+
+  function renderSlidesGrid(state) {
+    const slides = Array.isArray(state.slides) ? state.slides : [];
+    const cur = state.current_slide || 1;
+    slidesGrid.innerHTML = "";
+
+    slides.forEach((slide) => {
+      const card = document.createElement("button");
+      card.type = "button";
+      card.className = `slide-card${slide.number === cur ? " current" : ""}`;
+
+      if (slide.has_thumbnail) {
+        const img = document.createElement("img");
+        img.className = "slide-thumb";
+        img.loading = "lazy";
+        img.alt = `Slide ${slide.number}`;
+        img.src = `${basePath}/api/slides/${slide.number}/thumb`;
+        card.appendChild(img);
+      }
+
+      const num = document.createElement("div");
+      num.className = "slide-num";
+      num.textContent = `#${slide.number}`;
+      card.appendChild(num);
+
+      const title = document.createElement("div");
+      title.className = "slide-title";
+      title.textContent = slide.title || `Slide ${slide.number}`;
+      card.appendChild(title);
+
+      card.addEventListener("click", async () => {
+        await jumpToSlide(slide.number);
+        slidesModal.hidden = true;
+      });
+      slidesGrid.appendChild(card);
+    });
+  }
+
+  async function fetchState() {
+    if (!presentationHud) {
+      return;
+    }
+    try {
+      const resp = await fetch(`${basePath}/api/state`);
+      if (!resp.ok) {
+        return;
+      }
+      const data = await resp.json();
+      renderPresenterState(data);
+    } catch (_) {}
+  }
+
+  async function jumpToSlide(targetSlide) {
+    const n = Number.parseInt(String(targetSlide), 10);
+    if (!Number.isFinite(n) || n < 1) {
+      showToast("Enter a valid slide number (>= 1)");
+      return;
+    }
+    haptic();
+    try {
+      const resp = await fetch(`${basePath}/api/jump`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ slide: n, jump_mode: jumpModeSelect.value }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        setStatus("error");
+        showToast(data.error || `HTTP ${resp.status}`);
+        return;
+      }
+      setStatus("connected");
+      renderPresenterState(data);
+    } catch (_) {
+      setStatus("error");
+      showToast("Connection lost");
+    }
+  }
+
+  async function updateSlideSettings(payload) {
+    try {
+      const resp = await fetch(`${basePath}/api/state`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        showToast(data.error || `HTTP ${resp.status}`);
+        return;
+      }
+      renderPresenterState(data);
+    } catch (_) {
+      showToast("Failed to update slide settings");
+    }
+  }
+
+  async function loadDebugInfo() {
+    debugContent.textContent = "Loading...";
+    try {
+      const resp = await fetch(`${basePath}/api/debug`);
+      if (!resp.ok) {
+        debugContent.textContent = `HTTP ${resp.status}`;
+        return;
+      }
+      const data = await resp.json();
+      debugContent.textContent = JSON.stringify(data, null, 2);
+    } catch (_) {
+      debugContent.textContent = "Failed to fetch debug info.";
     }
   }
 
@@ -53,6 +255,9 @@
         return;
       }
       setStatus("connected");
+      if (presentationHud) {
+        fetchState();
+      }
     } catch (_) {
       setStatus("error");
       showToast("Connection lost");
@@ -92,6 +297,9 @@
     document.title = titleEl.textContent;
     swipeConfig = config.swipe || { left: null, right: null };
     swipeHintEl.hidden = !(swipeConfig.left || swipeConfig.right);
+
+    presentationHud = Boolean(config.presentation_hud);
+    presenterBar.hidden = !presentationHud;
 
     controlsEl.innerHTML = "";
     controlsEl.dataset.profile = config.profile || "";
@@ -140,6 +348,18 @@
     }
   }
 
+  function startStatePolling() {
+    clearInterval(statePollTimer);
+    if (presentationHud) {
+      fetchState();
+      statePollTimer = setInterval(() => {
+        if (document.visibilityState === "visible") {
+          fetchState();
+        }
+      }, 2000);
+    }
+  }
+
   async function init() {
     try {
       const resp = await fetch(`${basePath}/api/config`);
@@ -149,6 +369,7 @@
       const config = await resp.json();
       renderControls(config);
       setStatus("connected");
+      startStatePolling();
     } catch (err) {
       setStatus("error");
       showToast(err.message || "Failed to connect");
@@ -157,16 +378,62 @@
     requestWakeLock();
   }
 
+  slidesOpenBtn.addEventListener("click", () => {
+    if (latestState) {
+      renderSlidesGrid(latestState);
+    }
+    slidesModal.hidden = false;
+    fetchState();
+  });
+
+  jumpGoBtn.addEventListener("click", () => jumpToSlide(jumpInput.value));
+  jumpInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      jumpToSlide(jumpInput.value);
+    }
+  });
+
+  totalSaveBtn.addEventListener("click", () => {
+    const tot = Number.parseInt(totalInput.value, 10);
+    if (Number.isFinite(tot) && tot >= 1) {
+      updateSlideSettings({ total_slides: tot });
+    }
+  });
+
+  jumpModeSelect.addEventListener("change", () => {
+    updateSlideSettings({ jump_mode: jumpModeSelect.value });
+  });
+
+  debugBtn.addEventListener("click", () => {
+    debugModal.hidden = false;
+    loadDebugInfo();
+  });
+  debugRefreshBtn.addEventListener("click", loadDebugInfo);
+
+  document.querySelectorAll("[data-close]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const targetId = el.getAttribute("data-close");
+      const target = targetId ? document.getElementById(targetId) : null;
+      if (target) {
+        target.hidden = true;
+      }
+    });
+  });
+
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
       requestWakeLock();
       refreshHealth();
+      fetchState();
     }
   });
 
   document.addEventListener(
     "touchstart",
     (e) => {
+      if (!slidesModal.hidden || !debugModal.hidden) {
+        return;
+      }
       if (e.touches.length === 1) {
         touchStartX = e.touches[0].clientX;
         touchStartY = e.touches[0].clientY;
@@ -199,6 +466,13 @@
   );
 
   document.addEventListener("keydown", (e) => {
+    if (!slidesModal.hidden || !debugModal.hidden) {
+      if (e.key === "Escape") {
+        slidesModal.hidden = true;
+        debugModal.hidden = true;
+      }
+      return;
+    }
     if (e.key === "ArrowLeft" && swipeConfig.right) {
       const btn = controlsEl.querySelector(`[data-action-id="${CSS.escape(swipeConfig.right)}"]`);
       triggerAction(swipeConfig.right, btn);

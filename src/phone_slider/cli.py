@@ -16,11 +16,14 @@ import sys
 from . import __version__
 from .backends import AVAILABLE_BACKENDS, BackendError, create_backend, detect_backend_name
 from .backends.linux_ydotool import candidate_ydotool_sockets, is_unix_socket_alive
-from .config import DEFAULT_HOST, DEFAULT_PORT, PROFILES, ConfigError, build_config
+from .backends.macos import is_macos_accessibility_trusted
+from .config import DEFAULT_HOST, DEFAULT_PORT, PROFILES, VALID_JUMP_MODES, ConfigError, build_config
 from .firewall import TemporaryFirewallPort, detect_firewall_advice
 from .hotspot import HotspotSession, detect_hotspot_capability, format_wifi_qr_payload
 from .network import detect_local_ip, render_terminal_qr
+from .presentation import DeckError, PresentationDeck, PresentationState, load_deck
 from .server import create_server
+from .window_info import WindowInspector
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +47,29 @@ def build_parser() -> argparse.ArgumentParser:
         choices=sorted(PROFILES),
         default=None,
         help="Built-in remote layout profile (default: presentation).",
+    )
+    parser.add_argument(
+        "--deck",
+        default=None,
+        help="Optional .pptx, .odp, or .pdf slide deck for slide count, titles, and overview thumbnails.",
+    )
+    parser.add_argument(
+        "--slides",
+        type=int,
+        default=None,
+        help="Initial total slide count when no --deck is provided (default: 20).",
+    )
+    parser.add_argument(
+        "--slide",
+        type=int,
+        default=None,
+        help="Initial current slide number (default: 1).",
+    )
+    parser.add_argument(
+        "--jump-mode",
+        choices=sorted(VALID_JUMP_MODES),
+        default=None,
+        help="How jumping to slide N works: digits_enter (PowerPoint/Impress/Slides) or relative_steps (PDF viewers).",
     )
     parser.add_argument(
         "--host",
@@ -182,6 +208,14 @@ def run_doctor(*, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> int:
 
     hs_cap = detect_hotspot_capability()
     print(f"Hotspot:         {hs_cap.mode} ({hs_cap.summary})")
+
+    inspector = WindowInspector()
+    win_source = inspector.detect_source_name()
+    win = inspector.get_active_window(force_refresh=True)
+    win_desc = f"{win.app_id or '?'} | {win.title}" if win.title or win.app_id else "no active window detected"
+    print(f"Window tracker:  {win_source} ({win_desc[:70]})")
+    if sys.platform == "darwin":
+        print(f"macOS Access.:   {'granted' if is_macos_accessibility_trusted() else 'NOT granted'}")
     print("-" * 48)
     print("Diagnostics complete (no server started). Run without --doctor to start and display the URL + QR code.")
     return 0
@@ -210,20 +244,44 @@ def main(argv: Sequence[str] | None = None) -> int:
             profile=args.profile,
             backend=args.backend,
             auto_ydotoold=False if args.no_ydotoold else None,
+            total_slides=args.slides,
+            initial_slide=args.slide,
+            jump_mode=args.jump_mode,
+            deck_path=args.deck,
         )
     except ConfigError as exc:
         logger.error("Configuration error: %s", exc)
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
 
+    deck: PresentationDeck | None = None
+    if config.deck_path:
+        try:
+            deck = load_deck(config.deck_path)
+            logger.info("Loaded deck %s (%d slides)", deck.source_path.name, deck.total_slides)
+        except DeckError as exc:
+            logger.error("Deck error: %s", exc)
+            print(f"Deck error: {exc}", file=sys.stderr)
+            return 2
+
+    window_inspector = WindowInspector()
+    presentation_state = PresentationState(
+        total_slides=config.total_slides,
+        current_slide=config.initial_slide,
+        jump_mode=config.jump_mode,
+        deck=deck,
+    )
+
     logger.debug(
-        "Starting with platform=%s session=%s profile=%s backend=%s host=%s port=%s",
+        "Mode debug: platform=%s session=%s profile=%s hud=%s backend=%s jump_mode=%s slides=%d window_source=%s",
         sys.platform,
         os.environ.get("XDG_SESSION_TYPE", ""),
         config.profile,
+        config.presentation_hud,
         config.backend,
-        config.host,
-        config.port,
+        presentation_state.jump_mode,
+        presentation_state.total_slides,
+        window_inspector.detect_source_name(),
     )
 
     try:
@@ -238,10 +296,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         server = create_server(
             config,
             backend,
-            on_client_locked=lambda ip: print(f"[SECURE] Remote locked to device IP: {ip}"),
+            on_client_locked=lambda tag: print(f"[SECURE] Remote locked to device: {tag}"),
+            presentation=presentation_state,
+            window_inspector=window_inspector,
         )
     except OSError as exc:
         backend.stop()
+        if deck is not None:
+            deck.close()
         logger.error("Server bind failed on %s:%s: %s", config.host, config.port, exc)
         print(f"Failed to bind server on {config.host}:{config.port}: {exc}", file=sys.stderr)
         return 1
@@ -269,6 +331,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             hs_res = candidate_hs.start()
             if hs_res.started:
                 hotspot_session = candidate_hs
+                server.state.hotspot_info = {
+                    "ssid": hs_res.ssid,
+                    "ap_iface": hs_res.ap_iface,
+                    "ap_ip": hs_res.ap_ip,
+                    "passthrough": hs_res.passthrough,
+                }
                 if hs_res.ap_ip:
                     display_ip = hs_res.ap_ip
                 if hs_res.ap_iface:
@@ -337,6 +405,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         signal.signal(signal.SIGTERM, previous_sigterm)
         server.server_close()
         backend.stop()
+        if deck is not None:
+            deck.close()
         if fw_session is not None and not fw_session.close():
             print(
                 f"[FIREWALL] Note: could not auto-remove temporary port {actual_port}; "

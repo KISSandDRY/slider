@@ -8,6 +8,11 @@ A lightweight, secure, cross-platform Wi-Fi remote control that turns your phone
   - **Windows:** Uses native Win32 `SendInput` via Python `ctypes` (no extra packages needed).
   - **Linux (Wayland):** Uses `ydotool` and **automatically starts & cleans up `ydotoold`** in the background when no daemon is running — no extra terminal window required. Also supports `wtype` as an option.
   - **Linux (X11):** Uses `xdotool`.
+  - **macOS:** Uses native CoreGraphics `CGEvent` via `ctypes` (with `osascript` fallback for media/volume keys).
+- **Rich Presentation Mode (`presentation` profile):**
+  - Displays the active desktop window title, mini app icon, and live slide counter (`Slide X / Y`), plus a **Jump to Slide** control and an **All Slides** overview grid (supporting `.pptx`/`.odp`/`.pdf` via `--deck`, optional PDF/LibreOffice thumbnails, or custom `--slides N`).
+- **Client Device Telemetry & Debug Drawer:**
+  - Logs client IP, hostname (via non-blocking DNS + DHCP lease lookup), MAC address (via ARP/neighbor table), and device/browser hint, plus an in-app `ⓘ` Debug drawer (`/api/debug`).
 - **General & Customizable:**
   - Built-in profiles: `presentation` (default), `simple`, `media`, and `navigation`.
   - Custom `.toml` or `.json` layouts with custom buttons, colors, icons, sizes, and key combinations (e.g. `["ctrl", "f5"]`).
@@ -54,8 +59,15 @@ uv sync --extra qr
 ## Usage Examples
 
 ```bash
-# Default presentation remote (Prev, Next, Start/F5, Black/B, Esc)
+# Default presentation remote (Prev, Next, Start/F5, Black/B, Esc + slide tracker & All Slides grid)
 python main.py
+
+# Load slide titles & thumbnails from a deck file (.pptx, .odp, or .pdf)
+python main.py --deck slides.pptx
+python main.py --deck talk.pdf --jump-mode relative_steps
+
+# Set slide count manually when not passing --deck
+python main.py --slides 25 --slide 1
 
 # Classic 2-button Left/Right layout
 python main.py --profile simple
@@ -177,6 +189,12 @@ Campus, corporate, and conference Wi-Fi networks often enable **AP/Client Isolat
      ```
 - **UAC note:** Windows blocks `SendInput` from controlling elevated (Administrator) windows unless `python` is also running with the same privilege level.
 
+### macOS
+
+- Uses CoreGraphics `CGEvent` via Python `ctypes` (no extra installs needed), with `osascript` for media/volume keys.
+- Grant **Accessibility** permission to your terminal/Python app in **System Settings → Privacy & Security → Accessibility**.
+- Run `python3 main.py --doctor` to verify Accessibility and active window tracking (`System Events`).
+
 ## Project Structure
 
 ```text
@@ -186,14 +204,17 @@ phone_slider/
 ├── src/phone_slider/
 │   ├── _priv.py                # Shared privilege-elevation helpers
 │   ├── cli.py                  # Argument parsing & lifecycle management
+│   ├── client_info.py          # Non-blocking IP -> hostname, MAC, and User-Agent resolver
 │   ├── config.py               # Profiles, validation, TOML/JSON loader
-│   ├── firewall.py             # Cross-distro Linux & Windows firewall advisor
+│   ├── firewall.py             # Cross-distro Linux, Windows & macOS firewall advisor
 │   ├── hotspot.py              # Temporary Wi-Fi hotspot & AP+STA capability checks
 │   ├── network.py              # Offline-safe LAN IP & QR helpers
+│   ├── presentation.py         # .pptx/.odp/.pdf deck loader, thumbnails, and jump state
 │   ├── qr.py                   # Built-in pure-Python QR code encoder
 │   ├── server.py               # ThreadingHTTPServer & auth/API routing
-│   ├── backends/               # Windows SendInput, Linux ydotool/xdotool/wtype, Mock
-│   └── web/                    # Mobile HTML/CSS/JS remote UI
+│   ├── window_info.py          # Cross-platform active window title/icon inspector
+│   ├── backends/               # Windows SendInput, macOS CGEvent, Linux ydotool/xdotool/wtype, Mock
+│   └── web/                    # Mobile HTML/CSS/JS remote UI & SVG favicon
 └── tests/                      # Automated unit & integration tests
 ```
 
