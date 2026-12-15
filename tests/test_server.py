@@ -1364,6 +1364,55 @@ class ServerTests(unittest.TestCase):
                 srv.server_close()
                 thread.join(timeout=2)
 
+    def test_http_presence_and_admin_navigation_do_not_mark_left(self) -> None:
+        from phone_slider import state as state_mod
+        from phone_slider.server import ServerState
+
+        cfg = RemoteConfig(
+            host="127.0.0.1",
+            port=0,
+            token="pres-tok",
+            profile="presentation",
+            lock_ip=False,
+        )
+        state = ServerState(config=cfg, backend=MockBackend())
+        try:
+            # 1. Client opens Remote UI and establishes SSE stream sub1
+            self.assertTrue(state.authorize("pres-tok", "203.0.113.55", user_agent="Android"))
+            sub1 = state.event_bus.subscribe()
+            state.register_sse(sub1, "203.0.113.55")
+
+            # 2. Client navigates to /admin (new authorized HTTP request arrives before old sub1 finishes closing)
+            self.assertTrue(state.authorize("pres-tok", "203.0.113.55", user_agent="Android"))
+            state.unregister_sse(sub1)
+            sub1.close()
+
+            snap = state.get_admin_snapshot()
+            entry = next(c for c in snap["clients"] if c["ip"] == "203.0.113.55")
+            self.assertTrue(entry["online"])
+            self.assertFalse(entry["left"])
+
+            # 3. Once HTTP presence ages past HTTP_PRESENCE_TTL_S with no requests, client becomes Left
+            with state._ws_lock:
+                ts, seq = state._http_last_seen["203.0.113.55"]
+                state._http_last_seen["203.0.113.55"] = (
+                    ts - (state_mod.HTTP_PRESENCE_TTL_S + 2.0),
+                    seq,
+                )
+            snap_expired = state.get_admin_snapshot()
+            entry_exp = next(c for c in snap_expired["clients"] if c["ip"] == "203.0.113.55")
+            self.assertFalse(entry_exp["online"])
+            self.assertTrue(entry_exp["left"])
+
+            # 4. Next /admin poll immediately restores Online status
+            self.assertTrue(state.authorize("pres-tok", "203.0.113.55", user_agent="Android"))
+            snap_back = state.get_admin_snapshot()
+            entry_back = next(c for c in snap_back["clients"] if c["ip"] == "203.0.113.55")
+            self.assertTrue(entry_back["online"])
+            self.assertFalse(entry_back["left"])
+        finally:
+            state.close()
+
 
 if __name__ == "__main__":
     unittest.main()

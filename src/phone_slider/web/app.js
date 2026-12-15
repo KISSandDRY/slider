@@ -156,7 +156,6 @@ function getActiveModal() {
   const candidates = [
     slidesModal,
     pointerCtrl ? pointerCtrl.modalElement : null,
-    adminCtrl ? adminCtrl.modalElement : null,
     adminCtrl ? adminCtrl.transferModalElement : null,
     adminCtrl ? adminCtrl.inviteModalElement : null,
   ];
@@ -201,9 +200,6 @@ function closeModal(modalEl, { fromDrag = false, fromPopstate = false } = {}) {
   }
   if (!fromPopstate && !isAdminRoute && modalEl.id && history.state && history.state.psModal === modalEl.id) {
     history.back();
-  }
-  if (adminCtrl && modalEl === adminCtrl.modalElement && !isAdminRoute) {
-    adminCtrl.stopPolling();
   }
   const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const sheet = modalEl.querySelector(".modal-sheet");
@@ -283,6 +279,11 @@ const presenterCtrl = createPresenterController({
       adminCtrl.handleTransferPrompt(pending);
     }
   },
+  onAdminStateChanged() {
+    if (isAdminRoute && adminCtrl) {
+      adminCtrl.refreshIfOpen();
+    }
+  },
 });
 
 const pointerCtrl = createPointerController({
@@ -317,6 +318,11 @@ adminCtrl = createAdminController({
     swipeHintEl.hidden = true;
     presenterCtrl.hideAll();
     pointerCtrl.hideAll();
+  },
+  onAdminAuthChange(isAdmin) {
+    if (isAdmin && !presenterCtrl.hasEventSource()) {
+      presenterCtrl.connectEvents();
+    }
   },
 });
 

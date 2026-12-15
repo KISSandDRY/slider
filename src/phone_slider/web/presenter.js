@@ -28,6 +28,7 @@ export function createPresenterController({
   onAdminChange,
   onBlackChange,
   onTransferChange,
+  onAdminStateChanged,
 }) {
   const presenterBar = document.getElementById("presenter-bar");
   const windowIconEl = document.getElementById("window-icon");
@@ -624,7 +625,11 @@ export function createPresenterController({
                 syncPreviewForState(data);
               }
             }
-            fetchState();
+            if (presentationHud || pointerMode) {
+              fetchState();
+            } else if (onAdminStateChanged) {
+              onAdminStateChanged();
+            }
           }
           setStatus("connected");
         } catch (_) {}

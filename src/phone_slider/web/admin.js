@@ -47,16 +47,14 @@ export function createAdminController({
   titleEl,
   controlsEl,
   hideRemoteUi,
+  onAdminAuthChange,
 }) {
   const adminBtn = document.getElementById("admin-btn");
-  const adminModal = document.getElementById("admin-modal");
   const adminPage = document.getElementById("admin-page");
   const adminPageHost = document.getElementById("admin-page-host");
-  const adminModalHost = document.getElementById("admin-modal-host");
   const adminConsolePanel = document.getElementById("admin-console-panel");
   const adminBackLink = document.getElementById("admin-back-link");
   const adminDeniedBack = document.getElementById("admin-denied-back");
-  const adminOpenFullLink = document.getElementById("admin-open-full-link");
   const adminLogoutBtn = document.getElementById("admin-logout-btn");
   const adminLoginCard = document.getElementById("admin-login-card");
   const adminLoginForm = document.getElementById("admin-login-form");
@@ -136,11 +134,19 @@ export function createAdminController({
     isCurrentAdmin = next;
     if (!isAdminRoute) {
       adminBtn.hidden = !isCurrentAdmin;
-      if (!isCurrentAdmin && !adminModal.hidden) {
-        stopPolling();
-        if (closeModal) {
-          closeModal(adminModal);
-        }
+      if (isCurrentAdmin) {
+        adminBtn.href = `${basePath}/admin`;
+      }
+    } else if (!isCurrentAdmin) {
+      stopPolling();
+      adminPageHost.hidden = true;
+      adminLogoutBtn.hidden = true;
+      if (adminMode === "password") {
+        adminLoginCard.hidden = false;
+        adminDeniedCard.hidden = true;
+      } else {
+        adminLoginCard.hidden = true;
+        adminDeniedCard.hidden = false;
       }
     }
   }
@@ -782,7 +788,7 @@ export function createAdminController({
       if (document.visibilityState !== "visible") {
         return;
       }
-      if (!isAdminRoute && adminModal.hidden) {
+      if (!isAdminRoute || !isCurrentAdmin) {
         return;
       }
       loadAdminState({ includeLogs: activeAdminTab === "logs" });
@@ -794,13 +800,6 @@ export function createAdminController({
     adminPollTimer = null;
   }
 
-  function mountAdminPanel(targetHost) {
-    if (adminConsolePanel.parentElement !== targetHost) {
-      targetHost.appendChild(adminConsolePanel);
-    }
-    setAdminTab(activeAdminTab);
-  }
-
   function renderAdminRoute(config) {
     isCurrentAdmin = Boolean(config.is_admin);
     adminMode = config.admin_mode || "first";
@@ -810,7 +809,6 @@ export function createAdminController({
     adminBtn.hidden = true;
     controlsEl.hidden = true;
     adminPage.hidden = false;
-    adminOpenFullLink.hidden = true;
     adminBackLink.href = `${basePath}/`;
     adminDeniedBack.href = `${basePath}/`;
 
@@ -819,13 +817,19 @@ export function createAdminController({
       adminDeniedCard.hidden = true;
       adminPageHost.hidden = false;
       adminLogoutBtn.hidden = adminMode !== "password";
-      mountAdminPanel(adminPageHost);
+      setAdminTab(activeAdminTab);
       loadAdminState({ includeLogs: true });
       startAdminPolling();
+      if (onAdminAuthChange) {
+        onAdminAuthChange(true);
+      }
       return;
     }
 
     stopPolling();
+    if (onAdminAuthChange) {
+      onAdminAuthChange(false);
+    }
     adminPageHost.hidden = true;
     adminLogoutBtn.hidden = true;
     if (adminMode === "password") {
@@ -838,14 +842,6 @@ export function createAdminController({
     }
   }
 
-  adminBtn.addEventListener("click", () => {
-    adminOpenFullLink.hidden = false;
-    adminOpenFullLink.href = `${basePath}/admin`;
-    mountAdminPanel(adminModalHost);
-    openModal(adminModal, adminBtn);
-    loadAdminState({ includeLogs: true });
-    startAdminPolling();
-  });
   adminRefreshBtn.addEventListener("click", () => loadAdminState({ includeLogs: true }));
 
   adminConsolePanel.querySelectorAll("[data-admin-tab]").forEach((btn) => {
@@ -1161,6 +1157,7 @@ export function createAdminController({
       isCurrentAdmin = Boolean(config.is_admin);
       adminMode = config.admin_mode || "first";
       myClientIp = config.client_ip || "";
+      adminBtn.href = `${basePath}/admin`;
       adminBtn.hidden = !isCurrentAdmin;
       adminPage.hidden = true;
       controlsEl.hidden = false;
@@ -1170,14 +1167,12 @@ export function createAdminController({
     renderAdminRoute,
     stopPolling,
     isModalOpen: () =>
-      !adminModal.hidden ||
       Boolean(transferModal && !transferModal.hidden) ||
       Boolean(inviteModal && !inviteModal.hidden),
-    modalElement: adminModal,
     transferModalElement: transferModal,
     inviteModalElement: inviteModal,
     refreshIfOpen() {
-      if ((isAdminRoute && isCurrentAdmin) || !adminModal.hidden) {
+      if (isAdminRoute && isCurrentAdmin) {
         loadAdminState({ includeLogs: activeAdminTab === "logs" });
       }
     },

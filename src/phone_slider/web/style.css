@@ -186,6 +186,7 @@ body {
   cursor: pointer;
   display: grid;
   place-items: center;
+  text-decoration: none;
 }
 
 .icon-pill[hidden],
