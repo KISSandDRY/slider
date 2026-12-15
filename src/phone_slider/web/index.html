@@ -42,23 +42,6 @@
     </button>
   </section>
 
-  <section id="presenter-tools" class="presenter-tools" hidden>
-    <div class="presenter-tools-bar">
-      <button id="notes-toggle-btn" class="notes-toggle-btn" type="button" aria-expanded="false" aria-controls="speaker-notes-card">
-        <span id="notes-toggle-label">Speaker Notes</span>
-        <span id="notes-dot" class="notes-dot" hidden aria-hidden="true"></span>
-      </button>
-      <div class="rehearsal-timer" role="group" aria-label="Rehearsal timer">
-        <button id="timer-toggle-btn" class="timer-btn" type="button" title="Tap to start or pause timer" aria-pressed="false">
-          <span aria-hidden="true">⏱</span>
-          <span id="timer-display">00:00</span>
-        </button>
-        <button id="timer-reset-btn" class="timer-reset-btn" type="button" title="Reset timer" aria-label="Reset timer" hidden>↺</button>
-      </div>
-    </div>
-    <div id="speaker-notes-card" class="speaker-notes-card" hidden>No speaker notes on this slide.</div>
-  </section>
-
   <section id="preview-card" class="preview-card" hidden>
     <div id="preview-empty" class="preview-empty" hidden>Preview unavailable for current window</div>
     <div id="preview-black" class="preview-black" hidden>Screen blacked</div>
@@ -150,6 +133,20 @@
         </label>
       </div>
       <div id="slides-grid" class="slides-grid"></div>
+    </div>
+  </div>
+
+  <div id="notes-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="notes-modal-title" hidden>
+    <div class="modal-backdrop" data-close="notes-modal"></div>
+    <div class="modal-sheet notes-sheet">
+      <div class="modal-header">
+        <div class="notes-header-title">
+          <h2 id="notes-modal-title">Speaker Notes</h2>
+          <span id="notes-slide-badge" class="notes-slide-badge">Slide 1</span>
+        </div>
+        <button class="modal-close" type="button" data-close="notes-modal" aria-label="Close">✕</button>
+      </div>
+      <div id="speaker-notes-body" class="speaker-notes-body is-empty">No speaker notes on this slide.</div>
     </div>
   </div>
 
