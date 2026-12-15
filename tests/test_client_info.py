@@ -86,6 +86,30 @@ class ClientInfoTests(unittest.TestCase):
         ips = {c["ip"] for c in resolver.snapshot_all()}
         self.assertEqual(ips, {"10.0.0.2", "10.0.0.3"})
 
+    def test_linux_hot_path_throttles_local_mac_and_lease_lookups(self) -> None:
+        mac_calls = 0
+        lease_calls = 0
+
+        def count_mac(_ip: str) -> None:
+            nonlocal mac_calls
+            mac_calls += 1
+
+        def count_lease(_ip: str) -> None:
+            nonlocal lease_calls
+            lease_calls += 1
+
+        resolver = ClientResolver(
+            platform="linux",
+            ttl_seconds=60.0,
+            enable_dns=False,
+            mac_lookup=count_mac,
+            lease_lookup=count_lease,
+        )
+        for _ in range(25):
+            resolver.observe("10.42.0.99", action_id="mouse:move")
+        self.assertEqual(mac_calls, 1)
+        self.assertEqual(lease_calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

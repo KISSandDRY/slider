@@ -84,6 +84,7 @@ class PhoneSliderHTTPServer(ThreadingHTTPServer):
 
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 64
 
     def __init__(
         self,
@@ -930,12 +931,22 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                         HTTPStatus.BAD_REQUEST, {"ok": False, "error": "'dx' and 'dy' must be integers"}
                     )
                     return
-                self.server.state.move_mouse(
-                    max(-500, min(500, raw_dx)),
-                    max(-500, min(500, raw_dy)),
-                    client_ip=client_ip,
-                    user_agent=user_agent,
-                )
+                dx = max(-500, min(500, raw_dx))
+                dy = max(-500, min(500, raw_dy))
+                if body.get("q") is True:
+                    self.server.state.queue_mouse_move(
+                        dx,
+                        dy,
+                        client_ip=client_ip,
+                        user_agent=user_agent,
+                    )
+                else:
+                    self.server.state.move_mouse(
+                        dx,
+                        dy,
+                        client_ip=client_ip,
+                        user_agent=user_agent,
+                    )
                 self._send_json(HTTPStatus.OK, {"ok": True})
                 return
 
@@ -952,11 +963,19 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                         HTTPStatus.BAD_REQUEST, {"ok": False, "error": "'dy' must be an integer"}
                     )
                     return
-                self.server.state.scroll_mouse(
-                    max(-20, min(20, raw_dy)),
-                    client_ip=client_ip,
-                    user_agent=user_agent,
-                )
+                dy = max(-20, min(20, raw_dy))
+                if body.get("q") is True:
+                    self.server.state.queue_mouse_scroll(
+                        dy,
+                        client_ip=client_ip,
+                        user_agent=user_agent,
+                    )
+                else:
+                    self.server.state.scroll_mouse(
+                        dy,
+                        client_ip=client_ip,
+                        user_agent=user_agent,
+                    )
                 self._send_json(HTTPStatus.OK, {"ok": True})
                 return
         except BackendError as exc:

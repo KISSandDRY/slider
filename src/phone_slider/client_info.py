@@ -32,6 +32,7 @@ class ClientIdentity:
     request_count: int = 0
     last_action: str | None = None
     _resolved_at: float = 0.0
+    _local_probed_at: float = 0.0
     _resolving: bool = False
 
     def format_log_tag(self) -> str:
@@ -252,8 +253,8 @@ class ClientResolver:
             if action_id is not None:
                 entry.last_action = action_id
 
-            if self._platform.startswith("linux"):
-                # Reading /proc/net/arp and lease files is sub-millisecond and safe inline.
+            if self._platform.startswith("linux") and (now - entry._local_probed_at) >= self._ttl:
+                entry._local_probed_at = now
                 if entry.mac is None:
                     entry.mac = self._mac_lookup(ip)
                 if entry.hostname is None:
@@ -285,14 +286,21 @@ class ClientResolver:
         return snapshot
 
     def _enrich_async(self, ip: str) -> None:
-        mac = self._mac_lookup(ip)
-        hostname = self._lease_lookup(ip)
+        now = time.time()
+        with self._lock:
+            entry = self._clients.get(ip)
+            already_probed = entry is not None and (now - entry._local_probed_at) < self._ttl
+            cur_mac = entry.mac if entry is not None else None
+            cur_host = entry.hostname if entry is not None else None
+        mac = cur_mac if (already_probed or cur_mac is not None) else self._mac_lookup(ip)
+        hostname = cur_host if (already_probed or cur_host is not None) else self._lease_lookup(ip)
         if not hostname and self._enable_dns:
             hostname = self._dns_lookup(ip)
         now = time.time()
         with self._lock:
             entry = self._clients.get(ip)
             if entry is not None:
+                entry._local_probed_at = max(entry._local_probed_at, now)
                 if mac:
                     entry.mac = mac
                 if hostname:

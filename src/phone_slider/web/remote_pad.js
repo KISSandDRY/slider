@@ -12,6 +12,7 @@ export function createPointerController({
   openModal,
   closeModal,
   onLaserOpen,
+  onTouchEnsureWs,
 }) {
   const pointerPanel = document.getElementById("pointer-panel");
   const pointerSurface = document.getElementById("pointer-surface");
@@ -118,7 +119,7 @@ export function createPointerController({
           const dy = Math.round(accumDy);
           accumDx -= dx;
           accumDy -= dy;
-          await postMouse("move", { dx, dy });
+          await postMouse("move", { dx, dy, q: true });
         }
       } finally {
         moveInFlight = false;
@@ -134,7 +135,7 @@ export function createPointerController({
         while (Math.trunc(scrollAccum) !== 0) {
           const scrollSteps = Math.trunc(scrollAccum);
           scrollAccum -= scrollSteps;
-          await postMouse("scroll", { dy: scrollSteps });
+          await postMouse("scroll", { dy: scrollSteps, q: true });
         }
       } finally {
         scrollInFlight = false;
@@ -187,6 +188,9 @@ export function createPointerController({
         "touchstart",
         (e) => {
           e.preventDefault();
+          if (onTouchEnsureWs) {
+            onTouchEnsureWs();
+          }
           activeFingers = e.touches.length;
           maxFingers = Math.max(maxFingers, activeFingers);
           if (activeFingers === 1) {

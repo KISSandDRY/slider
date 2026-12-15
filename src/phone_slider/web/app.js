@@ -49,6 +49,7 @@ function setMutedState(muted) {
 let controlWs = null;
 let wsReconnectTimer = null;
 let wsRetryMs = 800;
+let lastWsAttemptAt = 0;
 let swipeConfig = { left: null, right: null };
 let touchStartX = null;
 let touchStartY = null;
@@ -263,12 +264,17 @@ const pointerCtrl = createPointerController({
   isWsOpen,
   postJson: postControlJson,
   setStatus,
-  showToast,
   haptic,
   openModal,
   closeModal,
   onLaserOpen() {
     connectControlSocket();
+  },
+  onTouchEnsureWs() {
+    if (!isWsOpen() && Date.now() - lastWsAttemptAt > 1200) {
+      wsRetryMs = 800;
+      connectControlSocket();
+    }
   },
 });
 
@@ -295,6 +301,7 @@ function connectControlSocket() {
     return;
   }
   clearTimeout(wsReconnectTimer);
+  lastWsAttemptAt = Date.now();
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   const ws = new WebSocket(`${proto}//${window.location.host}${basePath}/ws`);
   controlWs = ws;
@@ -302,6 +309,11 @@ function connectControlSocket() {
   ws.onopen = () => {
     wsRetryMs = 800;
     setStatus("connected");
+  };
+  ws.onerror = () => {
+    try {
+      ws.close();
+    } catch (_) {}
   };
   ws.onmessage = (evt) => {
     try {
@@ -494,6 +506,7 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") {
     requestWakeLock();
     refreshHealth();
+    wsRetryMs = 800;
     connectControlSocket();
     if (presenterCtrl.isHudEnabled() || pointerCtrl.isEnabled()) {
       presenterCtrl.fetchState();

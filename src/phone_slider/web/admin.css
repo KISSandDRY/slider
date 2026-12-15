@@ -368,6 +368,35 @@
   gap: 6px;
 }
 
+.client-filter-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.filter-chip {
+  background: var(--surface-2);
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  min-height: 34px;
+  padding: 4px 11px;
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.filter-chip.active {
+  background: rgba(59, 130, 246, 0.22);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+.filter-chip:active {
+  transform: scale(0.97);
+}
+
 .transfer-pending-bar {
   display: flex;
   align-items: center;

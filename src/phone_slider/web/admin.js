@@ -64,7 +64,7 @@ export function createAdminController({
   const adminLoginError = document.getElementById("admin-login-error");
   const adminDeniedCard = document.getElementById("admin-denied-card");
   const adminClientsListEl = document.getElementById("admin-clients-list");
-  const adminClientFilterEl = document.getElementById("admin-client-filter");
+  const adminClientFiltersEl = document.getElementById("admin-client-filters");
   const adminClientSearchEl = document.getElementById("admin-client-search");
   const adminMuteAllBtn = document.getElementById("admin-mute-all-btn");
   const adminLogLevelEl = document.getElementById("admin-log-level");
@@ -99,6 +99,15 @@ export function createAdminController({
   let cachedClients = [];
   let cachedLogs = [];
   let adminPollInFlight = false;
+  const activeClientFilters = new Set();
+
+  const FILTER_CONFLICTS = {
+    online: ["offline"],
+    offline: ["online"],
+    muted: ["unmuted"],
+    unmuted: ["muted", "banned"],
+    banned: ["unmuted"],
+  };
 
   try {
     const savedTab = sessionStorage.getItem(ADMIN_TAB_KEY);
@@ -273,23 +282,35 @@ export function createAdminController({
     renderFilteredClients();
   }
 
+  function syncFilterButtons() {
+    if (!adminClientFiltersEl) {
+      return;
+    }
+    const isAll = activeClientFilters.size === 0;
+    adminClientFiltersEl.querySelectorAll("[data-client-filter]").forEach((btn) => {
+      const key = btn.getAttribute("data-client-filter");
+      const active = key === "all" ? isAll : activeClientFilters.has(key);
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    });
+  }
+
   function renderFilteredClients() {
-    const statusFilter = adminClientFilterEl ? adminClientFilterEl.value : "all";
     const query = (adminClientSearchEl ? adminClientSearchEl.value : "").trim().toLowerCase();
     const filtered = cachedClients.filter((client) => {
-      if (statusFilter === "online" && !client.online) {
+      if (activeClientFilters.has("online") && !client.online) {
         return false;
       }
-      if (statusFilter === "offline" && client.online) {
+      if (activeClientFilters.has("offline") && client.online) {
         return false;
       }
-      if (statusFilter === "muted" && !client.muted) {
+      if (activeClientFilters.has("muted") && !client.muted) {
         return false;
       }
-      if (statusFilter === "banned" && !client.banned) {
+      if (activeClientFilters.has("unmuted") && (client.muted || client.banned)) {
         return false;
       }
-      if (statusFilter === "active" && (client.muted || client.banned)) {
+      if (activeClientFilters.has("banned") && !client.banned) {
         return false;
       }
       if (query) {
@@ -652,8 +673,22 @@ export function createAdminController({
     });
   });
 
-  if (adminClientFilterEl) {
-    adminClientFilterEl.addEventListener("change", renderFilteredClients);
+  if (adminClientFiltersEl) {
+    adminClientFiltersEl.querySelectorAll("[data-client-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const key = btn.getAttribute("data-client-filter");
+        if (!key || key === "all") {
+          activeClientFilters.clear();
+        } else if (activeClientFilters.has(key)) {
+          activeClientFilters.delete(key);
+        } else {
+          (FILTER_CONFLICTS[key] || []).forEach((other) => activeClientFilters.delete(other));
+          activeClientFilters.add(key);
+        }
+        syncFilterButtons();
+        renderFilteredClients();
+      });
+    });
   }
   if (adminClientSearchEl) {
     adminClientSearchEl.addEventListener("input", renderFilteredClients);

@@ -1203,6 +1203,33 @@ class ServerTests(unittest.TestCase):
                     self.assertEqual(resp.status, 400)
                 finally:
                     conn.close()
+
+            # Coalesced HTTP mouse move/scroll fallback (q=True) queues through mouse worker
+            conn = http.client.HTTPConnection("127.0.0.1", remote_srv.server_address[1], timeout=3)
+            try:
+                conn.request(
+                    "POST",
+                    "/rem-tok/api/mouse/move",
+                    body=json.dumps({"dx": 5, "dy": -3, "q": True}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                resp_m = conn.getresponse()
+                self.assertEqual(resp_m.status, 200)
+                resp_m.read()
+                conn.request(
+                    "POST",
+                    "/rem-tok/api/mouse/scroll",
+                    body=json.dumps({"dy": 2, "q": True}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                resp_s = conn.getresponse()
+                self.assertEqual(resp_s.status, 200)
+                resp_s.read()
+            finally:
+                conn.close()
+            time.sleep(0.08)
+            self.assertEqual(remote_srv.state.backend.mouse_moves, [(5, -3)])
+            self.assertEqual(remote_srv.state.backend.mouse_scrolls, [2])
         finally:
             remote_srv.state.close()
             remote_srv.shutdown()
