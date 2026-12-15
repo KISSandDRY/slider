@@ -1236,6 +1236,134 @@ class ServerTests(unittest.TestCase):
             remote_srv.server_close()
             remote_thread.join(timeout=2)
 
+    def test_join_policy_trust_store_ip_lock_and_invite_qr(self) -> None:
+        from phone_slider.trust_store import TrustStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            trust_path = Path(tmp) / "trust.json"
+            store = TrustStore(trust_path)
+            cfg = RemoteConfig(
+                host="127.0.0.1",
+                port=0,
+                token="policy-tok",
+                profile="remote",
+                lock_ip=True,
+                admin_mode="first",
+                join_policy="allow",
+            )
+            srv = create_server(cfg, MockBackend(), trust_store=store, invite_url="https://10.0.0.5:41458/policy-tok/")
+            state = srv.state
+            state.client_resolver._mac_lookup = lambda ip: {
+                "203.0.113.10": "aa:11:22:33:44:10",
+                "203.0.113.20": "aa:11:22:33:44:20",
+                "203.0.113.30": "aa:11:22:33:44:30",
+                "203.0.113.40": "aa:11:22:33:44:40",
+            }.get(ip)
+
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            try:
+                # 1. Host (127.0.0.1) connects under lock_ip=True; token never leaks in /api/config
+                conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=3)
+                try:
+                    conn.request("GET", "/policy-tok/api/config")
+                    cfg_r = conn.getresponse()
+                    self.assertEqual(cfg_r.status, 200)
+                    cfg_raw = cfg_r.read().decode()
+                    self.assertNotIn("policy-tok", cfg_raw)
+
+                    # Second IP blocked while lock_ip=True is held by host loopback
+                    self.assertFalse(state.authorize("policy-tok", "203.0.113.20"))
+
+                    # Admin POST /api/admin/ip-lock disables lock_ip at runtime
+                    conn.request(
+                        "POST",
+                        "/policy-tok/api/admin/ip-lock",
+                        body=json.dumps({"lock_ip": False}).encode(),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    r = conn.getresponse()
+                    self.assertEqual(r.status, 200)
+                    data = json.loads(r.read().decode())
+                    self.assertFalse(data["lock_ip"])
+
+                    # GET /api/admin/invite returns full invite URL & crisp QR SVG
+                    conn.request("GET", "/policy-tok/api/admin/invite")
+                    inv_r = conn.getresponse()
+                    self.assertEqual(inv_r.status, 200)
+                    inv = json.loads(inv_r.read().decode())
+                    self.assertEqual(inv["url"], "https://10.0.0.5:41458/policy-tok/")
+                    self.assertIn("<svg", inv["qr_svg"])
+
+                    # Switch default join policy -> "muted"
+                    conn.request(
+                        "POST",
+                        "/policy-tok/api/admin/policy",
+                        body=json.dumps({"policy": "muted"}).encode(),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    pr = conn.getresponse()
+                    self.assertEqual(pr.status, 200)
+                    self.assertEqual(json.loads(pr.read().decode())["join_policy"], "muted")
+                finally:
+                    conn.close()
+
+                # First LAN client (.10) claims automatic admin role and stays unmuted
+                self.assertTrue(state.authorize("policy-tok", "203.0.113.10", user_agent="Chrome"))
+                self.assertEqual(state.admin_ip, "203.0.113.10")
+                self.assertFalse(state.is_client_muted("203.0.113.10"))
+
+                # Non-admin check: in password mode unauthenticated caller gets 403 on invite/policy
+                prev_mode = cfg.admin_mode
+                cfg.admin_mode = "password"
+                try:
+                    conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=3)
+                    try:
+                        conn.request("GET", "/policy-tok/api/admin/invite")
+                        self.assertEqual(conn.getresponse().status, 403)
+                    finally:
+                        conn.close()
+                finally:
+                    cfg.admin_mode = prev_mode
+
+                # Second LAN client (.20) joins muted by policy=muted
+                self.assertTrue(state.authorize("policy-tok", "203.0.113.20", user_agent="Safari"))
+                self.assertTrue(state.is_client_muted("203.0.113.20"))
+
+                # Trusting .20 unmutes immediately & persists to JSON
+                state.trust_client(ip="203.0.113.20", trusted=True)
+                self.assertFalse(state.is_client_muted("203.0.113.20"))
+                self.assertTrue(TrustStore(trust_path).is_trusted("aa:11:22:33:44:20"))
+
+                # 3. Switch policy -> "reject": blocks newcomer .30, allows existing .20 and pre-trusted MAC .40
+                state.set_join_policy("reject")
+                self.assertFalse(state.authorize("policy-tok", "203.0.113.30"))
+                self.assertTrue(state.authorize("policy-tok", "203.0.113.20"))
+
+                store.trust("aa:11:22:33:44:40", label="Co-presenter")
+                self.assertTrue(state.authorize("policy-tok", "203.0.113.40"))
+                self.assertFalse(state.is_client_muted("203.0.113.40"))
+
+                # Fast HTTP 204 mouse fallback endpoint returns 204 with empty body
+                conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=3)
+                try:
+                    conn.request(
+                        "POST",
+                        "/policy-tok/api/mouse/move",
+                        body=json.dumps({"dx": 4, "dy": -2, "q": True, "fast": True}).encode(),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    fr = conn.getresponse()
+                    self.assertEqual(fr.status, 204)
+                    self.assertEqual(fr.read(), b"")
+                finally:
+                    conn.close()
+            finally:
+                state.close()
+                srv.shutdown()
+                srv.server_close()
+                thread.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()

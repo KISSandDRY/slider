@@ -76,6 +76,15 @@ export function createAdminController({
   const adminStatusCardsEl = document.getElementById("admin-status-cards");
   const adminRawEl = document.getElementById("admin-raw");
   const adminRefreshBtn = document.getElementById("admin-refresh-btn");
+  const adminInviteBtn = document.getElementById("admin-invite-btn");
+  const adminJoinPolicyEl = document.getElementById("admin-join-policy");
+  const adminTrustedSection = document.getElementById("admin-trusted-section");
+  const inviteModal = document.getElementById("invite-modal");
+  const inviteLockBanner = document.getElementById("invite-lock-banner");
+  const inviteUnlockBtn = document.getElementById("invite-unlock-btn");
+  const inviteQrFrame = document.getElementById("invite-qr-frame");
+  const inviteUrlInput = document.getElementById("invite-url-input");
+  const inviteCopyBtn = document.getElementById("invite-copy-btn");
   const transferModal = document.getElementById("transfer-modal");
   const transferModalDesc = document.getElementById("transfer-modal-desc");
   const transferAcceptForm = document.getElementById("transfer-accept-form");
@@ -91,6 +100,9 @@ export function createAdminController({
   let adminMode = "first";
   let myClientIp = "";
   let clientsMuted = false;
+  let currentJoinPolicy = "allow";
+  let trustStoreEnabled = true;
+  let cachedTrustedDevices = [];
   let pendingTransferState = null;
   let lastOutcomeKey = "";
   let activePromptTransferId = null;
@@ -179,7 +191,11 @@ export function createAdminController({
     adminRawEl.textContent = JSON.stringify(data, null, 2);
     adminStatusCardsEl.replaceChildren();
     clientsMuted = Boolean(data.clients_muted);
+    currentJoinPolicy = data.join_policy || "allow";
+    trustStoreEnabled = Boolean(data.trust_store_enabled);
+    cachedTrustedDevices = Array.isArray(data.trusted_devices) ? data.trusted_devices : [];
     pendingTransferState = data.pending_transfer || null;
+    syncJoinPolicyUi();
 
     if (data.transfer_outcome) {
       const key = `${data.transfer_outcome.status}:${data.transfer_outcome.target_ip}`;
@@ -196,7 +212,90 @@ export function createAdminController({
       lastOutcomeKey = "";
     }
 
-    if (adminMuteAllBtn) {
+    if (adminJoinPolicyEl) {
+    adminJoinPolicyEl.querySelectorAll("[data-join-policy]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const policy = btn.getAttribute("data-join-policy");
+        if (!policy || policy === currentJoinPolicy) {
+          return;
+        }
+        postAdmin("policy", { policy }, `New joiners policy: ${policy}`, btn);
+      });
+    });
+  }
+
+  async function openInviteModal() {
+    if (!inviteModal) {
+      return;
+    }
+    try {
+      const resp = await fetch(`${basePath}/api/admin/invite`);
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        showToast(data.error || `HTTP ${resp.status}`);
+        return;
+      }
+      if (inviteUrlInput) {
+        inviteUrlInput.value = data.url || "";
+      }
+      if (inviteQrFrame) {
+        inviteQrFrame.replaceChildren();
+        if (data.qr_svg) {
+          const qrImg = document.createElement("img");
+          qrImg.id = "invite-qr-img";
+          qrImg.className = "invite-qr-img";
+          qrImg.alt = "QR code to join remote";
+          qrImg.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(data.qr_svg)}`;
+          inviteQrFrame.appendChild(qrImg);
+          inviteQrFrame.hidden = false;
+        } else {
+          inviteQrFrame.hidden = true;
+        }
+      }
+      if (inviteLockBanner) {
+        inviteLockBanner.hidden = !data.lock_ip;
+      }
+      if (openModal) {
+        openModal(inviteModal, adminInviteBtn);
+      } else {
+        inviteModal.hidden = false;
+      }
+    } catch (_) {
+      showToast("Failed to load invite QR");
+    }
+  }
+
+  if (adminInviteBtn) {
+    adminInviteBtn.addEventListener("click", openInviteModal);
+  }
+  if (inviteUnlockBtn) {
+    inviteUnlockBtn.addEventListener("click", async () => {
+      const res = await postAdmin("ip-lock", { lock_ip: false }, "Multi-device access enabled", inviteUnlockBtn);
+      if (res && inviteLockBanner) {
+        inviteLockBanner.hidden = Boolean(res.lock_ip);
+      }
+    });
+  }
+  if (inviteCopyBtn && inviteUrlInput) {
+    inviteCopyBtn.addEventListener("click", async () => {
+      const val = inviteUrlInput.value;
+      if (!val) return;
+      try {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          await navigator.clipboard.writeText(val);
+        } else {
+          inviteUrlInput.select();
+          document.execCommand("copy");
+        }
+        showToast("Invite URL copied");
+      } catch (_) {
+        inviteUrlInput.select();
+        showToast("Select & copy URL");
+      }
+    });
+  }
+
+  if (adminMuteAllBtn) {
       adminMuteAllBtn.className = `mini-btn client-action-btn${clientsMuted ? " primary" : " warn"}`;
       adminMuteAllBtn.textContent = clientsMuted ? "Unmute All Clients" : "Mute All Clients";
       adminMuteAllBtn.setAttribute("aria-pressed", String(clientsMuted));
@@ -234,6 +333,8 @@ export function createAdminController({
           ["Uptime", `${data.uptime_s ?? 0}s`],
           ["IP Lock", data.lock_ip ? data.authorized_ip || "Waiting" : "Disabled"],
           ["Audience Input", clientsMuted ? "Muted (view-only)" : "Active"],
+          ["New Joiners Policy", currentJoinPolicy],
+          ["Trusted MACs", trustStoreEnabled ? cachedTrustedDevices.length : "Disabled"],
           ["WS Clients", data.ws_clients ?? 0],
           ["SSE Clients", data.sse_subscribers ?? 0],
           ["Muted / Banned", `${data.muted_count ?? 0} / ${data.banned_count ?? 0}`],
@@ -280,6 +381,61 @@ export function createAdminController({
       clientsTabBtn.textContent = `Clients (${clients.length})`;
     }
     renderFilteredClients();
+    renderTrustedDevices();
+  }
+
+  function syncJoinPolicyUi() {
+    if (!adminJoinPolicyEl) {
+      return;
+    }
+    adminJoinPolicyEl.querySelectorAll("[data-join-policy]").forEach((btn) => {
+      const val = btn.getAttribute("data-join-policy");
+      const active = val === currentJoinPolicy;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    });
+  }
+
+  function renderTrustedDevices() {
+    if (!adminTrustedSection) {
+      return;
+    }
+    if (!trustStoreEnabled || cachedTrustedDevices.length === 0) {
+      adminTrustedSection.hidden = true;
+      adminTrustedSection.replaceChildren();
+      return;
+    }
+    adminTrustedSection.hidden = false;
+    const listWrap = document.createElement("div");
+    listWrap.className = "admin-cards";
+    cachedTrustedDevices.forEach((dev) => {
+      const row = document.createElement("div");
+      row.className = "device-card";
+      const top = document.createElement("div");
+      top.className = "device-row";
+      const title = document.createElement("span");
+      title.className = "device-ip";
+      title.textContent = dev.label ? `${dev.label} (${dev.mac})` : dev.mac;
+      const untrustBtn = document.createElement("button");
+      untrustBtn.type = "button";
+      untrustBtn.className = "mini-btn client-action-btn danger";
+      untrustBtn.textContent = "Untrust";
+      untrustBtn.addEventListener("click", () => {
+        postAdmin(
+          "trust",
+          { mac: dev.mac, trusted: false },
+          `Removed trust for ${dev.mac}`,
+          untrustBtn
+        );
+      });
+      top.appendChild(title);
+      top.appendChild(untrustBtn);
+      row.appendChild(top);
+      listWrap.appendChild(row);
+    });
+    adminTrustedSection.replaceChildren(
+      makeAdminSection(`Trusted Devices (${cachedTrustedDevices.length})`, listWrap)
+    );
   }
 
   function syncFilterButtons() {
@@ -368,6 +524,18 @@ export function createAdminController({
         connBadge.className = `device-badge ${client.online ? "is-online" : "is-offline"}`;
         connBadge.textContent = client.online ? "Online" : "Left";
         badges.appendChild(connBadge);
+        if (client.online) {
+          const txBadge = document.createElement("span");
+          txBadge.className = `device-badge ${client.ws ? "is-ws" : "is-http"}`;
+          txBadge.textContent = client.ws ? "WS" : "HTTP";
+          badges.appendChild(txBadge);
+        }
+      }
+      if (client.trusted) {
+        const trustBadge = document.createElement("span");
+        trustBadge.className = "device-badge is-trusted";
+        trustBadge.textContent = "Trusted";
+        badges.appendChild(trustBadge);
       }
       if (client.role && client.role !== "client") {
         const roleBadge = document.createElement("span");
@@ -443,6 +611,22 @@ export function createAdminController({
             );
           });
           actionsRow.appendChild(makeAdminBtn);
+        }
+
+        if (trustStoreEnabled && client.mac) {
+          const trustBtn = document.createElement("button");
+          trustBtn.type = "button";
+          trustBtn.className = `mini-btn client-action-btn${client.trusted ? "" : " trust"}`;
+          trustBtn.textContent = client.trusted ? "Untrust MAC" : "Trust MAC";
+          trustBtn.addEventListener("click", () => {
+            postAdmin(
+              "trust",
+              { mac: client.mac, ip: client.ip, trusted: !client.trusted },
+              `${client.trusted ? "Untrusted" : "Trusted"} ${client.mac}`,
+              trustBtn
+            );
+          });
+          actionsRow.appendChild(trustBtn);
         }
 
         const banBtn = document.createElement("button");
@@ -729,6 +913,89 @@ export function createAdminController({
     }
   });
 
+  if (adminJoinPolicyEl) {
+    adminJoinPolicyEl.querySelectorAll("[data-join-policy]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const policy = btn.getAttribute("data-join-policy");
+        if (!policy || policy === currentJoinPolicy) {
+          return;
+        }
+        postAdmin("policy", { policy }, `New joiners policy: ${policy}`, btn);
+      });
+    });
+  }
+
+  async function openInviteModal() {
+    if (!inviteModal) {
+      return;
+    }
+    try {
+      const resp = await fetch(`${basePath}/api/admin/invite`);
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        showToast(data.error || `HTTP ${resp.status}`);
+        return;
+      }
+      if (inviteUrlInput) {
+        inviteUrlInput.value = data.url || "";
+      }
+      if (inviteQrFrame) {
+        inviteQrFrame.replaceChildren();
+        if (data.qr_svg) {
+          const qrImg = document.createElement("img");
+          qrImg.id = "invite-qr-img";
+          qrImg.className = "invite-qr-img";
+          qrImg.alt = "QR code to join remote";
+          qrImg.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(data.qr_svg)}`;
+          inviteQrFrame.appendChild(qrImg);
+          inviteQrFrame.hidden = false;
+        } else {
+          inviteQrFrame.hidden = true;
+        }
+      }
+      if (inviteLockBanner) {
+        inviteLockBanner.hidden = !data.lock_ip;
+      }
+      if (openModal) {
+        openModal(inviteModal, adminInviteBtn);
+      } else {
+        inviteModal.hidden = false;
+      }
+    } catch (_) {
+      showToast("Failed to load invite QR");
+    }
+  }
+
+  if (adminInviteBtn) {
+    adminInviteBtn.addEventListener("click", openInviteModal);
+  }
+  if (inviteUnlockBtn) {
+    inviteUnlockBtn.addEventListener("click", async () => {
+      const res = await postAdmin("ip-lock", { lock_ip: false }, "Multi-device access enabled", inviteUnlockBtn);
+      if (res && inviteLockBanner) {
+        inviteLockBanner.hidden = Boolean(res.lock_ip);
+      }
+    });
+  }
+  if (inviteCopyBtn && inviteUrlInput) {
+    inviteCopyBtn.addEventListener("click", async () => {
+      const val = inviteUrlInput.value;
+      if (!val) return;
+      try {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          await navigator.clipboard.writeText(val);
+        } else {
+          inviteUrlInput.select();
+          document.execCommand("copy");
+        }
+        showToast("Invite URL copied");
+      } catch (_) {
+        inviteUrlInput.select();
+        showToast("Select & copy URL");
+      }
+    });
+  }
+
   if (adminMuteAllBtn) {
     adminMuteAllBtn.addEventListener("click", () => toggleMuteAll(adminMuteAllBtn));
   }
@@ -903,9 +1170,12 @@ export function createAdminController({
     renderAdminRoute,
     stopPolling,
     isModalOpen: () =>
-      !adminModal.hidden || Boolean(transferModal && !transferModal.hidden),
+      !adminModal.hidden ||
+      Boolean(transferModal && !transferModal.hidden) ||
+      Boolean(inviteModal && !inviteModal.hidden),
     modalElement: adminModal,
     transferModalElement: transferModal,
+    inviteModalElement: inviteModal,
     refreshIfOpen() {
       if ((isAdminRoute && isCurrentAdmin) || !adminModal.hidden) {
         loadAdminState({ includeLogs: activeAdminTab === "logs" });

@@ -2,11 +2,14 @@
 
 const SCROLL_PREF_KEY = "phone_slider_scroll_mode";
 const SPEED_PREF_KEY = "phone_slider_pointer_speed";
+const MAX_HTTP_IN_FLIGHT = 3;
+const HTTP_PUMP_INTERVAL_MS = 20;
 
 export function createPointerController({
   sendWs,
   isWsOpen,
   postJson,
+  postFastMouse,
   setStatus,
   haptic,
   openModal,
@@ -74,11 +77,23 @@ export function createPointerController({
       setStatus("connected");
       return;
     }
-    if (endpoint === "move" && sendWs({ t: "m", dx: payload.dx || 0, dy: payload.dy || 0 })) {
-      return;
+    if (endpoint === "move") {
+      if (sendWs({ t: "m", dx: payload.dx || 0, dy: payload.dy || 0 })) {
+        return;
+      }
+      if (postFastMouse) {
+        await postFastMouse("move", { ...payload, q: true, fast: true });
+        return;
+      }
     }
-    if (endpoint === "scroll" && sendWs({ t: "s", dy: payload.dy || 0 })) {
-      return;
+    if (endpoint === "scroll") {
+      if (sendWs({ t: "s", dy: payload.dy || 0 })) {
+        return;
+      }
+      if (postFastMouse) {
+        await postFastMouse("scroll", { ...payload, q: true, fast: true });
+        return;
+      }
     }
     await postJson(`/api/mouse/${endpoint}`, payload);
   }
@@ -94,9 +109,11 @@ export function createPointerController({
     let accumDx = 0;
     let accumDy = 0;
     let scrollAccum = 0;
-    let rafScheduled = false;
-    let moveInFlight = false;
-    let scrollInFlight = false;
+    let flushTimer = null;
+    let lastFlushAt = 0;
+    let httpMoveInFlight = 0;
+    let httpScrollInFlight = 0;
+    let httpPumpTimer = null;
 
     function resetTouchState() {
       activeFingers = 0;
@@ -106,77 +123,98 @@ export function createPointerController({
       accumDx = 0;
       accumDy = 0;
       scrollAccum = 0;
+      clearTimeout(flushTimer);
+      flushTimer = null;
+      clearTimeout(httpPumpTimer);
+      httpPumpTimer = null;
     }
 
-    async function drainMove() {
-      if (moveInFlight) {
+    function scheduleHttpPump() {
+      if (httpPumpTimer !== null) {
         return;
       }
-      moveInFlight = true;
-      try {
-        while (Math.round(accumDx) !== 0 || Math.round(accumDy) !== 0) {
-          const dx = Math.round(accumDx);
-          const dy = Math.round(accumDy);
-          accumDx -= dx;
-          accumDy -= dy;
-          await postMouse("move", { dx, dy, q: true });
+      httpPumpTimer = setTimeout(() => {
+        httpPumpTimer = null;
+        pumpHttpMouse();
+      }, HTTP_PUMP_INTERVAL_MS);
+    }
+
+    function pumpHttpMouse() {
+      if (isWsOpen()) {
+        return;
+      }
+      const moveDx = Math.round(accumDx);
+      const moveDy = Math.round(accumDy);
+      if (moveDx !== 0 || moveDy !== 0) {
+        if (httpMoveInFlight < MAX_HTTP_IN_FLIGHT) {
+          accumDx -= moveDx;
+          accumDy -= moveDy;
+          httpMoveInFlight += 1;
+          postMouse("move", { dx: moveDx, dy: moveDy, q: true }).finally(() => {
+            httpMoveInFlight = Math.max(0, httpMoveInFlight - 1);
+            if (!isWsOpen() && (Math.round(accumDx) !== 0 || Math.round(accumDy) !== 0)) {
+              pumpHttpMouse();
+            }
+          });
+        } else {
+          scheduleHttpPump();
         }
-      } finally {
-        moveInFlight = false;
       }
-    }
 
-    async function drainScroll() {
-      if (scrollInFlight) {
-        return;
-      }
-      scrollInFlight = true;
-      try {
-        while (Math.trunc(scrollAccum) !== 0) {
-          const scrollSteps = Math.trunc(scrollAccum);
+      const scrollSteps = Math.trunc(scrollAccum);
+      if (scrollSteps !== 0) {
+        if (httpScrollInFlight < MAX_HTTP_IN_FLIGHT) {
           scrollAccum -= scrollSteps;
-          await postMouse("scroll", { dy: scrollSteps, q: true });
+          httpScrollInFlight += 1;
+          postMouse("scroll", { dy: scrollSteps, q: true }).finally(() => {
+            httpScrollInFlight = Math.max(0, httpScrollInFlight - 1);
+            if (!isWsOpen() && Math.trunc(scrollAccum) !== 0) {
+              pumpHttpMouse();
+            }
+          });
+        } else {
+          scheduleHttpPump();
         }
-      } finally {
-        scrollInFlight = false;
       }
     }
 
     function flushDeltas() {
-      rafScheduled = false;
-      const moveDx = Math.round(accumDx);
-      const moveDy = Math.round(accumDy);
-      if (moveDx !== 0 || moveDy !== 0) {
-        if (isWsOpen()) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+      lastFlushAt = performance.now();
+      if (isWsOpen()) {
+        const moveDx = Math.round(accumDx);
+        const moveDy = Math.round(accumDy);
+        if (moveDx !== 0 || moveDy !== 0) {
           if (sendWs({ t: "m", dx: moveDx, dy: moveDy })) {
             accumDx -= moveDx;
             accumDy -= moveDy;
           } else {
             scheduleFlush();
           }
-        } else {
-          drainMove();
         }
-      }
 
-      const scrollSteps = Math.trunc(scrollAccum);
-      if (scrollSteps !== 0) {
-        if (isWsOpen()) {
+        const scrollSteps = Math.trunc(scrollAccum);
+        if (scrollSteps !== 0) {
           if (sendWs({ t: "s", dy: scrollSteps })) {
             scrollAccum -= scrollSteps;
           } else {
             scheduleFlush();
           }
-        } else {
-          drainScroll();
         }
+        return;
       }
+      pumpHttpMouse();
     }
 
     function scheduleFlush() {
-      if (!rafScheduled) {
-        rafScheduled = true;
-        requestAnimationFrame(flushDeltas);
+      const elapsed = performance.now() - lastFlushAt;
+      if (elapsed >= 10) {
+        flushDeltas();
+        return;
+      }
+      if (flushTimer === null) {
+        flushTimer = setTimeout(flushDeltas, Math.max(4, 10 - elapsed));
       }
     }
 
@@ -211,7 +249,8 @@ export function createPointerController({
           if (e.touches.length === 0) {
             return;
           }
-          const t = e.touches[0];
+          const t =
+            Array.from(e.touches).find((item) => item.identifier === primaryTouchId) || e.touches[0];
           if (t.identifier !== primaryTouchId) {
             primaryTouchId = t.identifier;
             lastX = t.clientX;
@@ -242,6 +281,7 @@ export function createPointerController({
         "touchend",
         (e) => {
           e.preventDefault();
+          flushDeltas();
           if (e.touches.length === 0) {
             const elapsed = Date.now() - startTime;
             if (elapsed < 260 && movedTotal < 12) {

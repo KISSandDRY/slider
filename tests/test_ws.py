@@ -17,8 +17,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from phone_slider.backends.mock import MockBackend
 from phone_slider.config import RemoteConfig
+from phone_slider.preview import PreviewCache, encode_rgb24_bmp
 from phone_slider.server import create_server
+from phone_slider.window_info import WindowInfo
 from phone_slider.ws import (
+    OP_BINARY,
     OP_CLOSE,
     OP_CONT,
     OP_PING,
@@ -240,6 +243,75 @@ class WebSocketTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_adaptive_binary_preview_stream_over_websocket(self) -> None:
+        token = "ws-stream-tok"
+        backend = MockBackend()
+        cfg = RemoteConfig(
+            host="127.0.0.1",
+            port=0,
+            token=token,
+            profile="remote",
+            lock_ip=False,
+        )
+        # Generate two visually distinct 16x16 BMP frames so change detection triggers
+        frame_a = encode_rgb24_bmp(16, 16, b"\x10\x10\x10" * (16 * 16))
+        frame_b = encode_rgb24_bmp(16, 16, b"\xe0\xe0\xe0" * (16 * 16))
+        capture_idx = {"n": 0}
+
+        def capturer(_win: WindowInfo) -> tuple[bytes, str]:
+            capture_idx["n"] += 1
+            data = frame_a if capture_idx["n"] == 1 else frame_b
+            return data, "image/bmp"
+
+        preview_cache = PreviewCache(enabled=True, min_interval_seconds=0.0, capturer=capturer)
+        server = create_server(cfg, backend, preview_cache=preview_cache)
+        server.state.window_inspector.get_active_window = lambda force_refresh=False: WindowInfo(
+            title="Editor", app_id="code", icon_key="editor", source="test"
+        )
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=3) as ws:
+                ws.sendall(
+                    (
+                        f"GET /{token}/ws HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{port}\r\n"
+                        "Upgrade: websocket\r\n"
+                        "Connection: Upgrade\r\n"
+                        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                        "Sec-WebSocket-Version: 13\r\n\r\n"
+                    ).encode("ascii")
+                )
+                resp = b""
+                while b"\r\n\r\n" not in resp:
+                    resp += ws.recv(4096)
+                self.assertIn(b"101 Switching Protocols", resp)
+
+                # Trigger pointer movement -> adaptive stream pushes OP_BINARY frame
+                ws.sendall(
+                    _client_ws_frame(OP_TEXT, json.dumps({"t": "m", "dx": 10, "dy": -4}).encode())
+                )
+                ws.settimeout(2.5)
+                raw = b""
+                deadline = time.monotonic() + 2.5
+                while time.monotonic() < deadline and b"PSF1" not in raw:
+                    try:
+                        chunk = ws.recv(8192)
+                        if not chunk:
+                            break
+                        raw += chunk
+                    except OSError:
+                        break
+                self.assertIn(bytes([0x80 | OP_BINARY]), raw)
+                self.assertIn(b"PSF1\x02", raw)
+                ws.sendall(_client_ws_frame(OP_CLOSE, b""))
+        finally:
+            server.state.close()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
 
 
 if __name__ == "__main__":

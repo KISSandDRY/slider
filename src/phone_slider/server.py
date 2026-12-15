@@ -23,7 +23,9 @@ from .config import RemoteConfig
 from .log_buffer import LogBufferHandler
 from .presentation import DeckError, PresentationState
 from .preview import PreviewCache
+from .qr import encode_qr_matrix, format_qr_svg
 from .state import ServerState, TransferRateLimitError
+from .trust_store import TrustStore
 from .window_info import WindowInspector
 from .ws import (
     OP_CLOSE,
@@ -59,7 +61,7 @@ STATIC_MIME_TYPES: dict[str, str] = {
 MAX_JSON_BODY_BYTES = 4096
 _CSP_HEADER = (
     "default-src 'self'; style-src 'self'; script-src 'self'; "
-    "img-src 'self' data:; connect-src 'self' ws: wss:; "
+    "img-src 'self' data: blob:; connect-src 'self' ws: wss:; "
     "object-src 'none'; frame-ancestors 'none'"
 )
 
@@ -470,6 +472,34 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if subpath == ["api", "admin", "invite"]:
+            if not self._require_admin(send_body=send_body):
+                return
+            invite_url = self.server.state.invite_url
+            if not invite_url:
+                scheme = "https" if self.server.is_tls else "http"
+                host_hdr = (self.headers.get("Host") or "").strip() or (
+                    f"127.0.0.1:{self.server.server_address[1]}"
+                )
+                invite_url = f"{scheme}://{host_hdr}/{self.server.state.config.token}/"
+            qr_svg = ""
+            try:
+                qr_svg = format_qr_svg(encode_qr_matrix(invite_url))
+            except ValueError:
+                qr_svg = ""
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "url": invite_url,
+                    "qr_svg": qr_svg,
+                    "lock_ip": self.server.state.config.lock_ip,
+                    "hotspot": self.server.state.hotspot_info,
+                },
+                send_body=send_body,
+            )
+            return
+
         if (
             len(subpath) == 4
             and subpath[0] == "api"
@@ -611,12 +641,24 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         conn_hdr = (self.headers.get("Connection") or "").lower()
         ws_key = (self.headers.get("Sec-WebSocket-Key") or "").strip()
         if upgrade != "websocket" or "upgrade" not in conn_hdr or not ws_key:
+            logger.warning(
+                "Rejected invalid WebSocket headers from %s (upgrade=%r, conn=%r)",
+                self.client_address[0],
+                upgrade,
+                conn_hdr,
+            )
             self._send_json(
                 HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Expected WebSocket upgrade request"}
             )
             return
 
         if not self._is_same_origin():
+            logger.warning(
+                "Rejected WebSocket from %s due to Origin/Host mismatch (origin=%r, host=%r)",
+                self.client_address[0],
+                self.headers.get("Origin", ""),
+                self.headers.get("Host", ""),
+            )
             self._send_json(
                 HTTPStatus.FORBIDDEN, {"ok": False, "error": "Cross-origin WebSocket rejected"}
             )
@@ -652,8 +694,10 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         def send_json(data: dict[str, Any]) -> None:
             send_frame(OP_TEXT, json.dumps(data).encode("utf-8"))
 
-        state.register_ws(self.connection, client_ip)
-        logger.debug("WebSocket connected from %s", client_ip)
+        state.register_ws(self.connection, client_ip, send_frame=send_frame)
+        if state.config.pointer_mode:
+            state.ensure_desktop_watcher()
+        logger.info("WebSocket connected from %s (%s)", client_ip, user_agent or "browser")
         try:
             while not state._stop_event.is_set():
                 msg_frame = read_ws_frame(self.rfile)
@@ -817,6 +861,70 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if tail == ["ip-lock"]:
+            body = self._read_json_body()
+            if body is None or not isinstance(body.get("lock_ip"), bool):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error": 'Expected JSON {"lock_ip": bool}'},
+                )
+                return
+            locked = self.server.state.set_lock_ip(body["lock_ip"])
+            self._send_json(
+                HTTPStatus.OK,
+                {"ok": True, "lock_ip": locked, "state": self.server.state.get_admin_snapshot()},
+            )
+            return
+
+        if tail == ["policy"]:
+            body = self._read_json_body()
+            if body is None or not isinstance(body.get("policy"), str):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error": 'Expected JSON {"policy": "allow|muted|reject"}'},
+                )
+                return
+            try:
+                updated_policy = self.server.state.set_join_policy(body["policy"])
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "join_policy": updated_policy,
+                    "state": self.server.state.get_admin_snapshot(),
+                },
+            )
+            return
+
+        if tail == ["trust"]:
+            body = self._read_json_body()
+            if body is None or not isinstance(body.get("trusted"), bool):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error": 'Expected JSON {"trusted": bool, ...}'},
+                )
+                return
+            raw_mac = body.get("mac", "")
+            raw_ip = body.get("ip", "")
+            if not isinstance(raw_mac, str) or not isinstance(raw_ip, str):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error": "'mac' and 'ip' must be strings"},
+                )
+                return
+            try:
+                snap = self.server.state.trust_client(
+                    mac=raw_mac, ip=raw_ip, trusted=body["trusted"]
+                )
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, {"ok": True, "state": snap})
+            return
+
         if tail == ["transfer", "request"]:
             body = self._read_json_body()
             if body is None or not isinstance(body.get("ip"), str):
@@ -940,6 +1048,12 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                         client_ip=client_ip,
                         user_agent=user_agent,
                     )
+                    if body.get("fast") is True:
+                        self.send_response(HTTPStatus.NO_CONTENT)
+                        self.send_header("Content-Length", "0")
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        return
                 else:
                     self.server.state.move_mouse(
                         dx,
@@ -970,6 +1084,12 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                         client_ip=client_ip,
                         user_agent=user_agent,
                     )
+                    if body.get("fast") is True:
+                        self.send_response(HTTPStatus.NO_CONTENT)
+                        self.send_header("Content-Length", "0")
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        return
                 else:
                     self.server.state.scroll_mouse(
                         dy,
@@ -1203,6 +1323,8 @@ def create_server(
     window_inspector: WindowInspector | None = None,
     preview_cache: PreviewCache | None = None,
     ssl_context: ssl.SSLContext | None = None,
+    trust_store: TrustStore | None = None,
+    invite_url: str = "",
 ) -> PhoneSliderHTTPServer:
     """Create a configured ``PhoneSliderHTTPServer`` instance."""
     state = ServerState(
@@ -1212,5 +1334,7 @@ def create_server(
         presentation=presentation,
         window_inspector=window_inspector or WindowInspector(),
         preview_cache=preview_cache,
+        trust_store=trust_store,
+        invite_url=invite_url,
     )
     return PhoneSliderHTTPServer((config.host, config.port), state, ssl_context=ssl_context)

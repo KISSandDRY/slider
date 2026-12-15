@@ -409,6 +409,77 @@ class PresentationTests(unittest.TestCase):
             ):
                 load_deck(odp, render_thumbnails=False)
 
+    def test_extracts_speaker_notes_from_pptx_and_odp(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pptx_path = Path(tmp) / "talk.pptx"
+            with zipfile.ZipFile(pptx_path, "w") as zf:
+                zf.writestr(
+                    "ppt/slides/slide1.xml",
+                    '<p:sld xmlns:p="http://p" xmlns:a="http://a"><a:t>Opening</a:t></p:sld>',
+                )
+                zf.writestr(
+                    "ppt/slides/_rels/slide1.xml.rels",
+                    (
+                        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" '
+                        'Target="../notesSlides/notesSlide1.xml"/>'
+                        "</Relationships>"
+                    ),
+                )
+                zf.writestr(
+                    "ppt/notesSlides/notesSlide1.xml",
+                    (
+                        '<p:notes xmlns:p="http://p" xmlns:a="http://a">'
+                        "<p:cSld><p:spTree>"
+                        "<p:sp><p:nvSpPr><p:nvPr><p:ph type=\"body\"/></p:nvPr></p:nvSpPr>"
+                        "<p:txBody><a:p><a:r><a:t>Greet audience</a:t></a:r></a:p>"
+                        "<a:p><a:r><a:t>Pause on KPI</a:t></a:r></a:p></p:txBody></p:sp>"
+                        "<p:sp><p:nvSpPr><p:nvPr><p:ph type=\"sldNum\"/></p:nvPr></p:nvSpPr>"
+                        "<p:txBody><a:p><a:r><a:t>1</a:t></a:r></a:p></p:txBody></p:sp>"
+                        "</p:spTree></p:cSld></p:notes>"
+                    ),
+                )
+                zf.writestr(
+                    "ppt/slides/slide2.xml",
+                    '<p:sld xmlns:p="http://p" xmlns:a="http://a"><a:t>Next</a:t></p:sld>',
+                )
+
+            pptx_deck = load_deck(pptx_path, render_thumbnails=False)
+            self.assertEqual(pptx_deck.slides[0].notes, "Greet audience\nPause on KPI")
+            self.assertEqual(pptx_deck.slides[1].notes, "")
+
+            pres_state = PresentationState(deck=pptx_deck, auto_discover=False)
+            win = WindowInfo(title="talk.pptx — LibreOffice Impress", icon_key="impress")
+            pub1 = pres_state.to_public_dict(window=win)
+            self.assertEqual(pub1["current_notes"], "Greet audience\nPause on KPI")
+            pres_state.apply_action("next")
+            self.assertEqual(pres_state.get_current_notes(win), "")
+            pptx_deck.close()
+
+            odp_path = Path(tmp) / "deck.odp"
+            odp_xml = (
+                '<office:document-content xmlns:office="urn:o" xmlns:draw="urn:d" '
+                'xmlns:text="urn:t" xmlns:presentation="urn:p">'
+                "<office:body><office:presentation>"
+                '<draw:page draw:name="">'
+                '<presentation:notes>'
+                '<draw:frame presentation:class="notes"><draw:text-box>'
+                "<text:p>Explain diagram</text:p><text:p>Mention SLA</text:p>"
+                "</draw:text-box></draw:frame>"
+                '<draw:frame presentation:class="page-number"><draw:text-box>'
+                "<text:p><text:page-number>1</text:page-number></text:p>"
+                "</draw:text-box></draw:frame>"
+                "</presentation:notes>"
+                "<draw:frame><draw:text-box><text:p>Actual Slide Title</text:p></draw:text-box></draw:frame>"
+                "</draw:page>"
+                "</office:presentation></office:body></office:document-content>"
+            )
+            with zipfile.ZipFile(odp_path, "w") as zf:
+                zf.writestr("content.xml", odp_xml)
+            odp_deck = load_deck(odp_path, render_thumbnails=False)
+            self.assertEqual(odp_deck.slides[0].title, "Actual Slide Title")
+            self.assertEqual(odp_deck.slides[0].notes, "Explain diagram\nMention SLA")
+
 
 if __name__ == "__main__":
     unittest.main()

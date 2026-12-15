@@ -13,7 +13,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from phone_slider.network import render_terminal_qr
-from phone_slider.qr import encode_qr_matrix, format_qr_terminal
+from phone_slider.qr import encode_qr_matrix, format_qr_svg, format_qr_terminal
 
 
 class QrTests(unittest.TestCase):
@@ -71,6 +71,17 @@ class QrTests(unittest.TestCase):
                     text=True,
                 ).strip()
                 self.assertEqual(decoded, text)
+
+    def test_format_qr_svg_produces_valid_svg(self) -> None:
+        import xml.etree.ElementTree as ET
+
+        matrix = encode_qr_matrix("https://192.168.0.111:41458/tok/")
+        svg = format_qr_svg(matrix)
+        self.assertIn("<path ", svg)
+        root = ET.fromstring(svg)
+        self.assertTrue(root.tag.endswith("svg"))
+        expected_dim = len(matrix) + 4
+        self.assertEqual(root.attrib["viewBox"], f"0 0 {expected_dim} {expected_dim}")
 
 
 if __name__ == "__main__":

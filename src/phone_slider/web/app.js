@@ -48,8 +48,11 @@ function setMutedState(muted) {
 }
 let controlWs = null;
 let wsReconnectTimer = null;
+let wsPingTimer = null;
 let wsRetryMs = 800;
 let lastWsAttemptAt = 0;
+let wsOpenedOnce = false;
+let wsFallbackNoticeShown = false;
 let swipeConfig = { left: null, right: null };
 let touchStartX = null;
 let touchStartY = null;
@@ -127,12 +130,35 @@ async function postControlJson(path, payload = undefined) {
   }
 }
 
+async function postFastMouse(endpoint, payload) {
+  try {
+    const resp = await fetch(`${basePath}/api/mouse/${endpoint}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (resp.ok) {
+      if (clientMuted) {
+        setMutedState(false);
+      }
+      return true;
+    }
+    if (resp.status === 423) {
+      setMutedState(true);
+    }
+    return false;
+  } catch (_) {
+    return false;
+  }
+}
+
 function getActiveModal() {
   const candidates = [
     slidesModal,
     pointerCtrl ? pointerCtrl.modalElement : null,
     adminCtrl ? adminCtrl.modalElement : null,
     adminCtrl ? adminCtrl.transferModalElement : null,
+    adminCtrl ? adminCtrl.inviteModalElement : null,
   ];
   return (
     candidates.find((el) => el && !el.hidden && !el.classList.contains("is-closing")) || null
@@ -263,6 +289,7 @@ const pointerCtrl = createPointerController({
   sendWs,
   isWsOpen,
   postJson: postControlJson,
+  postFastMouse,
   setStatus,
   haptic,
   openModal,
@@ -304,10 +331,18 @@ function connectControlSocket() {
   lastWsAttemptAt = Date.now();
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   const ws = new WebSocket(`${proto}//${window.location.host}${basePath}/ws`);
+  ws.binaryType = "arraybuffer";
   controlWs = ws;
 
   ws.onopen = () => {
+    wsOpenedOnce = true;
     wsRetryMs = 800;
+    clearInterval(wsPingTimer);
+    wsPingTimer = setInterval(() => {
+      if (ws.readyState === WebSocket.OPEN) {
+        sendWs({ t: "ping" });
+      }
+    }, 20000);
     setStatus("connected");
   };
   ws.onerror = () => {
@@ -316,6 +351,10 @@ function connectControlSocket() {
     } catch (_) {}
   };
   ws.onmessage = (evt) => {
+    if (evt.data instanceof ArrayBuffer) {
+      presenterCtrl.handleBinaryPreview(evt.data);
+      return;
+    }
     try {
       const msg = JSON.parse(evt.data);
       if (msg && msg.t === "err" && msg.error) {
@@ -327,8 +366,16 @@ function connectControlSocket() {
     } catch (_) {}
   };
   ws.onclose = () => {
+    clearInterval(wsPingTimer);
+    wsPingTimer = null;
     if (controlWs === ws) {
       controlWs = null;
+    }
+    if (!wsOpenedOnce && !wsFallbackNoticeShown && pointerCtrl.isEnabled()) {
+      wsFallbackNoticeShown = true;
+      if (window.location.protocol === "https:") {
+        showToast("Using fast HTTP pointer mode (browser blocked WSS)");
+      }
     }
     if (pointerCtrl.isEnabled() && document.visibilityState === "visible") {
       wsReconnectTimer = setTimeout(connectControlSocket, wsRetryMs);

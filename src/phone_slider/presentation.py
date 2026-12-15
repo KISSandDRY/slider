@@ -8,6 +8,7 @@ import itertools
 import logging
 import os
 from pathlib import Path
+import posixpath
 import re
 import shutil
 import subprocess
@@ -90,12 +91,14 @@ class SlideInfo:
     number: int
     title: str = ""
     thumbnail_path: Path | None = None
+    notes: str = ""
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
             "number": self.number,
             "title": self.title or f"Slide {self.number}",
             "has_thumbnail": self.thumbnail_path is not None and self.thumbnail_path.is_file(),
+            "notes": self.notes,
         }
 
 
@@ -153,6 +156,9 @@ class PresentationDeck:
 
 
 _MAX_XML_MEMBER_BYTES = 16 * 1024 * 1024
+_MAX_NOTES_CHARS = 4000
+_IGNORED_NOTE_PH_TYPES = frozenset({"sldNum", "ftr", "hdr", "dt"})
+_IGNORED_ODP_NOTE_CLASSES = frozenset({"page-number", "footer", "header", "date-time"})
 
 
 def _read_zip_xml_limited(zf: zipfile.ZipFile, member: str, path: Path) -> bytes:
@@ -162,11 +168,142 @@ def _read_zip_xml_limited(zf: zipfile.ZipFile, member: str, path: Path) -> bytes
     return zf.read(member)
 
 
+def _trim_notes(lines: list[str]) -> str:
+    joined = "\n".join(line for line in lines if line).strip()
+    if len(joined) > _MAX_NOTES_CHARS:
+        return joined[: _MAX_NOTES_CHARS - 1].rstrip() + "…"
+    return joined
+
+
+def _extract_pptx_notes_text(xml_bytes: bytes) -> str:
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError:
+        return ""
+    lines: list[str] = []
+    shapes = [el for el in root.iter() if el.tag.endswith("}sp") or el.tag == "sp"]
+    containers = shapes if shapes else [root]
+    for shape in containers:
+        skip_shape = False
+        for elem in shape.iter():
+            if elem.tag.endswith("}ph") or elem.tag == "ph":
+                ph_type = elem.attrib.get("type", "")
+                if ph_type in _IGNORED_NOTE_PH_TYPES:
+                    skip_shape = True
+                    break
+        if skip_shape:
+            continue
+        for para in shape.iter():
+            if para.tag.endswith("}p") or para.tag == "p":
+                runs = [
+                    t.text
+                    for t in para.iter()
+                    if (t.tag.endswith("}t") or t.tag == "t") and t.text
+                ]
+                line = "".join(runs).strip()
+                if line:
+                    lines.append(line)
+    return _trim_notes(lines)
+
+
+def _extract_pptx_slide_notes(
+    zf: zipfile.ZipFile,
+    slide_member: str,
+    path: Path,
+    available: set[str],
+) -> str:
+    rels_member = f"{posixpath.dirname(slide_member)}/_rels/{posixpath.basename(slide_member)}.rels"
+    if rels_member not in available:
+        return ""
+    try:
+        rels_root = ET.fromstring(_read_zip_xml_limited(zf, rels_member, path))
+    except (DeckError, ET.ParseError):
+        return ""
+    for rel in rels_root.iter():
+        if not (rel.tag.endswith("}Relationship") or rel.tag == "Relationship"):
+            continue
+        rel_type = rel.attrib.get("Type", "")
+        target = rel.attrib.get("Target", "")
+        if not target or not rel_type.endswith("/notesSlide"):
+            continue
+        resolved = (
+            target.lstrip("/")
+            if target.startswith("/")
+            else posixpath.normpath(posixpath.join(posixpath.dirname(slide_member), target))
+        )
+        if resolved.startswith("..") or resolved not in available:
+            continue
+        try:
+            notes_bytes = _read_zip_xml_limited(zf, resolved, path)
+        except DeckError:
+            return ""
+        return _extract_pptx_notes_text(notes_bytes)
+    return ""
+
+
+def _odp_paragraph_text(elem: ET.Element) -> str:
+    parts: list[str] = []
+    if elem.tag.endswith("}page-number"):
+        return ""
+    if elem.tag.endswith("}line-break"):
+        parts.append("\n")
+    elif elem.text:
+        parts.append(elem.text)
+    for child in elem:
+        parts.append(_odp_paragraph_text(child))
+        if child.tail:
+            parts.append(child.tail)
+    return "".join(parts)
+
+
+def _extract_odp_slide_notes(page: ET.Element) -> str:
+    lines: list[str] = []
+    for notes_el in page.iter():
+        if not notes_el.tag.endswith("}notes"):
+            continue
+        frames = [el for el in notes_el.iter() if el.tag.endswith("}frame")]
+        containers = frames if frames else [notes_el]
+        for container in containers:
+            pres_class = next(
+                (v for k, v in container.attrib.items() if k.endswith("}class")),
+                "",
+            )
+            if pres_class in _IGNORED_ODP_NOTE_CLASSES:
+                continue
+            for child in container.iter():
+                if child.tag.endswith("}p") or child.tag.endswith("}h"):
+                    text = _odp_paragraph_text(child).strip()
+                    if text:
+                        lines.append(text)
+    return _trim_notes(lines)
+
+
+def _extract_odp_page_title(page: ET.Element) -> str:
+    for attr_key, attr_val in page.attrib.items():
+        if attr_key.endswith("}name") and attr_val.strip():
+            return attr_val.strip()
+
+    def _walk(node: ET.Element) -> str:
+        if node.tag.endswith("}notes"):
+            return ""
+        if node.tag.endswith("}p") and node.text and node.text.strip():
+            return node.text.strip()[:80]
+        for child in node:
+            found = _walk(child)
+            if found:
+                return found
+        return ""
+
+    return _walk(page)
+
+
 def _extract_pptx_slides(path: Path) -> list[SlideInfo]:
     try:
         with zipfile.ZipFile(path, "r") as zf:
+            names = zf.namelist()
+            available = set(names)
             numbered: list[tuple[int, str]] = []
-            for name in zf.namelist():
+            for name in names:
                 match = _PPTX_SLIDE_RE.match(name)
                 if match:
                     numbered.append((int(match.group(1)), name))
@@ -189,7 +326,8 @@ def _extract_pptx_slides(path: Path) -> list[SlideInfo]:
                         title = " ".join(texts[:2])[:80]
                 except ET.ParseError:
                     pass
-                slides.append(SlideInfo(number=idx, title=title))
+                notes = _extract_pptx_slide_notes(zf, member, path, available)
+                slides.append(SlideInfo(number=idx, title=title, notes=notes))
             return slides
     except zipfile.BadZipFile as exc:
         raise DeckError(f"Invalid PPTX file {path}: {exc}") from exc
@@ -210,17 +348,9 @@ def _extract_odp_slides(path: Path) -> list[SlideInfo]:
 
     slides: list[SlideInfo] = []
     for idx, page in enumerate(pages, start=1):
-        title = ""
-        for attr_key, attr_val in page.attrib.items():
-            if attr_key.endswith("}name") and attr_val.strip():
-                title = attr_val.strip()
-                break
-        if not title:
-            for child in page.iter():
-                if child.tag.endswith("}p") and child.text and child.text.strip():
-                    title = child.text.strip()[:80]
-                    break
-        slides.append(SlideInfo(number=idx, title=title))
+        title = _extract_odp_page_title(page)
+        notes = _extract_odp_slide_notes(page)
+        slides.append(SlideInfo(number=idx, title=title, notes=notes))
     return slides
 
 
@@ -994,6 +1124,7 @@ class PresentationState:
             deck_matches_win = self.deck is not None and self._window_matches_deck_context(
                 self.deck, self._auto_deck_path, window
             )
+            current_notes = ""
             if not is_presenting:
                 slides: list[dict[str, Any]] = []
                 deck_id = 0
@@ -1012,9 +1143,11 @@ class PresentationState:
                 thumbs_ready = self.deck.thumbs_ready
                 thumbs_loading = self.deck.thumbs_loading
                 known_total = self.deck.total_slides
+                if 1 <= self.current_slide <= len(self.deck.slides):
+                    current_notes = self.deck.slides[self.current_slide - 1].notes
             elif self.total_slides is not None:
                 slides = [
-                    {"number": i, "title": f"Slide {i}", "has_thumbnail": False}
+                    {"number": i, "title": f"Slide {i}", "has_thumbnail": False, "notes": ""}
                     for i in range(1, self.total_slides + 1)
                 ]
                 deck_id = 0
@@ -1025,7 +1158,7 @@ class PresentationState:
             else:
                 display_count = max(12, self.current_slide + 4)
                 slides = [
-                    {"number": i, "title": f"Slide {i}", "has_thumbnail": False}
+                    {"number": i, "title": f"Slide {i}", "has_thumbnail": False, "notes": ""}
                     for i in range(1, display_count + 1)
                 ]
                 deck_id = 0
@@ -1044,6 +1177,7 @@ class PresentationState:
                 "deck_name": deck_name,
                 "thumbs_ready": thumbs_ready,
                 "thumbs_loading": thumbs_loading,
+                "current_notes": current_notes,
                 "preview_available": preview_available and (always_preview or is_presenting),
                 "preview_source": preview_source,
                 "slides": slides,
@@ -1051,3 +1185,16 @@ class PresentationState:
                 if window is not None
                 else WindowInfo().to_public_dict(),
             }
+
+    def get_current_notes(self, window: WindowInfo | None = None) -> str:
+        """Return speaker notes for the active matched slide, or ``""``."""
+        if not self.is_active_presentation(window):
+            return ""
+        with self._lock:
+            if self.deck is None or not self._window_matches_deck_context(
+                self.deck, self._auto_deck_path, window
+            ):
+                return ""
+            if 1 <= self.current_slide <= len(self.deck.slides):
+                return self.deck.slides[self.current_slide - 1].notes
+            return ""

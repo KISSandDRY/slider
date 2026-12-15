@@ -421,3 +421,35 @@ def format_qr_terminal(
                 chars.append(" ")
         lines.append("".join(chars))
     return "\n".join(lines)
+
+
+def format_qr_svg(
+    matrix: list[list[bool]],
+    *,
+    border: int = 2,
+    fg: str = "#111827",
+    bg: str = "#ffffff",
+) -> str:
+    """Render a QR boolean matrix as a compact crisp-edges inline SVG document."""
+    size = len(matrix)
+    padded_size = size + 2 * border
+    paths: list[str] = []
+    for r, row in enumerate(matrix):
+        c = 0
+        while c < size:
+            if row[c]:
+                start = c
+                while c < size and row[c]:
+                    c += 1
+                width = c - start
+                paths.append(f"M{start + border} {r + border}h{width}v1h-{width}z")
+            else:
+                c += 1
+    d_attr = "".join(paths)
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {padded_size} {padded_size}" '
+        f'shape-rendering="crispEdges" role="img" aria-label="QR Code">'
+        f'<rect width="{padded_size}" height="{padded_size}" fill="{bg}"/>'
+        f'<path fill="{fg}" d="{d_attr}"/>'
+        "</svg>"
+    )

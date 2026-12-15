@@ -137,6 +137,17 @@ size = "large"
         with self.assertRaises(ConfigError):
             RemoteConfig(transfer_timeout=True)  # type: ignore[arg-type]
 
+    def test_join_policy_and_trust_store_config(self) -> None:
+        for valid in ("allow", "muted", "reject"):
+            cfg = RemoteConfig(join_policy=valid)
+            self.assertEqual(cfg.join_policy, valid)
+        with self.assertRaises(ConfigError):
+            RemoteConfig(join_policy="block")
+        built = build_config(join_policy="muted", trust_store_path="/tmp/t.json", use_trust_store=False)
+        self.assertEqual(built.join_policy, "muted")
+        self.assertEqual(built.trust_store_path, "/tmp/t.json")
+        self.assertFalse(built.use_trust_store)
+
 
 if __name__ == "__main__":
     unittest.main()

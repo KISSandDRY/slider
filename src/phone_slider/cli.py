@@ -23,6 +23,7 @@ from .config import (
     PROFILE_ALIASES,
     PROFILES,
     VALID_ADMIN_MODES,
+    VALID_JOIN_POLICIES,
     VALID_JUMP_MODES,
     VALID_SCROLL_MODES,
     ConfigError,
@@ -34,6 +35,7 @@ from .network import detect_local_ip, render_terminal_qr
 from .presentation import DeckError, PresentationDeck, PresentationState, load_deck
 from .server import create_server
 from .tls import TlsConfig, TlsError, prepare_tls_config
+from .trust_store import TrustStore
 from .window_info import WindowInspector
 
 logger = logging.getLogger(__name__)
@@ -99,6 +101,23 @@ def build_parser() -> argparse.ArgumentParser:
         choices=sorted(VALID_ADMIN_MODES),
         default=None,
         help="Admin Console access mode: 'first' (default: host + first device to join) or 'password' (unlock /<token>/admin via --admin-password).",
+    )
+    parser.add_argument(
+        "--join-policy",
+        choices=sorted(VALID_JOIN_POLICIES),
+        default=None,
+        help="Default policy for new LAN clients: allow (default), muted, or reject.",
+    )
+    parser.add_argument(
+        "--trust-store",
+        default=None,
+        help="Optional path to persistent trusted-MAC JSON store.",
+    )
+    parser.add_argument(
+        "--no-trust-store",
+        action="store_true",
+        default=None,
+        help="Disable persistent local MAC trust store.",
     )
     parser.add_argument(
         "--admin-password",
@@ -334,6 +353,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             tls_cert=args.tls_cert,
             tls_key=args.tls_key,
             enable_preview=False if args.no_preview else None,
+            join_policy=args.join_policy,
+            trust_store_path=args.trust_store,
+            use_trust_store=False if args.no_trust_store else None,
         )
     except ConfigError as exc:
         logger.error("Configuration error: %s", exc)
@@ -382,6 +404,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Backend error: {exc}", file=sys.stderr)
         return 1
 
+    trust_store: TrustStore | None = None
+    if config.use_trust_store:
+        trust_store = (
+            TrustStore(config.trust_store_path)
+            if config.trust_store_path
+            else TrustStore.default()
+        )
+
     try:
         server = create_server(
             config,
@@ -389,6 +419,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             on_client_locked=lambda tag: print(f"[SECURE] Remote locked to device: {tag}"),
             presentation=presentation_state,
             window_inspector=window_inspector,
+            trust_store=trust_store,
         )
     except OSError as exc:
         backend.stop()
@@ -463,6 +494,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         scheme = "https" if server.is_tls else "http"
         url = f"{scheme}://{display_ip}:{actual_port}/{config.token}/"
+        server.state.invite_url = url
 
         if not args.no_firewall_check:
             candidate_fw = TemporaryFirewallPort(

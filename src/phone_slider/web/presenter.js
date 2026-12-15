@@ -1,4 +1,6 @@
-// Presentation HUD, live slide preview, SSE state sync, and All Slides modal
+// Presentation HUD, speaker notes, rehearsal timer, live preview, SSE sync, and All Slides modal
+
+const NOTES_OPEN_KEY = "phone_slider_notes_open";
 
 const ICON_SPECS = {
   powerpoint: { color: "#d24726", label: "P" },
@@ -33,6 +35,13 @@ export function createPresenterController({
   const windowAppEl = document.getElementById("window-app");
   const slideCounterEl = document.getElementById("slide-counter");
   const slidesOpenBtn = document.getElementById("slides-open-btn");
+  const presenterTools = document.getElementById("presenter-tools");
+  const notesToggleBtn = document.getElementById("notes-toggle-btn");
+  const notesDot = document.getElementById("notes-dot");
+  const speakerNotesCard = document.getElementById("speaker-notes-card");
+  const timerToggleBtn = document.getElementById("timer-toggle-btn");
+  const timerDisplay = document.getElementById("timer-display");
+  const timerResetBtn = document.getElementById("timer-reset-btn");
 
   const previewToggleBtn = document.getElementById("preview-toggle-btn");
   const previewCard = document.getElementById("preview-card");
@@ -62,8 +71,85 @@ export function createPresenterController({
   let lastPreviewKey = "";
   let lastDeckId = 0;
   let latestState = null;
+  let activeBlobUrl = null;
+  let notesOpen = false;
+  let lastNoteKey = "";
+  let timerRunning = false;
+  let timerElapsedMs = 0;
+  let timerStartedAt = 0;
+  let timerTick = null;
+
+  try {
+    notesOpen = localStorage.getItem(NOTES_OPEN_KEY) === "1";
+  } catch (_) {}
 
   const canShowPreview = () => previewEnabled && (pointerMode || (presentationHud && isPresenting));
+
+  function revokeActiveBlob() {
+    if (activeBlobUrl) {
+      URL.revokeObjectURL(activeBlobUrl);
+      activeBlobUrl = null;
+    }
+  }
+
+  function formatTimer(totalSec) {
+    const hrs = Math.floor(totalSec / 3600);
+    const mins = Math.floor((totalSec % 3600) / 60);
+    const secs = totalSec % 60;
+    const mm = String(mins).padStart(2, "0");
+    const ss = String(secs).padStart(2, "0");
+    return hrs > 0 ? `${hrs}:${mm}:${ss}` : `${mm}:${ss}`;
+  }
+
+  function updateTimerUi() {
+    if (!timerDisplay || !timerToggleBtn || !timerResetBtn) {
+      return;
+    }
+    const elapsed = timerElapsedMs + (timerRunning ? Date.now() - timerStartedAt : 0);
+    const secs = Math.max(0, Math.floor(elapsed / 1000));
+    timerDisplay.textContent = formatTimer(secs);
+    timerToggleBtn.classList.toggle("is-running", timerRunning);
+    timerToggleBtn.setAttribute("aria-pressed", String(timerRunning));
+    timerResetBtn.hidden = elapsed < 500 && !timerRunning;
+  }
+
+  function syncNotesAndTimerUi(state) {
+    if (!presenterTools || !notesToggleBtn || !speakerNotesCard) {
+      return;
+    }
+    const show = Boolean(presentationHud && !pointerMode && isPresenting);
+    presenterTools.hidden = !show;
+    if (!show) {
+      return;
+    }
+    let notesText = "";
+    if (state) {
+      if (typeof state.current_notes === "string" && state.current_notes) {
+        notesText = state.current_notes;
+      } else if (Array.isArray(state.slides)) {
+        const curNum = state.current_slide || 1;
+        const slideObj = state.slides.find((s) => s.number === curNum);
+        if (slideObj && typeof slideObj.notes === "string") {
+          notesText = slideObj.notes;
+        }
+      }
+    }
+    const trimmed = notesText.trim();
+    const hasNotes = Boolean(trimmed);
+    const noteKey = state ? `${state.deck_id || 0}:${state.current_slide || 1}` : "";
+    if (noteKey !== lastNoteKey) {
+      lastNoteKey = noteKey;
+      speakerNotesCard.scrollTop = 0;
+    }
+    speakerNotesCard.textContent = hasNotes ? trimmed : "No speaker notes on this slide.";
+    speakerNotesCard.classList.toggle("is-empty", !hasNotes);
+    if (notesDot) {
+      notesDot.hidden = !hasNotes;
+    }
+    notesToggleBtn.setAttribute("aria-expanded", String(notesOpen));
+    speakerNotesCard.hidden = !notesOpen;
+    updateTimerUi();
+  }
 
   function renderWindowIcon(iconKey) {
     const spec = ICON_SPECS[iconKey] || ICON_SPECS.window;
@@ -138,6 +224,7 @@ export function createPresenterController({
       }
       lastPreviewKey = key;
       const img = ensurePreviewImg();
+      revokeActiveBlob();
       previewCard.classList.add("is-loading");
       if (previewSpinner) {
         previewSpinner.hidden = false;
@@ -156,8 +243,8 @@ export function createPresenterController({
     if (
       !force &&
       version !== undefined &&
-      version === lastPreviewVersion &&
-      lastPreviewKey === `live:${version}`
+      version <= lastPreviewVersion &&
+      lastPreviewKey === `live:${lastPreviewVersion}`
     ) {
       return;
     }
@@ -171,6 +258,7 @@ export function createPresenterController({
     }
     const qs = force ? `force=1&t=${Date.now()}` : `v=${lastPreviewVersion}`;
     const img = ensurePreviewImg();
+    revokeActiveBlob();
     img.src = `${basePath}/api/preview?${qs}`;
     if (img.complete && img.naturalWidth > 0) {
       previewCard.classList.remove("is-loading");
@@ -219,6 +307,7 @@ export function createPresenterController({
     }
     if (!show) {
       lastPreviewKey = "";
+      revokeActiveBlob();
       if (previewImg) {
         previewImg.hidden = true;
         previewImg.removeAttribute("src");
@@ -228,6 +317,39 @@ export function createPresenterController({
     }
     if (!showBlack) {
       syncPreviewForState(latestState, { force: !latestState && lastPreviewVersion < 0 });
+    }
+  }
+
+  function handleBinaryPreview(buffer) {
+    if (!(buffer instanceof ArrayBuffer) || buffer.byteLength <= 9) {
+      return;
+    }
+    if (!canShowPreview() || !previewVisible || (isBlacked && !pointerMode && presentationHud)) {
+      return;
+    }
+    const bytes = new Uint8Array(buffer);
+    if (bytes[0] !== 0x50 || bytes[1] !== 0x53 || bytes[2] !== 0x46 || bytes[3] !== 0x31) {
+      return;
+    }
+    const mimeCode = bytes[4];
+    const mime = mimeCode === 1 ? "image/jpeg" : mimeCode === 2 ? "image/bmp" : "";
+    if (!mime) {
+      return;
+    }
+    const view = new DataView(buffer);
+    const frameVer = view.getUint32(5, false);
+    if (frameVer < lastPreviewVersion) {
+      return;
+    }
+    lastPreviewVersion = frameVer;
+    lastPreviewKey = `live:${frameVer}`;
+    const blobUrl = URL.createObjectURL(new Blob([bytes.subarray(9)], { type: mime }));
+    const img = ensurePreviewImg();
+    const prevUrl = activeBlobUrl;
+    activeBlobUrl = blobUrl;
+    img.src = blobUrl;
+    if (prevUrl && prevUrl !== blobUrl) {
+      URL.revokeObjectURL(prevUrl);
     }
   }
 
@@ -381,6 +503,7 @@ export function createPresenterController({
 
     updatePreviewVisibility();
     syncPreviewForState(state);
+    syncNotesAndTimerUi(state);
   }
 
   async function fetchState() {
@@ -460,10 +583,12 @@ export function createPresenterController({
               }
               presenterBar.hidden = true;
               slidesOpenBtn.hidden = true;
+              syncNotesAndTimerUi(data);
               updatePreviewVisibility();
             } else if (!pointerMode && presentationHud && data.is_presenting === true) {
               isPresenting = true;
               presenterBar.hidden = false;
+              slidesOpenBtn.hidden = false;
               if (latestState) {
                 latestState.is_presenting = true;
                 if (data.deck_id !== undefined) {
@@ -484,7 +609,11 @@ export function createPresenterController({
                 if (data.preview_version !== undefined) {
                   latestState.preview_version = data.preview_version;
                 }
+                if (data.current_notes !== undefined) {
+                  latestState.current_notes = data.current_notes;
+                }
               }
+              syncNotesAndTimerUi(data);
               if ((data.deck_id || 0) !== lastDeckId) {
                 lastDeckId = data.deck_id || 0;
                 slidesGrid.dataset.deckSig = "";
@@ -538,6 +667,41 @@ export function createPresenterController({
     loadPreviewFrame(undefined, { force: true });
   });
   slidesOpenBtn.addEventListener("click", () => openSlidesModal(slidesOpenBtn));
+
+  if (notesToggleBtn && speakerNotesCard) {
+    notesToggleBtn.addEventListener("click", () => {
+      notesOpen = !notesOpen;
+      try {
+        localStorage.setItem(NOTES_OPEN_KEY, notesOpen ? "1" : "0");
+      } catch (_) {}
+      notesToggleBtn.setAttribute("aria-expanded", String(notesOpen));
+      speakerNotesCard.hidden = !notesOpen;
+    });
+  }
+  if (timerToggleBtn && timerResetBtn) {
+    timerToggleBtn.addEventListener("click", () => {
+      if (timerRunning) {
+        timerElapsedMs += Date.now() - timerStartedAt;
+        timerRunning = false;
+        clearInterval(timerTick);
+        timerTick = null;
+      } else {
+        timerStartedAt = Date.now();
+        timerRunning = true;
+        clearInterval(timerTick);
+        timerTick = setInterval(updateTimerUi, 500);
+      }
+      updateTimerUi();
+    });
+    timerResetBtn.addEventListener("click", () => {
+      timerRunning = false;
+      timerElapsedMs = 0;
+      timerStartedAt = 0;
+      clearInterval(timerTick);
+      timerTick = null;
+      updateTimerUi();
+    });
+  }
 
   const slidesSheet = slidesModal.querySelector(".modal-sheet");
   let modalStartX = null;
@@ -646,13 +810,18 @@ export function createPresenterController({
     hasEventSource: () => Boolean(eventSource),
     fetchState,
     connectEvents,
+    handleBinaryPreview,
     openSlidesModal: () => openSlidesModal(slidesOpenBtn),
     hideAll() {
       isPresenting = false;
       presenterBar.hidden = true;
       slidesOpenBtn.hidden = true;
+      if (presenterTools) {
+        presenterTools.hidden = true;
+      }
       previewToggleBtn.hidden = true;
       previewCard.hidden = true;
+      revokeActiveBlob();
     },
   };
 }

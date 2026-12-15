@@ -20,13 +20,15 @@ from typing import Any
 from . import __version__
 from .backends.base import BackendError, InputBackend
 from .client_info import ClientResolver
-from .config import ActionConfig, RemoteConfig
+from .config import VALID_JOIN_POLICIES, ActionConfig, RemoteConfig
 from .events import EventBus
 from .log_buffer import LogBufferHandler
 from .network import is_loopback_host
 from .presentation import PresentationState
-from .preview import PreviewCache
+from .preview import PreviewCache, PreviewFrame
+from .trust_store import TrustStore
 from .window_info import WindowInfo, WindowInspector
+from .ws import OP_BINARY
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +38,20 @@ FAILURE_WINDOW_S = 30.0
 MAX_ADMIN_FAILURES = 5
 MAX_TOKEN_FAILURES = 20
 MAX_FAILURE_IPS = 256
+POINTER_BOOST_WINDOW_S = 2.2
+POINTER_STREAM_INTERVAL_S = 0.11
+
+_BINARY_PREVIEW_MAGIC = b"PSF1"
+_MIME_TO_BINARY_CODE: dict[str, int] = {
+    "image/jpeg": 1,
+    "image/bmp": 2,
+}
+
+
+def encode_binary_preview_packet(frame: PreviewFrame) -> bytes:
+    """Encode a ``PreviewFrame`` into a compact binary WebSocket payload."""
+    code = _MIME_TO_BINARY_CODE.get(frame.content_type, 0)
+    return _BINARY_PREVIEW_MAGIC + bytes([code]) + int(frame.version).to_bytes(4, "big") + frame.data
 
 WEB_ASSET_FILES: tuple[str, ...] = (
     "index.html",
@@ -118,6 +134,8 @@ class ServerState:
     presentation: PresentationState | None = None
     preview_cache: PreviewCache | None = None
     event_bus: EventBus = field(default_factory=EventBus)
+    trust_store: TrustStore | None = None
+    invite_url: str = ""
     hotspot_info: dict[str, Any] | None = None
     authorized_ip: str | None = None
     started_at: float = field(default_factory=time.time)
@@ -127,6 +145,10 @@ class ServerState:
     _preview_timer: threading.Timer | None = None
     _stop_event: threading.Event = field(default_factory=threading.Event)
     _watcher_started: bool = False
+    _stream_started: bool = False
+    _pointer_activity_event: threading.Event = field(default_factory=threading.Event)
+    _last_pointer_activity: float = 0.0
+    _last_sse_stream_push: float = 0.0
     _was_in_presentation: bool = False
     _last_win_fp: tuple[str, str, int | None, int | None] | None = None
     _last_watcher_grid: tuple[float, ...] | None = None
@@ -134,8 +156,12 @@ class ServerState:
     _assets: dict[str, bytes] = field(init=False)
     _ws_lock: threading.Lock = field(default_factory=threading.Lock)
     _ws_sockets: dict[socket.socket, str] = field(default_factory=dict)
+    _ws_frame_senders: dict[socket.socket, Callable[[int, bytes], None]] = field(
+        default_factory=dict
+    )
     _sse_clients: dict[int, str] = field(default_factory=dict)
     _left_ips: set[str] = field(default_factory=set)
+    _admitted_ips: set[str] = field(default_factory=set)
     _admin_lock: threading.Lock = field(default_factory=threading.Lock)
     admin_ip: str | None = None
     _admin_sessions: dict[str, float] = field(default_factory=dict)
@@ -149,6 +175,7 @@ class ServerState:
     _muted_ips: set[str] = field(default_factory=set)
     _unmuted_ips: set[str] = field(default_factory=set)
     clients_muted: bool = False
+    join_policy: str = field(init=False)
     log_buffer: LogBufferHandler = field(default_factory=LogBufferHandler)
     _mouse_cond: threading.Condition = field(default_factory=threading.Condition)
     _pending_dx: int = 0
@@ -158,6 +185,7 @@ class ServerState:
 
     def __post_init__(self) -> None:
         self._actions_by_id = self.config.action_map()
+        self.join_policy = self.config.join_policy
         if self.presentation is None:
             self.presentation = PresentationState(
                 total_slides=self.config.total_slides,
@@ -171,17 +199,82 @@ class ServerState:
         logging.getLogger("phone_slider").addHandler(self.log_buffer)
 
     def ensure_desktop_watcher(self) -> None:
-        """Start the lightweight desktop metadata watcher when HUD or pointer preview is active."""
+        """Start the lightweight desktop metadata watcher (and adaptive remote stream) when needed."""
         wants_watcher = self.config.presentation_hud or (
             self.config.pointer_mode and self.config.enable_preview
         )
         if not wants_watcher or self._stop_event.is_set():
             return
+        start_watcher = False
+        start_stream = False
         with self._timer_lock:
-            if self._watcher_started:
-                return
-            self._watcher_started = True
-        threading.Thread(target=self._desktop_watcher_loop, daemon=True).start()
+            if not self._watcher_started:
+                self._watcher_started = True
+                start_watcher = True
+            if (
+                self.config.pointer_mode
+                and self.preview_cache is not None
+                and self.preview_cache.enabled
+                and not self._stream_started
+            ):
+                self._stream_started = True
+                start_stream = True
+        if start_watcher:
+            threading.Thread(
+                target=self._desktop_watcher_loop,
+                name="phone-slider-watcher",
+                daemon=True,
+            ).start()
+        if start_stream:
+            threading.Thread(
+                target=self._pointer_stream_loop,
+                name="phone-slider-preview-stream",
+                daemon=True,
+            ).start()
+
+    def record_pointer_activity(self) -> None:
+        """Mark active remote interaction to temporarily boost preview capture cadence."""
+        if (
+            self._stop_event.is_set()
+            or not self.config.pointer_mode
+            or self.preview_cache is None
+            or not self.preview_cache.enabled
+        ):
+            return
+        self._last_pointer_activity = time.monotonic()
+        self._pointer_activity_event.set()
+
+    def _pointer_stream_loop(self) -> None:
+        """Push binary WS / adaptive preview frames during active remote gestures."""
+        while not self._stop_event.is_set():
+            if not self._pointer_activity_event.wait(timeout=1.0):
+                continue
+            self._pointer_activity_event.clear()
+            while not self._stop_event.is_set():
+                now = time.monotonic()
+                if (now - self._last_pointer_activity) >= POINTER_BOOST_WINDOW_S:
+                    break
+                with self._ws_lock:
+                    has_listeners = bool(self._ws_sockets or self._sse_clients)
+                if not has_listeners or self.preview_cache is None or not self.preview_cache.enabled:
+                    break
+                win = self.window_inspector.get_active_window()
+                t0 = time.monotonic()
+                frame, changed, new_grid = self.preview_cache.store_if_changed(
+                    win, prev_grid=self._last_watcher_grid
+                )
+                if new_grid is not None:
+                    self._last_watcher_grid = new_grid
+                if changed and frame is not None:
+                    self.broadcast_ws_preview(frame)
+                    now_push = time.monotonic()
+                    if (now_push - self._last_sse_stream_push) >= 0.28:
+                        self._last_sse_stream_push = now_push
+                        self.event_bus.publish("preview", {"preview_version": frame.version})
+                elapsed = time.monotonic() - t0
+                sleep_s = max(0.05, POINTER_STREAM_INTERVAL_S - elapsed)
+                if self._stop_event.wait(sleep_s):
+                    return
 
     @staticmethod
     def _is_powerpoint_com_window(win: WindowInfo) -> bool:
@@ -367,6 +460,9 @@ class ServerState:
             "preview_source": preview_source,
             "deck_id": matched_deck.deck_id if matched_deck is not None else 0,
             "deck_name": matched_deck.source_path.name if matched_deck is not None else None,
+            "current_notes": (
+                pres.get_current_notes(win) if (hud and pres is not None) else ""
+            ),
             "thumbs_ready": bool(matched_deck and matched_deck.thumbs_ready),
             "current_slide": pres.current_slide if (hud and pres) else 1,
             "total_slides": pres.total_slides if (hud and pres) else None,
@@ -463,12 +559,14 @@ class ServerState:
     def close(self) -> None:
         """Stop background watcher/timers, wake SSE subscribers, and free caches."""
         self._stop_event.set()
+        self._pointer_activity_event.set()
         logging.getLogger("phone_slider").removeHandler(self.log_buffer)
         with self._mouse_cond:
             self._mouse_cond.notify_all()
         with self._ws_lock:
             sockets = list(self._ws_sockets.keys())
             self._ws_sockets.clear()
+            self._ws_frame_senders.clear()
             self._sse_clients.clear()
         for sock in sockets:
             with contextlib.suppress(OSError):
@@ -493,21 +591,49 @@ class ServerState:
             ip for ip in self._sse_clients.values() if ip
         }
 
-    def register_ws(self, sock: socket.socket, client_ip: str = "") -> None:
+    def register_ws(
+        self,
+        sock: socket.socket,
+        client_ip: str = "",
+        send_frame: Callable[[int, bytes], None] | None = None,
+    ) -> None:
         with self._ws_lock:
             self._ws_sockets[sock] = client_ip
+            if send_frame is not None:
+                self._ws_frame_senders[sock] = send_frame
             if client_ip:
                 self._left_ips.discard(client_ip)
+        self.notify_state_changed(invalidate_preview=False)
+
+    def broadcast_ws_preview(self, frame: PreviewFrame) -> int:
+        """Push a binary scaled preview frame directly over open WebSockets."""
+        with self._ws_lock:
+            targets = list(self._ws_frame_senders.items())
+        if not targets:
+            return 0
+        packet = encode_binary_preview_packet(frame)
+        delivered = 0
+        for _sock, sender in targets:
+            try:
+                sender(OP_BINARY, packet)
+                delivered += 1
+            except OSError:
+                continue
+        return delivered
 
     def unregister_ws(self, sock: socket.socket) -> None:
         became_offline_ip = ""
+        c_ip = ""
         with self._ws_lock:
             c_ip = self._ws_sockets.pop(sock, "")
+            self._ws_frame_senders.pop(sock, None)
             if c_ip and c_ip not in self._live_ips_locked():
                 self._left_ips.add(c_ip)
                 became_offline_ip = c_ip
         if became_offline_ip:
             self._handle_client_went_offline(became_offline_ip)
+        elif c_ip:
+            self.notify_state_changed(invalidate_preview=False)
 
     def register_sse(self, sub: Any, client_ip: str) -> None:
         with self._ws_lock:
@@ -607,6 +733,17 @@ class ServerState:
         with self._admin_lock:
             _record_window_failure(self._token_failures, client_ip, now)
 
+    def is_mac_trusted(self, mac: str | None) -> bool:
+        return bool(self.trust_store is not None and self.trust_store.is_trusted(mac))
+
+    def is_ip_trusted(self, client_ip: str) -> bool:
+        if is_loopback_host(client_ip):
+            return True
+        if self.trust_store is None:
+            return False
+        mac = self.client_resolver.resolve_mac_quick(client_ip)
+        return self.trust_store.is_trusted(mac)
+
     def authorize(
         self,
         token_segment: str,
@@ -614,12 +751,41 @@ class ServerState:
         *,
         user_agent: str = "",
     ) -> bool:
-        """Verify URL token in constant time, ban check, IP lock, and first-admin role."""
+        """Verify URL token, ban list, join policy, IP lock, and first-admin role."""
         if not token_segment or not secrets.compare_digest(token_segment, self.config.token):
             return False
 
+        is_loopback = is_loopback_host(client_ip)
         with self._ip_lock:
             if client_ip in self._banned_ips:
+                return False
+            already_admitted = client_ip in self._admitted_ips
+            policy = self.join_policy
+
+        trusted = False
+        if not already_admitted and not is_loopback and policy != "allow":
+            trusted = self.is_ip_trusted(client_ip)
+
+        with self._admin_lock:
+            will_claim_first_admin = (
+                self.config.admin_mode == "first" and not is_loopback and self.admin_ip is None
+            )
+
+        rejected_by_policy = False
+        muted_by_policy = False
+        with self._ip_lock:
+            if client_ip in self._banned_ips:
+                return False
+            already_admitted = client_ip in self._admitted_ips
+            if not already_admitted and not is_loopback and not will_claim_first_admin and not trusted:
+                if self.join_policy == "reject":
+                    rejected_by_policy = True
+                elif self.join_policy == "muted":
+                    self._muted_ips.add(client_ip)
+                    self._unmuted_ips.discard(client_ip)
+                    muted_by_policy = True
+
+            if rejected_by_policy:
                 return False
 
             if self.config.lock_ip:
@@ -632,22 +798,29 @@ class ServerState:
                 newly_locked = False
                 allowed = True
 
+            if allowed:
+                self._admitted_ips.add(client_ip)
+
         if not allowed:
             return False
 
         identity = self.client_resolver.observe(client_ip, user_agent=user_agent)
+        if muted_by_policy:
+            logger.info("Client %s joined muted by default join policy", identity.format_log_tag())
         if newly_locked:
             logger.info("Remote locked to device: %s", identity.format_log_tag())
             if self.on_client_locked is not None:
                 self.on_client_locked(identity.format_log_tag())
 
-        if self.config.admin_mode == "first" and not is_loopback_host(client_ip):
+        if self.config.admin_mode == "first" and not is_loopback:
             assigned_admin = False
             with self._admin_lock:
                 if self.admin_ip is None:
                     self.admin_ip = client_ip
                     assigned_admin = True
             if assigned_admin:
+                with self._ip_lock:
+                    self._muted_ips.discard(client_ip)
                 logger.info(
                     "Admin role assigned to first connected device: %s",
                     identity.format_log_tag(),
@@ -871,6 +1044,7 @@ class ServerState:
         with self._ip_lock:
             if banned:
                 self._banned_ips.add(ip)
+                self._admitted_ips.discard(ip)
                 if self.authorized_ip == ip:
                     self.authorized_ip = None
             else:
@@ -910,6 +1084,66 @@ class ServerState:
             "muted (view-only mode)" if muted else "unmuted",
         )
         self.notify_state_changed(invalidate_preview=False)
+
+    def set_join_policy(self, policy: str) -> str:
+        """Set default policy for new incoming LAN clients: allow, muted, or reject."""
+        cleaned = policy.strip().lower()
+        if cleaned not in VALID_JOIN_POLICIES:
+            raise ValueError(
+                f"Invalid join policy {policy!r}; expected one of {sorted(VALID_JOIN_POLICIES)}."
+            )
+        with self._ip_lock:
+            self.join_policy = cleaned
+        logger.info("Default client join policy set to %s by admin", cleaned)
+        self.notify_state_changed(invalidate_preview=False)
+        return cleaned
+
+    def set_lock_ip(self, locked: bool) -> bool:
+        """Enable or disable first-IP lock at runtime for multi-device sharing."""
+        with self._ip_lock:
+            self.config.lock_ip = bool(locked)
+            if not locked:
+                self.authorized_ip = None
+        logger.info("IP lock %s by admin", "enabled" if locked else "disabled (multi-device)")
+        self.notify_state_changed(invalidate_preview=False)
+        return bool(locked)
+
+    def trust_client(self, *, mac: str = "", ip: str = "", trusted: bool) -> dict[str, Any]:
+        """Add or remove a client MAC in the persistent local TrustStore."""
+        if self.trust_store is None:
+            raise ValueError("Trust store is disabled on this server.")
+        resolved_mac = mac.strip()
+        target_ip = ip.strip()
+        if not resolved_mac and target_ip:
+            resolved_mac = self.client_resolver.resolve_mac_quick(target_ip) or ""
+        if not resolved_mac:
+            raise ValueError("MAC address is not available for this device yet.")
+
+        label = ""
+        if trusted:
+            clients = self.client_resolver.snapshot_all()
+            for item in clients:
+                item_mac = str(item.get("mac") or "").lower()
+                if item_mac == resolved_mac.lower() or (
+                    target_ip and str(item.get("ip", "")) == target_ip
+                ):
+                    label = str(item.get("hostname") or item.get("device") or item.get("ip") or "")
+                    break
+            entry = self.trust_store.trust(resolved_mac, label=label)
+            norm_mac = entry.mac
+            with self._ip_lock:
+                for item in clients:
+                    c_ip = str(item.get("ip", ""))
+                    c_mac = str(item.get("mac") or "").lower()
+                    if c_ip and (c_mac == norm_mac or (target_ip and c_ip == target_ip)):
+                        self._muted_ips.discard(c_ip)
+                        self._unmuted_ips.add(c_ip)
+            logger.info("Trusted MAC %s (%s) by admin", norm_mac, label or target_ip or "device")
+        else:
+            self.trust_store.untrust(resolved_mac)
+            logger.info("Untrusted MAC %s by admin", resolved_mac.lower())
+        self.notify_state_changed(invalidate_preview=False)
+        return self.get_admin_snapshot()
 
     def release_ip_lock(self) -> str | None:
         """Release the current first-IP lock so the next client can claim access."""
@@ -1110,7 +1344,8 @@ class ServerState:
                 self._pending_dx = max(-2000, min(2000, self._pending_dx + dx))
                 self._pending_dy = max(-2000, min(2000, self._pending_dy + dy))
                 self._mouse_cond.notify()
-        self.client_resolver.observe(client_ip, user_agent=user_agent, action_id="mouse:move")
+            self.record_pointer_activity()
+        self.client_resolver.touch_fast(client_ip, action_id="mouse:move")
 
     def queue_mouse_scroll(self, dy: int, *, client_ip: str = "unknown", user_agent: str = "") -> None:
         dy = max(-20, min(20, dy))
@@ -1119,7 +1354,8 @@ class ServerState:
             with self._mouse_cond:
                 self._pending_scroll = max(-60, min(60, self._pending_scroll + dy))
                 self._mouse_cond.notify()
-        self.client_resolver.observe(client_ip, user_agent=user_agent, action_id="mouse:scroll")
+            self.record_pointer_activity()
+        self.client_resolver.touch_fast(client_ip, action_id="mouse:scroll")
 
     def _flush_pending_mouse_locked(self) -> None:
         with self._mouse_cond:
@@ -1137,12 +1373,14 @@ class ServerState:
     def move_mouse(self, dx: int, dy: int, *, client_ip: str = "unknown", user_agent: str = "") -> None:
         with self._input_lock:
             self.backend.move_mouse(dx, dy)
-        self.client_resolver.observe(client_ip, user_agent=user_agent, action_id="mouse:move")
+        self.record_pointer_activity()
+        self.client_resolver.touch_fast(client_ip, action_id="mouse:move")
 
     def click_mouse(self, button: str, *, client_ip: str = "unknown", user_agent: str = "") -> None:
         with self._input_lock:
             self._flush_pending_mouse_locked()
             self.backend.click_mouse(button)
+        self.record_pointer_activity()
         identity = self.client_resolver.observe(
             client_ip, user_agent=user_agent, action_id=f"mouse:{button}"
         )
@@ -1153,13 +1391,15 @@ class ServerState:
     def scroll_mouse(self, dy: int, *, client_ip: str = "unknown", user_agent: str = "") -> None:
         with self._input_lock:
             self.backend.scroll_mouse(dy)
-        self.client_resolver.observe(client_ip, user_agent=user_agent, action_id="mouse:scroll")
+        self.record_pointer_activity()
+        self.client_resolver.touch_fast(client_ip, action_id="mouse:scroll")
 
     def type_text(self, text: str, *, client_ip: str = "unknown", user_agent: str = "") -> None:
         win = self.window_inspector.get_active_window()
         with self._input_lock:
             self.backend.set_terminal_focused(win.icon_key == "terminal")
             self.backend.type_text(text)
+        self.record_pointer_activity()
         self.client_resolver.observe(client_ip, user_agent=user_agent, action_id="kbd:type")
         if self.config.pointer_mode and self.preview_cache and self.preview_cache.enabled:
             self.notify_state_changed(invalidate_preview=True, delay_preview_s=0.20)
@@ -1169,6 +1409,7 @@ class ServerState:
     ) -> None:
         with self._input_lock:
             self.backend.press_keys(keys)
+        self.record_pointer_activity()
         self.client_resolver.observe(client_ip, user_agent=user_agent, action_id=f"kbd:{'+'.join(keys)}")
         if self.config.pointer_mode and self.preview_cache and self.preview_cache.enabled:
             self.notify_state_changed(invalidate_preview=True, delay_preview_s=0.20)
@@ -1195,6 +1436,7 @@ class ServerState:
                 "jump_mode": self.config.jump_mode,
                 "deck_id": 0,
                 "deck_name": None,
+                "current_notes": "",
                 "thumbs_ready": False,
                 "thumbs_loading": False,
                 "preview_available": bool(
@@ -1217,8 +1459,12 @@ class ServerState:
             muted_snapshot = set(self._muted_ips)
             unmuted_snapshot = set(self._unmuted_ips)
             all_muted = self.clients_muted
+            policy = self.join_policy
+            lock_ip_enabled = self.config.lock_ip
+            locked_ip = self.authorized_ip
         with self._ws_lock:
             ws_count = len(self._ws_sockets)
+            ws_ips = {ip for ip in self._ws_sockets.values() if ip}
             live_ips = self._live_ips_locked()
             left_snapshot = set(self._left_ips)
         with self._admin_lock:
@@ -1237,7 +1483,9 @@ class ServerState:
             c_ip = str(entry.get("ip", ""))
             entry["banned"] = c_ip in banned_snapshot
             entry["online"] = c_ip in live_ips
+            entry["ws"] = c_ip in ws_ips
             entry["left"] = (c_ip in left_snapshot) and (c_ip not in live_ips)
+            entry["trusted"] = self.is_mac_trusted(entry.get("mac"))
             if is_loopback_host(c_ip):
                 entry["role"] = "host"
             elif self.config.admin_mode == "first" and current_admin_ip and c_ip == current_admin_ip:
@@ -1261,6 +1509,7 @@ class ServerState:
 
         clients.sort(key=_ip_sort_key)
         muted_count = sum(1 for entry in clients if entry["muted"])
+        trusted_devices = self.trust_store.list_devices() if self.trust_store is not None else []
         payload: dict[str, Any] = {
             "version": __version__,
             "platform": sys.platform,
@@ -1269,9 +1518,14 @@ class ServerState:
             "admin_mode": self.config.admin_mode,
             "admin_ip": current_admin_ip,
             "admin_sessions": admin_sessions,
-            "lock_ip": self.config.lock_ip,
-            "authorized_ip": self.authorized_ip,
+            "lock_ip": lock_ip_enabled,
+            "authorized_ip": locked_ip,
             "clients_muted": all_muted,
+            "join_policy": policy,
+            "trust_store_enabled": self.trust_store is not None,
+            "trusted_devices": trusted_devices,
+            "trusted_count": len(trusted_devices),
+            "invite_available": True,
             "uptime_s": round(max(0.0, time.time() - self.started_at), 1),
             "sse_subscribers": self.event_bus.subscriber_count,
             "ws_clients": ws_count,

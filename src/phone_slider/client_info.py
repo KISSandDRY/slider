@@ -308,6 +308,33 @@ class ClientResolver:
                 entry._resolved_at = now
                 entry._resolving = False
 
+    def touch_fast(self, ip: str, *, action_id: str | None = None) -> None:
+        """Update timestamps/counters for an already-cached IP with zero parsing/copy overhead."""
+        now = time.time()
+        with self._lock:
+            entry = self._clients.get(ip)
+            if entry is not None:
+                entry.last_seen = now
+                entry.request_count += 1
+                if action_id is not None:
+                    entry.last_action = action_id
+                return
+        self.observe(ip, action_id=action_id)
+
+    def resolve_mac_quick(self, ip: str) -> str | None:
+        """Return cached MAC for *ip*, or perform a fast local ARP lookup if absent."""
+        with self._lock:
+            entry = self._clients.get(ip)
+            if entry is not None and entry.mac is not None:
+                return entry.mac
+        mac = self._mac_lookup(ip)
+        if mac:
+            with self._lock:
+                entry = self._clients.get(ip)
+                if entry is not None and entry.mac is None:
+                    entry.mac = mac
+        return mac
+
     def snapshot_all(self) -> list[dict[str, Any]]:
         """Return safe snapshots of all observed clients ordered by most recently seen."""
         with self._lock:

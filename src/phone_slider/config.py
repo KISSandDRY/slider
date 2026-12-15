@@ -20,6 +20,7 @@ VALID_SIZES = frozenset({"large", "normal", "compact"})
 VALID_JUMP_MODES = frozenset({"digits_enter", "relative_steps"})
 VALID_SCROLL_MODES = frozenset({"natural", "regular"})
 VALID_ADMIN_MODES = frozenset({"first", "password"})
+VALID_JOIN_POLICIES = frozenset({"allow", "muted", "reject"})
 
 
 class ConfigError(ValueError):
@@ -183,6 +184,9 @@ class RemoteConfig:
     tls_cert: str | None = None
     tls_key: str | None = None
     enable_preview: bool = True
+    join_policy: str = "allow"
+    trust_store_path: str | None = None
+    use_trust_store: bool = True
 
     def __post_init__(self) -> None:
         if isinstance(self.port, bool) or not (0 <= self.port <= 65535):
@@ -212,6 +216,10 @@ class RemoteConfig:
         if self.admin_mode not in VALID_ADMIN_MODES:
             raise ConfigError(
                 f"Invalid admin_mode {self.admin_mode!r}; expected one of {sorted(VALID_ADMIN_MODES)}."
+            )
+        if self.join_policy not in VALID_JOIN_POLICIES:
+            raise ConfigError(
+                f"Invalid join_policy {self.join_policy!r}; expected one of {sorted(VALID_JOIN_POLICIES)}."
             )
         if self.admin_mode == "password" and not self.admin_password:
             raise ConfigError("'admin_mode = password' requires a non-empty 'admin_password'.")
@@ -373,6 +381,9 @@ def build_config(
     tls_cert: str | None = None,
     tls_key: str | None = None,
     enable_preview: bool | None = None,
+    join_policy: str | None = None,
+    trust_store_path: str | None = None,
+    use_trust_store: bool | None = None,
 ) -> RemoteConfig:
     """Build a validated RemoteConfig from defaults, optional file, and CLI overrides."""
     raw: dict[str, Any] = {}
@@ -446,5 +457,16 @@ def build_config(
         tls_key=tls_key if tls_key is not None else raw.get("tls_key"),
         enable_preview=(
             enable_preview if enable_preview is not None else bool(raw.get("enable_preview", True))
+        ),
+        join_policy=(
+            join_policy if join_policy is not None else str(raw.get("join_policy", "allow"))
+        ),
+        trust_store_path=(
+            trust_store_path if trust_store_path is not None else raw.get("trust_store_path")
+        ),
+        use_trust_store=(
+            use_trust_store
+            if use_trust_store is not None
+            else bool(raw.get("use_trust_store", True))
         ),
     )

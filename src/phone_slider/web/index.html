@@ -42,6 +42,23 @@
     </button>
   </section>
 
+  <section id="presenter-tools" class="presenter-tools" hidden>
+    <div class="presenter-tools-bar">
+      <button id="notes-toggle-btn" class="notes-toggle-btn" type="button" aria-expanded="false" aria-controls="speaker-notes-card">
+        <span id="notes-toggle-label">Speaker Notes</span>
+        <span id="notes-dot" class="notes-dot" hidden aria-hidden="true"></span>
+      </button>
+      <div class="rehearsal-timer" role="group" aria-label="Rehearsal timer">
+        <button id="timer-toggle-btn" class="timer-btn" type="button" title="Tap to start or pause timer" aria-pressed="false">
+          <span aria-hidden="true">⏱</span>
+          <span id="timer-display">00:00</span>
+        </button>
+        <button id="timer-reset-btn" class="timer-reset-btn" type="button" title="Reset timer" aria-label="Reset timer" hidden>↺</button>
+      </div>
+    </div>
+    <div id="speaker-notes-card" class="speaker-notes-card" hidden>No speaker notes on this slide.</div>
+  </section>
+
   <section id="preview-card" class="preview-card" hidden>
     <div id="preview-empty" class="preview-empty" hidden>Preview unavailable for current window</div>
     <div id="preview-black" class="preview-black" hidden>Screen blacked</div>
@@ -208,6 +225,7 @@
           <div class="admin-toolbar">
             <span id="admin-status-summary" class="admin-summary">Host diagnostics</span>
             <div class="admin-toolbar-actions">
+              <button id="admin-invite-btn" class="mini-btn" type="button">Share QR</button>
               <a id="admin-open-full-link" class="mini-btn admin-nav-link" href="admin">Open /admin</a>
               <button id="admin-refresh-btn" class="mini-btn" type="button">Refresh</button>
             </div>
@@ -225,6 +243,14 @@
             </details>
           </div>
           <div id="admin-tab-clients" class="admin-tab-pane" hidden>
+            <div class="join-policy-row">
+              <span class="join-policy-label">New joiners</span>
+              <div id="admin-join-policy" class="segmented join-policy-seg" role="group" aria-label="Default policy for new connections">
+                <button class="seg-btn active" type="button" aria-pressed="true" data-join-policy="allow">Allow</button>
+                <button class="seg-btn" type="button" aria-pressed="false" data-join-policy="muted">Mute</button>
+                <button class="seg-btn" type="button" aria-pressed="false" data-join-policy="reject">Reject</button>
+              </div>
+            </div>
             <div class="clients-toolbar">
               <input id="admin-client-search" class="log-search-input" type="search" placeholder="Search IP / name…" aria-label="Search clients">
               <button id="admin-mute-all-btn" class="mini-btn client-action-btn warn" type="button">Mute All Clients</button>
@@ -238,6 +264,7 @@
               <button class="filter-chip" type="button" aria-pressed="false" data-client-filter="banned">Banned</button>
             </div>
             <div id="admin-clients-list" class="admin-cards">Loading...</div>
+            <div id="admin-trusted-section" class="admin-trusted-section" hidden></div>
           </div>
           <div id="admin-tab-logs" class="admin-tab-pane" hidden>
             <div class="logs-toolbar">
@@ -273,6 +300,25 @@
           <button id="transfer-accept-btn" class="mini-btn client-action-btn primary" type="submit">Accept</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <div id="invite-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="invite-modal-title" hidden>
+    <div class="modal-backdrop" data-close="invite-modal"></div>
+    <div class="modal-sheet transfer-sheet invite-sheet">
+      <div class="modal-header">
+        <h2 id="invite-modal-title">Invite Client Device</h2>
+        <button class="modal-close" type="button" data-close="invite-modal" aria-label="Close">✕</button>
+      </div>
+      <div id="invite-lock-banner" class="invite-lock-banner" hidden>
+        <span>IP lock is ON — extra phones will be blocked until unlocked.</span>
+        <button id="invite-unlock-btn" class="mini-btn client-action-btn warn" type="button">Allow Multi-Device</button>
+      </div>
+      <div id="invite-qr-frame" class="invite-qr-frame"></div>
+      <div class="invite-url-row">
+        <input id="invite-url-input" class="kbd-input invite-url-input" type="text" readonly aria-label="Invite URL">
+        <button id="invite-copy-btn" class="mini-btn primary" type="button">Copy</button>
+      </div>
     </div>
   </div>
 
