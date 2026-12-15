@@ -388,6 +388,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         total_slides=config.total_slides,
         current_slide=config.initial_slide,
         jump_mode=config.jump_mode,
+        jump_mode_auto=config.jump_mode_auto,
         deck=deck,
     )
 

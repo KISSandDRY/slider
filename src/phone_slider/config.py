@@ -172,6 +172,7 @@ class RemoteConfig:
     total_slides: int | None = None
     initial_slide: int = 1
     jump_mode: str = "digits_enter"
+    jump_mode_auto: bool = False
     scroll_mode: str = "natural"
     deck_path: str | None = None
     presentation_hud: bool | None = None
@@ -438,6 +439,7 @@ def build_config(
         total_slides=total_slides if total_slides is not None else raw.get("total_slides"),
         initial_slide=initial_slide if initial_slide is not None else raw.get("initial_slide", 1),
         jump_mode=jump_mode if jump_mode is not None else str(raw.get("jump_mode", "digits_enter")),
+        jump_mode_auto=(jump_mode is None and "jump_mode" not in raw),
         scroll_mode=scroll_mode if scroll_mode is not None else str(raw.get("scroll_mode", "natural")),
         deck_path=deck_path if deck_path is not None else raw.get("deck_path"),
         presentation_hud=raw.get("presentation_hud"),

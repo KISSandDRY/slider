@@ -1168,7 +1168,9 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             return
         try:
             if "jump_mode" in body:
-                self.server.state.presentation.set_jump_mode(str(body["jump_mode"]))
+                requested_mode = str(body["jump_mode"])
+                if requested_mode != self.server.state.presentation.jump_mode:
+                    self.server.state.presentation.set_jump_mode(requested_mode, lock=True)
             new_slide = self.server.state.jump_to_slide(
                 raw_slide,
                 client_ip=client_ip,

@@ -17,6 +17,8 @@ import tempfile
 import threading
 import time
 from typing import Any
+import urllib.parse
+import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -33,10 +35,20 @@ logger = logging.getLogger(__name__)
 
 _PPTX_SLIDE_RE = re.compile(r"^ppt/slides/slide(\d+)\.xml$")
 _PDF_PAGE_RE = re.compile(rb"/Type\s*/Page\b(?!s)")
+_PDF_TITLE_RE = re.compile(rb"/Title\s*\(((?:\\.|[^()\\]){1,240})\)")
 _PDFINFO_PAGES_RE = re.compile(r"^Pages:\s+(\d+)", re.MULTILINE)
+_PDFINFO_TITLE_RE = re.compile(r"^Title:\s*(.+)$", re.MULTILINE)
 _DECK_EXTENSIONS = (".pptx", ".odp", ".pdf")
 _PRESENTATION_APP_ICONS = frozenset({"powerpoint", "impress", "onlyoffice", "keynote", "pdf", "slides"})
 _DECK_FILENAME_RE = re.compile(r"([\w .()-]+\.(?:pptx|odp|pdf))", re.IGNORECASE)
+_BROWSER_TITLE_SUFFIX_RE = re.compile(
+    r"\s+(?:—|-|\|)\s+(?:Mozilla Firefox|Firefox|Google Chrome|Chromium|Brave|Microsoft Edge|Edge|Vivaldi|Opera|Safari|LibreWolf|Floorp|Zen Browser)\b.*$",
+    re.IGNORECASE,
+)
+_GENERIC_BROWSER_TITLES = frozenset(
+    {"new tab", "mozilla firefox", "google chrome", "chromium", "settings", "extensions", "downloads"}
+)
+_XBEL_HREF_RE = re.compile(r'<bookmark\b[^>]*\bhref="(file://[^"]+)"', re.IGNORECASE)
 _BROWSER_PRESENTATION_RE = re.compile(
     r"\b(?:google\s+slides|powerpoint|libreoffice\s+impress|onlyoffice|canva|prezi|pitch|reveal\.js|speaker\s*deck)\b"
     r"|\bslides?\s+\d+\s*(?:of|/)\s*\d+\b",
@@ -50,13 +62,15 @@ $ppt = [Runtime.InteropServices.Marshal]::GetActiveObject('PowerPoint.Applicatio
 if ($ppt) {
   $pres = $ppt.ActivePresentation
   if ($pres) {
-    $total = $pres.Slides.Count
+    $total = [int]$pres.Slides.Count
     $cur = 1
     if ($ppt.SlideShowWindows.Count -gt 0) {
-      $cur = $ppt.SlideShowWindows.Item(1).View.CurrentShowPosition
+      $cur = [int]$ppt.SlideShowWindows.Item(1).View.CurrentShowPosition
     } elseif ($ppt.ActiveWindow -and $ppt.ActiveWindow.View -and $ppt.ActiveWindow.View.Slide) {
-      $cur = $ppt.ActiveWindow.View.Slide.SlideIndex
+      $cur = [int]$ppt.ActiveWindow.View.Slide.SlideIndex
     }
+    if ($total -ge 1 -and $cur -gt $total) { $cur = $total }
+    elseif ($cur -lt 1) { $cur = 1 }
     Write-Output ("CUR=" + $cur)
     Write-Output ("TOTAL=" + $total)
     Write-Output ("PATH=" + $pres.FullName)
@@ -110,6 +124,7 @@ class PresentationDeck:
     source_path: Path
     deck_type: str
     slides: list[SlideInfo]
+    deck_title: str = ""
     _thumb_dir: tempfile.TemporaryDirectory[str] | None = None
     thumbs_ready: bool = False
     thumbs_loading: bool = False
@@ -351,12 +366,85 @@ def _extract_odp_slides(path: Path) -> list[SlideInfo]:
     return slides
 
 
-def _count_pdf_pages(
+def _decode_pdf_literal_bytes(raw_val: bytes) -> str:
+    """Decode a PDF literal string (supports basic backslash escapes & UTF-16BE BOM)."""
+    unescaped = bytearray()
+    i = 0
+    n = len(raw_val)
+    while i < n:
+        ch = raw_val[i]
+        if ch == 0x5C and i + 1 < n:  # backslash escape
+            nxt = raw_val[i + 1]
+            escape_map = {ord("n"): 10, ord("r"): 13, ord("t"): 9, ord("b"): 8, ord("f"): 12}
+            if nxt in escape_map:
+                unescaped.append(escape_map[nxt])
+                i += 2
+                continue
+            if nxt in (ord("("), ord(")"), 0x5C):
+                unescaped.append(nxt)
+                i += 2
+                continue
+        unescaped.append(ch)
+        i += 1
+    data = bytes(unescaped)
+    if data.startswith(b"\xfe\xff"):
+        return data[2:].decode("utf-16-be", errors="ignore").strip()
+    return (
+        data.decode("utf-8", errors="ignore").strip() or data.decode("latin-1", errors="ignore").strip()
+    )
+
+
+def _extract_pdf_title_from_bytes(raw: bytes) -> str:
+    """Extract PDF ``/Title`` metadata cleanly without external subprocesses."""
+    match = _PDF_TITLE_RE.search(raw)
+    if not match:
+        return ""
+    title = _decode_pdf_literal_bytes(match.group(1))
+    return title[:160].strip() if len(title) >= 2 else ""
+
+
+def _extract_pdf_title_fast(path: Path) -> str:
+    """Read head/tail slices of a PDF to inspect its ``/Title`` metadata."""
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as handle:
+            head = handle.read(32768)
+            tail = b""
+            if size > 32768:
+                handle.seek(max(0, size - 32768))
+                tail = handle.read(32768)
+    except OSError:
+        return ""
+    return _extract_pdf_title_from_bytes(head) or _extract_pdf_title_from_bytes(tail)
+
+
+def _strip_browser_suffix(window_title: str) -> str:
+    """Return a clean tab title from Firefox/Chrome/Chromium/Edge window titles."""
+    cleaned = _BROWSER_TITLE_SUFFIX_RE.sub("", (window_title or "").strip()).strip()
+    return cleaned
+
+
+def _title_matches_candidate(tab_lower: str, candidate: str) -> bool:
+    """Match a tab title against a deck stem or PDF Document Title cleanly."""
+    cand_lower = candidate.strip().lower()
+    if not cand_lower or cand_lower in _GENERIC_BROWSER_TITLES:
+        return False
+    if cand_lower == tab_lower:
+        return True
+    if len(cand_lower) >= 6:
+        pattern = re.compile(rf"(?<!\w){re.escape(cand_lower)}(?!\w)")
+        if pattern.search(tab_lower):
+            return True
+    return False
+
+
+def _read_pdf_metadata_and_pages(
     path: Path,
     *,
     which: Callable[[str], str | None] = shutil.which,
     run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
-) -> int:
+) -> tuple[int, str]:
+    pdf_title = ""
     pdfinfo = which("pdfinfo")
     if pdfinfo:
         try:
@@ -365,13 +453,19 @@ def _count_pdf_pages(
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=5,
                 check=False,
             )
             if res.returncode == 0:
+                title_m = _PDFINFO_TITLE_RE.search(res.stdout)
+                if title_m:
+                    pdf_title = title_m.group(1).strip()[:160]
                 match = _PDFINFO_PAGES_RE.search(res.stdout)
                 if match:
-                    return max(1, int(match.group(1)))
+                    if not pdf_title:
+                        pdf_title = _extract_pdf_title_fast(path)
+                    return max(1, int(match.group(1))), pdf_title
         except (OSError, subprocess.SubprocessError):
             pass
 
@@ -379,6 +473,20 @@ def _count_pdf_pages(
     count = len(_PDF_PAGE_RE.findall(raw))
     if count <= 0:
         raise DeckError(f"Could not determine page count for PDF: {path}")
+    if not pdf_title:
+        pdf_title = _extract_pdf_title_from_bytes(raw[:32768]) or _extract_pdf_title_from_bytes(
+            raw[-32768:]
+        )
+    return count, pdf_title
+
+
+def _count_pdf_pages(
+    path: Path,
+    *,
+    which: Callable[[str], str | None] = shutil.which,
+    run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> int:
+    count, _ = _read_pdf_metadata_and_pages(path, which=which, run=run)
     return count
 
 
@@ -456,12 +564,13 @@ def load_deck(
         raise DeckError(f"Deck file not found: {deck_path}")
 
     suffix = deck_path.suffix.lower()
+    deck_title = ""
     if suffix == ".pptx":
         slides = _extract_pptx_slides(deck_path)
     elif suffix == ".odp":
         slides = _extract_odp_slides(deck_path)
     elif suffix == ".pdf":
-        page_count = _count_pdf_pages(deck_path, which=which, run=run)
+        page_count, deck_title = _read_pdf_metadata_and_pages(deck_path, which=which, run=run)
         slides = [SlideInfo(number=i) for i in range(1, page_count + 1)]
     else:
         raise DeckError(f"Unsupported deck format {suffix!r}; expected '.pptx', '.odp', or '.pdf'.")
@@ -471,6 +580,7 @@ def load_deck(
         source_path=deck_path,
         deck_type=suffix.lstrip("."),
         slides=slides,
+        deck_title=deck_title,
         _thumb_dir=thumb_dir,
     )
 
@@ -566,21 +676,181 @@ def _collect_proc_deck_candidates(proc_dir: Path) -> list[Path]:
     return list(seen.keys())
 
 
+def _user_deck_folders(home_dir: Path | None = None) -> tuple[Path, ...]:
+    home = home_dir if home_dir is not None else Path.home()
+    return (
+        home / "Downloads",
+        home / "Documents",
+        home / "Desktop",
+    )
+
+
+def _recent_xbel_decks(xbel_path: Path | None = None, *, limit: int = 30) -> list[Path]:
+    """Read recently opened local deck files from XDG ``recently-used.xbel``."""
+    target = (
+        xbel_path if xbel_path is not None else (Path.home() / ".local" / "share" / "recently-used.xbel")
+    )
+    if not target.is_file():
+        return []
+    try:
+        text = target.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return []
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for raw_href in reversed(_XBEL_HREF_RE.findall(text)):
+        parsed = urllib.parse.urlsplit(raw_href)
+        local_str = urllib.request.url2pathname(parsed.path)
+        if not local_str:
+            continue
+        local = Path(local_str)
+        if not local.name.lower().endswith(_DECK_EXTENSIONS) or "phone-slider-" in str(local):
+            continue
+        if local in seen:
+            continue
+        try:
+            if local.is_file():
+                seen.add(local)
+                found.append(local)
+                if len(found) >= limit:
+                    break
+        except OSError:
+            continue
+    return found
+
+
+def _collect_proc_tree_candidates(pid: int, proc_root: Path) -> list[Path]:
+    """Collect open deck paths from *pid* and its direct/child renderer processes on Linux."""
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+    visited_pids: set[int] = set()
+    queue = [pid]
+    while queue and len(visited_pids) < 24:
+        cur_pid = queue.pop(0)
+        if cur_pid <= 0 or cur_pid in visited_pids:
+            continue
+        visited_pids.add(cur_pid)
+        proc_dir = proc_root / str(cur_pid)
+        if not proc_dir.is_dir():
+            continue
+        for item in _collect_proc_deck_candidates(proc_dir):
+            if item not in seen:
+                seen.add(item)
+                candidates.append(item)
+        task_dir = proc_dir / "task"
+        if task_dir.is_dir():
+            try:
+                for tid_dir in task_dir.iterdir():
+                    ch_file = tid_dir / "children"
+                    if ch_file.is_file():
+                        queue.extend(
+                            int(raw_child)
+                            for raw_child in ch_file.read_text(encoding="utf-8", errors="ignore").split()
+                            if raw_child.isdigit()
+                        )
+            except OSError:
+                continue
+    return candidates
+
+
+def find_open_deck_for_browser(
+    window: WindowInfo,
+    *,
+    platform: str | None = None,
+    proc_root: Path = Path("/proc"),
+    search_dirs: tuple[Path, ...] = (),
+    home_dir: Path | None = None,
+    xbel_path: Path | None = None,
+) -> Path | None:
+    """Locate a local PDF/presentation opened in Firefox, Chrome, or Chromium."""
+    title = window.title or ""
+    if not title:
+        return None
+    plat = platform if platform is not None else sys.platform
+    tab_title = _strip_browser_suffix(title)
+    tab_lower = tab_title.lower()
+    if not tab_lower or tab_lower in _GENERIC_BROWSER_TITLES:
+        return None
+
+    proc_cands: list[Path] = []
+    if plat.startswith("linux") and window.pid:
+        proc_cands = _collect_proc_tree_candidates(window.pid, proc_root)
+    recent_cands = _recent_xbel_decks(xbel_path)
+    extra_folders = [*search_dirs, Path.cwd(), *_user_deck_folders(home_dir)]
+
+    named = _DECK_FILENAME_RE.search(title)
+    if named:
+        named_file = named.group(1)
+        named_lower = named_file.lower()
+        for cand in [*proc_cands, *recent_cands]:
+            if cand.name.lower() == named_lower and cand.is_file():
+                return cand
+        checked: set[Path] = set()
+        for folder in extra_folders:
+            if folder in checked:
+                continue
+            checked.add(folder)
+            probe_path = folder / named_file
+            try:
+                if probe_path.is_file():
+                    return probe_path
+            except OSError:
+                continue
+
+    # Match PDF /Title metadata or file stem for tabs whose PDF Title hides '.pdf' in the browser bar.
+    recent_pool: list[Path] = []
+    seen_pool: set[Path] = set()
+    for p in [*proc_cands, *recent_cands]:
+        if p not in seen_pool:
+            seen_pool.add(p)
+            recent_pool.append(p)
+
+    folder_files: list[tuple[int, Path]] = []
+    for folder in extra_folders:
+        if not folder.is_dir():
+            continue
+        try:
+            for entry in folder.iterdir():
+                if not entry.name.lower().endswith(_DECK_EXTENSIONS) or entry in seen_pool:
+                    continue
+                try:
+                    st = entry.stat()
+                    if entry.is_file():
+                        folder_files.append((st.st_mtime_ns, entry))
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    folder_files.sort(key=lambda item: item[0], reverse=True)
+    for _mt, entry in folder_files[:30]:
+        recent_pool.append(entry)
+
+    for cand in recent_pool[:35]:
+        if _title_matches_candidate(tab_lower, cand.stem):
+            return cand
+        if cand.suffix.lower() == ".pdf":
+            pdf_title = _extract_pdf_title_fast(cand)
+            if pdf_title and _title_matches_candidate(tab_lower, pdf_title):
+                return cand
+    return None
+
+
 def find_open_deck_in_linux_proc(
     pid: int,
     *,
     proc_root: Path = Path("/proc"),
     preferred_title: str = "",
     search_dirs: tuple[Path, ...] = (),
+    home_dir: Path | None = None,
 ) -> Path | None:
-    """Inspect a Linux process's fds/cmdline for an open deck matching *preferred_title*."""
+    """Inspect a Linux process tree's fds/cmdline for an open deck matching *preferred_title*."""
     if pid <= 0:
         return None
     proc_dir = proc_root / str(pid)
     if not proc_dir.is_dir():
         return None
 
-    candidates = _collect_proc_deck_candidates(proc_dir)
+    candidates = _collect_proc_tree_candidates(pid, proc_root)
     if preferred_title:
         title_lower = preferred_title.lower()
         scored: list[tuple[int, int, Path]] = []
@@ -598,7 +868,12 @@ def find_open_deck_in_linux_proc(
         named = _DECK_FILENAME_RE.search(preferred_title)
         if named:
             named_file = named.group(1)
-            extra_dirs = [*search_dirs, *(c.parent for c in candidates), Path.cwd()]
+            extra_dirs = [
+                *search_dirs,
+                *(c.parent for c in candidates),
+                Path.cwd(),
+                *_user_deck_folders(home_dir),
+            ]
             checked: set[Path] = set()
             for folder in extra_dirs:
                 if folder in checked:
@@ -673,6 +948,7 @@ class PresentationState:
     total_slides: int | None = None
     current_slide: int = 1
     jump_mode: str = "digits_enter"
+    jump_mode_auto: bool = False
     deck: PresentationDeck | None = None
     auto_discover: bool = True
     on_change: Callable[[], None] | None = None
@@ -698,6 +974,8 @@ class PresentationState:
             self.total_slides = self.deck.total_slides
             self._locked_total = True
             self.deck.on_thumbs_ready = self._notify_thumbs_ready
+            if self.jump_mode_auto and self.deck.deck_type == "pdf":
+                self.jump_mode = "relative_steps"
         elif self.total_slides is not None:
             self.total_slides = max(1, min(self.total_slides, 9999))
             self._locked_total = True
@@ -729,6 +1007,19 @@ class PresentationState:
                 self.is_blacked = False
             return self.current_slide
 
+    def _sync_auto_jump_mode(self, window: WindowInfo | None) -> None:
+        if not self.jump_mode_auto or window is None:
+            return
+        deck_is_pdf = (
+            self.deck is not None
+            and self.deck.deck_type == "pdf"
+            and self._window_matches_deck_context(self.deck, self._auto_deck_path, window)
+        )
+        if window.icon_key == "pdf" or deck_is_pdf:
+            self.jump_mode = "relative_steps"
+        elif window.icon_key in ("powerpoint", "impress", "onlyoffice", "keynote", "slides"):
+            self.jump_mode = "digits_enter"
+
     def sync_from_window(
         self,
         window: WindowInfo,
@@ -736,47 +1027,57 @@ class PresentationState:
         platform: str | None = None,
     ) -> None:
         """Incorporate title slide numbers and trigger non-blocking app/deck discovery."""
-        if not self.is_active_presentation(window):
+        is_browser_candidate = window.icon_key == "browser" and bool(_strip_browser_suffix(window.title))
+        is_presenting = self.is_active_presentation(window)
+        if not is_presenting and not is_browser_candidate:
             return
         plat = platform if platform is not None else sys.platform
         win_key = (window.title, window.pid)
         with self._lock:
+            self._sync_auto_jump_mode(window)
             deck_matches = self.deck is not None and self._window_matches_deck_context(
                 self.deck, self._auto_deck_path, window
             )
-            if window.parsed_slide is not None:
-                if window.parsed_total is not None and (not self._locked_total or not deck_matches):
-                    self.total_slides = max(1, window.parsed_total)
-                max_bound = self.total_slides or window.parsed_slide
-                self.current_slide = max(
-                    1, min(window.parsed_slide, max(max_bound, window.parsed_slide))
-                )
-                self._needs_visual_sync = False
-                self._unmatched_win_key = None
-            elif not deck_matches and (self.deck is not None or self._unmatched_win_key is not None):
-                unmatched_key = (window.title, window.app_id)
-                if unmatched_key != self._unmatched_win_key:
-                    self._unmatched_win_key = unmatched_key
-                    self.current_slide = 1
-                    if not self._locked_total:
-                        self.total_slides = window.parsed_total
+            if is_presenting:
+                if window.parsed_slide is not None:
+                    if window.parsed_total is not None and (not self._locked_total or not deck_matches):
+                        self.total_slides = max(1, window.parsed_total)
+                    max_bound = self.total_slides or window.parsed_slide
+                    self.current_slide = max(
+                        1, min(window.parsed_slide, max(max_bound, window.parsed_slide))
+                    )
                     self._needs_visual_sync = False
-            elif deck_matches:
-                self._unmatched_win_key = None
+                    self._unmatched_win_key = None
+                elif not deck_matches and (self.deck is not None or self._unmatched_win_key is not None):
+                    unmatched_key = (window.title, window.app_id)
+                    if unmatched_key != self._unmatched_win_key:
+                        self._unmatched_win_key = unmatched_key
+                        self.current_slide = 1
+                        if not self._locked_total:
+                            self.total_slides = window.parsed_total
+                        self._needs_visual_sync = False
+                elif deck_matches:
+                    self._unmatched_win_key = None
 
+            is_win_ppt = plat == "win32" and window.icon_key == "powerpoint"
             if not self.auto_discover or (
-                self._locked_total and self.deck is not None and self._auto_deck_path is None
+                self._locked_total
+                and self.deck is not None
+                and self._auto_deck_path is None
+                and not is_win_ppt
             ):
                 return
 
             now = time.monotonic()
-            window_switched = win_key != self._last_probe_win_key or not deck_matches
+            window_switched = win_key != self._last_probe_win_key or (is_presenting and not deck_matches)
             if self._probing:
                 if win_key != self._last_probe_win_key:
                     self._pending_probe_window = window
                     self._pending_probe_plat = plat
                 return
             if not window_switched and (now - self._last_probe_at) < 0.8:
+                return
+            if is_browser_candidate and not is_presenting and not window_switched:
                 return
             self._probing = True
             self._last_probe_at = now
@@ -793,16 +1094,26 @@ class PresentationState:
         next_req: tuple[WindowInfo, str] | None = None
         try:
             probe: AppSlideProbe | None = None
-            if plat.startswith("linux") and window.pid:
-                with self._lock:
-                    search_dirs = tuple(
-                        dict.fromkeys(
-                            [
-                                *(p.parent for p in self._deck_cache),
-                                *([self._auto_deck_path.parent] if self._auto_deck_path else []),
-                            ]
-                        )
+            with self._lock:
+                search_dirs = tuple(
+                    dict.fromkeys(
+                        [
+                            *(p.parent for p in self._deck_cache),
+                            *([self._auto_deck_path.parent] if self._auto_deck_path else []),
+                        ]
                     )
+                )
+            if plat == "win32" and window.icon_key == "powerpoint":
+                probe = probe_windows_powerpoint()
+            elif window.icon_key in ("pdf", "browser"):
+                found = find_open_deck_for_browser(
+                    window,
+                    platform=plat,
+                    search_dirs=search_dirs,
+                )
+                if found is not None:
+                    probe = AppSlideProbe(deck_path=found)
+            elif plat.startswith("linux") and window.pid:
                 found = find_open_deck_in_linux_proc(
                     window.pid,
                     preferred_title=window.title,
@@ -810,8 +1121,6 @@ class PresentationState:
                 )
                 if found is not None:
                     probe = AppSlideProbe(deck_path=found)
-            elif plat == "win32" and window.icon_key == "powerpoint":
-                probe = probe_windows_powerpoint()
 
             if probe is not None:
                 self._apply_probe(probe)
@@ -922,11 +1231,13 @@ class PresentationState:
                 )
                 self._needs_visual_sync = False
 
-    def set_jump_mode(self, jump_mode: str) -> None:
+    def set_jump_mode(self, jump_mode: str, *, lock: bool = True) -> None:
         if jump_mode not in VALID_JUMP_MODES:
             raise DeckError(f"Invalid jump_mode: {jump_mode!r}")
         with self._lock:
             self.jump_mode = jump_mode
+            if lock:
+                self.jump_mode_auto = False
 
     def jump_to_slide(self, target: int, backend: InputBackend) -> int:
         """Inject keystrokes to jump directly to slide *target* and update tracked state."""
@@ -995,6 +1306,9 @@ class PresentationState:
             found_stem = Path(named.group(1)).stem.lower()
             if found_stem != stem_lower and stem_lower not in title_lower:
                 return False
+        tab_lower = _strip_browser_suffix(window.title or "").lower()
+        if deck.deck_title and tab_lower and _title_matches_candidate(tab_lower, deck.deck_title):
+            return True
         if window.icon_key in _PRESENTATION_APP_ICONS:
             return True
         if window.icon_key == "browser":
@@ -1022,6 +1336,13 @@ class PresentationState:
                 deck = self.deck
             if deck is not None:
                 title_lower = title.lower()
+                tab_lower = _strip_browser_suffix(title).lower()
+                if (
+                    deck.deck_title
+                    and tab_lower
+                    and _title_matches_candidate(tab_lower, deck.deck_title)
+                ):
+                    return True
                 return (
                     deck.source_path.stem.lower() in title_lower
                     or deck.source_path.name.lower() in title_lower
@@ -1147,6 +1468,7 @@ class PresentationState:
             else "live"
         )
         with self._lock:
+            self._sync_auto_jump_mode(window)
             deck_matches_win = self.deck is not None and self._window_matches_deck_context(
                 self.deck, self._auto_deck_path, window
             )

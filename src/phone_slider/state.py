@@ -195,6 +195,7 @@ class ServerState:
                 total_slides=self.config.total_slides,
                 current_slide=self.config.initial_slide,
                 jump_mode=self.config.jump_mode,
+                jump_mode_auto=self.config.jump_mode_auto,
             )
         self.presentation.on_change = self._on_presentation_async_update
         if self.preview_cache is None:
@@ -392,7 +393,10 @@ class ServerState:
                             and self.presentation is not None
                             and not self.presentation.is_blacked
                             and win.parsed_slide is None
-                            and not self._is_powerpoint_com_window(win)
+                            and not (
+                                self._is_powerpoint_com_window(win)
+                                and self.presentation.matches_active_window(win)
+                            )
                         )
                     )
                 )
@@ -405,8 +409,10 @@ class ServerState:
             now_matched = False
             if self.presentation is not None and self.config.presentation_hud:
                 now_presenting = self.presentation.is_active_presentation(win)
-                if now_presenting:
+                if now_presenting or win.icon_key == "browser":
                     self.presentation.sync_from_window(win)
+                now_presenting = self.presentation.is_active_presentation(win)
+                if now_presenting:
                     now_matched = self.presentation.matches_active_window(win)
                     if (
                         now_matched

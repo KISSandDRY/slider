@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -20,6 +22,7 @@ from phone_slider.presentation import (
     PresentationDeck,
     PresentationState,
     SlideInfo,
+    find_open_deck_for_browser,
     find_open_deck_in_linux_proc,
     load_deck,
     probe_windows_powerpoint,
@@ -479,6 +482,135 @@ class PresentationTests(unittest.TestCase):
             odp_deck = load_deck(odp_path, render_thumbnails=False)
             self.assertEqual(odp_deck.slides[0].title, "Actual Slide Title")
             self.assertEqual(odp_deck.slides[0].notes, "Explain diagram\nMention SLA")
+
+    def test_browser_pdf_title_discovery_xbel_and_auto_relative_jump(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            home_dir = tmp_path / "home"
+            downloads = home_dir / "Downloads"
+            downloads.mkdir(parents=True)
+
+            # PDF whose embedded /Title differs from filename (hides '.pdf' in Firefox/Chrome title bar).
+            titled_pdf = downloads / "lecture04_final.pdf"
+            titled_pdf.write_bytes(
+                b"%PDF-1.4\n1 0 obj << /Title (Distributed Systems) >>\n"
+                b"2 0 obj << /Type /Page >>\n3 0 obj << /Type /Page >>\n4 0 obj << /Type /Page >>\n"
+            )
+            utf16_pdf = downloads / "unicode_deck.pdf"
+            utf16_bytes = "Архітектура".encode("utf-16-be")
+            utf16_pdf.write_bytes(
+                b"%PDF-1.4\n1 0 obj << /Title (\xfe\xff"
+                + utf16_bytes
+                + b") >>\n2 0 obj << /Type /Page >>\n"
+            )
+
+            # XDG recently-used.xbel outside ~/Downloads
+            notes_dir = tmp_path / "talks"
+            notes_dir.mkdir()
+            xbel_pdf = notes_dir / "pitch deck.pdf"
+            xbel_pdf.write_bytes(b"%PDF-1.4\n1 0 obj << /Type /Page >>\n2 0 obj << /Type /Page >>\n")
+            xbel_file = tmp_path / "recently-used.xbel"
+            xbel_file.write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                f'<xbel version="1.0"><bookmark href="{xbel_pdf.as_uri()}"/></xbel>\n',
+                encoding="utf-8",
+            )
+
+            # 1) Explicit .pdf in Chrome title found in XDG recent bookmarks
+            chrome_win = WindowInfo(
+                title="pitch deck.pdf - Google Chrome", app_id="google-chrome", icon_key="pdf"
+            )
+            self.assertEqual(
+                find_open_deck_for_browser(
+                    chrome_win, platform="linux", home_dir=home_dir, xbel_path=xbel_file
+                ),
+                xbel_pdf,
+            )
+
+            # 2) Hidden '.pdf' via PDF /Title metadata in Firefox Presentation Mode
+            ff_titled_win = WindowInfo(
+                title="Distributed Systems — Mozilla Firefox", app_id="firefox", icon_key="browser"
+            )
+            self.assertEqual(
+                find_open_deck_for_browser(
+                    ff_titled_win,
+                    platform="win32",
+                    home_dir=home_dir,
+                    xbel_path=tmp_path / "missing.xbel",
+                ),
+                titled_pdf,
+            )
+
+            ff_unicode_win = WindowInfo(
+                title="Архітектура — Mozilla Firefox", app_id="firefox", icon_key="browser"
+            )
+            self.assertEqual(
+                find_open_deck_for_browser(
+                    ff_unicode_win,
+                    platform="linux",
+                    home_dir=home_dir,
+                    xbel_path=tmp_path / "missing.xbel",
+                ),
+                utf16_pdf,
+            )
+
+            # 3) Unrelated browser tab must NOT match any deck
+            yt_win = WindowInfo(title="YouTube — Mozilla Firefox", app_id="firefox", icon_key="browser")
+            self.assertIsNone(
+                find_open_deck_for_browser(
+                    yt_win, platform="linux", home_dir=home_dir, xbel_path=xbel_file
+                )
+            )
+
+            # 4) Loading titled PDF sets deck_title and enables is_active_presentation + auto relative_steps jump
+            loaded_pdf = load_deck(titled_pdf, render_thumbnails=False, which=lambda _: None)
+            self.assertEqual(loaded_pdf.deck_title, "Distributed Systems")
+            state = PresentationState(deck=loaded_pdf, jump_mode_auto=True, auto_discover=False)
+            self.assertTrue(state.is_active_presentation(ff_titled_win))
+            pub = state.to_public_dict(window=ff_titled_win)
+            self.assertEqual(pub["jump_mode"], "relative_steps")
+            self.assertEqual(pub["total_slides"], 3)
+
+            mock = MockBackend()
+            self.assertEqual(state.jump_to_slide(3, mock), 3)
+            self.assertEqual(mock.history, [["right"], ["right"]])
+
+            # User explicitly overrides jump_mode -> auto-switch locks off
+            state.set_jump_mode("digits_enter", lock=True)
+            self.assertEqual(state.to_public_dict(window=chrome_win)["jump_mode"], "digits_enter")
+            loaded_pdf.close()
+
+    def test_windows_powerpoint_explicit_deck_still_syncs_current_slide(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pptx_path = Path(tmp) / "Talk.pptx"
+            with zipfile.ZipFile(pptx_path, "w") as zf:
+                for idx in (1, 2, 3):
+                    zf.writestr(
+                        f"ppt/slides/slide{idx}.xml",
+                        f'<p:sld xmlns:p="http://p" xmlns:a="http://a"><a:t>S{idx}</a:t></p:sld>',
+                    )
+            deck = load_deck(pptx_path, render_thumbnails=False)
+            state = PresentationState(deck=deck, auto_discover=True)
+            win = WindowInfo(
+                title="PowerPoint Slide Show - [Talk.pptx]", app_id="POWERPNT.EXE", icon_key="powerpoint"
+            )
+            called = threading.Event()
+
+            def fake_probe() -> AppSlideProbe:
+                called.set()
+                return AppSlideProbe(current_slide=3, total_slides=3, deck_path=pptx_path)
+
+            with patch("phone_slider.presentation.probe_windows_powerpoint", side_effect=fake_probe):
+                state.sync_from_window(win, platform="win32")
+                self.assertTrue(called.wait(timeout=2.0))
+                # Wait briefly for _apply_probe after fake_probe returns
+                for _ in range(30):
+                    if state.current_slide == 3:
+                        break
+                    time.sleep(0.02)
+            self.assertEqual(state.current_slide, 3)
+            self.assertEqual(state.total_slides, 3)
+            deck.close()
 
 
 if __name__ == "__main__":
