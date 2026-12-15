@@ -299,6 +299,46 @@ class ServerTests(unittest.TestCase):
             status, _, raw = self._request("GET", f"/{self.token}/api/state")
             self.assertEqual(json.loads(raw)["preview_source"], "deck")
 
+    def test_keyboard_type_and_key_endpoints(self) -> None:
+        status, _, raw = self._request(
+            "POST",
+            f"/{self.token}/api/keyboard/type",
+            body=json.dumps({"text": "Hello world!"}).encode("utf-8"),
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw), {"ok": True, "length": 12})
+        self.assertEqual(self.backend.typed_texts, ["Hello world!"])
+
+        # Empty or oversized text returns 400.
+        status, _, _ = self._request(
+            "POST",
+            f"/{self.token}/api/keyboard/type",
+            body=json.dumps({"text": ""}).encode("utf-8"),
+        )
+        self.assertEqual(status, 400)
+        status, _, _ = self._request(
+            "POST",
+            f"/{self.token}/api/keyboard/type",
+            body=json.dumps({"text": "x" * 1001}).encode("utf-8"),
+        )
+        self.assertEqual(status, 400)
+
+        status, _, raw = self._request(
+            "POST",
+            f"/{self.token}/api/keyboard/key",
+            body=json.dumps({"keys": ["Ctrl", "C"]}).encode("utf-8"),
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw), {"ok": True})
+        self.assertEqual(self.backend.history[-1], ["ctrl", "c"])
+
+        status, _, _ = self._request(
+            "POST",
+            f"/{self.token}/api/keyboard/key",
+            body=json.dumps({"keys": ["a", "b", "c", "d", "e"]}).encode("utf-8"),
+        )
+        self.assertEqual(status, 400)
+
 
 if __name__ == "__main__":
     unittest.main()

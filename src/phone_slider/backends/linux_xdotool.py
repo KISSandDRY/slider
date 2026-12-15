@@ -11,6 +11,7 @@ from .base import (
     InputBackend,
     normalize_combo,
     run_input_command,
+    try_linux_mpris_media,
 )
 
 XDOTOOL_KEYS: dict[str, str] = {
@@ -61,9 +62,21 @@ class XdotoolBackend(InputBackend):
         return self._xdotool_bin
 
     def press_keys(self, keys: Sequence[str]) -> None:
+        if try_linux_mpris_media(keys):
+            return
         xdotool_bin = self._ensure_ready()
         combo = format_xdotool_combo(keys)
         run_input_command([xdotool_bin, "key", combo], tool_name="xdotool")
+
+    def type_text(self, text: str) -> None:
+        if not text:
+            return
+        xdotool_bin = self._ensure_ready()
+        run_input_command(
+            [xdotool_bin, "type", "--clearmodifiers", "--delay", "0", "--file", "-"],
+            tool_name="xdotool",
+            input_text=text,
+        )
 
     def move_mouse(self, dx: int, dy: int) -> None:
         if dx == 0 and dy == 0:

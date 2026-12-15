@@ -11,12 +11,12 @@ A lightweight, secure, cross-platform Wi-Fi remote control that turns your phone
   - **macOS:** Uses native CoreGraphics `CGEvent` via `ctypes` (with `osascript` fallback for media/volume keys).
 - **Rich Presentation Mode (`presentation` profile):**
   - Displays the active desktop window title, mini app icon, **event-driven live slide preview** (`Preview` toggle + `↻` refresh, captured only when slides/windows change via SSE + `ETag` caching; powered by `grim` on Wayland, `import` on X11, built-in `BitBlt` on Windows, or `screencapture` on macOS), and a dynamic slide counter (`Slide X` or `Slide X / Y` auto-discovered from LibreOffice, OnlyOffice, PowerPoint COM, PDF viewers, or browser titles), plus a **Jump to Slide** control and an **All Slides** overview grid (opened via tap or **swipe up**).
-- **Touchpad Mouse Mode (`touchpad` profile):**
-  - Turn your phone screen into a wireless touchpad with cursor movement, tap-to-click, two-finger scroll/right-click, **Natural / Regular scroll toggle** (`--scroll-mode`), adjustable cursor speed, and physical click buttons.
+- **Desktop Remote Mode (`remote` profile, alias `touchpad`):**
+  - Turn your phone screen into a full wireless desktop remote with a large touchpad (cursor movement, tap-to-click, two-finger scroll/right-click, **Natural / Regular scroll toggle** via `--scroll-mode`, adjustable cursor speed, and physical click buttons), a **pop-out mobile keyboard** (`⌨ Keys` for Android/iOS soft-keyboard typing and shortcut chips like `Ctrl+C`/`Alt+Tab`), and quick volume/media/escape controls.
 - **Client Device Telemetry & Parsed Host-Only Debug UI:**
   - Logs client IP, hostname (non-blocking DNS + DHCP lease lookup), MAC address (ARP/neighbor table), and device/browser hint. The `ⓘ` Debug modal renders structured overview, active window, hotspot, and connected-device cards and is restricted to the host (`127.0.0.1`) by default unless `--allow-client-debug` is passed.
 - **General & Customizable:**
-  - Built-in profiles: `presentation` (default), `simple`, `media`, and `navigation`.
+  - Built-in profiles: `presentation` (default), `remote` (alias `touchpad`), `simple`, `media`, and `navigation`.
   - Custom `.toml` or `.json` layouts with custom buttons, colors, icons, sizes, and key combinations (e.g. `["ctrl", "f5"]`).
 - **Mobile-first Web UI:**
   - Responsive touch buttons, swipe left/right/up gestures, haptic vibration, connection status indicator, and screen wake lock.
@@ -28,10 +28,10 @@ A lightweight, secure, cross-platform Wi-Fi remote control that turns your phone
 
 ## Web UI Modes
 
-| `presentation` (default) | `simple` | `media` | `navigation` | `touchpad` |
+| `presentation` (default) | `simple` | `media` | `navigation` | `remote` (`touchpad`) |
 | :---: | :---: | :---: | :---: | :---: |
-| ![Presentation Remote](docs/screenshots/presentation.png) | ![Simple Remote](docs/screenshots/simple.png) | ![Media Remote](docs/screenshots/media.png) | ![Navigation Remote](docs/screenshots/navigation.png) | ![Touchpad Remote](docs/screenshots/touchpad.png) |
-| `python main.py` | `python main.py -p simple` | `python main.py -p media` | `python main.py -p navigation` | `python main.py -p touchpad` |
+| ![Presentation Remote](docs/screenshots/presentation.png) | ![Simple Remote](docs/screenshots/simple.png) | ![Media Remote](docs/screenshots/media.png) | ![Navigation Remote](docs/screenshots/navigation.png) | ![Desktop Remote](docs/screenshots/touchpad.png) |
+| `python main.py` | `python main.py -p simple` | `python main.py -p media` | `python main.py -p navigation` | `python main.py -p remote` |
 
 ## Quick Start & Dependency Management
 
@@ -92,8 +92,8 @@ python main.py --doctor
 # Bypass campus/institute Wi-Fi isolation with a temporary hotspot + internet passthrough
 python main.py --hotspot
 
-# Touchpad mouse + slide quick buttons (default natural scroll, or --scroll-mode regular)
-python main.py --profile touchpad --scroll-mode regular
+# Desktop Remote (touchpad + pop-out phone keyboard + volume/media controls; alias: touchpad)
+python main.py --profile remote --scroll-mode regular
 
 # Allow connected phones to open the in-app Debug Info drawer
 python main.py --allow-client-debug
@@ -182,6 +182,8 @@ Campus, corporate, and conference Wi-Fi networks often enable **AP/Client Isolat
     systemctl --user enable --now ydotool
     ```
   - If you prefer `wtype` on wlroots compositors (Sway/Hyprland), run with `--backend wtype`.
+  - **Media playback (`media` / `remote` profiles):** Play/Pause, Next, and Previous automatically prefer **MPRIS D-Bus** (`playerctl` or `busctl --user`) when available so Firefox/Chrome YouTube and desktop players respond even on compositors without hardware media-key daemons.
+  - **Keyboard typing (`⌨ Keys` in `remote` profile):** Uses `ydotool type` (or `wtype` automatically for Unicode text when installed).
 
 ### Windows
 

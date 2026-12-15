@@ -16,6 +16,7 @@ INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
 KEYEVENTF_EXTENDEDKEY = 0x0001
 KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
 MAPVK_VK_TO_VSC = 0
 
 MOUSEEVENTF_MOVE = 0x0001
@@ -71,6 +72,7 @@ WIN32_VK_CODES: dict[str, int] = {
     "up": 0x26,
     "right": 0x27,
     "down": 0x28,
+    "delete": 0x2E,
     "super": 0x5B,
     "mute": 0xAD,
     "volume_down": 0xAE,
@@ -167,6 +169,22 @@ def build_key_events(
     return events
 
 
+def build_unicode_events(text: str) -> list[INPUT]:
+    """Build Win32 ``KEYEVENTF_UNICODE`` down+up ``INPUT`` structures for arbitrary UTF-16 text."""
+    encoded = text.encode("utf-16-le")
+    events: list[INPUT] = []
+    for idx in range(0, len(encoded), 2):
+        code_unit = int.from_bytes(encoded[idx : idx + 2], "little")
+        for flags in (KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP):
+            events.append(
+                INPUT(
+                    type=INPUT_KEYBOARD,
+                    ki=KEYBDINPUT(wVk=0, wScan=code_unit, dwFlags=flags, time=0, dwExtraInfo=0),
+                )
+            )
+    return events
+
+
 def build_mouse_move_event(dx: int, dy: int) -> INPUT:
     """Build a relative Win32 ``INPUT_MOUSE`` move event."""
     return INPUT(
@@ -250,6 +268,13 @@ class WindowsSendInputBackend(InputBackend):
         events = build_key_events(keys, scancode_lookup=self._lookup_scancode)
         sent = self._dispatch_inputs(events)
         logger.debug("SendInput dispatched %d events for keys=%s", sent, list(keys))
+
+    def type_text(self, text: str) -> None:
+        if not text:
+            return
+        events = build_unicode_events(text)
+        if events:
+            self._dispatch_inputs(events)
 
     def move_mouse(self, dx: int, dy: int) -> None:
         if dx == 0 and dy == 0:

@@ -23,6 +23,12 @@
 
   const touchpadPanel = document.getElementById("touchpad-panel");
   const touchpadSurface = document.getElementById("touchpad-surface");
+  const kbdToggleBtn = document.getElementById("kbd-toggle-btn");
+  const kbdDrawer = document.getElementById("kbd-drawer");
+  const kbdInput = document.getElementById("kbd-input");
+  const kbdBkspBtn = document.getElementById("kbd-bksp-btn");
+  const kbdEnterBtn = document.getElementById("kbd-enter-btn");
+  const kbdCloseBtn = document.getElementById("kbd-close-btn");
   const mouseLeftBtn = document.getElementById("mouse-left-btn");
   const mouseMidBtn = document.getElementById("mouse-mid-btn");
   const mouseRightBtn = document.getElementById("mouse-right-btn");
@@ -719,6 +725,11 @@
 
     presenterBar.hidden = !presentationHud;
     previewToggleBtn.hidden = !(presentationHud && previewEnabled);
+    kbdToggleBtn.hidden = !touchpadMode;
+    if (!touchpadMode) {
+      kbdDrawer.hidden = true;
+      kbdToggleBtn.setAttribute("aria-pressed", "false");
+    }
     debugBtn.hidden = !Boolean(config.show_debug_button);
     touchpadPanel.hidden = !touchpadMode;
     controlsEl.classList.toggle("compact-footer", touchpadMode);
@@ -912,6 +923,135 @@
     });
     scrollNaturalBtn.addEventListener("click", () => setScrollMode("natural"));
     scrollRegularBtn.addEventListener("click", () => setScrollMode("regular"));
+
+    let lastKbdVal = "";
+    let isComposing = false;
+    let kbdQueue = Promise.resolve();
+
+    function postKeyboard(endpoint, payload) {
+      kbdQueue = kbdQueue.then(async () => {
+        try {
+          const resp = await fetch(`${basePath}/api/keyboard/${endpoint}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          if (!resp.ok) {
+            const data = await resp.json().catch(() => ({}));
+            setStatus("error");
+            showToast(data.error || `HTTP ${resp.status}`);
+            return;
+          }
+          setStatus("connected");
+        } catch (_) {
+          setStatus("error");
+          showToast("Connection lost");
+        }
+      });
+    }
+
+    function sendKeyCombo(keys) {
+      haptic();
+      postKeyboard("key", { keys });
+    }
+
+    function flushKbdDiff() {
+      const nextVal = kbdInput.value;
+      if (nextVal === lastKbdVal) {
+        return;
+      }
+      let p = 0;
+      const minLen = Math.min(lastKbdVal.length, nextVal.length);
+      while (p < minLen && lastKbdVal[p] === nextVal[p]) {
+        p += 1;
+      }
+      const deleted = lastKbdVal.length - p;
+      const added = nextVal.slice(p);
+      lastKbdVal = nextVal;
+      for (let i = 0; i < deleted; i += 1) {
+        postKeyboard("key", { keys: ["backspace"] });
+      }
+      if (added) {
+        postKeyboard("type", { text: added });
+      }
+      if (nextVal.length > 48 && !isComposing) {
+        kbdInput.value = "";
+        lastKbdVal = "";
+      }
+    }
+
+    function setKeyboardOpen(open) {
+      kbdDrawer.hidden = !open;
+      kbdToggleBtn.classList.toggle("active", open);
+      kbdToggleBtn.setAttribute("aria-pressed", String(open));
+      if (open) {
+        kbdInput.focus();
+      } else {
+        kbdInput.blur();
+      }
+    }
+
+    kbdToggleBtn.addEventListener("click", () => {
+      setKeyboardOpen(kbdDrawer.hidden);
+    });
+    kbdCloseBtn.addEventListener("click", () => setKeyboardOpen(false));
+    kbdBkspBtn.addEventListener("click", () => {
+      if (kbdInput.value.length > 0) {
+        kbdInput.value = kbdInput.value.slice(0, -1);
+        flushKbdDiff();
+      } else {
+        sendKeyCombo(["backspace"]);
+      }
+      kbdInput.focus();
+    });
+    kbdEnterBtn.addEventListener("click", () => {
+      flushKbdDiff();
+      sendKeyCombo(["enter"]);
+      kbdInput.value = "";
+      lastKbdVal = "";
+      kbdInput.focus();
+    });
+
+    kbdInput.addEventListener("compositionstart", () => {
+      isComposing = true;
+    });
+    kbdInput.addEventListener("compositionend", () => {
+      isComposing = false;
+      flushKbdDiff();
+    });
+    kbdInput.addEventListener("input", () => {
+      if (!isComposing) {
+        flushKbdDiff();
+      }
+    });
+    kbdInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        flushKbdDiff();
+        sendKeyCombo(["enter"]);
+        kbdInput.value = "";
+        lastKbdVal = "";
+      } else if (e.key === "Backspace" && kbdInput.value === "") {
+        e.preventDefault();
+        sendKeyCombo(["backspace"]);
+      } else if (e.key === "Tab") {
+        e.preventDefault();
+        sendKeyCombo(["tab"]);
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        setKeyboardOpen(false);
+      }
+    });
+
+    kbdDrawer.querySelectorAll("[data-kbd-keys]").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        const raw = chip.getAttribute("data-kbd-keys") || "";
+        const keys = raw.split(",").filter(Boolean);
+        if (keys.length > 0) {
+          sendKeyCombo(keys);
+        }
+      });
+    });
   }
 
   async function requestWakeLock() {

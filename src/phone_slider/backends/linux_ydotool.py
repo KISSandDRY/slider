@@ -14,7 +14,13 @@ import subprocess
 import tempfile
 import time
 
-from .base import BackendError, InputBackend, normalize_combo, run_input_command
+from .base import (
+    BackendError,
+    InputBackend,
+    normalize_combo,
+    run_input_command,
+    try_linux_mpris_media,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +90,7 @@ LINUX_KEYCODES: dict[str, int] = {
     "end": 107,
     "down": 108,
     "page_down": 109,
+    "delete": 111,
     "mute": 113,
     "volume_down": 114,
     "volume_up": 115,
@@ -268,12 +275,30 @@ class YdotoolBackend(InputBackend):
         return self._ydotool_bin
 
     def press_keys(self, keys: Sequence[str]) -> None:
+        if try_linux_mpris_media(keys):
+            return
         ydotool_bin = self._ensure_ready()
         args = resolve_ydotool_keycodes(keys)
         run_input_command(
             [ydotool_bin, "key", *args],
             tool_name="ydotool",
             env=self._ydotool_env,
+        )
+
+    def type_text(self, text: str) -> None:
+        if not text:
+            return
+        if not text.isascii():
+            wtype_bin = shutil.which("wtype")
+            if wtype_bin:
+                run_input_command([wtype_bin, "-"], tool_name="wtype", input_text=text)
+                return
+        ydotool_bin = self._ensure_ready()
+        run_input_command(
+            [ydotool_bin, "type", "-d", "4", "-f", "-"],
+            tool_name="ydotool",
+            env=self._ydotool_env,
+            input_text=text,
         )
 
     def move_mouse(self, dx: int, dy: int) -> None:

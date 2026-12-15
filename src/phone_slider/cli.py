@@ -20,6 +20,7 @@ from .backends.macos import is_macos_accessibility_trusted
 from .config import (
     DEFAULT_HOST,
     DEFAULT_PORT,
+    PROFILE_ALIASES,
     PROFILES,
     VALID_JUMP_MODES,
     VALID_SCROLL_MODES,
@@ -52,9 +53,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "-p",
         "--profile",
-        choices=sorted(PROFILES),
+        choices=sorted({*PROFILES, *PROFILE_ALIASES}),
         default=None,
-        help="Built-in remote layout profile (default: presentation).",
+        help="Built-in layout profile (default: presentation; 'remote' includes touchpad, keyboard, and media/remote controls).",
     )
     parser.add_argument(
         "--deck",

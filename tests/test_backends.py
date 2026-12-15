@@ -13,11 +13,17 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider.backends.base import BackendError, normalize_combo, run_input_command
+from phone_slider.backends.base import (
+    BackendError,
+    normalize_combo,
+    run_input_command,
+    try_linux_mpris_media,
+)
 from phone_slider.backends.factory import detect_backend_name
-from phone_slider.backends.linux_wtype import build_wtype_args
-from phone_slider.backends.linux_xdotool import format_xdotool_combo
+from phone_slider.backends.linux_wtype import WtypeBackend, build_wtype_args
+from phone_slider.backends.linux_xdotool import XdotoolBackend, format_xdotool_combo
 from phone_slider.backends.linux_ydotool import (
+    YdotoolBackend,
     is_unix_socket_alive,
     resolve_ydotool_keycodes,
 )
@@ -29,6 +35,7 @@ from phone_slider.backends.windows import (
     INPUT_MOUSE,
     KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP,
+    KEYEVENTF_UNICODE,
     MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_MOVE,
     MOUSEEVENTF_WHEEL,
@@ -37,6 +44,7 @@ from phone_slider.backends.windows import (
     build_mouse_click_events,
     build_mouse_move_event,
     build_mouse_scroll_event,
+    build_unicode_events,
 )
 
 
@@ -215,6 +223,142 @@ class BackendTests(unittest.TestCase):
         backend.press_keys(["right"])
         self.assertEqual(len(cg.posted), 2)
         self.assertEqual(cg.released, 2)
+
+    def test_try_linux_mpris_media_prefers_playing_and_remembers_last(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append(cmd)
+            if "metadata" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout="mpd\tPaused\nfirefox\tPlaying\n")
+            return subprocess.CompletedProcess(cmd, 0, stdout="")
+
+        with patch("phone_slider.backends.base._LAST_MPRIS_PLAYER", None):
+            handled = try_linux_mpris_media(
+                ["media_play_pause"],
+                which=lambda name: "/usr/bin/playerctl" if name == "playerctl" else None,
+                run=fake_run,
+            )
+            self.assertTrue(handled)
+            self.assertEqual(calls[-1], ["/usr/bin/playerctl", "--player", "firefox", "play-pause"])
+
+            # Once firefox is paused, calling again should resume firefox instead of mpd.
+            calls.clear()
+
+            def fake_run_paused(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                calls.append(cmd)
+                if "metadata" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="mpd\tPaused\nfirefox\tPaused\n")
+                return subprocess.CompletedProcess(cmd, 0, stdout="")
+
+            handled_again = try_linux_mpris_media(
+                ["media_play_pause"],
+                which=lambda name: "/usr/bin/playerctl" if name == "playerctl" else None,
+                run=fake_run_paused,
+            )
+            self.assertTrue(handled_again)
+            self.assertEqual(calls[-1], ["/usr/bin/playerctl", "--player", "firefox", "play-pause"])
+
+        self.assertFalse(
+            try_linux_mpris_media(["left"], which=lambda _n: "/usr/bin/playerctl", run=fake_run)
+        )
+
+    def test_try_linux_mpris_media_busctl_fallback(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append(cmd)
+            if cmd[-1] == "list":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout="org.mpris.MediaPlayer2.mpd 123 mpd -\norg.mpris.MediaPlayer2.firefox.instance_1 456 firefox -\n",
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout="")
+
+        with patch("phone_slider.backends.base._LAST_MPRIS_PLAYER", None):
+            handled = try_linux_mpris_media(
+                ["media_next"],
+                which=lambda name: "/usr/bin/busctl" if name == "busctl" else None,
+                run=fake_run,
+            )
+        self.assertTrue(handled)
+        self.assertEqual(
+            calls[-1],
+            [
+                "/usr/bin/busctl",
+                "--user",
+                "call",
+                "org.mpris.MediaPlayer2.firefox.instance_1",
+                "/org/mpris/MediaPlayer2",
+                "org.mpris.MediaPlayer2.Player",
+                "Next",
+            ],
+        )
+
+        # Returns False cleanly when no MPRIS service is running.
+        with patch("phone_slider.backends.base._LAST_MPRIS_PLAYER", None):
+            self.assertFalse(
+                try_linux_mpris_media(
+                    ["media_play_pause"],
+                    which=lambda _name: None,
+                )
+            )
+
+    def test_backends_type_text_dispatch(self) -> None:
+        mock = MockBackend()
+        mock.type_text("hello")
+        self.assertEqual(mock.typed_texts, ["hello"])
+
+        # Windows UTF-16LE KEYEVENTF_UNICODE events (including surrogate pair for emoji)
+        unicode_events = build_unicode_events("Hi😀")
+        self.assertEqual(len(unicode_events), 8)  # 4 UTF-16 code units * (down + up)
+        self.assertEqual(unicode_events[0].ki.dwFlags, KEYEVENTF_UNICODE)
+        self.assertEqual(unicode_events[0].ki.wScan, ord("H"))
+        self.assertEqual(unicode_events[1].ki.dwFlags, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)
+
+        fake_user32 = _FakeUser32()
+        win_backend = WindowsSendInputBackend(user32=fake_user32)
+        win_backend.type_text("ab")
+        self.assertEqual(fake_user32.calls[0][0], 4)
+
+        with patch("phone_slider.backends.linux_ydotool.run_input_command") as run_ydo:
+            y_backend = YdotoolBackend(auto_start_daemon=False)
+            y_backend._ensure_ready = lambda: "/usr/bin/ydotool"  # type: ignore[method-assign]
+            y_backend.type_text("hello")
+            run_ydo.assert_called_once()
+            self.assertEqual(
+                run_ydo.call_args.args[0], ["/usr/bin/ydotool", "type", "-d", "4", "-f", "-"]
+            )
+            self.assertEqual(run_ydo.call_args.kwargs["input_text"], "hello")
+
+            with patch("phone_slider.backends.linux_ydotool.try_linux_mpris_media", return_value=True):
+                run_ydo.reset_mock()
+                y_backend.press_keys(["media_play_pause"])
+                run_ydo.assert_not_called()
+
+        with patch("phone_slider.backends.linux_xdotool.run_input_command") as run_xdo:
+            x_backend = XdotoolBackend()
+            x_backend._xdotool_bin = "/usr/bin/xdotool"
+            x_backend.type_text("hello")
+            self.assertEqual(
+                run_xdo.call_args.args[0],
+                ["/usr/bin/xdotool", "type", "--clearmodifiers", "--delay", "0", "--file", "-"],
+            )
+            self.assertEqual(run_xdo.call_args.kwargs["input_text"], "hello")
+
+        with patch("phone_slider.backends.linux_wtype.run_input_command") as run_wtype:
+            w_backend = WtypeBackend()
+            w_backend._wtype_bin = "/usr/bin/wtype"
+            w_backend.type_text("привіт")
+            self.assertEqual(run_wtype.call_args.args[0], ["/usr/bin/wtype", "-"])
+            self.assertEqual(run_wtype.call_args.kwargs["input_text"], "привіт")
+
+        with patch("phone_slider.backends.macos.run_input_command") as run_mac:
+            m_backend = MacOSBackend(cg=object(), check_accessibility=False)
+            m_backend.type_text("hello")
+            self.assertEqual(run_mac.call_args.args[0][0], "osascript")
+            self.assertEqual(run_mac.call_args.args[0][-1], "hello")
 
 
 if __name__ == "__main__":

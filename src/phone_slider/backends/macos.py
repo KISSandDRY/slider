@@ -56,6 +56,7 @@ MACOS_KEYCODES: dict[str, int] = {
     "space": 0x31,
     "backspace": 0x33,
     "escape": 0x35,
+    "delete": 0x75,
     "super": 0x37,
     "shift": 0x38,
     "alt": 0x3A,
@@ -292,3 +293,9 @@ class MacOSBackend(InputBackend):
             finally:
                 self._cg.CFRelease(event)
         logger.debug("CGEvent dispatched %d events for keys=%s", len(steps), list(keys))
+
+    def type_text(self, text: str) -> None:
+        if not text:
+            return
+        script = 'on run argv\ntell application "System Events" to keystroke (item 1 of argv)\nend run'
+        run_input_command(["osascript", "-e", script, text], tool_name="osascript")

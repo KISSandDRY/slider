@@ -20,6 +20,7 @@ class MockBackend(InputBackend):
         self.mouse_moves: list[tuple[int, int]] = []
         self.mouse_clicks: list[str] = []
         self.mouse_scrolls: list[int] = []
+        self.typed_texts: list[str] = []
 
     def press_keys(self, keys: Sequence[str]) -> None:
         combo = normalize_combo(keys)
@@ -35,3 +36,7 @@ class MockBackend(InputBackend):
 
     def scroll_mouse(self, dy: int) -> None:
         self.mouse_scrolls.append(dy)
+
+    def type_text(self, text: str) -> None:
+        self.typed_texts.append(text)
+        logger.info("[mock] type_text: %d chars", len(text))

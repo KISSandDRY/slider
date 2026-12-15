@@ -12,6 +12,7 @@ from .base import (
     InputBackend,
     normalize_combo,
     run_input_command,
+    try_linux_mpris_media,
 )
 
 WTYPE_MODIFIERS: dict[str, str] = {
@@ -57,9 +58,19 @@ class WtypeBackend(InputBackend):
             raise BackendError("'wtype' binary not found in PATH. Install wtype or use ydotool.")
 
     def press_keys(self, keys: Sequence[str]) -> None:
+        if try_linux_mpris_media(keys):
+            return
         if self._wtype_bin is None:
             self.start()
         assert self._wtype_bin is not None
 
         args = build_wtype_args(keys)
         run_input_command([self._wtype_bin, *args], tool_name="wtype")
+
+    def type_text(self, text: str) -> None:
+        if not text:
+            return
+        if self._wtype_bin is None:
+            self.start()
+        assert self._wtype_bin is not None
+        run_input_command([self._wtype_bin, "-"], tool_name="wtype", input_text=text)

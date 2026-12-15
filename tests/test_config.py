@@ -98,6 +98,13 @@ size = "large"
             self.assertEqual(cfg.title, "JSON Remote")
             self.assertEqual(cfg.actions[0].keys, ("enter",))
 
+    def test_touchpad_profile_alias_resolves_to_remote(self) -> None:
+        cfg = RemoteConfig(profile="touchpad")
+        self.assertEqual(cfg.profile, "remote")
+        self.assertEqual(cfg.title, "Desktop Remote")
+        self.assertTrue(cfg.touchpad_mode)
+        self.assertEqual(cfg.to_public_dict()["profile"], "remote")
+
 
 if __name__ == "__main__":
     unittest.main()

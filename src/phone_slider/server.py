@@ -344,6 +344,18 @@ class ServerState:
             self.backend.scroll_mouse(dy)
         self.client_resolver.observe(client_ip, user_agent=user_agent, action_id="mouse:scroll")
 
+    def type_text(self, text: str, *, client_ip: str = "unknown", user_agent: str = "") -> None:
+        with self._input_lock:
+            self.backend.type_text(text)
+        self.client_resolver.observe(client_ip, user_agent=user_agent, action_id="kbd:type")
+
+    def press_keyboard_combo(
+        self, keys: list[str], *, client_ip: str = "unknown", user_agent: str = ""
+    ) -> None:
+        with self._input_lock:
+            self.backend.press_keys(keys)
+        self.client_resolver.observe(client_ip, user_agent=user_agent, action_id=f"kbd:{'+'.join(keys)}")
+
     def get_presentation_snapshot(self, *, force_window_refresh: bool = False) -> dict[str, Any]:
         assert self.presentation is not None
         window = self.window_inspector.get_active_window(force_refresh=force_window_refresh)
@@ -753,6 +765,57 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
 
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Unknown mouse endpoint"})
 
+    def _handle_keyboard_post(self, endpoint: str, client_ip: str, user_agent: str) -> None:
+        body = self._read_json_body()
+        if body is None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON payload"})
+            return
+
+        try:
+            if endpoint == "type":
+                raw_text = body.get("text")
+                if not isinstance(raw_text, str) or not raw_text:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "'text' must be a non-empty string"},
+                    )
+                    return
+                if len(raw_text) > 1000:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "'text' exceeds 1000 character limit"},
+                    )
+                    return
+                self.server.state.type_text(raw_text, client_ip=client_ip, user_agent=user_agent)
+                self._send_json(HTTPStatus.OK, {"ok": True, "length": len(raw_text)})
+                return
+
+            if endpoint == "key":
+                raw_keys = body.get("keys")
+                if (
+                    not isinstance(raw_keys, list)
+                    or not raw_keys
+                    or len(raw_keys) > 4
+                    or not all(isinstance(k, str) and k.strip() for k in raw_keys)
+                ):
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "'keys' must be a list of 1..4 non-empty strings"},
+                    )
+                    return
+                self.server.state.press_keyboard_combo(
+                    [k.strip() for k in raw_keys],
+                    client_ip=client_ip,
+                    user_agent=user_agent,
+                )
+                self._send_json(HTTPStatus.OK, {"ok": True})
+                return
+        except BackendError as exc:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+            return
+
+        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Unknown keyboard endpoint"})
+
     def _handle_jump_post(self, client_ip: str, user_agent: str) -> None:
         body = self._read_json_body()
         if body is None or "slide" not in body:
@@ -819,6 +882,10 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
 
         if len(subpath) == 3 and subpath[0] == "api" and subpath[1] == "mouse":
             self._handle_mouse_post(subpath[2], client_ip, user_agent)
+            return
+
+        if len(subpath) == 3 and subpath[0] == "api" and subpath[1] == "keyboard":
+            self._handle_keyboard_post(subpath[2], client_ip, user_agent)
             return
 
         if subpath == ["api", "jump"]:

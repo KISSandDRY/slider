@@ -18,6 +18,7 @@
     <div class="topbar-actions">
       <span id="swipe-hint" class="swipe-hint" hidden>Swipe ◀ / ▶</span>
       <button id="preview-toggle-btn" class="text-pill" type="button" aria-pressed="false" hidden>Preview</button>
+      <button id="kbd-toggle-btn" class="text-pill" type="button" aria-pressed="false" hidden>⌨ Keys</button>
       <button id="debug-btn" class="icon-pill" type="button" title="Debug Info" aria-label="Debug Info" hidden>ⓘ</button>
     </div>
   </header>
@@ -47,6 +48,34 @@
       <div class="touchpad-hint">
         <span>Drag: Move cursor</span>
         <span>Tap: Left click • 2-finger tap: Right • 2-finger drag: Scroll</span>
+      </div>
+    </div>
+    <div id="kbd-drawer" class="kbd-drawer" hidden>
+      <div class="kbd-input-row">
+        <input
+          id="kbd-input"
+          class="kbd-input"
+          type="text"
+          autocomplete="off"
+          autocorrect="off"
+          autocapitalize="off"
+          spellcheck="false"
+          enterkeyhint="send"
+          placeholder="Type to PC…"
+          aria-label="Type text to desktop"
+        >
+        <button id="kbd-bksp-btn" class="mini-btn" type="button" title="Backspace" aria-label="Backspace">⌫</button>
+        <button id="kbd-enter-btn" class="mini-btn primary" type="button" title="Enter" aria-label="Enter">↵</button>
+        <button id="kbd-close-btn" class="mini-btn" type="button" title="Close keyboard" aria-label="Close keyboard">✕</button>
+      </div>
+      <div class="kbd-shortcuts" role="group" aria-label="Remote shortcut keys">
+        <button class="kbd-chip" type="button" data-kbd-keys="tab">Tab</button>
+        <button class="kbd-chip" type="button" data-kbd-keys="space">Space</button>
+        <button class="kbd-chip" type="button" data-kbd-keys="alt,tab">Alt+Tab</button>
+        <button class="kbd-chip" type="button" data-kbd-keys="super">Super</button>
+        <button class="kbd-chip" type="button" data-kbd-keys="ctrl,c">Ctrl+C</button>
+        <button class="kbd-chip" type="button" data-kbd-keys="ctrl,v">Ctrl+V</button>
+        <button class="kbd-chip" type="button" data-kbd-keys="delete">Del</button>
       </div>
     </div>
     <div class="mouse-buttons">

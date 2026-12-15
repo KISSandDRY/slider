@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import logging
+import shutil
 import subprocess
 import time
 
@@ -12,6 +13,7 @@ logger = logging.getLogger(__name__)
 
 KEY_ALIASES: dict[str, str] = {
     "esc": "escape",
+    "del": "delete",
     "return": "enter",
     "pgup": "page_up",
     "pgdn": "page_down",
@@ -44,6 +46,7 @@ X11_KEYSYMS: dict[str, str] = {
     "escape": "Escape",
     "tab": "Tab",
     "backspace": "BackSpace",
+    "delete": "Delete",
     "home": "Home",
     "end": "End",
     "page_up": "Prior",
@@ -85,6 +88,7 @@ def run_input_command(
     *,
     tool_name: str,
     env: Mapping[str, str] | None = None,
+    input_text: str | None = None,
     timeout: float = 5.0,
 ) -> None:
     """Execute an external input tool with uniform error handling and debug logging."""
@@ -94,7 +98,8 @@ def run_input_command(
         subprocess.run(
             cmd,
             env=env,
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL if input_text is None else None,
+            input=input_text,
             check=True,
             capture_output=True,
             text=True,
@@ -106,6 +111,137 @@ def run_input_command(
     except (OSError, subprocess.SubprocessError) as exc:
         raise BackendError(f"Failed to execute {tool_name}: {exc}") from exc
     logger.debug("%s completed in %.1f ms", tool_name, (time.perf_counter() - start) * 1000.0)
+
+
+_MPRIS_MEDIA_COMMANDS: dict[str, tuple[str, str]] = {
+    "media_play_pause": ("play-pause", "PlayPause"),
+    "media_next": ("next", "Next"),
+    "media_prev": ("previous", "Previous"),
+}
+_BROWSER_MPRIS_HINTS: tuple[str, ...] = (
+    "firefox",
+    "librewolf",
+    "zen",
+    "floorp",
+    "chromium",
+    "chrome",
+    "brave",
+    "edge",
+    "vivaldi",
+    "opera",
+)
+_LAST_MPRIS_PLAYER: str | None = None
+
+
+def _pick_mpris_target(players: Sequence[tuple[str, str]], last_player: str | None) -> str | None:
+    if not players:
+        return None
+    playing = [name for name, status in players if status == "Playing"]
+    if playing:
+        for name in playing:
+            if any(h in name.lower() for h in _BROWSER_MPRIS_HINTS):
+                return name
+        return playing[0]
+    names = [name for name, _ in players]
+    if last_player and last_player in names:
+        return last_player
+    for name in names:
+        if any(h in name.lower() for h in _BROWSER_MPRIS_HINTS):
+            return name
+    return names[0]
+
+
+def try_linux_mpris_media(
+    keys: Sequence[str],
+    *,
+    which: Callable[[str], str | None] = shutil.which,
+    run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> bool:
+    """Dispatch Linux media transport keys via MPRIS (playerctl / busctl) for Firefox/Chromium/players."""
+    global _LAST_MPRIS_PLAYER
+    normalized = normalize_combo(keys)
+    if len(normalized) != 1 or normalized[0] not in _MPRIS_MEDIA_COMMANDS:
+        return False
+
+    playerctl_verb, dbus_method = _MPRIS_MEDIA_COMMANDS[normalized[0]]
+
+    playerctl_bin = which("playerctl")
+    if playerctl_bin:
+        try:
+            meta = run(
+                [playerctl_bin, "-a", "metadata", "--format", "{{playerName}}\t{{status}}"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=1.0,
+                check=False,
+            )
+            players: list[tuple[str, str]] = []
+            for line in (meta.stdout or "").splitlines():
+                parts = line.split("\t", 1)
+                if parts[0].strip():
+                    players.append((parts[0].strip(), parts[1].strip() if len(parts) > 1 else ""))
+            target = _pick_mpris_target(players, _LAST_MPRIS_PLAYER)
+            cmd = (
+                [playerctl_bin, "--player", target, playerctl_verb]
+                if target
+                else [playerctl_bin, playerctl_verb]
+            )
+            res = run(
+                cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=1.5, check=False
+            )
+            if res.returncode == 0:
+                if target:
+                    _LAST_MPRIS_PLAYER = target
+                logger.debug(
+                    "Dispatched %s via playerctl (target=%s)", playerctl_verb, target or "default"
+                )
+                return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    busctl_bin = which("busctl")
+    if busctl_bin:
+        try:
+            listed = run(
+                [busctl_bin, "--user", "list"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=1.0,
+                check=False,
+            )
+            services: list[tuple[str, str]] = []
+            for line in (listed.stdout or "").splitlines():
+                token = line.split(None, 1)[0] if line.strip() else ""
+                if token.startswith("org.mpris.MediaPlayer2.") and not token.endswith(".playerctld"):
+                    services.append((token, ""))
+            target_svc = _pick_mpris_target(services, _LAST_MPRIS_PLAYER)
+            if target_svc:
+                res = run(
+                    [
+                        busctl_bin,
+                        "--user",
+                        "call",
+                        target_svc,
+                        "/org/mpris/MediaPlayer2",
+                        "org.mpris.MediaPlayer2.Player",
+                        dbus_method,
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                    check=False,
+                )
+                if res.returncode == 0:
+                    _LAST_MPRIS_PLAYER = target_svc
+                    logger.debug("Dispatched %s via busctl (%s)", dbus_method, target_svc)
+                    return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    return False
 
 
 class InputBackend(ABC):
@@ -134,6 +270,10 @@ class InputBackend(ABC):
     def scroll_mouse(self, dy: int) -> None:
         """Scroll vertically by *dy* wheel steps (positive = up, negative = down)."""
         raise BackendError(f"Backend {self.name!r} does not support mouse wheel scrolling.")
+
+    def type_text(self, text: str) -> None:
+        """Type raw UTF-8 text into the currently focused desktop window."""
+        raise BackendError(f"Backend {self.name!r} does not support text typing.")
 
     def __enter__(self) -> InputBackend:
         self.start()

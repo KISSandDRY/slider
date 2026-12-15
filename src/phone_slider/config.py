@@ -131,14 +131,25 @@ PROFILES: dict[str, ProfileDefinition] = {
             ActionConfig("back", "Esc", ("escape",), color="#b71c1c", size="compact", icon="✕"),
         ),
     ),
-    "touchpad": ProfileDefinition(
-        title="Touchpad Remote",
+    "remote": ProfileDefinition(
+        title="Desktop Remote",
         actions=(
-            ActionConfig("prev", "Prev", ("left",), color="#1565c0", size="compact", icon="◀"),
-            ActionConfig("next", "Next", ("right",), color="#2e7d32", size="compact", icon="▶"),
+            ActionConfig(
+                "vol_down", "Vol -", ("volume_down",), color="#1565c0", size="compact", icon="🔉"
+            ),
+            ActionConfig(
+                "play_pause", "Play", ("media_play_pause",), color="#2e7d32", size="compact", icon="⏯"
+            ),
+            ActionConfig("vol_up", "Vol +", ("volume_up",), color="#1565c0", size="compact", icon="🔊"),
+            ActionConfig("prev", "Prev", ("left",), color="#37474f", size="compact", icon="◀"),
+            ActionConfig("next", "Next", ("right",), color="#37474f", size="compact", icon="▶"),
             ActionConfig("exit", "Esc", ("escape",), color="#b71c1c", size="compact", icon="✕"),
         ),
     ),
+}
+
+PROFILE_ALIASES: dict[str, str] = {
+    "touchpad": "remote",
 }
 
 
@@ -189,11 +200,12 @@ class RemoteConfig:
                 f"Invalid scroll_mode {self.scroll_mode!r}; expected one of {sorted(VALID_SCROLL_MODES)}."
             )
 
+        self.profile = PROFILE_ALIASES.get(self.profile, self.profile)
         profile_def = get_profile(self.profile)
         if self.presentation_hud is None:
             self.presentation_hud = self.profile == "presentation"
         if self.touchpad_mode is None:
-            self.touchpad_mode = self.profile == "touchpad"
+            self.touchpad_mode = self.profile == "remote"
         if self.title is None or not self.title.strip():
             self.title = profile_def.title
         if not self.actions:
@@ -244,11 +256,12 @@ class RemoteConfig:
 
 
 def get_profile(name: str) -> ProfileDefinition:
-    """Look up a built-in profile by name."""
+    """Look up a built-in profile by name or compatibility alias."""
+    canonical = PROFILE_ALIASES.get(name, name)
     try:
-        return PROFILES[name]
+        return PROFILES[canonical]
     except KeyError as exc:
-        available = ", ".join(sorted(PROFILES))
+        available = ", ".join(sorted({*PROFILES, *PROFILE_ALIASES}))
         raise ConfigError(f"Unknown profile {name!r}. Available profiles: {available}.") from exc
 
 
