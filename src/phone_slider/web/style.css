@@ -286,6 +286,10 @@ body {
   max-height: 170px;
 }
 
+.preview-card.is-loading:not(.is-loaded) {
+  min-height: 112px;
+}
+
 .preview-card[hidden] {
   display: none;
 }
@@ -296,6 +300,16 @@ body {
   object-fit: contain;
   display: block;
   background: var(--surface-well);
+  opacity: 0;
+  transition: opacity 220ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.preview-card.is-loaded .preview-img {
+  opacity: 1;
+}
+
+.preview-card.is-loaded.is-loading .preview-img {
+  opacity: 0.55;
 }
 
 .preview-img[hidden] {
@@ -789,12 +803,20 @@ body {
   pointer-events: none;
 }
 
+.preview-card.is-loading::after,
 .slide-thumb-wrap.is-loading::after {
   content: "";
   position: absolute;
   inset: 0;
   background: var(--surface);
   animation: thumb-pulse 1.1s ease-in-out infinite;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.preview-card.is-loaded.is-loading::after {
+  opacity: 0.25;
+  animation: none;
 }
 
 @keyframes thumb-pulse {
@@ -1008,6 +1030,7 @@ body {
 
 @media (prefers-reduced-motion: reduce) {
   .btn,
+  .preview-img,
   .slide-thumb {
     transition: none;
   }
@@ -1021,6 +1044,7 @@ body {
   .modal:not([hidden]) .modal-backdrop,
   .modal:not([hidden]) .modal-sheet,
   .slides-grid.is-entering .slide-card,
+  .preview-card.is-loading::after,
   .slide-thumb-wrap.is-loading::before,
   .slide-thumb-wrap.is-loading::after,
   .spinner {

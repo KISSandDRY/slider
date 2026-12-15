@@ -79,6 +79,7 @@ class PresentationDeck:
     slides: list[SlideInfo]
     _thumb_dir: tempfile.TemporaryDirectory[str] | None = None
     thumbs_ready: bool = False
+    thumbs_loading: bool = False
     on_thumbs_ready: Callable[[], None] | None = None
     _closed: threading.Event = field(default_factory=threading.Event)
 
@@ -268,42 +269,46 @@ def load_deck(
     )
 
     if render_thumbnails and which("pdftoppm"):
+        deck.thumbs_loading = True
 
         def _bg_render() -> None:
-            if deck._closed.is_set():
-                return
-            pdf_for_thumbs: Path | None = deck_path if suffix == ".pdf" else None
-            if pdf_for_thumbs is None:
-                soffice = which("libreoffice") or which("soffice")
-                if soffice and deck._thumb_dir is not None:
-                    try:
-                        res = run(
-                            [
-                                soffice,
-                                "--headless",
-                                "--convert-to",
-                                "pdf",
-                                "--outdir",
-                                deck._thumb_dir.name,
-                                str(deck_path),
-                            ],
-                            stdin=subprocess.DEVNULL,
-                            capture_output=True,
-                            text=True,
-                            timeout=45,
-                            check=False,
-                        )
-                        if res.returncode == 0 and not deck._closed.is_set():
-                            converted = Path(deck._thumb_dir.name) / f"{deck_path.stem}.pdf"
-                            if converted.is_file():
-                                pdf_for_thumbs = converted
-                            else:
-                                pdf_for_thumbs = next(Path(deck._thumb_dir.name).glob("*.pdf"), None)
-                    except (OSError, subprocess.SubprocessError):
-                        pdf_for_thumbs = None
-            if pdf_for_thumbs is not None and not deck._closed.is_set():
-                _render_pdf_thumbnails(pdf_for_thumbs, deck, which=which, run=run)
-                if deck.thumbs_ready and deck.on_thumbs_ready is not None and not deck._closed.is_set():
+            try:
+                if deck._closed.is_set():
+                    return
+                pdf_for_thumbs: Path | None = deck_path if suffix == ".pdf" else None
+                if pdf_for_thumbs is None:
+                    soffice = which("libreoffice") or which("soffice")
+                    if soffice and deck._thumb_dir is not None:
+                        try:
+                            res = run(
+                                [
+                                    soffice,
+                                    "--headless",
+                                    "--convert-to",
+                                    "pdf",
+                                    "--outdir",
+                                    deck._thumb_dir.name,
+                                    str(deck_path),
+                                ],
+                                stdin=subprocess.DEVNULL,
+                                capture_output=True,
+                                text=True,
+                                timeout=45,
+                                check=False,
+                            )
+                            if res.returncode == 0 and not deck._closed.is_set():
+                                converted = Path(deck._thumb_dir.name) / f"{deck_path.stem}.pdf"
+                                if converted.is_file():
+                                    pdf_for_thumbs = converted
+                                else:
+                                    pdf_for_thumbs = next(Path(deck._thumb_dir.name).glob("*.pdf"), None)
+                        except (OSError, subprocess.SubprocessError):
+                            pdf_for_thumbs = None
+                if pdf_for_thumbs is not None and not deck._closed.is_set():
+                    _render_pdf_thumbnails(pdf_for_thumbs, deck, which=which, run=run)
+            finally:
+                deck.thumbs_loading = False
+                if deck.on_thumbs_ready is not None and not deck._closed.is_set():
                     deck.on_thumbs_ready()
 
         if async_thumbnails:
@@ -608,6 +613,7 @@ class PresentationState:
                 slides = [s.to_public_dict() for s in self.deck.slides]
                 deck_name = self.deck.source_path.name
                 thumbs_ready = self.deck.thumbs_ready
+                thumbs_loading = self.deck.thumbs_loading
                 known_total = self.deck.total_slides
             elif self.total_slides is not None:
                 slides = [
@@ -616,6 +622,7 @@ class PresentationState:
                 ]
                 deck_name = None
                 thumbs_ready = False
+                thumbs_loading = False
                 known_total = self.total_slides
             else:
                 display_count = max(12, self.current_slide + 4)
@@ -625,6 +632,7 @@ class PresentationState:
                 ]
                 deck_name = None
                 thumbs_ready = False
+                thumbs_loading = False
                 known_total = None
 
             return {
@@ -633,6 +641,7 @@ class PresentationState:
                 "jump_mode": self.jump_mode,
                 "deck_name": deck_name,
                 "thumbs_ready": thumbs_ready,
+                "thumbs_loading": thumbs_loading,
                 "preview_available": preview_available,
                 "slides": slides,
                 "window": window.to_public_dict()

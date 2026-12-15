@@ -152,6 +152,8 @@
     img.addEventListener("load", () => {
       img.hidden = false;
       previewEmpty.hidden = true;
+      previewCard.classList.remove("is-loading");
+      previewCard.classList.add("is-loaded");
       if (previewSpinner) {
         previewSpinner.hidden = true;
       }
@@ -159,6 +161,7 @@
     img.addEventListener("error", () => {
       img.hidden = true;
       previewEmpty.hidden = false;
+      previewCard.classList.remove("is-loading", "is-loaded");
       if (previewSpinner) {
         previewSpinner.hidden = true;
       }
@@ -178,14 +181,19 @@
     if (version !== undefined) {
       lastPreviewVersion = version;
     }
+    previewCard.classList.add("is-loading");
     if (previewSpinner) {
       previewSpinner.hidden = false;
     }
     const qs = force ? `force=1&t=${Date.now()}` : `v=${lastPreviewVersion}`;
     const img = ensurePreviewImg();
     img.src = `${basePath}/api/preview?${qs}`;
-    if (img.complete && img.naturalWidth > 0 && previewSpinner) {
-      previewSpinner.hidden = true;
+    if (img.complete && img.naturalWidth > 0) {
+      previewCard.classList.remove("is-loading");
+      previewCard.classList.add("is-loaded");
+      if (previewSpinner) {
+        previewSpinner.hidden = true;
+      }
     }
   }
 
@@ -271,9 +279,10 @@
   function renderSlidesGrid(state) {
     const slides = Array.isArray(state.slides) ? state.slides : [];
     const cur = state.current_slide || 1;
-    const deckSig = slides
-      .map((s) => `${s.number}:${s.has_thumbnail ? 1 : 0}:${s.title || ""}`)
-      .join("|");
+    const thumbsLoading = Boolean(state.thumbs_loading);
+    const deckSig =
+      `${thumbsLoading ? 1 : 0}|` +
+      slides.map((s) => `${s.number}:${s.has_thumbnail ? 1 : 0}:${s.title || ""}`).join("|");
 
     if (slidesGrid.dataset.deckSig === deckSig && slidesGrid.children.length === slides.length) {
       Array.from(slidesGrid.children).forEach((card, idx) => {
@@ -291,27 +300,29 @@
       card.className = `slide-card${slide.number === cur ? " current" : ""}`;
       card.style.setProperty("--stagger", String(Math.min(idx, 11)));
 
-      if (slide.has_thumbnail) {
+      if (slide.has_thumbnail || thumbsLoading) {
         const wrap = document.createElement("div");
         wrap.className = "slide-thumb-wrap is-loading";
-        const img = document.createElement("img");
-        img.className = "slide-thumb";
-        img.loading = "lazy";
-        img.alt = `Slide ${slide.number}`;
-        img.addEventListener("load", () => {
-          wrap.classList.remove("is-loading");
-          wrap.classList.add("is-loaded");
-        });
-        img.addEventListener("error", () => {
-          wrap.classList.remove("is-loading");
-          wrap.hidden = true;
-        });
-        img.src = `${basePath}/api/slides/${slide.number}/thumb`;
-        if (img.complete && img.naturalWidth > 0) {
-          wrap.classList.remove("is-loading");
-          wrap.classList.add("is-loaded");
+        if (slide.has_thumbnail) {
+          const img = document.createElement("img");
+          img.className = "slide-thumb";
+          img.loading = "lazy";
+          img.alt = `Slide ${slide.number}`;
+          img.addEventListener("load", () => {
+            wrap.classList.remove("is-loading");
+            wrap.classList.add("is-loaded");
+          });
+          img.addEventListener("error", () => {
+            wrap.classList.remove("is-loading");
+            wrap.hidden = true;
+          });
+          img.src = `${basePath}/api/slides/${slide.number}/thumb`;
+          if (img.complete && img.naturalWidth > 0) {
+            wrap.classList.remove("is-loading");
+            wrap.classList.add("is-loaded");
+          }
+          wrap.appendChild(img);
         }
-        wrap.appendChild(img);
         card.appendChild(wrap);
       }
 
@@ -911,50 +922,78 @@
     openSlidesModal(slidesOpenBtn);
   });
 
-  const slidesHeader = slidesModal.querySelector(".modal-header");
-  if (slidesHeader) {
-    let hdrStartX = null;
-    let hdrStartY = null;
-    slidesHeader.addEventListener(
-      "touchstart",
-      (e) => {
-        if (e.touches.length === 1) {
-          hdrStartX = e.touches[0].clientX;
-          hdrStartY = e.touches[0].clientY;
-        }
-      },
-      { passive: true }
-    );
-    slidesHeader.addEventListener(
-      "touchmove",
-      (e) => {
-        if (hdrStartY !== null && e.touches.length === 1 && e.touches[0].clientY > hdrStartY) {
-          e.preventDefault();
-        }
-      },
-      { passive: false }
-    );
-    slidesHeader.addEventListener(
-      "touchend",
-      (e) => {
-        if (hdrStartX === null || hdrStartY === null || e.changedTouches.length !== 1) {
-          return;
-        }
-        const dx = e.changedTouches[0].clientX - hdrStartX;
-        const dy = e.changedTouches[0].clientY - hdrStartY;
-        hdrStartX = null;
-        hdrStartY = null;
-        if (dy > 60 && dy > Math.abs(dx) * 1.4) {
-          closeModal(slidesModal);
-        }
-      },
-      { passive: true }
-    );
-    slidesHeader.addEventListener("touchcancel", () => {
-      hdrStartX = null;
-      hdrStartY = null;
-    });
+  const slidesSheet = slidesModal.querySelector(".modal-sheet");
+  let modalStartX = null;
+  let modalStartY = null;
+  let allowModalSwipeDown = false;
+
+  function resetModalDrag() {
+    modalStartX = null;
+    modalStartY = null;
+    allowModalSwipeDown = false;
+    if (slidesSheet) {
+      slidesSheet.style.transform = "";
+      slidesSheet.style.transition = "";
+    }
   }
+
+  slidesModal.addEventListener(
+    "touchstart",
+    (e) => {
+      if (e.touches.length !== 1) {
+        return;
+      }
+      const target = e.target;
+      if (target instanceof HTMLElement && target.closest("input, select")) {
+        allowModalSwipeDown = false;
+        return;
+      }
+      modalStartX = e.touches[0].clientX;
+      modalStartY = e.touches[0].clientY;
+      allowModalSwipeDown = !slidesGrid.contains(target) || slidesGrid.scrollTop <= 1;
+    },
+    { passive: true }
+  );
+
+  slidesModal.addEventListener(
+    "touchmove",
+    (e) => {
+      if (!allowModalSwipeDown || modalStartY === null || modalStartX === null || e.touches.length !== 1) {
+        return;
+      }
+      const dx = e.touches[0].clientX - modalStartX;
+      const dy = e.touches[0].clientY - modalStartY;
+      if (dy > 8 && dy > Math.abs(dx) * 1.1) {
+        e.preventDefault();
+        if (slidesSheet) {
+          slidesSheet.style.transition = "none";
+          slidesSheet.style.transform = `translateY(${Math.min(dy * 0.55, 160)}px)`;
+        }
+      }
+    },
+    { passive: false }
+  );
+
+  slidesModal.addEventListener(
+    "touchend",
+    (e) => {
+      if (modalStartX === null || modalStartY === null || e.changedTouches.length !== 1) {
+        resetModalDrag();
+        return;
+      }
+      const dx = e.changedTouches[0].clientX - modalStartX;
+      const dy = e.changedTouches[0].clientY - modalStartY;
+      const shouldClose = allowModalSwipeDown && dy > 55 && dy > Math.abs(dx) * 1.2;
+      resetModalDrag();
+      if (shouldClose) {
+        haptic();
+        closeModal(slidesModal);
+      }
+    },
+    { passive: true }
+  );
+
+  slidesModal.addEventListener("touchcancel", resetModalDrag);
 
   jumpGoBtn.addEventListener("click", () => jumpToSlide(jumpInput.value));
   jumpInput.addEventListener("keydown", (e) => {
