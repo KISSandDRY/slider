@@ -1052,3 +1052,21 @@ body {
     padding: 6px 10px;
   }
 }
+
+.muted-banner {
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(251, 191, 36, 0.4);
+  color: #fde68a;
+  border-radius: 10px;
+  padding: 7px 12px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  text-align: center;
+}
+
+body.is-client-muted .controls,
+body.is-client-muted .pointer-panel,
+body.is-client-muted .jump-controls,
+body.is-client-muted .jump-options {
+  opacity: 0.55;
+}

@@ -279,6 +279,19 @@ class ServerTests(unittest.TestCase):
             state.set_client_muted("203.0.113.11", False)
             self.assertFalse(state.is_client_muted("203.0.113.11"))
 
+            # Global mute-all locks non-admin clients to view-only while keeping admin active
+            state.set_all_clients_muted(True)
+            self.assertTrue(state.is_client_muted("203.0.113.11"))
+            self.assertFalse(state.is_client_muted("203.0.113.10"))
+            self.assertFalse(state.is_client_muted("127.0.0.1"))
+            mute_snap = state.get_admin_snapshot()
+            self.assertTrue(mute_snap["clients_muted"])
+            by_ip_muted = {c["ip"]: c for c in mute_snap["clients"]}
+            self.assertTrue(by_ip_muted["203.0.113.11"]["muted"])
+            self.assertFalse(by_ip_muted["203.0.113.10"]["muted"])
+            state.set_all_clients_muted(False)
+            self.assertFalse(state.is_client_muted("203.0.113.11"))
+
             # Kick clears lock and permits rejoin
             state.authorized_ip = "203.0.113.11"
             state.kick_client("203.0.113.11")
@@ -690,6 +703,129 @@ class ServerTests(unittest.TestCase):
         joined = "\n".join(cm.output)
         self.assertNotIn("TimeoutError", joined)
         self.assertNotIn("Request timed out", joined)
+
+    def test_admin_mute_all_endpoint_and_view_only_enforcement(self) -> None:
+        pw_cfg = RemoteConfig(
+            host="127.0.0.1",
+            port=0,
+            token="mute-tok",
+            profile="presentation",
+            lock_ip=False,
+            admin_password="pass",
+        )
+        backend = MockBackend()
+        srv = create_server(
+            pw_cfg,
+            backend,
+            preview_cache=PreviewCache(enabled=True, capturer=lambda _w: (b"JPG", "image/jpeg")),
+        )
+        srv.state.window_inspector.get_active_window = lambda force_refresh=False: WindowInfo(
+            title="Deck.pptx — Impress", icon_key="impress", source="test"
+        )
+        port = srv.server_address[1]
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+
+        def req(
+            method: str,
+            path: str,
+            *,
+            body: bytes | None = None,
+            headers: dict[str, str] | None = None,
+        ) -> tuple[int, dict[str, str], bytes]:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            try:
+                conn.request(method, path, body=body, headers=headers or {})
+                resp = conn.getresponse()
+                return resp.status, {k.lower(): v for k, v in resp.getheaders()}, resp.read()
+            finally:
+                conn.close()
+
+        try:
+            st, hdrs, _ = req(
+                "POST",
+                "/mute-tok/api/admin/login",
+                body=json.dumps({"password": "pass"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st, 200)
+            cookie = hdrs["set-cookie"].split(";", 1)[0]
+
+            # Invalid payload returns 400
+            st, _, _ = req(
+                "POST",
+                "/mute-tok/api/admin/clients/mute-all",
+                body=json.dumps({"muted": "yes"}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Cookie": cookie},
+            )
+            self.assertEqual(st, 400)
+
+            # Admin enables global view-only mute
+            st, _, raw = req(
+                "POST",
+                "/mute-tok/api/admin/clients/mute-all",
+                body=json.dumps({"muted": True}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Cookie": cookie},
+            )
+            self.assertEqual(st, 200)
+            self.assertTrue(json.loads(raw)["state"]["clients_muted"])
+
+            # Non-admin client can read config, state, and preview
+            st, _, cfg_raw = req("GET", "/mute-tok/api/config")
+            self.assertEqual(st, 200)
+            self.assertTrue(json.loads(cfg_raw)["client_muted"])
+
+            st, _, state_raw = req("GET", "/mute-tok/api/state")
+            self.assertEqual(st, 200)
+            self.assertTrue(json.loads(state_raw)["client_muted"])
+
+            st, _, preview_raw = req("GET", "/mute-tok/api/preview")
+            self.assertEqual(st, 200)
+            self.assertEqual(preview_raw, b"JPG")
+
+            # Non-admin client cannot execute any mutating/control POST actions
+            for path, payload in (
+                ("/mute-tok/api/trigger/next", None),
+                ("/mute-tok/api/jump", {"slide": 2}),
+                ("/mute-tok/api/state", {"total_slides": 99}),
+                ("/mute-tok/api/mouse/click", {"button": "left"}),
+                ("/mute-tok/api/keyboard/type", {"text": "hi"}),
+            ):
+                st, _, err_raw = req(
+                    "POST",
+                    path,
+                    body=json.dumps(payload).encode("utf-8") if payload is not None else None,
+                    headers={"Content-Type": "application/json"} if payload is not None else {},
+                )
+                self.assertEqual(st, 423, f"Expected 423 for {path}, got {st}")
+                self.assertIn("muted", json.loads(err_raw)["error"].lower())
+            self.assertEqual(backend.history, [])
+
+            # Admin session remains able to control normally
+            st, _, _ = req("POST", "/mute-tok/api/trigger/next", headers={"Cookie": cookie})
+            self.assertEqual(st, 200)
+            self.assertEqual(backend.history, [["right"]])
+
+            # Admin unmutes everyone -> member returns to normal
+            st, _, raw = req(
+                "POST",
+                "/mute-tok/api/admin/clients/mute-all",
+                body=json.dumps({"muted": False}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Cookie": cookie},
+            )
+            self.assertEqual(st, 200)
+            self.assertFalse(json.loads(raw)["state"]["clients_muted"])
+
+            st, _, cfg_raw = req("GET", "/mute-tok/api/config")
+            self.assertFalse(json.loads(cfg_raw)["client_muted"])
+            st, _, _ = req("POST", "/mute-tok/api/trigger/next")
+            self.assertEqual(st, 200)
+            self.assertEqual(backend.history, [["right"], ["right"]])
+        finally:
+            srv.state.close()
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=2)
 
 
 if __name__ == "__main__":

@@ -63,6 +63,7 @@ export function createAdminController({
   const adminLoginError = document.getElementById("admin-login-error");
   const adminDeniedCard = document.getElementById("admin-denied-card");
   const adminClientsListEl = document.getElementById("admin-clients-list");
+  const adminMuteAllBtn = document.getElementById("admin-mute-all-btn");
   const adminLogLevelEl = document.getElementById("admin-log-level");
   const adminLogSearchEl = document.getElementById("admin-log-search");
   const adminLogsExportBtn = document.getElementById("admin-logs-export-btn");
@@ -78,6 +79,7 @@ export function createAdminController({
   let activeAdminTab = "status";
   let isCurrentAdmin = false;
   let adminMode = "first";
+  let clientsMuted = false;
   let cachedLogs = [];
 
   try {
@@ -118,16 +120,40 @@ export function createAdminController({
     adminSummaryEl.textContent = `v${data.version || "?"} • ${data.profile || "?"} • ${data.backend || "?"} • ${data.admin_mode || "first"}`;
     adminRawEl.textContent = JSON.stringify(data, null, 2);
     adminStatusCardsEl.replaceChildren();
+    clientsMuted = Boolean(data.clients_muted);
 
-    let releaseLockBtn = null;
+    if (adminMuteAllBtn) {
+      adminMuteAllBtn.className = `mini-btn client-action-btn${clientsMuted ? " primary" : " warn"}`;
+      adminMuteAllBtn.textContent = clientsMuted ? "Unmute All Clients" : "Mute All Clients";
+      adminMuteAllBtn.setAttribute("aria-pressed", String(clientsMuted));
+    }
+
+    const overviewActions = document.createElement("div");
+    overviewActions.className = "admin-toolbar-actions";
+
+    const muteAllOverviewBtn = document.createElement("button");
+    muteAllOverviewBtn.type = "button";
+    muteAllOverviewBtn.className = `mini-btn client-action-btn${clientsMuted ? " primary" : " warn"}`;
+    muteAllOverviewBtn.textContent = clientsMuted ? "Unmute All" : "Mute All";
+    muteAllOverviewBtn.addEventListener("click", () => {
+      const target = !clientsMuted;
+      postAdmin(
+        "clients/mute-all",
+        { muted: target },
+        target ? "All clients muted (view-only)" : "All clients unmuted"
+      );
+    });
+    overviewActions.appendChild(muteAllOverviewBtn);
+
     if (data.lock_ip && data.authorized_ip) {
-      releaseLockBtn = document.createElement("button");
+      const releaseLockBtn = document.createElement("button");
       releaseLockBtn.type = "button";
       releaseLockBtn.className = "mini-btn client-action-btn warn";
       releaseLockBtn.textContent = "Release IP lock";
       releaseLockBtn.addEventListener("click", () => {
         postAdmin("ip-lock/release", {}, "IP lock released");
       });
+      overviewActions.appendChild(releaseLockBtn);
     }
 
     adminStatusCardsEl.appendChild(
@@ -140,12 +166,13 @@ export function createAdminController({
           ["Admin Mode", data.admin_mode === "password" ? "Password" : "First Join"],
           ["Uptime", `${data.uptime_s ?? 0}s`],
           ["IP Lock", data.lock_ip ? data.authorized_ip || "Waiting" : "Disabled"],
+          ["Audience Input", clientsMuted ? "Muted (view-only)" : "Active"],
           ["WS Clients", data.ws_clients ?? 0],
           ["SSE Clients", data.sse_subscribers ?? 0],
           ["Muted / Banned", `${data.muted_count ?? 0} / ${data.banned_count ?? 0}`],
           ["Log Lines", data.log_count ?? 0],
         ]),
-        releaseLockBtn
+        overviewActions
       )
     );
 
@@ -243,14 +270,16 @@ export function createAdminController({
         const actionsRow = document.createElement("div");
         actionsRow.className = "device-actions";
 
-        const muteBtn = document.createElement("button");
-        muteBtn.type = "button";
-        muteBtn.className = `mini-btn client-action-btn${client.muted ? "" : " warn"}`;
-        muteBtn.textContent = client.muted ? "Unmute" : "Mute";
-        muteBtn.addEventListener("click", () => {
-          postAdmin("clients/mute", { ip: client.ip, muted: !client.muted }, `${client.muted ? "Unmuted" : "Muted"} ${client.ip}`);
-        });
-        actionsRow.appendChild(muteBtn);
+        if (!clientsMuted) {
+          const muteBtn = document.createElement("button");
+          muteBtn.type = "button";
+          muteBtn.className = `mini-btn client-action-btn${client.muted ? "" : " warn"}`;
+          muteBtn.textContent = client.muted ? "Unmute" : "Mute";
+          muteBtn.addEventListener("click", () => {
+            postAdmin("clients/mute", { ip: client.ip, muted: !client.muted }, `${client.muted ? "Unmuted" : "Muted"} ${client.ip}`);
+          });
+          actionsRow.appendChild(muteBtn);
+        }
 
         const kickBtn = document.createElement("button");
         kickBtn.type = "button";
@@ -514,6 +543,17 @@ export function createAdminController({
       showToast("Failed to clear logs");
     }
   });
+
+  if (adminMuteAllBtn) {
+    adminMuteAllBtn.addEventListener("click", () => {
+      const target = !clientsMuted;
+      postAdmin(
+        "clients/mute-all",
+        { muted: target },
+        target ? "All clients muted (view-only)" : "All clients unmuted"
+      );
+    });
+  }
 
   adminLoginForm.addEventListener("submit", async (e) => {
     e.preventDefault();

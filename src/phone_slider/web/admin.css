@@ -345,6 +345,12 @@
   padding: 2px 0;
 }
 
+.clients-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
 .admin-content {
   margin: 6px 0 0;
   background: var(--bg);

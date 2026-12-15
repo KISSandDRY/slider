@@ -20,6 +20,7 @@ export function createPresenterController({
   setStatus,
   showToast,
   haptic,
+  onMutedChange,
 }) {
   const presenterBar = document.getElementById("presenter-bar");
   const windowIconEl = document.getElementById("window-icon");
@@ -258,7 +259,13 @@ export function createPresenterController({
 
   function renderPresenterState(state) {
     latestState = state;
-    if (!presentationHud || !state) {
+    if (!state) {
+      return;
+    }
+    if (onMutedChange && state.client_muted !== undefined) {
+      onMutedChange(Boolean(state.client_muted));
+    }
+    if (!presentationHud) {
       return;
     }
 
@@ -334,7 +341,14 @@ export function createPresenterController({
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
-        setStatus("error");
+        if (resp.status === 423) {
+          if (onMutedChange) {
+            onMutedChange(true);
+          }
+          setStatus("connected");
+        } else {
+          setStatus("error");
+        }
         showToast(data.error || `HTTP ${resp.status}`);
         return;
       }
@@ -355,6 +369,9 @@ export function createPresenterController({
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
+        if (resp.status === 423 && onMutedChange) {
+          onMutedChange(true);
+        }
         showToast(data.error || `HTTP ${resp.status}`);
         return;
       }

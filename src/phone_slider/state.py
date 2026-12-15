@@ -114,6 +114,7 @@ class ServerState:
     _token_failures: dict[str, list[float]] = field(default_factory=dict)
     _banned_ips: set[str] = field(default_factory=set)
     _muted_ips: set[str] = field(default_factory=set)
+    clients_muted: bool = False
     log_buffer: LogBufferHandler = field(default_factory=LogBufferHandler)
     _mouse_cond: threading.Condition = field(default_factory=threading.Condition)
     _pending_dx: int = 0
@@ -403,9 +404,15 @@ class ServerState:
                 )
         return True
 
-    def is_client_muted(self, client_ip: str) -> bool:
+    def is_client_muted(self, client_ip: str, cookie_header: str = "") -> bool:
         with self._ip_lock:
-            return client_ip in self._muted_ips
+            individually_muted = client_ip in self._muted_ips
+            all_muted = self.clients_muted
+        if individually_muted:
+            return True
+        if not all_muted:
+            return False
+        return not self.is_admin_request(client_ip, cookie_header)
 
     def get_action(self, action_id: str) -> ActionConfig | None:
         return self._actions_by_id.get(action_id)
@@ -614,6 +621,19 @@ class ServerState:
             else:
                 self._muted_ips.discard(ip)
         logger.info("Client %s %s by admin", ip, "muted" if muted else "unmuted")
+        self.notify_state_changed(invalidate_preview=False)
+
+    def set_all_clients_muted(self, muted: bool) -> None:
+        """Globally mute or unmute all non-admin clients (view-only mode)."""
+        with self._ip_lock:
+            self.clients_muted = muted
+            if not muted:
+                self._muted_ips.clear()
+        logger.info(
+            "All non-admin clients %s by admin",
+            "muted (view-only mode)" if muted else "unmuted",
+        )
+        self.notify_state_changed(invalidate_preview=False)
 
     def release_ip_lock(self) -> str | None:
         """Release the current first-IP lock so the next client can claim access."""
@@ -727,6 +747,7 @@ class ServerState:
         with self._ip_lock:
             banned_snapshot = set(self._banned_ips)
             muted_snapshot = set(self._muted_ips)
+            all_muted = self.clients_muted
         with self._ws_lock:
             ws_count = len(self._ws_sockets)
         with self._admin_lock:
@@ -735,14 +756,15 @@ class ServerState:
         for entry in clients:
             c_ip = str(entry.get("ip", ""))
             entry["banned"] = c_ip in banned_snapshot
-            entry["muted"] = c_ip in muted_snapshot
             if is_loopback_host(c_ip):
                 entry["role"] = "host"
             elif self.config.admin_mode == "first" and self.admin_ip and c_ip == self.admin_ip:
                 entry["role"] = "admin"
             else:
                 entry["role"] = "client"
+            entry["muted"] = (c_ip in muted_snapshot) or (all_muted and entry["role"] == "client")
 
+        muted_count = sum(1 for entry in clients if entry["muted"]) if all_muted else len(muted_snapshot)
         payload: dict[str, Any] = {
             "version": __version__,
             "platform": sys.platform,
@@ -753,11 +775,12 @@ class ServerState:
             "admin_sessions": admin_sessions,
             "lock_ip": self.config.lock_ip,
             "authorized_ip": self.authorized_ip,
+            "clients_muted": all_muted,
             "uptime_s": round(max(0.0, time.time() - self.started_at), 1),
             "sse_subscribers": self.event_bus.subscriber_count,
             "ws_clients": ws_count,
             "banned_count": len(banned_snapshot),
-            "muted_count": len(muted_snapshot),
+            "muted_count": muted_count,
             "log_count": self.log_buffer.count,
             "window_source": self.window_inspector.detect_source_name(),
             "window": window.to_public_dict(),

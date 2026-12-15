@@ -9,11 +9,21 @@ const controlsEl = document.getElementById("controls");
 const titleEl = document.getElementById("remote-title");
 const statusDot = document.getElementById("status-dot");
 const statusTextEl = document.getElementById("status-text");
+const mutedBannerEl = document.getElementById("muted-banner");
 const swipeHintEl = document.getElementById("swipe-hint");
 const toastEl = document.getElementById("toast");
 const slidesModal = document.getElementById("slides-modal");
 
 let toastTimer = null;
+let clientMuted = false;
+
+function setMutedState(muted) {
+  clientMuted = Boolean(muted);
+  if (mutedBannerEl) {
+    mutedBannerEl.hidden = !clientMuted;
+  }
+  document.body.classList.toggle("is-client-muted", clientMuted);
+}
 let controlWs = null;
 let wsReconnectTimer = null;
 let wsRetryMs = 800;
@@ -170,6 +180,7 @@ const presenterCtrl = createPresenterController({
   setStatus,
   showToast,
   haptic,
+  onMutedChange: setMutedState,
 });
 
 const pointerCtrl = createPointerController({
@@ -179,6 +190,7 @@ const pointerCtrl = createPointerController({
   setStatus,
   showToast,
   haptic,
+  onMutedChange: setMutedState,
 });
 
 adminCtrl = createAdminController({
@@ -215,6 +227,9 @@ function connectControlSocket() {
     try {
       const msg = JSON.parse(evt.data);
       if (msg && msg.t === "err" && msg.error) {
+        if (msg.error.toLowerCase().includes("muted")) {
+          setMutedState(true);
+        }
         showToast(msg.error);
       }
     } catch (_) {}
@@ -242,9 +257,17 @@ async function triggerAction(actionId, buttonEl) {
     });
     if (!resp.ok) {
       const data = await resp.json().catch(() => ({}));
-      setStatus("error");
+      if (resp.status === 423) {
+        setMutedState(true);
+        setStatus("connected");
+      } else {
+        setStatus("error");
+      }
       showToast((data && data.error) || `HTTP ${resp.status}`);
       return;
+    }
+    if (clientMuted) {
+      setMutedState(false);
     }
     setStatus("connected");
     if (presenterCtrl.isHudEnabled() && !presenterCtrl.hasEventSource()) {
@@ -288,6 +311,7 @@ function renderControls(config) {
   document.title = titleEl.textContent;
   swipeConfig = config.swipe || { left: null, right: null };
   swipeHintEl.hidden = !(swipeConfig.left || swipeConfig.right);
+  setMutedState(Boolean(config.client_muted));
 
   presenterCtrl.applyConfig(config);
   pointerCtrl.applyConfig(config);

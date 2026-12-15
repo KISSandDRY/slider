@@ -10,6 +10,7 @@ export function createPointerController({
   setStatus,
   showToast,
   haptic,
+  onMutedChange,
 }) {
   const pointerPanel = document.getElementById("pointer-panel");
   const pointerSurface = document.getElementById("pointer-surface");
@@ -74,9 +75,19 @@ export function createPointerController({
       });
       if (!resp.ok) {
         const data = await resp.json().catch(() => ({}));
-        setStatus("error");
+        if (resp.status === 423) {
+          if (onMutedChange) {
+            onMutedChange(true);
+          }
+          setStatus("connected");
+        } else {
+          setStatus("error");
+        }
         showToast(data.error || `HTTP ${resp.status}`);
         return;
+      }
+      if (onMutedChange) {
+        onMutedChange(false);
       }
       setStatus("connected");
     } catch (_) {
@@ -298,9 +309,19 @@ export function createPointerController({
           });
           if (!resp.ok) {
             const data = await resp.json().catch(() => ({}));
-            setStatus("error");
+            if (resp.status === 423) {
+              if (onMutedChange) {
+                onMutedChange(true);
+              }
+              setStatus("connected");
+            } else {
+              setStatus("error");
+            }
             showToast(data.error || `HTTP ${resp.status}`);
             return;
+          }
+          if (onMutedChange) {
+            onMutedChange(false);
           }
           setStatus("connected");
         } catch (_) {

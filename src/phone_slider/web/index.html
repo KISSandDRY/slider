@@ -24,6 +24,10 @@
     </div>
   </header>
 
+  <div id="muted-banner" class="muted-banner" role="status" hidden>
+    View-only mode — input muted by admin
+  </div>
+
   <section id="presenter-bar" class="presenter-bar" hidden>
     <div class="window-meta">
       <span id="window-icon" class="window-icon" aria-hidden="true"></span>
@@ -193,6 +197,9 @@
             </details>
           </div>
           <div id="admin-tab-clients" class="admin-tab-pane" hidden>
+            <div class="clients-toolbar">
+              <button id="admin-mute-all-btn" class="mini-btn client-action-btn warn" type="button">Mute All Clients</button>
+            </div>
             <div id="admin-clients-list" class="admin-cards">Loading...</div>
           </div>
           <div id="admin-tab-logs" class="admin-tab-pane" hidden>

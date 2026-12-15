@@ -326,17 +326,15 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_api_get(self, subpath: list[str], query: str, *, send_body: bool) -> None:
         if subpath == ["api", "config"]:
-            is_admin = self.server.state.is_admin_request(
-                self.client_address[0], self.headers.get("Cookie", "")
+            cookie_hdr = self.headers.get("Cookie", "")
+            client_ip = self.client_address[0]
+            is_admin = self.server.state.is_admin_request(client_ip, cookie_hdr)
+            payload = self.server.state.config.to_public_dict(
+                client_ip=client_ip,
+                is_admin=is_admin,
             )
-            self._send_json(
-                HTTPStatus.OK,
-                self.server.state.config.to_public_dict(
-                    client_ip=self.client_address[0],
-                    is_admin=is_admin,
-                ),
-                send_body=send_body,
-            )
+            payload["client_muted"] = self.server.state.is_client_muted(client_ip, cookie_hdr)
+            self._send_json(HTTPStatus.OK, payload, send_body=send_body)
             return
 
         if subpath == ["api", "health"]:
@@ -348,11 +346,11 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             return
 
         if subpath == ["api", "state"]:
-            self._send_json(
-                HTTPStatus.OK,
-                self.server.state.get_presentation_snapshot(),
-                send_body=send_body,
+            snap = self.server.state.get_presentation_snapshot()
+            snap["client_muted"] = self.server.state.is_client_muted(
+                self.client_address[0], self.headers.get("Cookie", "")
             )
+            self._send_json(HTTPStatus.OK, snap, send_body=send_body)
             return
 
         if subpath == ["api", "events"] and send_body:
@@ -591,6 +589,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
 
         send_lock = threading.Lock()
         last_mute_warn = 0.0
+        cookie_header = self.headers.get("Cookie", "")
 
         def send_frame(opcode: int, payload: bytes = b"") -> None:
             frame = encode_ws_frame(opcode, payload)
@@ -626,7 +625,9 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 if not isinstance(msg, dict):
                     continue
                 kind = msg.get("t")
-                if kind in ("m", "s", "c", "kt", "kk") and state.is_client_muted(client_ip):
+                if kind in ("m", "s", "c", "kt", "kk") and state.is_client_muted(
+                    client_ip, cookie_header
+                ):
                     now = time.monotonic()
                     if now - last_mute_warn > 2.0 or kind in ("c", "kt", "kk"):
                         last_mute_warn = now
@@ -755,6 +756,21 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                 return
             self._send_json(HTTPStatus.OK, {"ok": True, "state": self.server.state.get_admin_snapshot()})
+            return
+
+        if tail == ["clients", "mute-all"]:
+            body = self._read_json_body()
+            if body is None or not isinstance(body.get("muted"), bool):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error": 'Expected JSON {"muted": bool}'},
+                )
+                return
+            self.server.state.set_all_clients_muted(body["muted"])
+            self._send_json(
+                HTTPStatus.OK,
+                {"ok": True, "state": self.server.state.get_admin_snapshot()},
+            )
             return
 
         if tail in (["clients", "ban"], ["clients", "mute"]):
@@ -954,15 +970,15 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self._handle_admin_post(subpath[2:], client_ip)
             return
 
-        if subpath == ["api", "state"]:
-            self._handle_state_post()
-            return
-
-        if self.server.state.is_client_muted(client_ip):
+        if self.server.state.is_client_muted(client_ip, self.headers.get("Cookie", "")):
             self._send_json(
                 HTTPStatus.LOCKED,
                 {"ok": False, "error": "Input muted by admin"},
             )
+            return
+
+        if subpath == ["api", "state"]:
+            self._handle_state_post()
             return
 
         if len(subpath) == 3 and subpath[0] == "api" and subpath[1] == "mouse":
