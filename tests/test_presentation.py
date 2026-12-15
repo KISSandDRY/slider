@@ -134,6 +134,25 @@ class PresentationTests(unittest.TestCase):
         state._apply_probe(AppSlideProbe(current_slide=4, total_slides=10))
         self.assertEqual(changes, 2)
 
+    def test_deck_on_thumbs_ready_notifies_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pptx_path = Path(tmp) / "talk.pptx"
+            with zipfile.ZipFile(pptx_path, "w") as zf:
+                zf.writestr("ppt/slides/slide1.xml", "<p:sld/>")
+            deck = load_deck(pptx_path, render_thumbnails=False)
+            calls = 0
+
+            def _on_change() -> None:
+                nonlocal calls
+                calls += 1
+
+            state = PresentationState(deck=deck, auto_discover=False, on_change=_on_change)
+            self.assertIsNotNone(deck.on_thumbs_ready)
+            assert deck.on_thumbs_ready is not None
+            deck.on_thumbs_ready()
+            self.assertEqual(calls, 1)
+            state.close()
+
 
 if __name__ == "__main__":
     unittest.main()

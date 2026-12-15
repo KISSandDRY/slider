@@ -79,6 +79,7 @@ class PresentationDeck:
     slides: list[SlideInfo]
     _thumb_dir: tempfile.TemporaryDirectory[str] | None = None
     thumbs_ready: bool = False
+    on_thumbs_ready: Callable[[], None] | None = None
     _closed: threading.Event = field(default_factory=threading.Event)
 
     @property
@@ -296,6 +297,8 @@ def load_deck(
                         pdf_for_thumbs = None
             if pdf_for_thumbs is not None and not deck._closed.is_set():
                 _render_pdf_thumbnails(pdf_for_thumbs, deck, which=which, run=run)
+                if deck.thumbs_ready and deck.on_thumbs_ready is not None and not deck._closed.is_set():
+                    deck.on_thumbs_ready()
 
         if async_thumbnails:
             threading.Thread(target=_bg_render, daemon=True).start()
@@ -414,6 +417,7 @@ class PresentationState:
         if self.deck is not None:
             self.total_slides = self.deck.total_slides
             self._locked_total = True
+            self.deck.on_thumbs_ready = self._notify_thumbs_ready
         elif self.total_slides is not None:
             self.total_slides = max(1, min(self.total_slides, 9999))
             self._locked_total = True
@@ -421,6 +425,10 @@ class PresentationState:
         self.current_slide = max(1, self.current_slide)
         if self.total_slides is not None:
             self.current_slide = min(self.current_slide, self.total_slides)
+
+    def _notify_thumbs_ready(self) -> None:
+        if self.on_change is not None:
+            self.on_change()
 
     def apply_action(self, action_id: str) -> int:
         """Update tracked slide number in response to a remote button trigger."""
@@ -515,6 +523,7 @@ class PresentationState:
             with self._lock:
                 if self.deck is None or self._auto_deck_path is not None:
                     old_auto_deck = self.deck
+                    new_deck.on_thumbs_ready = self._notify_thumbs_ready
                     self.deck = new_deck
                     self._auto_deck_path = probe.deck_path
                     self.total_slides = new_deck.total_slides
