@@ -369,6 +369,18 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             qs = parse_qs(query)
             force = qs.get("force", ["0"])[0] in ("1", "true")
             window = self.server.state.window_inspector.get_active_window()
+            pres = self.server.state.presentation
+            if (
+                not self.server.state.config.pointer_mode
+                and pres is not None
+                and not pres.is_active_presentation(window)
+            ):
+                self._send_json(
+                    HTTPStatus.NOT_FOUND,
+                    {"ok": False, "error": "No presentation in focus"},
+                    send_body=send_body,
+                )
+                return
             frame, not_modified = cache.get_preview(
                 window,
                 force=force,

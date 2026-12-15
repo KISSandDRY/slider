@@ -572,11 +572,11 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(in_state["preview_source"], "deck")
             self.assertTrue(in_state["is_presenting"])
 
-    def test_non_presentation_window_hides_slides_but_keeps_preview(self) -> None:
+    def test_non_presentation_window_skips_preview_and_slides(self) -> None:
         current_win = WindowInfo(
-            title="Video - YouTube — Mozilla Firefox",
-            app_id="firefox",
-            icon_key="browser",
+            title="foot",
+            app_id="foot",
+            icon_key="terminal",
             source="sway",
         )
         self.server.state.window_inspector.get_active_window = lambda force_refresh=False: current_win
@@ -585,19 +585,19 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 200)
         state_data = json.loads(raw)
         self.assertFalse(state_data["is_presenting"])
-        self.assertTrue(state_data["preview_available"])
+        self.assertFalse(state_data["preview_available"])
         self.assertEqual(state_data["slides"], [])
 
-        status, _, preview_bytes = self._request("GET", f"/{self.token}/api/preview")
-        self.assertEqual(status, 200)
-        self.assertEqual(preview_bytes, b"JPGDATA")
-        self.assertEqual(self.capture_calls, 1)
+        status, _, _ = self._request("GET", f"/{self.token}/api/preview")
+        self.assertEqual(status, 404)
+        self.assertEqual(self.capture_calls, 0)
 
         status, _, _ = self._request("POST", f"/{self.token}/api/trigger/next")
         self.assertEqual(status, 200)
         self.assertEqual(self.backend.history, [["right"]])
         assert self.server.state.presentation is not None
         self.assertEqual(self.server.state.presentation.current_slide, 1)
+        self.assertEqual(self.capture_calls, 0)
 
         # Switch to a genuine presentation tab in Chrome
         current_win = WindowInfo(
@@ -612,6 +612,60 @@ class ServerTests(unittest.TestCase):
         self.assertTrue(active_state["is_presenting"])
         self.assertTrue(active_state["preview_available"])
         self.assertGreater(len(active_state["slides"]), 0)
+
+        status, _, preview_bytes = self._request("GET", f"/{self.token}/api/preview")
+        self.assertEqual(status, 200)
+        self.assertEqual(preview_bytes, b"JPGDATA")
+        self.assertEqual(self.capture_calls, 1)
+
+    def test_remote_profile_always_enables_live_preview(self) -> None:
+        remote_cfg = RemoteConfig(
+            host="127.0.0.1",
+            port=0,
+            token="rem-tok",
+            profile="remote",
+            lock_ip=False,
+        )
+        captures = 0
+
+        def _cap(_win: WindowInfo) -> tuple[bytes, str]:
+            nonlocal captures
+            captures += 1
+            return (b"REMOTEJPG", "image/jpeg")
+
+        srv = create_server(
+            remote_cfg,
+            MockBackend(),
+            preview_cache=PreviewCache(enabled=True, capturer=_cap),
+        )
+        srv.state.window_inspector.get_active_window = lambda force_refresh=False: WindowInfo(
+            title="foot", app_id="foot", icon_key="terminal", source="sway"
+        )
+        port = srv.server_address[1]
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            try:
+                conn.request("GET", "/rem-tok/api/state")
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 200)
+                st_data = json.loads(resp.read())
+                self.assertTrue(st_data["preview_available"])
+                self.assertEqual(st_data["preview_source"], "live")
+
+                conn.request("GET", "/rem-tok/api/preview")
+                prev_resp = conn.getresponse()
+                self.assertEqual(prev_resp.status, 200)
+                self.assertEqual(prev_resp.read(), b"REMOTEJPG")
+                self.assertEqual(captures, 1)
+            finally:
+                conn.close()
+        finally:
+            srv.state.close()
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=2)
 
     def test_keyboard_type_and_key_endpoints(self) -> None:
         status, _, raw = self._request(

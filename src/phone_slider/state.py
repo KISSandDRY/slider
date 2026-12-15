@@ -138,14 +138,24 @@ class ServerState:
         logging.getLogger("phone_slider").addHandler(self.log_buffer)
 
     def ensure_desktop_watcher(self) -> None:
-        """Start the lightweight desktop metadata watcher once a presentation client subscribes."""
-        if not self.config.presentation_hud or self._stop_event.is_set():
+        """Start the lightweight desktop metadata watcher when HUD or pointer preview is active."""
+        wants_watcher = self.config.presentation_hud or (
+            self.config.pointer_mode and self.config.enable_preview
+        )
+        if not wants_watcher or self._stop_event.is_set():
             return
         with self._timer_lock:
             if self._watcher_started:
                 return
             self._watcher_started = True
         threading.Thread(target=self._desktop_watcher_loop, daemon=True).start()
+
+    def _should_invalidate_preview(self, win: WindowInfo, *, use_deck_thumb: bool = False) -> bool:
+        if self.config.pointer_mode:
+            return True
+        if self.config.presentation_hud and self.presentation is not None:
+            return self.presentation.is_active_presentation(win) and not use_deck_thumb
+        return False
 
     def _resync_slide_from_capture(self, win: WindowInfo) -> None:
         """Capture one frame and visually match it to restore ``current_slide``."""
@@ -180,7 +190,7 @@ class ServerState:
             self._last_win_fp = fp
             now_presenting = False
             now_matched = False
-            if self.presentation is not None:
+            if self.presentation is not None and self.config.presentation_hud:
                 now_presenting = self.presentation.is_active_presentation(win)
                 if now_presenting:
                     self.presentation.sync_from_window(win)
@@ -189,7 +199,7 @@ class ServerState:
                         self._resync_slide_from_capture(win)
                 self._was_in_presentation = now_matched
             self.notify_state_changed(
-                invalidate_preview=not now_matched,
+                invalidate_preview=self._should_invalidate_preview(win, use_deck_thumb=now_matched),
                 delay_preview_s=0.0,
             )
 
@@ -202,7 +212,7 @@ class ServerState:
         if matched and win.parsed_slide is None and sys.platform != "win32":
             self._resync_slide_from_capture(win)
         self.notify_state_changed(
-            invalidate_preview=not matched,
+            invalidate_preview=self._should_invalidate_preview(win, use_deck_thumb=matched),
             delay_preview_s=0.05,
         )
 
@@ -252,6 +262,12 @@ class ServerState:
                 self._last_win_fp = fp
                 if self.presentation is not None:
                     self.presentation.sync_from_window(latest_win)
+            if (
+                not self.config.pointer_mode
+                and self.presentation is not None
+                and not self.presentation.is_active_presentation(latest_win)
+            ):
+                return
             new_ver = self.preview_cache.invalidate()
             self.event_bus.publish("state", self._state_event_payload(latest_win, new_ver))
             self.event_bus.publish("preview", {"preview_version": new_ver})
@@ -447,9 +463,11 @@ class ServerState:
             use_deck_thumb = is_presenting and self.presentation.matches_active_window(win)
             self._was_in_presentation = use_deck_thumb
             self.notify_state_changed(
-                invalidate_preview=not use_deck_thumb,
+                invalidate_preview=self._should_invalidate_preview(win, use_deck_thumb=use_deck_thumb),
                 delay_preview_s=0.15,
             )
+        elif self.config.pointer_mode:
+            self.notify_state_changed(invalidate_preview=True, delay_preview_s=0.18)
 
         logger.info(
             "Action %r (%s) triggered by %s%s in %.1f ms",
@@ -491,7 +509,7 @@ class ServerState:
         is_presenting = self.presentation.is_active_presentation(win)
         use_deck_thumb = is_presenting and self.presentation.matches_active_window(win)
         self.notify_state_changed(
-            invalidate_preview=not use_deck_thumb,
+            invalidate_preview=self._should_invalidate_preview(win, use_deck_thumb=use_deck_thumb),
             delay_preview_s=0.18,
         )
         return new_slide
@@ -709,6 +727,8 @@ class ServerState:
             client_ip, user_agent=user_agent, action_id=f"mouse:{button}"
         )
         logger.info("Mouse click %r triggered by %s", button, identity.format_log_tag())
+        if self.config.pointer_mode and self.preview_cache and self.preview_cache.enabled:
+            self.notify_state_changed(invalidate_preview=True, delay_preview_s=0.20)
 
     def scroll_mouse(self, dy: int, *, client_ip: str = "unknown", user_agent: str = "") -> None:
         with self._input_lock:
@@ -721,6 +741,8 @@ class ServerState:
             self.backend.set_terminal_focused(win.icon_key == "terminal")
             self.backend.type_text(text)
         self.client_resolver.observe(client_ip, user_agent=user_agent, action_id="kbd:type")
+        if self.config.pointer_mode and self.preview_cache and self.preview_cache.enabled:
+            self.notify_state_changed(invalidate_preview=True, delay_preview_s=0.20)
 
     def press_keyboard_combo(
         self, keys: list[str], *, client_ip: str = "unknown", user_agent: str = ""
@@ -728,6 +750,8 @@ class ServerState:
         with self._input_lock:
             self.backend.press_keys(keys)
         self.client_resolver.observe(client_ip, user_agent=user_agent, action_id=f"kbd:{'+'.join(keys)}")
+        if self.config.pointer_mode and self.preview_cache and self.preview_cache.enabled:
+            self.notify_state_changed(invalidate_preview=True, delay_preview_s=0.20)
 
     def get_presentation_snapshot(self, *, force_window_refresh: bool = False) -> dict[str, Any]:
         assert self.presentation is not None
@@ -737,6 +761,7 @@ class ServerState:
         payload = self.presentation.to_public_dict(
             window=window,
             preview_available=bool(self.preview_cache and self.preview_cache.enabled),
+            always_preview=bool(self.config.pointer_mode),
         )
         payload["state_version"] = self.event_bus.version
         payload["preview_version"] = self.preview_cache.version if self.preview_cache else 0

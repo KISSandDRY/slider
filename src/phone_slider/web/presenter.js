@@ -49,12 +49,15 @@ export function createPresenterController({
   let eventSource = null;
   let fallbackPollTimer = null;
   let presentationHud = false;
+  let pointerMode = false;
   let isPresenting = false;
   let previewEnabled = false;
   let previewVisible = true;
   let lastPreviewVersion = -1;
   let lastPreviewKey = "";
   let latestState = null;
+
+  const canShowPreview = () => previewEnabled && (pointerMode || (presentationHud && isPresenting));
 
   function renderWindowIcon(iconKey) {
     const spec = ICON_SPECS[iconKey] || ICON_SPECS.window;
@@ -115,7 +118,7 @@ export function createPresenterController({
   }
 
   function loadPreviewFrame(version, { force = false, deckSlide = null } = {}) {
-    if (!presentationHud || !previewEnabled || !previewVisible) {
+    if (!canShowPreview() || !previewVisible) {
       return;
     }
     if (!force && deckSlide !== null) {
@@ -168,11 +171,20 @@ export function createPresenterController({
   }
 
   function syncPreviewForState(state, { force = false } = {}) {
+    if (!canShowPreview() || !previewVisible) {
+      return;
+    }
     if (!state) {
       loadPreviewFrame(undefined, { force: force || lastPreviewVersion < 0 });
       return;
     }
-    if (!force && state.preview_source === "deck" && state.thumbs_ready && state.current_slide) {
+    if (
+      !force &&
+      !pointerMode &&
+      state.preview_source === "deck" &&
+      state.thumbs_ready &&
+      state.current_slide
+    ) {
       loadPreviewFrame(state.preview_version, { deckSlide: state.current_slide });
     } else if (force || state.preview_version !== undefined) {
       loadPreviewFrame(state.preview_version, { force });
@@ -180,14 +192,22 @@ export function createPresenterController({
   }
 
   function updatePreviewVisibility() {
-    const show = presentationHud && previewEnabled && previewVisible;
+    const allowed = canShowPreview();
+    const show = allowed && previewVisible;
+    previewToggleBtn.hidden = !allowed;
     previewCard.hidden = !show;
-    previewToggleBtn.hidden = !(presentationHud && previewEnabled);
     previewToggleBtn.classList.toggle("active", show);
     previewToggleBtn.setAttribute("aria-pressed", String(show));
-    if (show) {
-      syncPreviewForState(latestState, { force: !latestState && lastPreviewVersion < 0 });
+    if (!show) {
+      lastPreviewKey = "";
+      if (previewImg) {
+        previewImg.hidden = true;
+        previewImg.removeAttribute("src");
+      }
+      previewCard.classList.remove("is-loading", "is-loaded");
+      return;
     }
+    syncPreviewForState(latestState, { force: !latestState && lastPreviewVersion < 0 });
   }
 
   function renderSlidesGrid(state) {
@@ -271,6 +291,10 @@ export function createPresenterController({
       onAdminChange(Boolean(state.is_admin));
     }
     if (!presentationHud) {
+      if (pointerMode) {
+        updatePreviewVisibility();
+        syncPreviewForState(state);
+      }
       return;
     }
 
@@ -281,7 +305,6 @@ export function createPresenterController({
       onPresentingChange(isPresenting);
     }
     slidesOpenBtn.hidden = !isPresenting;
-    previewToggleBtn.hidden = !(presentationHud && previewEnabled);
 
     const win = state.window || {};
     renderWindowIcon(win.icon_key || "window");
@@ -414,11 +437,13 @@ export function createPresenterController({
           if (data.window) {
             renderPresenterState(data);
           } else {
-            if (presentationHud && data.is_presenting === false) {
+            if (!pointerMode && presentationHud && data.is_presenting === false) {
               isPresenting = false;
               slidesOpenBtn.hidden = true;
-            } else if (presentationHud && data.is_presenting === true) {
+              updatePreviewVisibility();
+            } else if (!pointerMode && presentationHud && data.is_presenting === true) {
               isPresenting = true;
+              updatePreviewVisibility();
               if (data.preview_source === "deck" && data.thumbs_ready && data.current_slide) {
                 loadPreviewFrame(data.preview_version, { deckSlide: data.current_slide });
               }
@@ -430,11 +455,11 @@ export function createPresenterController({
       });
       es.addEventListener("preview", (evt) => {
         try {
-          if (!presentationHud) {
+          if (!canShowPreview()) {
             return;
           }
           const data = JSON.parse(evt.data);
-          if (latestState && latestState.preview_source === "deck" && latestState.thumbs_ready) {
+          if (!pointerMode && latestState && latestState.preview_source === "deck" && latestState.thumbs_ready) {
             return;
           }
           loadPreviewFrame(data.preview_version);
@@ -446,7 +471,7 @@ export function createPresenterController({
       return;
     }
 
-    if (!presentationHud) {
+    if (!presentationHud && !pointerMode) {
       return;
     }
 
@@ -563,10 +588,10 @@ export function createPresenterController({
   return {
     applyConfig(config) {
       presentationHud = Boolean(config.presentation_hud);
+      pointerMode = Boolean(config.pointer_mode);
       previewEnabled = Boolean(config.enable_preview);
       presenterBar.hidden = !presentationHud;
       slidesOpenBtn.hidden = !(presentationHud && isPresenting);
-      previewToggleBtn.hidden = !(presentationHud && previewEnabled);
       updatePreviewVisibility();
     },
     isHudEnabled: () => presentationHud,

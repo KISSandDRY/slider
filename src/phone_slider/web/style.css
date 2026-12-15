@@ -294,6 +294,11 @@ body {
   min-height: 112px;
 }
 
+body:has(#pointer-panel:not([hidden])) .preview-card,
+body:has(#pointer-panel:not([hidden])) .preview-img {
+  max-height: 124px;
+}
+
 .preview-card[hidden] {
   display: none;
 }

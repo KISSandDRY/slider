@@ -740,10 +740,18 @@ class PresentationState:
         return best_slide
 
     def to_public_dict(
-        self, *, window: WindowInfo | None = None, preview_available: bool = False
+        self,
+        *,
+        window: WindowInfo | None = None,
+        preview_available: bool = False,
+        always_preview: bool = False,
     ) -> dict[str, Any]:
         is_presenting = self.is_active_presentation(window)
-        preview_source = "deck" if (is_presenting and self.matches_active_window(window)) else "live"
+        preview_source = (
+            "deck"
+            if (not always_preview and is_presenting and self.matches_active_window(window))
+            else "live"
+        )
         with self._lock:
             if not is_presenting:
                 slides: list[dict[str, Any]] = []
@@ -785,7 +793,7 @@ class PresentationState:
                 "deck_name": deck_name,
                 "thumbs_ready": thumbs_ready,
                 "thumbs_loading": thumbs_loading,
-                "preview_available": preview_available,
+                "preview_available": preview_available and (always_preview or is_presenting),
                 "preview_source": preview_source,
                 "slides": slides,
                 "window": window.to_public_dict()

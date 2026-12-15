@@ -479,7 +479,7 @@ document.addEventListener("visibilitychange", () => {
     requestWakeLock();
     refreshHealth();
     connectControlSocket();
-    if (presenterCtrl.isHudEnabled()) {
+    if (presenterCtrl.isHudEnabled() || pointerCtrl.isEnabled()) {
       presenterCtrl.fetchState();
     }
     adminCtrl.refreshIfOpen();
