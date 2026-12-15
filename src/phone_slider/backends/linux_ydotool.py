@@ -332,11 +332,6 @@ class YdotoolBackend(InputBackend):
             self._uinput_mouse = None
             return False
 
-    @property
-    def managed_daemon(self) -> bool:
-        """Whether this backend spawned and owns the ``ydotoold`` process."""
-        return self._daemon_proc is not None
-
     def start(self) -> None:
         self._ydotool_bin = shutil.which("ydotool")
         if not self._ydotool_bin:

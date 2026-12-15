@@ -4,15 +4,13 @@ const SCROLL_PREF_KEY = "phone_slider_scroll_mode";
 const SPEED_PREF_KEY = "phone_slider_pointer_speed";
 
 export function createPointerController({
-  basePath,
   sendWs,
   isWsOpen,
+  postJson,
   setStatus,
-  showToast,
   haptic,
   openModal,
   closeModal,
-  onMutedChange,
   onLaserOpen,
 }) {
   const pointerPanel = document.getElementById("pointer-panel");
@@ -81,33 +79,7 @@ export function createPointerController({
     if (endpoint === "scroll" && sendWs({ t: "s", dy: payload.dy || 0 })) {
       return;
     }
-    try {
-      const resp = await fetch(`${basePath}/api/mouse/${endpoint}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      if (!resp.ok) {
-        const data = await resp.json().catch(() => ({}));
-        if (resp.status === 423) {
-          if (onMutedChange) {
-            onMutedChange(true);
-          }
-          setStatus("connected");
-        } else {
-          setStatus("error");
-        }
-        showToast(data.error || `HTTP ${resp.status}`);
-        return;
-      }
-      if (onMutedChange) {
-        onMutedChange(false);
-      }
-      setStatus("connected");
-    } catch (_) {
-      setStatus("error");
-      showToast("Connection lost");
-    }
+    await postJson(`/api/mouse/${endpoint}`, payload);
   }
 
   function setupPointerAndKeyboard() {
@@ -409,33 +381,7 @@ export function createPointerController({
           setStatus("connected");
           return;
         }
-        try {
-          const resp = await fetch(`${basePath}/api/keyboard/${endpoint}`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload),
-          });
-          if (!resp.ok) {
-            const data = await resp.json().catch(() => ({}));
-            if (resp.status === 423) {
-              if (onMutedChange) {
-                onMutedChange(true);
-              }
-              setStatus("connected");
-            } else {
-              setStatus("error");
-            }
-            showToast(data.error || `HTTP ${resp.status}`);
-            return;
-          }
-          if (onMutedChange) {
-            onMutedChange(false);
-          }
-          setStatus("connected");
-        } catch (_) {
-          setStatus("error");
-          showToast("Connection lost");
-        }
+        await postJson(`/api/keyboard/${endpoint}`, payload);
       });
     }
 

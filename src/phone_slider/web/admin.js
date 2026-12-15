@@ -98,6 +98,7 @@ export function createAdminController({
   let transferExpiresAtMs = 0;
   let cachedClients = [];
   let cachedLogs = [];
+  let adminPollInFlight = false;
 
   try {
     const savedTab = sessionStorage.getItem(ADMIN_TAB_KEY);
@@ -199,14 +200,7 @@ export function createAdminController({
     muteAllOverviewBtn.type = "button";
     muteAllOverviewBtn.className = `mini-btn client-action-btn${clientsMuted ? " primary" : " warn"}`;
     muteAllOverviewBtn.textContent = clientsMuted ? "Unmute All" : "Mute All";
-    muteAllOverviewBtn.addEventListener("click", () => {
-      const target = !clientsMuted;
-      postAdmin(
-        "clients/mute-all",
-        { muted: target },
-        target ? "All clients muted (view-only)" : "All clients unmuted"
-      );
-    });
+    muteAllOverviewBtn.addEventListener("click", () => toggleMuteAll(muteAllOverviewBtn));
     overviewActions.appendChild(muteAllOverviewBtn);
 
     if (data.lock_ip && data.authorized_ip) {
@@ -522,7 +516,21 @@ export function createAdminController({
     }
   }
 
+  function toggleMuteAll(triggerBtn = null) {
+    const target = !clientsMuted;
+    return postAdmin(
+      "clients/mute-all",
+      { muted: target },
+      target ? "All clients muted (view-only)" : "All clients unmuted",
+      triggerBtn
+    );
+  }
+
   async function loadAdminState({ includeLogs = false } = {}) {
+    if (adminPollInFlight) {
+      return;
+    }
+    adminPollInFlight = true;
     if (!adminStatusCardsEl.children.length) {
       adminStatusCardsEl.textContent = "Loading...";
     }
@@ -537,6 +545,8 @@ export function createAdminController({
       renderAdminState(data);
     } catch (_) {
       adminStatusCardsEl.textContent = "Failed to fetch admin telemetry.";
+    } finally {
+      adminPollInFlight = false;
     }
     if (includeLogs || activeAdminTab === "logs") {
       await loadAdminLogs({ reset: adminLastLogSeq === 0 });
@@ -685,14 +695,7 @@ export function createAdminController({
   });
 
   if (adminMuteAllBtn) {
-    adminMuteAllBtn.addEventListener("click", () => {
-      const target = !clientsMuted;
-      postAdmin(
-        "clients/mute-all",
-        { muted: target },
-        target ? "All clients muted (view-only)" : "All clients unmuted"
-      );
-    });
+    adminMuteAllBtn.addEventListener("click", () => toggleMuteAll(adminMuteAllBtn));
   }
 
   adminLoginForm.addEventListener("submit", async (e) => {
@@ -841,11 +844,13 @@ export function createAdminController({
   adminLogoutBtn.addEventListener("click", async () => {
     try {
       await fetch(`${basePath}/api/admin/logout`, { method: "POST" });
-    } catch (_) {}
-    stopPolling();
-    const cfgResp = await fetch(`${basePath}/api/config`);
-    if (cfgResp.ok) {
-      renderAdminRoute(await cfgResp.json());
+      stopPolling();
+      const cfgResp = await fetch(`${basePath}/api/config`);
+      if (cfgResp.ok) {
+        renderAdminRoute(await cfgResp.json());
+      }
+    } catch (_) {
+      showToast("Logout failed");
     }
   });
 
@@ -862,8 +867,10 @@ export function createAdminController({
     handleTransferPrompt,
     renderAdminRoute,
     stopPolling,
-    isModalOpen: () => !adminModal.hidden,
+    isModalOpen: () =>
+      !adminModal.hidden || Boolean(transferModal && !transferModal.hidden),
     modalElement: adminModal,
+    transferModalElement: transferModal,
     refreshIfOpen() {
       if ((isAdminRoute && isCurrentAdmin) || !adminModal.hidden) {
         loadAdminState({ includeLogs: activeAdminTab === "logs" });

@@ -81,6 +81,10 @@ def _record_window_failure(store: dict[str, list[float]], client_ip: str, now: f
     store[client_ip] = recent
 
 
+class TransferRateLimitError(PermissionError):
+    """Raised when too many invalid admin transfer password guesses occur."""
+
+
 class PendingAdminTransfer:
     """In-flight admin role transfer waiting for target client confirmation."""
 
@@ -139,6 +143,7 @@ class ServerState:
     _transfer_timer: threading.Timer | None = None
     _transfer_outcome: tuple[float, str, str] | None = None
     _admin_failures: dict[str, list[float]] = field(default_factory=dict)
+    _transfer_failures: dict[str, list[float]] = field(default_factory=dict)
     _token_failures: dict[str, list[float]] = field(default_factory=dict)
     _banned_ips: set[str] = field(default_factory=set)
     _muted_ips: set[str] = field(default_factory=set)
@@ -350,10 +355,12 @@ class ServerState:
             )
             else "live"
         )
+        with self._admin_lock:
+            current_admin_ip = self.admin_ip
         return {
             "is_presenting": is_presenting,
             "is_blacked": bool(hud and pres and pres.is_blacked and is_presenting),
-            "admin_ip": self.admin_ip,
+            "admin_ip": current_admin_ip,
             "clients_muted": self.clients_muted,
             "pending_transfer": self.get_pending_transfer_public(),
             "preview_version": preview_ver,
@@ -583,6 +590,13 @@ class ServerState:
             except BackendError as exc:
                 logger.warning("Coalesced mouse/scroll error: %s", exc)
 
+    def has_valid_token(self, candidate: str) -> bool:
+        return bool(candidate and secrets.compare_digest(candidate, self.config.token))
+
+    def get_admin_ip(self) -> str | None:
+        with self._admin_lock:
+            return self.admin_ip
+
     def is_token_rate_limited(self, client_ip: str) -> bool:
         now = time.monotonic()
         with self._admin_lock:
@@ -720,7 +734,8 @@ class ServerState:
         client_ip: str = "unknown",
         user_agent: str = "",
     ) -> int:
-        assert self.presentation is not None
+        if self.presentation is None:
+            raise RuntimeError("Presentation controller is not initialized.")
         start = time.perf_counter()
         with self._input_lock:
             new_slide = self.presentation.jump_to_slide(target, self.backend)
@@ -787,7 +802,9 @@ class ServerState:
                 return False
         if self.config.admin_mode == "password":
             return self._has_valid_admin_cookie(cookie_header)
-        return is_loopback_host(client_ip) or (self.admin_ip is not None and client_ip == self.admin_ip)
+        with self._admin_lock:
+            current_admin = self.admin_ip
+        return is_loopback_host(client_ip) or (current_admin is not None and client_ip == current_admin)
 
     def attempt_admin_login(self, client_ip: str, password: str) -> tuple[bool, int, str]:
         """Verify preset admin password with rate limiting and return session token or error."""
@@ -840,7 +857,9 @@ class ServerState:
             raise ValueError("Target client IP is required.")
         if is_loopback_host(ip):
             raise ValueError(f"Cannot {verb} host loopback address.")
-        if self.admin_ip is not None and ip == self.admin_ip:
+        with self._admin_lock:
+            current_admin = self.admin_ip
+        if current_admin is not None and ip == current_admin:
             raise ValueError(f"Cannot {verb} the active Admin device.")
         return ip
 
@@ -902,8 +921,7 @@ class ServerState:
             self.notify_state_changed(invalidate_preview=False)
         return prev
 
-    def transfer_admin(self, target_ip: str) -> None:
-        """Transfer automatic Admin role to another non-banned LAN client IP."""
+    def _validate_admin_transfer_target(self, target_ip: str) -> str:
         if self.config.admin_mode != "first":
             raise ValueError("Admin transfer is only available in automatic first-join mode.")
         ip = target_ip.strip()
@@ -912,11 +930,17 @@ class ServerState:
         with self._ws_lock:
             live_ips = self._live_ips_locked()
             is_left = ip in self._left_ips and ip not in live_ips
-        if is_left:
-            raise ValueError("Cannot transfer Admin role: client has left the server.")
+        if is_left or (ip not in live_ips and not self.client_resolver.has_client(ip)):
+            raise ValueError("Cannot transfer Admin role: client is not connected.")
         with self._ip_lock:
             if ip in self._banned_ips:
                 raise ValueError("Unban the client before transferring Admin role.")
+        return ip
+
+    def transfer_admin(self, target_ip: str) -> None:
+        """Transfer automatic Admin role to another connected non-banned LAN client IP."""
+        ip = self._validate_admin_transfer_target(target_ip)
+        with self._ip_lock:
             self._muted_ips.discard(ip)
             self._unmuted_ips.discard(ip)
         with self._admin_lock:
@@ -973,19 +997,7 @@ class ServerState:
 
     def request_admin_transfer(self, target_ip: str, *, from_ip: str) -> dict[str, Any]:
         """Initiate a timed confirmation request to transfer Admin role to *target_ip*."""
-        if self.config.admin_mode != "first":
-            raise ValueError("Admin transfer is only available in automatic first-join mode.")
-        ip = target_ip.strip()
-        if not ip or is_loopback_host(ip):
-            raise ValueError("Admin role can only be transferred to a connected non-loopback IP.")
-        with self._ws_lock:
-            live_ips = self._live_ips_locked()
-            is_left = ip in self._left_ips and ip not in live_ips
-        if is_left:
-            raise ValueError("Cannot transfer Admin role: client has left the server.")
-        with self._ip_lock:
-            if ip in self._banned_ips:
-                raise ValueError("Unban the client before transferring Admin role.")
+        ip = self._validate_admin_transfer_target(target_ip)
 
         now = time.monotonic()
         timeout_s = float(self.config.transfer_timeout)
@@ -1017,8 +1029,18 @@ class ServerState:
         )
         self.notify_state_changed(invalidate_preview=False)
         pending = self.get_pending_transfer_public()
-        assert pending is not None
-        return pending
+        return (
+            pending
+            if pending is not None
+            else {
+                "id": tid,
+                "target_ip": ip,
+                "from_ip": from_ip,
+                "expires_in_s": max(1, round(timeout_s)),
+                "requires_password": bool(self.config.transfer_password),
+                "for_me": False,
+            }
+        )
 
     def cancel_admin_transfer(self) -> None:
         now = time.monotonic()
@@ -1052,9 +1074,18 @@ class ServerState:
                 accepted_flag = False
             else:
                 expected = self.config.transfer_password
-                if expected and not secrets.compare_digest(password, expected):
-                    logger.warning("Wrong admin transfer password from %s", client_ip)
-                    raise PermissionError("Incorrect transfer password.")
+                if expected:
+                    if _prune_window_failures(
+                        self._transfer_failures, client_ip, now, MAX_ADMIN_FAILURES
+                    ):
+                        raise TransferRateLimitError(
+                            "Too many wrong transfer password attempts. Wait 30 seconds before retrying."
+                        )
+                    if not secrets.compare_digest(password, expected):
+                        _record_window_failure(self._transfer_failures, client_ip, now)
+                        logger.warning("Wrong admin transfer password from %s", client_ip)
+                        raise PermissionError("Incorrect transfer password.")
+                    self._transfer_failures.pop(client_ip, None)
                 self._pending_transfer = None
                 self._transfer_outcome = (now, "accepted", client_ip)
                 self._cancel_transfer_timer_locked()
@@ -1145,10 +1176,9 @@ class ServerState:
     def get_presentation_snapshot(
         self, *, force_window_refresh: bool = False, client_ip: str = ""
     ) -> dict[str, Any]:
-        assert self.presentation is not None
         window = self.window_inspector.get_active_window(force_refresh=force_window_refresh)
         self._last_win_fp = _window_fingerprint(window)
-        if self.config.presentation_hud:
+        if self.config.presentation_hud and self.presentation is not None:
             self.presentation.sync_from_window(window)
             payload = self.presentation.to_public_dict(
                 window=window,
@@ -1192,6 +1222,7 @@ class ServerState:
             live_ips = self._live_ips_locked()
             left_snapshot = set(self._left_ips)
         with self._admin_lock:
+            current_admin_ip = self.admin_ip
             admin_sessions = sum(1 for exp in self._admin_sessions.values() if exp > now)
             self._expire_pending_transfer_locked(now)
             outcome = self._transfer_outcome
@@ -1209,7 +1240,7 @@ class ServerState:
             entry["left"] = (c_ip in left_snapshot) and (c_ip not in live_ips)
             if is_loopback_host(c_ip):
                 entry["role"] = "host"
-            elif self.config.admin_mode == "first" and self.admin_ip and c_ip == self.admin_ip:
+            elif self.config.admin_mode == "first" and current_admin_ip and c_ip == current_admin_ip:
                 entry["role"] = "admin"
             else:
                 entry["role"] = "client"
@@ -1236,7 +1267,7 @@ class ServerState:
             "profile": self.config.profile,
             "backend": self.backend.name,
             "admin_mode": self.config.admin_mode,
-            "admin_ip": self.admin_ip,
+            "admin_ip": current_admin_ip,
             "admin_sessions": admin_sessions,
             "lock_ip": self.config.lock_ip,
             "authorized_ip": self.authorized_ip,

@@ -1128,6 +1128,85 @@ class ServerTests(unittest.TestCase):
             )
             self.assertEqual(st_mismatch, 404)
 
+    def test_security_csrf_transfer_rate_limit_and_profile_guards(self) -> None:
+        from phone_slider.state import MAX_ADMIN_FAILURES, ServerState, TransferRateLimitError
+
+        # 1. Cross-origin POSTs must be rejected (403) without invoking backend
+        for hdrs in (
+            {"Origin": "https://evil.example"},
+            {"Sec-Fetch-Site": "cross-site"},
+        ):
+            st, _, _ = self._request("POST", f"/{self.token}/api/trigger/next", headers=hdrs)
+            self.assertEqual(st, 403)
+        self.assertEqual(self.backend.history, [])
+
+        # Same-origin POST succeeds cleanly
+        st_ok, _, _ = self._request(
+            "POST",
+            f"/{self.token}/api/trigger/next",
+            headers={"Origin": f"http://127.0.0.1:{self.port}"},
+        )
+        self.assertEqual(st_ok, 200)
+
+        # 2. Transfer password rate limit + unknown phantom target rejection
+        cfg = RemoteConfig(
+            host="127.0.0.1",
+            port=0,
+            token="sec-tok",
+            profile="presentation",
+            lock_ip=False,
+            transfer_password="correct-horse",
+        )
+        st_obj = ServerState(config=cfg, backend=MockBackend())
+        try:
+            st_obj.authorize("sec-tok", "203.0.113.10")
+            with self.assertRaises(ValueError):
+                st_obj.request_admin_transfer("198.51.100.77", from_ip="203.0.113.10")
+
+            st_obj.authorize("sec-tok", "203.0.113.20")
+            sub = st_obj.event_bus.subscribe()
+            st_obj.register_sse(sub, "203.0.113.20")
+            st_obj.request_admin_transfer("203.0.113.20", from_ip="203.0.113.10")
+            for _ in range(MAX_ADMIN_FAILURES):
+                with self.assertRaises(PermissionError):
+                    st_obj.respond_admin_transfer("203.0.113.20", accept=True, password="bad")
+            with self.assertRaises(TransferRateLimitError):
+                st_obj.respond_admin_transfer("203.0.113.20", accept=True, password="correct-horse")
+            st_obj.unregister_sse(sub)
+            sub.close()
+        finally:
+            st_obj.close()
+
+        # 3. Non-presentation profile blocks POST /api/jump and POST /api/state
+        remote_srv = create_server(
+            RemoteConfig(host="127.0.0.1", port=0, token="rem-tok", profile="remote"),
+            MockBackend(),
+        )
+        remote_thread = threading.Thread(target=remote_srv.serve_forever, daemon=True)
+        remote_thread.start()
+        try:
+            for endpoint, payload in (
+                ("/rem-tok/api/jump", {"slide": 2}),
+                ("/rem-tok/api/state", {"total_slides": 10}),
+            ):
+                conn = http.client.HTTPConnection("127.0.0.1", remote_srv.server_address[1], timeout=3)
+                try:
+                    conn.request(
+                        "POST",
+                        endpoint,
+                        body=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 400)
+                finally:
+                    conn.close()
+        finally:
+            remote_srv.state.close()
+            remote_srv.shutdown()
+            remote_srv.server_close()
+            remote_thread.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()

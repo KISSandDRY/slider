@@ -27,7 +27,7 @@ def is_privileged(
             import ctypes
 
             return bool(ctypes.windll.shell32.IsUserAnAdmin())
-        except Exception:
+        except (AttributeError, ImportError, OSError):
             return False
     return hasattr(os, "geteuid") and os.geteuid() == 0
 

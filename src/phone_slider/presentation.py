@@ -152,6 +152,16 @@ class PresentationDeck:
             self._thumb_dir = None
 
 
+_MAX_XML_MEMBER_BYTES = 16 * 1024 * 1024
+
+
+def _read_zip_xml_limited(zf: zipfile.ZipFile, member: str, path: Path) -> bytes:
+    info = zf.getinfo(member)
+    if info.file_size > _MAX_XML_MEMBER_BYTES:
+        raise DeckError(f"Deck XML entry {member!r} in {path} exceeds size limit.")
+    return zf.read(member)
+
+
 def _extract_pptx_slides(path: Path) -> list[SlideInfo]:
     try:
         with zipfile.ZipFile(path, "r") as zf:
@@ -168,7 +178,7 @@ def _extract_pptx_slides(path: Path) -> list[SlideInfo]:
             for idx, (_, member) in enumerate(numbered, start=1):
                 title = ""
                 try:
-                    xml_bytes = zf.read(member)
+                    xml_bytes = _read_zip_xml_limited(zf, member, path)
                     root = ET.fromstring(xml_bytes)
                     texts = [
                         elem.text.strip()
@@ -190,7 +200,7 @@ def _extract_odp_slides(path: Path) -> list[SlideInfo]:
         with zipfile.ZipFile(path, "r") as zf:
             if "content.xml" not in zf.namelist():
                 raise DeckError(f"Missing content.xml in ODP archive: {path}")
-            root = ET.fromstring(zf.read("content.xml"))
+            root = ET.fromstring(_read_zip_xml_limited(zf, "content.xml", path))
     except (zipfile.BadZipFile, ET.ParseError) as exc:
         raise DeckError(f"Invalid ODP file {path}: {exc}") from exc
 
@@ -922,7 +932,8 @@ class PresentationState:
         if cap is None:
             return True
         slide_pair = sigs[cur - 1]
-        assert slide_pair is not None
+        if slide_pair is None:
+            return True
         return self._score_slide_pair(cap, slide_pair) >= 0.58
 
     def identify_slide_from_image(self, data: bytes, content_type: str = "") -> int | None:

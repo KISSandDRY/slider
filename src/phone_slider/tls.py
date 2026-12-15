@@ -11,7 +11,6 @@ import ipaddress
 import os
 from pathlib import Path
 import shutil
-import socket
 import ssl
 import subprocess
 import tempfile
@@ -175,9 +174,3 @@ def prepare_tls_config(
     except Exception:
         temp_dir.cleanup()
         raise
-
-
-def wrap_server_socket(sock: socket.socket, tls_config: TlsConfig) -> ssl.SSLSocket:
-    """Wrap a listening server socket with a configured TLS context."""
-    ctx = tls_config.create_ssl_context()
-    return ctx.wrap_socket(sock, server_side=True)

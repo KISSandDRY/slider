@@ -23,7 +23,7 @@ from .config import RemoteConfig
 from .log_buffer import LogBufferHandler
 from .presentation import DeckError, PresentationState
 from .preview import PreviewCache
-from .state import ServerState
+from .state import ServerState, TransferRateLimitError
 from .window_info import WindowInspector
 from .ws import (
     OP_CLOSE,
@@ -182,7 +182,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self._send_forbidden(send_body=send_body)
             return None
         if not self.server.state.authorize(segments[0], client_ip, user_agent=user_agent):
-            if segments[0] != self.server.state.config.token:
+            if not self.server.state.has_valid_token(segments[0]):
                 self.server.state.record_token_failure(client_ip)
             logger.warning("Rejected unauthorized %s %s from %s", self.command, raw_path, client_ip)
             self._send_forbidden(send_body=send_body)
@@ -236,12 +236,24 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ssl.SSLError, OSError):
             logger.debug("Client disconnected before response completed (%s)", self.client_address[0])
 
+    def _is_same_origin(self) -> bool:
+        sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sec_fetch == "cross-site":
+            return False
+        origin = (self.headers.get("Origin") or "").strip()
+        if not origin:
+            return True
+        host_hdr = (self.headers.get("Host") or "").strip()
+        return bool(host_hdr and urlsplit(origin).netloc.lower() == host_hdr.lower())
+
     def _send_not_modified(self, etag: str, *, cache_control: str = "no-store") -> None:
         with contextlib.suppress(BrokenPipeError, ConnectionResetError, ssl.SSLError, OSError):
             self.send_response(HTTPStatus.NOT_MODIFIED)
             self.send_header("ETag", etag)
             self.send_header("Content-Length", "0")
             self.send_header("Cache-Control", cache_control)
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
 
     def _send_json(
@@ -357,7 +369,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             snap["client_ip"] = client_ip
             snap["client_muted"] = self.server.state.is_client_muted(client_ip, cookie_hdr)
             snap["is_admin"] = self.server.state.is_admin_request(client_ip, cookie_hdr)
-            snap["admin_ip"] = self.server.state.admin_ip
+            snap["admin_ip"] = self.server.state.get_admin_ip()
             self._send_json(HTTPStatus.OK, snap, send_body=send_body)
             return
 
@@ -520,6 +532,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self.send_response(HTTPStatus.NO_CONTENT)
             self.send_header("Content-Length", "0")
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             return
 
@@ -538,6 +551,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", "0")
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("X-Content-Type-Options", "nosniff")
                 self.end_headers()
                 return
             self._send_bytes(
@@ -595,9 +609,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        origin = (self.headers.get("Origin") or "").strip()
-        host_hdr = (self.headers.get("Host") or "").strip()
-        if origin and (not host_hdr or urlsplit(origin).netloc.lower() != host_hdr.lower()):
+        if not self._is_same_origin():
             self._send_json(
                 HTTPStatus.FORBIDDEN, {"ok": False, "error": "Cross-origin WebSocket rejected"}
             )
@@ -760,6 +772,9 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                     accept=body["accept"],
                     password=password,
                 )
+            except TransferRateLimitError as exc:
+                self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"ok": False, "error": str(exc)})
+                return
             except PermissionError as exc:
                 self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
                 return
@@ -996,6 +1011,12 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Unknown keyboard endpoint"})
 
     def _handle_jump_post(self, client_ip: str, user_agent: str) -> None:
+        if not self.server.state.config.presentation_hud or self.server.state.presentation is None:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "error": "Slide jump is only available in presentation profiles"},
+            )
+            return
         body = self._read_json_body()
         if body is None or "slide" not in body:
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": 'Expected JSON {"slide": N}'})
@@ -1005,7 +1026,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "'slide' must be an integer"})
             return
         try:
-            if "jump_mode" in body and self.server.state.presentation is not None:
+            if "jump_mode" in body:
                 self.server.state.presentation.set_jump_mode(str(body["jump_mode"]))
             new_slide = self.server.state.jump_to_slide(
                 raw_slide,
@@ -1020,18 +1041,23 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
             return
 
-        payload = self.server.state.get_presentation_snapshot()
+        payload = self.server.state.get_presentation_snapshot(client_ip=client_ip)
         payload["ok"] = True
         payload["current_slide"] = new_slide
         self._send_json(HTTPStatus.OK, payload)
 
-    def _handle_state_post(self) -> None:
+    def _handle_state_post(self, client_ip: str) -> None:
+        pres = self.server.state.presentation
+        if not self.server.state.config.presentation_hud or pres is None:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "error": "Slide settings are only available in presentation profiles"},
+            )
+            return
         body = self._read_json_body()
         if body is None:
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON payload"})
             return
-        pres = self.server.state.presentation
-        assert pres is not None
         try:
             cur = body.get("current_slide")
             tot = body.get("total_slides")
@@ -1046,13 +1072,16 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
             return
         self.server.state.notify_state_changed(invalidate_preview=False)
-        payload = self.server.state.get_presentation_snapshot()
+        payload = self.server.state.get_presentation_snapshot(client_ip=client_ip)
         payload["ok"] = True
         self._send_json(HTTPStatus.OK, payload)
 
     def do_POST(self) -> None:
         subpath = self._authorize_request()
         if subpath is None:
+            return
+        if not self._is_same_origin():
+            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Cross-origin POST rejected"})
             return
 
         client_ip = self.client_address[0]
@@ -1070,7 +1099,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             return
 
         if subpath == ["api", "state"]:
-            self._handle_state_post()
+            self._handle_state_post(client_ip)
             return
 
         if len(subpath) == 3 and subpath[0] == "api" and subpath[1] == "mouse":

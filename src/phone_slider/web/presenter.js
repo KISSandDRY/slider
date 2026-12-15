@@ -17,6 +17,7 @@ export function createPresenterController({
   basePath,
   openModal,
   closeModal,
+  postJson,
   setStatus,
   showToast,
   haptic,
@@ -399,51 +400,16 @@ export function createPresenterController({
       return;
     }
     haptic();
-    try {
-      const resp = await fetch(`${basePath}/api/jump`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ slide: slideNum, jump_mode: jumpModeSelect.value }),
-      });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        if (resp.status === 423) {
-          if (onMutedChange) {
-            onMutedChange(true);
-          }
-          setStatus("connected");
-        } else {
-          setStatus("error");
-        }
-        showToast(data.error || `HTTP ${resp.status}`);
-        return;
-      }
-      setStatus("connected");
+    const data = await postJson("/api/jump", { slide: slideNum, jump_mode: jumpModeSelect.value });
+    if (data) {
       renderPresenterState(data);
-    } catch (_) {
-      setStatus("error");
-      showToast("Connection lost");
     }
   }
 
   async function updateSlideSettings(payload) {
-    try {
-      const resp = await fetch(`${basePath}/api/state`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        if (resp.status === 423 && onMutedChange) {
-          onMutedChange(true);
-        }
-        showToast(data.error || `HTTP ${resp.status}`);
-        return;
-      }
+    const data = await postJson("/api/state", payload);
+    if (data) {
       renderPresenterState(data);
-    } catch (_) {
-      showToast("Failed to update slide settings");
     }
   }
 

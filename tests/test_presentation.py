@@ -8,6 +8,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -391,6 +392,22 @@ class PresentationTests(unittest.TestCase):
                 self.assertEqual(state.total_slides, 2)
             finally:
                 state.close()
+
+    def test_rejects_oversized_xml_zip_member(self) -> None:
+        from phone_slider import presentation as pres_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            odp = Path(tmp) / "huge.odp"
+            with zipfile.ZipFile(odp, "w") as zf:
+                zf.writestr(
+                    "content.xml",
+                    '<office:document-content xmlns:office="urn:o"><office:body><office:presentation><draw:page xmlns:draw="urn:d" draw:name="Big"/></office:presentation></office:body></office:document-content>',
+                )
+            with (
+                patch.object(pres_mod, "_MAX_XML_MEMBER_BYTES", 32),
+                self.assertRaises(DeckError),
+            ):
+                load_deck(odp, render_thumbnails=False)
 
 
 if __name__ == "__main__":

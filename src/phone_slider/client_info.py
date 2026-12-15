@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,7 +17,6 @@ from typing import Any
 
 _MAC_RE = re.compile(r"\b([0-9a-fA-F]{2}(?:[:-][0-9a-fA-F]{2}){5})\b")
 _ZERO_MAC = "00:00:00:00:00:00"
-_LEASE_GLOB = "/var/lib/NetworkManager/dnsmasq-*.leases"
 
 
 @dataclass
@@ -207,7 +207,12 @@ class ClientResolver:
         )
         self._dns_lookup = dns_lookup or self._default_dns_lookup
         self._lock = threading.Lock()
-        self._clients: dict[str, ClientIdentity] = {}
+        self._clients: OrderedDict[str, ClientIdentity] = OrderedDict()
+
+    def has_client(self, ip: str) -> bool:
+        """Return True if *ip* has been observed in the client cache."""
+        with self._lock:
+            return ip in self._clients
 
     @staticmethod
     def _default_dns_lookup(ip: str) -> str | None:
@@ -235,14 +240,14 @@ class ClientResolver:
             entry = self._clients.get(ip)
             if entry is None:
                 while len(self._clients) >= self._max_clients:
-                    oldest_ip = min(self._clients, key=lambda k: self._clients[k].last_seen)
-                    del self._clients[oldest_ip]
+                    self._clients.popitem(last=False)
                 entry = ClientIdentity(ip=ip, device_hint=device_hint, first_seen=now, last_seen=now)
                 self._clients[ip] = entry
             else:
                 entry.last_seen = now
                 if device_hint:
                     entry.device_hint = device_hint
+                self._clients.move_to_end(ip)
             entry.request_count += 1
             if action_id is not None:
                 entry.last_action = action_id

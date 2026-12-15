@@ -95,19 +95,47 @@ const isWsOpen = () => Boolean(controlWs && controlWs.readyState === WebSocket.O
 
 let adminCtrl = null;
 
+async function postControlJson(path, payload = undefined) {
+  try {
+    const opts = { method: "POST" };
+    if (payload !== undefined) {
+      opts.headers = { "Content-Type": "application/json" };
+      opts.body = JSON.stringify(payload);
+    }
+    const resp = await fetch(`${basePath}${path}`, opts);
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      if (resp.status === 423) {
+        setMutedState(true);
+        setStatus("connected");
+      } else {
+        setStatus("error");
+      }
+      showToast((data && data.error) || `HTTP ${resp.status}`);
+      return null;
+    }
+    if (clientMuted) {
+      setMutedState(false);
+    }
+    setStatus("connected");
+    return data;
+  } catch (_) {
+    setStatus("error");
+    showToast("Connection lost");
+    return null;
+  }
+}
+
 function getActiveModal() {
-  if (!slidesModal.hidden && !slidesModal.classList.contains("is-closing")) {
-    return slidesModal;
-  }
-  const laserModalEl = pointerCtrl ? pointerCtrl.modalElement : null;
-  if (laserModalEl && !laserModalEl.hidden && !laserModalEl.classList.contains("is-closing")) {
-    return laserModalEl;
-  }
-  const adminModalEl = adminCtrl ? adminCtrl.modalElement : null;
-  if (adminModalEl && !adminModalEl.hidden && !adminModalEl.classList.contains("is-closing")) {
-    return adminModalEl;
-  }
-  return null;
+  const candidates = [
+    slidesModal,
+    pointerCtrl ? pointerCtrl.modalElement : null,
+    adminCtrl ? adminCtrl.modalElement : null,
+    adminCtrl ? adminCtrl.transferModalElement : null,
+  ];
+  return (
+    candidates.find((el) => el && !el.hidden && !el.classList.contains("is-closing")) || null
+  );
 }
 
 function openModal(modalEl, triggerEl) {
@@ -205,6 +233,7 @@ const presenterCtrl = createPresenterController({
   basePath,
   openModal,
   closeModal,
+  postJson: postControlJson,
   setStatus,
   showToast,
   haptic,
@@ -230,15 +259,14 @@ const presenterCtrl = createPresenterController({
 });
 
 const pointerCtrl = createPointerController({
-  basePath,
   sendWs,
   isWsOpen,
+  postJson: postControlJson,
   setStatus,
   showToast,
   haptic,
   openModal,
   closeModal,
-  onMutedChange: setMutedState,
   onLaserOpen() {
     connectControlSocket();
   },
@@ -303,39 +331,19 @@ async function triggerAction(actionId, buttonEl) {
     buttonEl.classList.add("active-press");
     setTimeout(() => buttonEl.classList.remove("active-press"), 120);
   }
-  try {
-    const resp = await fetch(`${basePath}/api/trigger/${encodeURIComponent(actionId)}`, {
-      method: "POST",
-    });
-    if (!resp.ok) {
-      const data = await resp.json().catch(() => ({}));
-      if (resp.status === 423) {
-        setMutedState(true);
-        setStatus("connected");
-      } else {
-        setStatus("error");
-      }
-      showToast((data && data.error) || `HTTP ${resp.status}`);
-      return false;
-    }
-    if (clientMuted) {
-      setMutedState(false);
-    }
-    setStatus("connected");
-    if (actionId === "blank") {
-      setBlackScreenState(!isBlackScreen);
-    } else if (actionId === "exit") {
-      setBlackScreenState(false);
-    }
-    if (presenterCtrl.isHudEnabled() && !presenterCtrl.hasEventSource()) {
-      presenterCtrl.fetchState();
-    }
-    return true;
-  } catch (_) {
-    setStatus("error");
-    showToast("Connection lost");
+  const data = await postControlJson(`/api/trigger/${encodeURIComponent(actionId)}`);
+  if (!data) {
     return false;
   }
+  if (actionId === "blank") {
+    setBlackScreenState(!isBlackScreen);
+  } else if (actionId === "exit") {
+    setBlackScreenState(false);
+  }
+  if (presenterCtrl.isHudEnabled() && !presenterCtrl.hasEventSource()) {
+    presenterCtrl.fetchState();
+  }
+  return true;
 }
 
 function makeLaserToggleButton() {
@@ -418,7 +426,7 @@ function renderControls(config) {
   adminCtrl.applyRemoteConfig(config);
   controlsEl.classList.toggle("compact-footer", pointerCtrl.isEnabled());
 
-  controlsEl.innerHTML = "";
+  controlsEl.replaceChildren();
   blankBtnEl = null;
   isBlackScreen = false;
   controlsEl.dataset.profile = config.profile || "";
@@ -497,7 +505,7 @@ document.addEventListener("visibilitychange", () => {
 document.addEventListener(
   "touchstart",
   (e) => {
-    if (pointerCtrl.isEnabled() || !slidesModal.hidden || adminCtrl.isModalOpen()) {
+    if (pointerCtrl.isEnabled() || getActiveModal()) {
       return;
     }
     if (e.touches.length === 1) {
@@ -511,10 +519,7 @@ document.addEventListener(
 document.addEventListener(
   "touchmove",
   (e) => {
-    if (pointerCtrl.isEnabled() || touchStartY === null || e.touches.length !== 1) {
-      return;
-    }
-    if (!slidesModal.hidden || adminCtrl.isModalOpen()) {
+    if (pointerCtrl.isEnabled() || touchStartY === null || e.touches.length !== 1 || getActiveModal()) {
       return;
     }
     if (document.documentElement.scrollHeight <= window.innerHeight + 2) {
@@ -527,7 +532,15 @@ document.addEventListener(
 document.addEventListener(
   "touchend",
   (e) => {
-    if (pointerCtrl.isEnabled() || touchStartX === null || touchStartY === null || e.changedTouches.length !== 1) {
+    if (
+      pointerCtrl.isEnabled() ||
+      getActiveModal() ||
+      touchStartX === null ||
+      touchStartY === null ||
+      e.changedTouches.length !== 1
+    ) {
+      touchStartX = null;
+      touchStartY = null;
       return;
     }
     const dx = e.changedTouches[0].clientX - touchStartX;
@@ -605,6 +618,9 @@ document.addEventListener("keydown", (e) => {
         }
       }
     }
+    return;
+  }
+  if (e.target instanceof HTMLElement && e.target.closest("input, select, textarea")) {
     return;
   }
   if (e.key === "ArrowLeft" && swipeConfig.right) {
