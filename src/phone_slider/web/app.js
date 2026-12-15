@@ -17,6 +17,7 @@
   const previewCard = document.getElementById("preview-card");
   const previewImg = document.getElementById("preview-img");
   const previewEmpty = document.getElementById("preview-empty");
+  const previewRefreshBtn = document.getElementById("preview-refresh-btn");
 
   const touchpadPanel = document.getElementById("touchpad-panel");
   const touchpadSurface = document.getElementById("touchpad-surface");
@@ -25,6 +26,8 @@
   const mouseRightBtn = document.getElementById("mouse-right-btn");
   const touchpadSpeedInput = document.getElementById("touchpad-speed");
   const touchpadSpeedVal = document.getElementById("touchpad-speed-val");
+  const scrollNaturalBtn = document.getElementById("scroll-natural-btn");
+  const scrollRegularBtn = document.getElementById("scroll-regular-btn");
 
   const slidesModal = document.getElementById("slides-modal");
   const slidesGrid = document.getElementById("slides-grid");
@@ -36,16 +39,23 @@
 
   const debugBtn = document.getElementById("debug-btn");
   const debugModal = document.getElementById("debug-modal");
-  const debugContent = document.getElementById("debug-content");
+  const debugSummaryEl = document.getElementById("debug-status-summary");
+  const debugCardsEl = document.getElementById("debug-cards");
+  const debugRawEl = document.getElementById("debug-raw");
   const debugRefreshBtn = document.getElementById("debug-refresh-btn");
 
+  const SCROLL_PREF_KEY = "phone_slider_scroll_mode";
+
   let toastTimer = null;
-  let statePollTimer = null;
+  let eventSource = null;
+  let fallbackPollTimer = null;
   let swipeConfig = { left: null, right: null };
   let presentationHud = false;
   let touchpadMode = false;
+  let scrollMode = "natural";
   let previewEnabled = false;
   let previewVisible = true;
+  let lastPreviewVersion = -1;
   let latestState = null;
   let touchStartX = null;
   let touchStartY = null;
@@ -83,6 +93,17 @@
     }
   }
 
+  function setScrollMode(mode, { persist = true } = {}) {
+    scrollMode = mode === "regular" ? "regular" : "natural";
+    scrollNaturalBtn.classList.toggle("active", scrollMode === "natural");
+    scrollRegularBtn.classList.toggle("active", scrollMode === "regular");
+    if (persist) {
+      try {
+        localStorage.setItem(SCROLL_PREF_KEY, scrollMode);
+      } catch (_) {}
+    }
+  }
+
   function renderWindowIcon(iconKey) {
     const spec = ICON_SPECS[iconKey] || ICON_SPECS.window;
     const svgNS = "http://www.w3.org/2000/svg";
@@ -110,11 +131,18 @@
     windowIconEl.replaceChildren(svg);
   }
 
-  function refreshPreview() {
+  function loadPreviewFrame(version, { force = false } = {}) {
     if (!presentationHud || !previewEnabled || !previewVisible) {
       return;
     }
-    previewImg.src = `${basePath}/api/preview?t=${Date.now()}`;
+    if (!force && version !== undefined && version === lastPreviewVersion) {
+      return;
+    }
+    if (version !== undefined) {
+      lastPreviewVersion = version;
+    }
+    const qs = force ? `force=1&t=${Date.now()}` : `v=${lastPreviewVersion}`;
+    previewImg.src = `${basePath}/api/preview?${qs}`;
   }
 
   previewImg.addEventListener("load", () => {
@@ -132,7 +160,7 @@
     previewCard.hidden = !show;
     previewToggleBtn.classList.toggle("active", show);
     if (show) {
-      refreshPreview();
+      loadPreviewFrame(latestState ? latestState.preview_version : undefined, { force: lastPreviewVersion < 0 });
     }
   }
 
@@ -159,6 +187,10 @@
     }
     if (state.jump_mode) {
       jumpModeSelect.value = state.jump_mode;
+    }
+
+    if (state.preview_version !== undefined) {
+      loadPreviewFrame(state.preview_version);
     }
 
     if (!slidesModal.hidden) {
@@ -238,7 +270,6 @@
       }
       setStatus("connected");
       renderPresenterState(data);
-      setTimeout(refreshPreview, 220);
     } catch (_) {
       setStatus("error");
       showToast("Connection lost");
@@ -263,18 +294,135 @@
     }
   }
 
+  function makeDebugSection(titleText, childNode) {
+    const sec = document.createElement("div");
+    sec.className = "debug-section";
+    const heading = document.createElement("div");
+    heading.className = "debug-section-title";
+    heading.textContent = titleText;
+    sec.appendChild(heading);
+    sec.appendChild(childNode);
+    return sec;
+  }
+
+  function makeKvGrid(pairs) {
+    const grid = document.createElement("div");
+    grid.className = "debug-kv-grid";
+    pairs.forEach(([key, val]) => {
+      const box = document.createElement("div");
+      box.className = "debug-kv";
+      const kEl = document.createElement("div");
+      kEl.className = "debug-k";
+      kEl.textContent = key;
+      const vEl = document.createElement("div");
+      vEl.className = "debug-v";
+      vEl.textContent = val === null || val === undefined || val === "" ? "—" : String(val);
+      box.appendChild(kEl);
+      box.appendChild(vEl);
+      grid.appendChild(box);
+    });
+    return grid;
+  }
+
+  function renderDebugUI(data) {
+    debugSummaryEl.textContent = `v${data.version || "?"} • ${data.profile || "?"} • ${data.backend || "?"}`;
+    debugRawEl.textContent = JSON.stringify(data, null, 2);
+    debugCardsEl.replaceChildren();
+
+    debugCardsEl.appendChild(
+      makeDebugSection(
+        "Server Overview",
+        makeKvGrid([
+          ["Profile", data.profile],
+          ["Backend", data.backend],
+          ["Platform", data.platform],
+          ["Uptime", `${data.uptime_s ?? 0}s`],
+          ["IP Lock", data.lock_ip ? data.authorized_ip || "Waiting" : "Disabled"],
+          ["SSE Clients", data.sse_subscribers ?? 0],
+        ])
+      )
+    );
+
+    const win = data.window || {};
+    const pres = data.presentation || null;
+    const winPairs = [
+      ["Window Source", data.window_source],
+      ["App", win.app_id],
+      ["Title", win.title],
+    ];
+    if (pres) {
+      const slideText = pres.total_slides ? `${pres.current_slide} / ${pres.total_slides}` : `${pres.current_slide}`;
+      winPairs.push(["Slide", slideText], ["Jump Mode", pres.jump_mode], ["Deck", pres.deck || "Auto / None"]);
+    }
+    if (data.touchpad) {
+      winPairs.push(["Scroll Mode", data.touchpad.scroll_mode]);
+    }
+    debugCardsEl.appendChild(makeDebugSection("Desktop & Mode State", makeKvGrid(winPairs)));
+
+    if (data.hotspot) {
+      debugCardsEl.appendChild(
+        makeDebugSection(
+          "Hotspot",
+          makeKvGrid([
+            ["SSID", data.hotspot.ssid],
+            ["Interface", data.hotspot.ap_iface],
+            ["AP IP", data.hotspot.ap_ip],
+            ["Passthrough", data.hotspot.passthrough ? "Yes" : "No"],
+          ])
+        )
+      );
+    }
+
+    const clients = Array.isArray(data.clients) ? data.clients : [];
+    const clientWrap = document.createElement("div");
+    clientWrap.className = "debug-cards";
+    if (clients.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "device-meta";
+      empty.textContent = "No clients recorded yet.";
+      clientWrap.appendChild(empty);
+    } else {
+      clients.forEach((client) => {
+        const card = document.createElement("div");
+        card.className = "device-card";
+
+        const topRow = document.createElement("div");
+        topRow.className = "device-row";
+        const ipEl = document.createElement("span");
+        ipEl.className = "device-ip";
+        ipEl.textContent = client.hostname ? `${client.hostname} (${client.ip})` : client.ip;
+        const badge = document.createElement("span");
+        badge.className = "device-badge";
+        badge.textContent = client.device || "Browser";
+        topRow.appendChild(ipEl);
+        topRow.appendChild(badge);
+        card.appendChild(topRow);
+
+        const meta = document.createElement("div");
+        meta.className = "device-meta";
+        const macText = client.mac ? `MAC: ${client.mac}` : "MAC: unavailable";
+        const actText = client.last_action ? `Last: ${client.last_action}` : "No actions yet";
+        meta.textContent = `${macText} • ${actText} • ${client.requests} reqs • ${client.last_seen_ago_s}s ago`;
+        card.appendChild(meta);
+        clientWrap.appendChild(card);
+      });
+    }
+    debugCardsEl.appendChild(makeDebugSection(`Connected Devices (${clients.length})`, clientWrap));
+  }
+
   async function loadDebugInfo() {
-    debugContent.textContent = "Loading...";
+    debugCardsEl.textContent = "Loading...";
     try {
       const resp = await fetch(`${basePath}/api/debug`);
       const data = await resp.json();
       if (!resp.ok) {
-        debugContent.textContent = data.error || `HTTP ${resp.status}`;
+        debugCardsEl.textContent = data.error || `HTTP ${resp.status}`;
+        debugRawEl.textContent = "";
         return;
       }
-      debugContent.textContent = JSON.stringify(data, null, 2);
+      renderDebugUI(data);
     } catch (_) {
-      debugContent.textContent = "Failed to fetch debug info.";
+      debugCardsEl.textContent = "Failed to fetch debug info.";
     }
   }
 
@@ -320,9 +468,8 @@
         return;
       }
       setStatus("connected");
-      if (presentationHud) {
+      if (presentationHud && !eventSource) {
         fetchState();
-        setTimeout(refreshPreview, 220);
       }
     } catch (_) {
       setStatus("error");
@@ -367,6 +514,12 @@
     presentationHud = Boolean(config.presentation_hud);
     touchpadMode = Boolean(config.touchpad_mode);
     previewEnabled = Boolean(config.enable_preview);
+
+    let savedScroll = null;
+    try {
+      savedScroll = localStorage.getItem(SCROLL_PREF_KEY);
+    } catch (_) {}
+    setScrollMode(savedScroll || config.scroll_mode || "natural", { persist: false });
 
     presenterBar.hidden = !presentationHud;
     previewToggleBtn.hidden = !(presentationHud && previewEnabled);
@@ -473,7 +626,8 @@
 
         const speed = Number.parseFloat(touchpadSpeedInput.value) || 1.5;
         if (e.touches.length >= 2) {
-          scrollAccum += (-rawDy / 14) * speed;
+          const dir = scrollMode === "natural" ? 1 : -1;
+          scrollAccum += ((rawDy * dir) / 14) * speed;
         } else {
           accumDx += rawDx * speed;
           accumDy += rawDy * speed;
@@ -518,6 +672,8 @@
     touchpadSpeedInput.addEventListener("input", () => {
       touchpadSpeedVal.textContent = `${touchpadSpeedInput.value}x`;
     });
+    scrollNaturalBtn.addEventListener("click", () => setScrollMode("natural"));
+    scrollRegularBtn.addEventListener("click", () => setScrollMode("regular"));
   }
 
   async function requestWakeLock() {
@@ -537,18 +693,49 @@
     }
   }
 
-  function startStatePolling() {
-    clearInterval(statePollTimer);
-    if (presentationHud) {
-      fetchState();
-      refreshPreview();
-      statePollTimer = setInterval(() => {
-        if (document.visibilityState === "visible") {
-          fetchState();
-          refreshPreview();
-        }
-      }, 2000);
+  function connectEvents() {
+    if (!presentationHud) {
+      return;
     }
+    if (eventSource) {
+      eventSource.close();
+      eventSource = null;
+    }
+    clearInterval(fallbackPollTimer);
+
+    if (typeof EventSource === "function") {
+      const es = new EventSource(`${basePath}/api/events`);
+      eventSource = es;
+      es.addEventListener("state", (evt) => {
+        try {
+          const data = JSON.parse(evt.data);
+          if (data.window) {
+            renderPresenterState(data);
+          } else {
+            fetchState();
+          }
+          setStatus("connected");
+        } catch (_) {}
+      });
+      es.addEventListener("preview", (evt) => {
+        try {
+          const data = JSON.parse(evt.data);
+          loadPreviewFrame(data.preview_version);
+        } catch (_) {}
+      });
+      es.onerror = () => {
+        setStatus("error");
+      };
+      return;
+    }
+
+    // Legacy fallback if EventSource is unavailable
+    fetchState();
+    fallbackPollTimer = setInterval(() => {
+      if (document.visibilityState === "visible") {
+        fetchState();
+      }
+    }, 3000);
   }
 
   async function init() {
@@ -561,7 +748,7 @@
       const config = await resp.json();
       renderControls(config);
       setStatus("connected");
-      startStatePolling();
+      connectEvents();
     } catch (err) {
       setStatus("error");
       showToast(err.message || "Failed to connect");
@@ -573,6 +760,10 @@
   previewToggleBtn.addEventListener("click", () => {
     previewVisible = !previewVisible;
     updatePreviewVisibility();
+  });
+
+  previewRefreshBtn.addEventListener("click", () => {
+    loadPreviewFrame(undefined, { force: true });
   });
 
   slidesOpenBtn.addEventListener("click", () => {
@@ -621,8 +812,9 @@
     if (document.visibilityState === "visible") {
       requestWakeLock();
       refreshHealth();
-      fetchState();
-      refreshPreview();
+      if (presentationHud) {
+        fetchState();
+      }
     }
   });
 

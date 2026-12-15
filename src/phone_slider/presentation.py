@@ -79,13 +79,14 @@ class PresentationDeck:
     slides: list[SlideInfo]
     _thumb_dir: tempfile.TemporaryDirectory[str] | None = None
     thumbs_ready: bool = False
+    _closed: threading.Event = field(default_factory=threading.Event)
 
     @property
     def total_slides(self) -> int:
         return len(self.slides)
 
     def get_thumbnail_bytes(self, slide_number: int) -> bytes | None:
-        if not (1 <= slide_number <= len(self.slides)):
+        if self._closed.is_set() or not (1 <= slide_number <= len(self.slides)):
             return None
         path = self.slides[slide_number - 1].thumbnail_path
         if path is None or not path.is_file():
@@ -96,6 +97,7 @@ class PresentationDeck:
             return None
 
     def close(self) -> None:
+        self._closed.set()
         if self._thumb_dir is not None:
             self._thumb_dir.cleanup()
             self._thumb_dir = None
@@ -222,7 +224,7 @@ def _render_pdf_thumbnails(
         return
 
     generated = sorted(Path(deck._thumb_dir.name).glob("slide-*.jpg"))
-    for slide, jpg in zip(deck.slides, generated):
+    for slide, jpg in zip(deck.slides, generated, strict=False):
         slide.thumbnail_path = jpg
     deck.thumbs_ready = bool(generated)
     logger.debug("Generated %d slide thumbnails from %s", len(generated), pdf_path.name)
@@ -261,7 +263,10 @@ def load_deck(
     )
 
     if render_thumbnails and which("pdftoppm"):
+
         def _bg_render() -> None:
+            if deck._closed.is_set():
+                return
             pdf_for_thumbs: Path | None = deck_path if suffix == ".pdf" else None
             if pdf_for_thumbs is None:
                 soffice = which("libreoffice") or which("soffice")
@@ -283,13 +288,13 @@ def load_deck(
                             timeout=45,
                             check=False,
                         )
-                        if res.returncode == 0:
+                        if res.returncode == 0 and not deck._closed.is_set():
                             converted = Path(deck._thumb_dir.name) / f"{deck_path.stem}.pdf"
                             if converted.is_file():
                                 pdf_for_thumbs = converted
                     except (OSError, subprocess.SubprocessError):
                         pdf_for_thumbs = None
-            if pdf_for_thumbs is not None:
+            if pdf_for_thumbs is not None and not deck._closed.is_set():
                 _render_pdf_thumbnails(pdf_for_thumbs, deck, which=which, run=run)
 
         if async_thumbnails:
@@ -394,6 +399,7 @@ class PresentationState:
     jump_mode: str = "digits_enter"
     deck: PresentationDeck | None = None
     auto_discover: bool = True
+    on_change: Callable[[], None] | None = None
     _locked_total: bool = False
     _auto_deck_path: Path | None = None
     _last_probe_at: float = 0.0
@@ -443,9 +449,13 @@ class PresentationState:
                 if window.parsed_total is not None and (not self._locked_total or self.deck is None):
                     self.total_slides = max(1, window.parsed_total)
                 max_bound = self.total_slides or window.parsed_slide
-                self.current_slide = max(1, min(window.parsed_slide, max(max_bound, window.parsed_slide)))
+                self.current_slide = max(
+                    1, min(window.parsed_slide, max(max_bound, window.parsed_slide))
+                )
 
-            if not self.auto_discover or (self._locked_total and self.deck is not None and self._auto_deck_path is None):
+            if not self.auto_discover or (
+                self._locked_total and self.deck is not None and self._auto_deck_path is None
+            ):
                 return
 
             now = time.monotonic()
@@ -482,12 +492,15 @@ class PresentationState:
         old_auto_deck: PresentationDeck | None = None
 
         with self._lock:
+            prev_state = (self.current_slide, self.total_slides, self._auto_deck_path)
             need_deck = (
                 probe.deck_path is not None
                 and probe.deck_path != self._auto_deck_path
                 and (self.deck is None or self._auto_deck_path is not None)
             )
-            if probe.total_slides is not None and (not self._locked_total or self._auto_deck_path is not None):
+            if probe.total_slides is not None and (
+                not self._locked_total or self._auto_deck_path is not None
+            ):
                 self.total_slides = max(1, probe.total_slides)
             if probe.current_slide is not None and probe.current_slide >= 1:
                 self.current_slide = probe.current_slide
@@ -512,14 +525,23 @@ class PresentationState:
         if new_deck is not None:
             new_deck.close()
 
-    def update_bounds(self, *, current_slide: int | None = None, total_slides: int | None = None) -> None:
+        with self._lock:
+            changed = (self.current_slide, self.total_slides, self._auto_deck_path) != prev_state
+        if changed and self.on_change is not None:
+            self.on_change()
+
+    def update_bounds(
+        self, *, current_slide: int | None = None, total_slides: int | None = None
+    ) -> None:
         """Allow manual slide count / current slide resync from the remote UI."""
         with self._lock:
             if total_slides is not None and total_slides >= 1:
                 self.total_slides = min(total_slides, 9999)
                 self._locked_total = True
             if current_slide is not None and current_slide >= 1:
-                self.current_slide = min(current_slide, self.total_slides) if self.total_slides else current_slide
+                self.current_slide = (
+                    min(current_slide, self.total_slides) if self.total_slides else current_slide
+                )
 
     def set_jump_mode(self, jump_mode: str) -> None:
         if jump_mode not in VALID_JUMP_MODES:
@@ -563,7 +585,9 @@ class PresentationState:
         if deck is not None:
             deck.close()
 
-    def to_public_dict(self, *, window: WindowInfo | None = None, preview_available: bool = False) -> dict[str, Any]:
+    def to_public_dict(
+        self, *, window: WindowInfo | None = None, preview_available: bool = False
+    ) -> dict[str, Any]:
         with self._lock:
             if self.deck is not None:
                 slides = [s.to_public_dict() for s in self.deck.slides]
@@ -596,5 +620,7 @@ class PresentationState:
                 "thumbs_ready": thumbs_ready,
                 "preview_available": preview_available,
                 "slides": slides,
-                "window": window.to_public_dict() if window is not None else WindowInfo().to_public_dict(),
+                "window": window.to_public_dict()
+                if window is not None
+                else WindowInfo().to_public_dict(),
             }

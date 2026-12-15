@@ -17,7 +17,15 @@ from . import __version__
 from .backends import AVAILABLE_BACKENDS, BackendError, create_backend, detect_backend_name
 from .backends.linux_ydotool import candidate_ydotool_sockets, is_unix_socket_alive
 from .backends.macos import is_macos_accessibility_trusted
-from .config import DEFAULT_HOST, DEFAULT_PORT, PROFILES, VALID_JUMP_MODES, ConfigError, build_config
+from .config import (
+    DEFAULT_HOST,
+    DEFAULT_PORT,
+    PROFILES,
+    VALID_JUMP_MODES,
+    VALID_SCROLL_MODES,
+    ConfigError,
+    build_config,
+)
 from .firewall import TemporaryFirewallPort, detect_firewall_advice
 from .hotspot import HotspotSession, detect_hotspot_capability, format_wifi_qr_payload
 from .network import detect_local_ip, render_terminal_qr
@@ -70,6 +78,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=sorted(VALID_JUMP_MODES),
         default=None,
         help="How jumping to slide N works: digits_enter (PowerPoint/Impress/Slides) or relative_steps (PDF viewers).",
+    )
+    parser.add_argument(
+        "--scroll-mode",
+        choices=sorted(VALID_SCROLL_MODES),
+        default=None,
+        help="Touchpad two-finger scroll direction: natural (default) or regular.",
     )
     parser.add_argument(
         "--no-preview",
@@ -204,7 +218,9 @@ def run_doctor(*, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> int:
         uinput_rw = uinput.exists() and os.access(uinput, os.R_OK | os.W_OK)
         print(f"/dev/uinput:     {'accessible (rw)' if uinput_rw else 'missing or no rw permission'}")
         live_sockets = [str(s) for s in candidate_ydotool_sockets() if is_unix_socket_alive(s)]
-        print(f"ydotoold socket: {', '.join(live_sockets) if live_sockets else 'none active (will auto-start)'}")
+        print(
+            f"ydotoold socket: {', '.join(live_sockets) if live_sockets else 'none active (will auto-start)'}"
+        )
 
     has_qrcode_pkg = importlib.util.find_spec("qrcode") is not None
     has_qrencode = shutil.which("qrencode") is not None
@@ -224,18 +240,24 @@ def run_doctor(*, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> int:
     inspector = WindowInspector()
     win_source = inspector.detect_source_name()
     win = inspector.get_active_window(force_refresh=True)
-    win_desc = f"{win.app_id or '?'} | {win.title}" if win.title or win.app_id else "no active window detected"
+    win_desc = (
+        f"{win.app_id or '?'} | {win.title}" if win.title or win.app_id else "no active window detected"
+    )
     print(f"Window tracker:  {win_source} ({win_desc[:70]})")
     if sys.platform == "darwin":
         print(f"macOS Access.:   {'granted' if is_macos_accessibility_trusted() else 'NOT granted'}")
     if sys.platform.startswith("linux"):
-        print(f"Live preview:    grim={shutil.which('grim') is not None}, import={shutil.which('import') is not None}")
+        print(
+            f"Live preview:    grim={shutil.which('grim') is not None}, import={shutil.which('import') is not None}"
+        )
     elif sys.platform == "win32":
         print("Live preview:    win32 BitBlt/StretchBlt (built-in)")
     elif sys.platform == "darwin":
         print(f"Live preview:    screencapture={shutil.which('screencapture') is not None}")
     print("-" * 48)
-    print("Diagnostics complete (no server started). Run without --doctor to start and display the URL + QR code.")
+    print(
+        "Diagnostics complete (no server started). Run without --doctor to start and display the URL + QR code."
+    )
     return 0
 
 
@@ -265,6 +287,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             total_slides=args.slides,
             initial_slide=args.slide,
             jump_mode=args.jump_mode,
+            scroll_mode=args.scroll_mode,
             deck_path=args.deck,
             allow_client_debug=True if args.allow_client_debug else None,
             enable_preview=False if args.no_preview else None,
@@ -426,9 +449,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("\nShutting down Phone Slider...")
     finally:
         signal.signal(signal.SIGTERM, previous_sigterm)
+        server.state.close()
         server.server_close()
         backend.stop()
-        presentation_state.close()
         if fw_session is not None and not fw_session.close():
             print(
                 f"[FIREWALL] Note: could not auto-remove temporary port {actual_port}; "

@@ -11,12 +11,11 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider.backends.base import BackendError  # noqa: E402
-from phone_slider.backends.mock import MockBackend  # noqa: E402
-from phone_slider.config import RemoteConfig  # noqa: E402
-from phone_slider.preview import PreviewCache  # noqa: E402
-from phone_slider.server import create_server  # noqa: E402
-from phone_slider.window_info import WindowInfo  # noqa: E402
+from phone_slider.backends.base import BackendError
+from phone_slider.backends.mock import MockBackend
+from phone_slider.config import RemoteConfig
+from phone_slider.preview import PreviewCache
+from phone_slider.server import create_server
 
 
 class _FailingBackend(MockBackend):
@@ -45,6 +44,7 @@ class ServerTests(unittest.TestCase):
         self.thread.start()
 
     def tearDown(self) -> None:
+        self.server.state.close()
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=2)
@@ -134,6 +134,27 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(headers["content-type"], "image/jpeg")
         self.assertEqual(preview_bytes, b"JPGDATA")
+        etag = headers["etag"]
+
+        status, _, cached_body = self._request(
+            "GET",
+            f"/{self.token}/api/preview",
+            headers={"If-None-Match": etag},
+        )
+        self.assertEqual(status, 304)
+        self.assertEqual(cached_body, b"")
+
+        # SSE stream delivers initial snapshot and exits cleanly on state.close()
+        sse_conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+        try:
+            sse_conn.request("GET", f"/{self.token}/api/events")
+            sse_resp = sse_conn.getresponse()
+            self.assertEqual(sse_resp.status, 200)
+            self.assertIn("text/event-stream", sse_resp.getheader("Content-Type") or "")
+            first_chunk = sse_resp.readline().decode()
+            self.assertEqual(first_chunk.strip(), "event: state")
+        finally:
+            sse_conn.close()
 
         status, _, raw = self._request(
             "POST",

@@ -6,7 +6,6 @@ from collections.abc import Sequence
 import ctypes
 import ctypes.util
 import logging
-import subprocess
 import sys
 from typing import Any
 
@@ -86,8 +85,8 @@ MACOS_KEYCODES: dict[str, int] = {
 # CGEventFlags masks
 MACOS_MODIFIER_FLAGS: dict[str, int] = {
     "shift": 0x00020000,  # kCGEventFlagMaskShift
-    "ctrl": 0x00040000,   # kCGEventFlagMaskControl
-    "alt": 0x00080000,    # kCGEventFlagMaskAlternate
+    "ctrl": 0x00040000,  # kCGEventFlagMaskControl
+    "alt": 0x00080000,  # kCGEventFlagMaskAlternate
     "super": 0x00100000,  # kCGEventFlagMaskCommand
 }
 
@@ -100,6 +99,7 @@ MACOS_MEDIA_SCRIPTS: dict[str, str] = {
     "media_next": 'tell application "System Events" to key code 101',
     "media_prev": 'tell application "System Events" to key code 98',
 }
+
 
 class _CGPoint(ctypes.Structure):
     _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
@@ -195,9 +195,19 @@ class MacOSBackend(InputBackend):
         cg.CGEventCreate.restype = ctypes.c_void_p
         cg.CGEventGetLocation.argtypes = (ctypes.c_void_p,)
         cg.CGEventGetLocation.restype = _CGPoint
-        cg.CGEventCreateMouseEvent.argtypes = (ctypes.c_void_p, ctypes.c_uint32, _CGPoint, ctypes.c_uint32)
+        cg.CGEventCreateMouseEvent.argtypes = (
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            _CGPoint,
+            ctypes.c_uint32,
+        )
         cg.CGEventCreateMouseEvent.restype = ctypes.c_void_p
-        cg.CGEventCreateScrollWheelEvent.argtypes = (ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int32)
+        cg.CGEventCreateScrollWheelEvent.argtypes = (
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_int32,
+        )
         cg.CGEventCreateScrollWheelEvent.restype = ctypes.c_void_p
         cg.CGEventPost.argtypes = (ctypes.c_uint32, ctypes.c_void_p)
         cg.CFRelease.argtypes = (ctypes.c_void_p,)

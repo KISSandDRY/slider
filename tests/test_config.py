@@ -9,7 +9,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider.config import (  # noqa: E402
+from phone_slider.config import (
     PROFILES,
     ActionConfig,
     ConfigError,

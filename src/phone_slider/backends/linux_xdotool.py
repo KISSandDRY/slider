@@ -52,9 +52,7 @@ class XdotoolBackend(InputBackend):
     def start(self) -> None:
         self._xdotool_bin = shutil.which("xdotool")
         if not self._xdotool_bin:
-            raise BackendError(
-                "'xdotool' binary not found in PATH. Install xdotool for X11 sessions."
-            )
+            raise BackendError("'xdotool' binary not found in PATH. Install xdotool for X11 sessions.")
 
     def _ensure_ready(self) -> str:
         if self._xdotool_bin is None:

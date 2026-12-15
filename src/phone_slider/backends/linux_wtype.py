@@ -54,9 +54,7 @@ class WtypeBackend(InputBackend):
     def start(self) -> None:
         self._wtype_bin = shutil.which("wtype")
         if not self._wtype_bin:
-            raise BackendError(
-                "'wtype' binary not found in PATH. Install wtype or use ydotool."
-            )
+            raise BackendError("'wtype' binary not found in PATH. Install wtype or use ydotool.")
 
     def press_keys(self, keys: Sequence[str]) -> None:
         if self._wtype_bin is None:

@@ -125,10 +125,7 @@ def _encode_codewords(payload: bytes, spec: _VersionSpec) -> list[int]:
     while len(bits) % 8 != 0:
         bits.append(0)
 
-    data = [
-        int("".join(str(b) for b in bits[i : i + 8]), 2)
-        for i in range(0, len(bits), 8)
-    ]
+    data = [int("".join(str(b) for b in bits[i : i + 8]), 2) for i in range(0, len(bits), 8)]
     pad_bytes = (0xEC, 0x11)
     idx = 0
     while len(data) < spec.total_data_codewords:
@@ -350,13 +347,13 @@ def _penalty_score(matrix: list[list[bool]]) -> int:
         row = tuple(matrix[r])
         for c in range(size - 10):
             seg = row[c : c + 11]
-            if seg == p1 or seg == p2:
+            if seg in (p1, p2):
                 score += 40
     for c in range(size):
         col = tuple(matrix[r][c] for r in range(size))
         for r in range(size - 10):
             seg = col[r : r + 11]
-            if seg == p1 or seg == p2:
+            if seg in (p1, p2):
                 score += 40
 
     # Rule 4: dark module balance
@@ -405,10 +402,7 @@ def format_qr_terminal(
 
     if not unicode_blocks:
         # White quiet-zone/light modules rendered as '##', dark modules as '  ' (standard dark-bg terminal)
-        return "\n".join(
-            "".join("  " if cell else "##" for cell in row)
-            for row in padded
-        )
+        return "\n".join("".join("  " if cell else "##" for cell in row) for row in padded)
 
     lines: list[str] = []
     # Pair two rows per character using half-blocks; light=white block so dark terminals scan cleanly.

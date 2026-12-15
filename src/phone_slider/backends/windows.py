@@ -34,23 +34,25 @@ _MOUSE_BUTTON_FLAGS: dict[str, tuple[int, int]] = {
     "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
 }
 
-EXTENDED_VKS = frozenset({
-    0x21,  # VK_PRIOR (Page Up)
-    0x22,  # VK_NEXT (Page Down)
-    0x23,  # VK_END
-    0x24,  # VK_HOME
-    0x25,  # VK_LEFT
-    0x26,  # VK_UP
-    0x27,  # VK_RIGHT
-    0x28,  # VK_DOWN
-    0x5B,  # VK_LWIN
-    0xAD,  # VK_VOLUME_MUTE
-    0xAE,  # VK_VOLUME_DOWN
-    0xAF,  # VK_VOLUME_UP
-    0xB0,  # VK_MEDIA_NEXT_TRACK
-    0xB1,  # VK_MEDIA_PREV_TRACK
-    0xB3,  # VK_MEDIA_PLAY_PAUSE
-})
+EXTENDED_VKS = frozenset(
+    {
+        0x21,  # VK_PRIOR (Page Up)
+        0x22,  # VK_NEXT (Page Down)
+        0x23,  # VK_END
+        0x24,  # VK_HOME
+        0x25,  # VK_LEFT
+        0x26,  # VK_UP
+        0x27,  # VK_RIGHT
+        0x28,  # VK_DOWN
+        0x5B,  # VK_LWIN
+        0xAD,  # VK_VOLUME_MUTE
+        0xAE,  # VK_VOLUME_DOWN
+        0xAF,  # VK_VOLUME_UP
+        0xB0,  # VK_MEDIA_NEXT_TRACK
+        0xB1,  # VK_MEDIA_PREV_TRACK
+        0xB3,  # VK_MEDIA_PLAY_PAUSE
+    }
+)
 
 WIN32_VK_CODES: dict[str, int] = {
     "backspace": 0x08,
@@ -180,8 +182,14 @@ def build_mouse_click_events(button: str) -> list[INPUT]:
     except KeyError as exc:
         raise BackendError(f"Unsupported mouse button {button!r}.") from exc
     return [
-        INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=down_flag, time=0, dwExtraInfo=0)),
-        INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=up_flag, time=0, dwExtraInfo=0)),
+        INPUT(
+            type=INPUT_MOUSE,
+            mi=MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=down_flag, time=0, dwExtraInfo=0),
+        ),
+        INPUT(
+            type=INPUT_MOUSE,
+            mi=MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=up_flag, time=0, dwExtraInfo=0),
+        ),
     ]
 
 
@@ -190,7 +198,9 @@ def build_mouse_scroll_event(dy: int) -> INPUT:
     wheel_data = ctypes.c_uint32(dy * WHEEL_DELTA).value
     return INPUT(
         type=INPUT_MOUSE,
-        mi=MOUSEINPUT(dx=0, dy=0, mouseData=wheel_data, dwFlags=MOUSEEVENTF_WHEEL, time=0, dwExtraInfo=0),
+        mi=MOUSEINPUT(
+            dx=0, dy=0, mouseData=wheel_data, dwFlags=MOUSEEVENTF_WHEEL, time=0, dwExtraInfo=0
+        ),
     )
 
 
@@ -230,10 +240,8 @@ class WindowsSendInputBackend(InputBackend):
         payload = array_type(*events)
         sent = self._user32.SendInput(len(events), payload, ctypes.sizeof(INPUT))
         if sent != len(events):
-            err = ctypes.get_last_error() if sys.platform == "win32" else 0
-            raise BackendError(
-                f"SendInput dispatched {sent}/{len(events)} events (WinError={err})."
-            )
+            err = getattr(ctypes, "get_last_error", lambda: 0)() if sys.platform == "win32" else 0
+            raise BackendError(f"SendInput dispatched {sent}/{len(events)} events (WinError={err}).")
         return sent
 
     def press_keys(self, keys: Sequence[str]) -> None:

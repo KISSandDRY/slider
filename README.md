@@ -1,6 +1,6 @@
 # Phone Slider
 
-A lightweight, secure, cross-platform Wi-Fi remote control that turns your phone's browser into a remote for presentations, media playback, or custom keyboard shortcuts — with **zero mandatory third-party dependencies**.
+A lightweight, secure, cross-platform Wi-Fi remote control that turns your phone's browser into a remote for presentations, media playback, touchpad mouse control, or custom keyboard shortcuts — built with the Python standard library so it works out of the box without installing extra packages.
 
 ## Features
 
@@ -10,11 +10,11 @@ A lightweight, secure, cross-platform Wi-Fi remote control that turns your phone
   - **Linux (X11):** Uses `xdotool`.
   - **macOS:** Uses native CoreGraphics `CGEvent` via `ctypes` (with `osascript` fallback for media/volume keys).
 - **Rich Presentation Mode (`presentation` profile):**
-  - Displays the active desktop window title, mini app icon, **live active-window slide preview** (`Preview` toggle, powered by `grim` on Wayland, `import` on X11, built-in `BitBlt` on Windows, or `screencapture` on macOS), and a dynamic slide counter (`Slide X` or `Slide X / Y` auto-discovered from LibreOffice, OnlyOffice, PowerPoint COM, PDF viewers, or browser titles), plus a **Jump to Slide** control and an **All Slides** overview grid.
+  - Displays the active desktop window title, mini app icon, **event-driven live slide preview** (`Preview` toggle + `↻` refresh, captured only when slides/windows change via SSE + `ETag` caching; powered by `grim` on Wayland, `import` on X11, built-in `BitBlt` on Windows, or `screencapture` on macOS), and a dynamic slide counter (`Slide X` or `Slide X / Y` auto-discovered from LibreOffice, OnlyOffice, PowerPoint COM, PDF viewers, or browser titles), plus a **Jump to Slide** control and an **All Slides** overview grid.
 - **Touchpad Mouse Mode (`touchpad` profile):**
-  - Turn your phone screen into a wireless touchpad with cursor movement, tap-to-click, two-finger scroll/right-click, adjustable cursor speed, and physical click buttons.
-- **Client Device Telemetry & Host-Only Debug:**
-  - Logs client IP, hostname (non-blocking DNS + DHCP lease lookup), MAC address (ARP/neighbor table), and device/browser hint. The `ⓘ` Debug drawer (`/api/debug`) is restricted to the host (`127.0.0.1`) by default unless `--allow-client-debug` is passed.
+  - Turn your phone screen into a wireless touchpad with cursor movement, tap-to-click, two-finger scroll/right-click, **Natural / Regular scroll toggle** (`--scroll-mode`), adjustable cursor speed, and physical click buttons.
+- **Client Device Telemetry & Parsed Host-Only Debug UI:**
+  - Logs client IP, hostname (non-blocking DNS + DHCP lease lookup), MAC address (ARP/neighbor table), and device/browser hint. The `ⓘ` Debug modal renders structured overview, active window, hotspot, and connected-device cards and is restricted to the host (`127.0.0.1`) by default unless `--allow-client-debug` is passed.
 - **General & Customizable:**
   - Built-in profiles: `presentation` (default), `simple`, `media`, and `navigation`.
   - Custom `.toml` or `.json` layouts with custom buttons, colors, icons, sizes, and key combinations (e.g. `["ctrl", "f5"]`).
@@ -35,7 +35,7 @@ A lightweight, secure, cross-platform Wi-Fi remote control that turns your phone
 
 ## Quick Start & Dependency Management
 
-This project uses modern `pyproject.toml` packaging (PEP 621 + PEP 735 `[dependency-groups]`) with **zero mandatory runtime dependencies**, so no `requirements.txt` is needed.
+This project uses modern `pyproject.toml` packaging (PEP 621 + PEP 735 `[dependency-groups]`) and relies on the Python 3.11+ standard library at runtime, avoiding unnecessary dependencies.
 
 Run directly from the repository (Python 3.11+):
 
@@ -92,8 +92,8 @@ python main.py --doctor
 # Bypass campus/institute Wi-Fi isolation with a temporary hotspot + internet passthrough
 python main.py --hotspot
 
-# Touchpad mouse + slide quick buttons
-python main.py --profile touchpad
+# Touchpad mouse + slide quick buttons (default natural scroll, or --scroll-mode regular)
+python main.py --profile touchpad --scroll-mode regular
 
 # Allow connected phones to open the in-app Debug Info drawer
 python main.py --allow-client-debug
@@ -212,26 +212,34 @@ phone_slider/
 ├── src/phone_slider/
 │   ├── _priv.py                # Shared privilege-elevation helpers
 │   ├── cli.py                  # Argument parsing & lifecycle management
-│   ├── client_info.py          # Non-blocking IP -> hostname, MAC, and User-Agent resolver
+│   ├── client_info.py          # Bounded IP -> hostname, MAC, and User-Agent resolver
 │   ├── config.py               # Profiles, validation, TOML/JSON loader
+│   ├── events.py               # Thread-safe EventBus pub/sub for SSE & cache invalidation
 │   ├── firewall.py             # Cross-distro Linux, Windows & macOS firewall advisor
 │   ├── hotspot.py              # Temporary Wi-Fi hotspot & AP+STA capability checks
 │   ├── network.py              # Offline-safe LAN IP & QR helpers
 │   ├── presentation.py         # .pptx/.odp/.pdf deck loader, auto-discovery, thumbnails, and jump state
-│   ├── preview.py              # Cross-platform live active-window slide preview capture
+│   ├── preview.py              # Event-driven live active-window slide preview capture & ETag cache
 │   ├── qr.py                   # Built-in pure-Python QR code encoder
-│   ├── server.py               # ThreadingHTTPServer & auth/API routing
+│   ├── server.py               # ThreadingHTTPServer, SSE stream & auth/API routing
 │   ├── window_info.py          # Cross-platform active window title/icon inspector
 │   ├── backends/               # Windows SendInput, macOS CGEvent, Linux ydotool/xdotool/wtype, Mock
 │   └── web/                    # Mobile HTML/CSS/JS remote UI & SVG favicon
 └── tests/                      # Automated unit & integration tests
 ```
 
-## Running Tests
+## Running Tests & Quality Checks
 
 ```bash
 python -m unittest discover -s tests -v
+
+# With dev tooling installed (`pip install -e . --group dev`):
+ruff check src tests main.py
+ruff format --check src tests main.py
+mypy src
 ```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for contributor guidelines and CI details.
 
 ## License
 

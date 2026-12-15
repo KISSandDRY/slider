@@ -126,12 +126,7 @@ class HotspotStartResult:
 
 
 def _escape_wifi_qr_field(value: str) -> str:
-    return (
-        value.replace("\\", "\\\\")
-        .replace(";", "\\;")
-        .replace(",", "\\,")
-        .replace(":", "\\:")
-    )
+    return value.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace(":", "\\:")
 
 
 def format_wifi_qr_payload(ssid: str, password: str) -> str:
@@ -156,10 +151,14 @@ def parse_iw_concurrency(iw_list_text: str) -> tuple[bool, bool, int]:
             in_combos = True
             continue
         if in_combos:
-            if not raw_line.startswith(("\t", " ")) or (line and not line.startswith("*")):
-                if line and not line.startswith(("*", "#")) and "total <=" not in line:
-                    in_combos = False
-                    continue
+            if (
+                (not raw_line.startswith(("\t", " ")) or (line and not line.startswith("*")))
+                and line
+                and not line.startswith(("*", "#"))
+                and "total <=" not in line
+            ):
+                in_combos = False
+                continue
             has_managed = "managed" in line
             has_ap = bool(re.search(r"\bAP\b", line))
             if has_ap:
@@ -644,7 +643,14 @@ class HotspotSession:
                 return False
             try:
                 res = self._run(
-                    [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", _WINDOWS_TETHER_STOP_PS],
+                    [
+                        ps,
+                        "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-Command",
+                        _WINDOWS_TETHER_STOP_PS,
+                    ],
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,

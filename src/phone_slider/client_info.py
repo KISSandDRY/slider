@@ -190,6 +190,7 @@ class ClientResolver:
         self,
         *,
         ttl_seconds: float = 300.0,
+        max_clients: int = 256,
         enable_dns: bool = True,
         platform: str | None = None,
         mac_lookup: Callable[[str], str | None] | None = None,
@@ -197,6 +198,7 @@ class ClientResolver:
         dns_lookup: Callable[[str], str | None] | None = None,
     ) -> None:
         self._ttl = ttl_seconds
+        self._max_clients = max(1, max_clients)
         self._enable_dns = enable_dns
         self._platform = platform if platform is not None else sys.platform
         self._mac_lookup = mac_lookup or (lambda ip: lookup_mac_address(ip, platform=self._platform))
@@ -232,6 +234,9 @@ class ClientResolver:
         with self._lock:
             entry = self._clients.get(ip)
             if entry is None:
+                while len(self._clients) >= self._max_clients:
+                    oldest_ip = min(self._clients, key=lambda k: self._clients[k].last_seen)
+                    del self._clients[oldest_ip]
                 entry = ClientIdentity(ip=ip, device_hint=device_hint, first_seen=now, last_seen=now)
                 self._clients[ip] = entry
             else:

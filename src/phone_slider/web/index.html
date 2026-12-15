@@ -38,6 +38,7 @@
   <section id="preview-card" class="preview-card" hidden>
     <img id="preview-img" class="preview-img" alt="Live slide preview">
     <div id="preview-empty" class="preview-empty" hidden>Preview unavailable for current window</div>
+    <button id="preview-refresh-btn" class="preview-refresh-btn" type="button" title="Refresh preview" aria-label="Refresh preview">↻</button>
   </section>
 
   <section id="touchpad-panel" class="touchpad-panel" hidden>
@@ -52,11 +53,17 @@
       <button id="mouse-mid-btn" class="mouse-btn mid" type="button">Mid</button>
       <button id="mouse-right-btn" class="mouse-btn" type="button">Right Click</button>
     </div>
-    <label class="speed-bar">
-      <span>Speed</span>
-      <input id="touchpad-speed" type="range" min="0.5" max="3.0" step="0.25" value="1.5">
-      <span id="touchpad-speed-val">1.5x</span>
-    </label>
+    <div class="touchpad-settings">
+      <label class="speed-bar">
+        <span>Speed</span>
+        <input id="touchpad-speed" type="range" min="0.5" max="3.0" step="0.25" value="1.5">
+        <span id="touchpad-speed-val">1.5x</span>
+      </label>
+      <div class="segmented" role="group" aria-label="Scroll direction">
+        <button id="scroll-natural-btn" class="seg-btn active" type="button" data-scroll-mode="natural">Natural</button>
+        <button id="scroll-regular-btn" class="seg-btn" type="button" data-scroll-mode="regular">Regular</button>
+      </div>
+    </div>
   </section>
 
   <main id="controls" class="controls" aria-live="polite"></main>
@@ -101,9 +108,14 @@
         <button class="modal-close" type="button" data-close="debug-modal" aria-label="Close">✕</button>
       </div>
       <div class="debug-toolbar">
+        <span id="debug-status-summary" class="debug-summary">Host diagnostics</span>
         <button id="debug-refresh-btn" class="mini-btn" type="button">Refresh</button>
       </div>
-      <pre id="debug-content" class="debug-content">Loading...</pre>
+      <div id="debug-cards" class="debug-cards">Loading...</div>
+      <details class="debug-raw-wrap">
+        <summary>Raw JSON</summary>
+        <pre id="debug-raw" class="debug-content"></pre>
+      </details>
     </div>
   </div>
 

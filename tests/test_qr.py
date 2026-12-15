@@ -12,8 +12,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider.network import render_terminal_qr  # noqa: E402
-from phone_slider.qr import encode_qr_matrix, format_qr_terminal  # noqa: E402
+from phone_slider.network import render_terminal_qr
+from phone_slider.qr import encode_qr_matrix, format_qr_terminal
 
 
 class QrTests(unittest.TestCase):

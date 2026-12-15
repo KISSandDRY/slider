@@ -6,19 +6,22 @@ This document describes the architecture, invariants, and coding standards for *
 
 ```text
 main.py                         # Root wrapper adding src/ to sys.path -> phone_slider.cli.main
-pyproject.toml                  # PEP 621/735 package & dependency metadata, GPL-3.0-or-later, zero runtime deps
+pyproject.toml                  # PEP 621/735 metadata, GPL-3.0-or-later, Ruff/Mypy/Coverage config
+CONTRIBUTING.md                 # Developer setup, lint/type/test guide
+.github/workflows/ci.yml        # Cross-platform Linux/Windows/macOS CI matrix
 src/phone_slider/
 ├── _priv.py                    # Shared privilege-elevation helpers (root/Admin/Polkit/pkexec/sudo)
 ├── cli.py                      # Argparse CLI, logging setup, --doctor diagnostics, lifecycle
-├── client_info.py              # Non-blocking IP -> hostname, MAC & User-Agent cache
+├── client_info.py              # Bounded LRU cache for IP -> hostname, MAC & User-Agent
 ├── config.py                   # ActionConfig/RemoteConfig, built-in profiles, TOML/JSON loader
+├── events.py                   # Thread-safe EventBus pub/sub for SSE & cache invalidation
 ├── firewall.py                 # Cross-distro Linux, Windows & macOS firewall advisor
 ├── hotspot.py                  # Temporary Wi-Fi hotspot w/ internet passthrough & capability checks
 ├── network.py                  # Default interface/LAN IP detection (/proc/net/route + fallbacks) & QR
 ├── presentation.py             # .pptx/.odp/.pdf deck parser, auto-discovery, thumbnails & jump state
-├── preview.py                  # Cross-platform live active-window slide preview capture & cache
+├── preview.py                  # Event-driven live window preview capture & ETag/dirty cache
 ├── qr.py                       # Pure-Python ISO/IEC 18004 QR encoder (Versions 1-9, Unicode/ASCII)
-├── server.py                   # ThreadingHTTPServer, constant-time auth, IP lock, API & web assets
+├── server.py                   # ThreadingHTTPServer, SSE stream, constant-time auth, IP lock, UI/API
 ├── window_info.py              # Active window title/app/slide inspector (Linux/Windows/macOS)
 ├── backends/
 │   ├── base.py                 # InputBackend ABC, BackendError, key normalization, run_input_command
@@ -35,7 +38,7 @@ tests/                          # Standard-library unittest suite (zero external
 
 ## Core Engineering Rules
 
-1. **Zero mandatory runtime dependencies (`pyproject.toml`):** Core functionality (HTTP server, Win32 `SendInput`, built-in QR code generation, TOML/JSON config, Linux route/IP discovery, unit tests) must run using only the Python 3.11+ standard library (`dependencies = []` in `pyproject.toml`). Declare optional user features under `[project.optional-dependencies]` and developer tooling under PEP 735 `[dependency-groups]` in `pyproject.toml` (avoid legacy `requirements.txt` duplication), ensuring optional packages degrade gracefully when absent.
+1. **Pragmatic dependency policy (`pyproject.toml`):** Prefer the Python 3.11+ standard library and avoid unnecessary runtime dependencies; only add a third-party runtime dependency when there is a clear, well-justified technical need. Declare optional user features under `[project.optional-dependencies]` and developer tooling (`ruff`, `mypy`, `pytest`, `coverage`) under PEP 735 `[dependency-groups]` in `pyproject.toml`, ensuring optional packages degrade gracefully when absent.
 2. **DRY & shallow nesting:**
    - Share common command execution, key normalization, and key tables in `backends/base.py` instead of duplicating subprocess error handling across backends.
    - Keep functions single-purpose with early returns. Extract shared helpers rather than duplicating privilege-elevation or HTTP response logic.
@@ -52,6 +55,15 @@ tests/                          # Standard-library unittest suite (zero external
 - **No permanent firewall rules:** `firewall.py` must only create or suggest **temporary, session-scoped** rules (`firewall-cmd --zone=<zone> --add-port=...` without `--permanent`) and must clean them up on exit.
 - **No Polkit surprises in `--doctor` or short timeouts:** Read-only diagnostics (`--doctor`, `detect_firewall_advice`) must never invoke Polkit-gated commands like `firewall-cmd --query-port` or `ufw status` (when unprivileged). Interactive privilege elevation (`TemporaryFirewallPort.open`) must only run during live server startup with a generous timeout (`120s` for GUI Polkit) and fall back cleanly to printed CLI commands on failure/cancellation.
 
+## Git Commit Conventions
+
+Follow **Conventional Commits** (`<type>[optional scope]: <description>`) for every commit:
+
+- **Allowed types:** `feat` (new feature), `fix` (bug fix), `refactor` (restructuring without behavior change), `perf` (performance/memory improvement), `docs` (documentation only), `test` (tests only), `ci` (CI/workflows), `chore` (tooling/maintenance).
+- **Formatting:** Lowercase imperative mood after `type:` (e.g. `feat: add SSE preview sync`, `fix(firewall): detect active NM zone`), no trailing period, ideally **≤ 72 characters** in the subject line.
+- **Hygiene:** Keep commits focused and atomic; run tests, `ruff`, `mypy`, and `--doctor` before committing; never commit tokens, credentials, local screenshots/scratch artifacts outside `docs/`, or unrelated files.
+- **History safety:** Never force-push or rewrite already-pushed commits unless explicitly requested.
+
 ## Verification
 
 Always run the full test suite and diagnostics check after making changes:
@@ -59,4 +71,6 @@ Always run the full test suite and diagnostics check after making changes:
 ```bash
 .venv/bin/python -m unittest discover -s tests -v
 .venv/bin/python main.py --doctor
+.venv/bin/ruff check src tests main.py
+.venv/bin/mypy src
 ```

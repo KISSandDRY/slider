@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider.network import detect_local_ip  # noqa: E402
+from phone_slider.network import detect_local_ip
 
 
 class NetworkTests(unittest.TestCase):
@@ -19,11 +19,13 @@ class NetworkTests(unittest.TestCase):
         self.assertTrue(len(ip) > 0)
 
     def test_detect_local_ip_falls_back_when_offline(self) -> None:
-        with patch("phone_slider.network._detect_linux_route_ip", return_value=None):
-            with patch("phone_slider.network.socket.socket") as mock_socket_cls:
-                mock_socket_cls.return_value.connect.side_effect = OSError("Network unreachable")
-                with patch("phone_slider.network.socket.getaddrinfo", side_effect=OSError("No DNS")):
-                    self.assertEqual(detect_local_ip(), "127.0.0.1")
+        with (
+            patch("phone_slider.network._detect_linux_route_ip", return_value=None),
+            patch("phone_slider.network.socket.socket") as mock_socket_cls,
+            patch("phone_slider.network.socket.getaddrinfo", side_effect=OSError("No DNS")),
+        ):
+            mock_socket_cls.return_value.connect.side_effect = OSError("Network unreachable")
+            self.assertEqual(detect_local_ip(), "127.0.0.1")
 
 
 if __name__ == "__main__":

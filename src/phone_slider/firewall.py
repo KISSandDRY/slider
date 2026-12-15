@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import logging
 import os
@@ -9,7 +10,6 @@ import re
 import shutil
 import subprocess
 import sys
-from typing import Callable
 
 from ._priv import CommandRunner, PrivilegeMode, run_privileged_command, select_privilege_mode
 from .network import detect_linux_default_interface, is_loopback_host
@@ -67,9 +67,7 @@ def _active_systemd_services(
 
     lines = [line.strip() for line in res.stdout.splitlines()]
     return {
-        svc
-        for svc, status in zip(services, lines)
-        if status in ("active", "activating")
+        svc for svc, status in zip(services, lines, strict=False) if status in ("active", "activating")
     }
 
 
@@ -125,9 +123,7 @@ def _build_firewalld_advice(
     zone_flag = f"--zone={zone} " if zone else ""
     zone_label = f" (zone: {zone})" if zone else ""
     zone_note = (
-        ""
-        if zone
-        else "\n  (If your Wi-Fi uses a non-default zone like 'home', add '--zone=<zone>')"
+        "" if zone else "\n  (If your Wi-Fi uses a non-default zone like 'home', add '--zone=<zone>')"
     )
 
     return FirewallAdvice(

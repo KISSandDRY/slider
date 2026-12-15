@@ -33,7 +33,9 @@ def detect_backend_name(
         return "macos"
 
     if plat.startswith("linux"):
-        sess = (session_type if session_type is not None else os.environ.get("XDG_SESSION_TYPE", "")).lower()
+        sess = (
+            session_type if session_type is not None else os.environ.get("XDG_SESSION_TYPE", "")
+        ).lower()
         wl = wayland_display if wayland_display is not None else os.environ.get("WAYLAND_DISPLAY", "")
         disp = x11_display if x11_display is not None else os.environ.get("DISPLAY", "")
 
@@ -59,8 +61,7 @@ def detect_backend_name(
         return "ydotool"
 
     raise BackendError(
-        f"Unsupported platform {plat!r} for auto-detection. "
-        "Use '--backend mock' for dry-run testing."
+        f"Unsupported platform {plat!r} for auto-detection. Use '--backend mock' for dry-run testing."
     )
 
 
@@ -80,6 +81,4 @@ def create_backend(name: str = "auto", *, auto_ydotoold: bool = True) -> InputBa
     if selected == "mock":
         return MockBackend()
 
-    raise BackendError(
-        f"Unknown backend {name!r}. Choose from: {', '.join(AVAILABLE_BACKENDS)}."
-    )
+    raise BackendError(f"Unknown backend {name!r}. Choose from: {', '.join(AVAILABLE_BACKENDS)}.")

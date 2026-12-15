@@ -11,15 +11,16 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider.backends.mock import MockBackend  # noqa: E402
-from phone_slider.presentation import (  # noqa: E402
+from phone_slider.backends.mock import MockBackend
+from phone_slider.presentation import (
+    AppSlideProbe,
     DeckError,
     PresentationState,
     find_open_deck_in_linux_proc,
     load_deck,
     probe_windows_powerpoint,
 )
-from phone_slider.window_info import WindowInfo  # noqa: E402
+from phone_slider.window_info import WindowInfo
 
 
 class PresentationTests(unittest.TestCase):
@@ -46,10 +47,10 @@ class PresentationTests(unittest.TestCase):
             odp_path = Path(tmp) / "slides.odp"
             xml = (
                 '<office:document-content xmlns:office="urn:o" xmlns:draw="urn:d" xmlns:text="urn:t">'
-                '<office:body><office:presentation>'
+                "<office:body><office:presentation>"
                 '<draw:page draw:name="Intro"><text:p>Hello</text:p></draw:page>'
                 '<draw:page draw:name="Summary"><text:p>Bye</text:p></draw:page>'
-                '</office:presentation></office:body></office:document-content>'
+                "</office:presentation></office:body></office:document-content>"
             )
             with zipfile.ZipFile(odp_path, "w") as zf:
                 zf.writestr("content.xml", xml)
@@ -62,7 +63,9 @@ class PresentationTests(unittest.TestCase):
     def test_load_pdf_page_count_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             pdf_path = Path(tmp) / "deck.pdf"
-            pdf_path.write_bytes(b"%PDF-1.4\n1 0 obj << /Type /Pages /Count 3 >>\n2 0 obj << /Type /Page >>\n3 0 obj << /Type /Page >>\n4 0 obj << /Type /Page >>\n")
+            pdf_path.write_bytes(
+                b"%PDF-1.4\n1 0 obj << /Type /Pages /Count 3 >>\n2 0 obj << /Type /Page >>\n3 0 obj << /Type /Page >>\n4 0 obj << /Type /Page >>\n"
+            )
             deck = load_deck(pdf_path, render_thumbnails=False, which=lambda _: None)
             self.assertEqual(deck.total_slides, 3)
 
@@ -83,7 +86,9 @@ class PresentationTests(unittest.TestCase):
     def test_sync_from_window_updates_slide_bounds(self) -> None:
         state = PresentationState()
         self.assertIsNone(state.total_slides)
-        state.sync_from_window(WindowInfo(title="Deck.pdf (8 / 32)", parsed_slide=8, parsed_total=32), platform="win32")
+        state.sync_from_window(
+            WindowInfo(title="Deck.pdf (8 / 32)", parsed_slide=8, parsed_total=32), platform="win32"
+        )
         self.assertEqual(state.current_slide, 8)
         self.assertEqual(state.total_slides, 32)
 
@@ -94,7 +99,9 @@ class PresentationTests(unittest.TestCase):
             deck.write_bytes(b"zip")
             proc_dir = root / "4321"
             (proc_dir / "fd").mkdir(parents=True)
-            (proc_dir / "cmdline").write_bytes(b"soffice.bin\x00--impress\x00" + str(deck).encode() + b"\x00")
+            (proc_dir / "cmdline").write_bytes(
+                b"soffice.bin\x00--impress\x00" + str(deck).encode() + b"\x00"
+            )
             found = find_open_deck_in_linux_proc(4321, proc_root=root)
             self.assertEqual(found, deck)
 
@@ -104,11 +111,28 @@ class PresentationTests(unittest.TestCase):
 
         probe = probe_windows_powerpoint(
             which=lambda name: "powershell.exe",
-            run=lambda *a, **kw: SimpleNamespace(returncode=0, stdout="CUR=4\nTOTAL=19\nPATH=\n", stderr=""),
+            run=lambda *a, **kw: SimpleNamespace(
+                returncode=0, stdout="CUR=4\nTOTAL=19\nPATH=\n", stderr=""
+            ),
         )
         self.assertIsNotNone(probe)
         assert probe is not None
         self.assertEqual((probe.current_slide, probe.total_slides), (4, 19))
+
+    def test_apply_probe_fires_on_change_only_when_modified(self) -> None:
+        changes = 0
+
+        def _on_change() -> None:
+            nonlocal changes
+            changes += 1
+
+        state = PresentationState(auto_discover=False, on_change=_on_change)
+        state._apply_probe(AppSlideProbe(current_slide=3, total_slides=10))
+        self.assertEqual(changes, 1)
+        state._apply_probe(AppSlideProbe(current_slide=3, total_slides=10))
+        self.assertEqual(changes, 1)
+        state._apply_probe(AppSlideProbe(current_slide=4, total_slides=10))
+        self.assertEqual(changes, 2)
 
 
 if __name__ == "__main__":

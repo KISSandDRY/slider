@@ -10,8 +10,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider.preview import PreviewCache, capture_window_preview, encode_rgb24_bmp  # noqa: E402
-from phone_slider.window_info import WindowInfo  # noqa: E402
+from phone_slider.preview import PreviewCache, capture_window_preview, encode_rgb24_bmp
+from phone_slider.window_info import WindowInfo
 
 
 class PreviewTests(unittest.TestCase):
@@ -44,24 +44,48 @@ class PreviewTests(unittest.TestCase):
         self.assertIn("-g", calls[0])
         self.assertIn("10,20 1280x720", calls[0])
 
-    def test_preview_cache_honors_ttl_and_disabled(self) -> None:
+    def test_preview_cache_captures_only_when_dirty_or_forced(self) -> None:
         count = 0
 
         def fake_cap(_win: WindowInfo) -> tuple[bytes, str]:
             nonlocal count
             count += 1
-            return (b"frame", "image/jpeg")
+            return (f"frame-{count}".encode(), "image/jpeg")
 
-        cache = PreviewCache(ttl_seconds=5.0, enabled=True, capturer=fake_cap)
+        cache = PreviewCache(enabled=True, min_interval_seconds=0.0, capturer=fake_cap)
         win = WindowInfo(title="Deck")
-        f1 = cache.get_preview(win)
-        f2 = cache.get_preview(win)
-        self.assertIsNotNone(f1)
+
+        # Initial capture (dirty=True)
+        f1, not_mod1 = cache.get_preview(win)
+        self.assertFalse(not_mod1)
+        assert f1 is not None
+        self.assertEqual(f1.data, b"frame-1")
+        self.assertEqual(count, 1)
+
+        # Second request without invalidation returns cached frame (0 new captures)
+        f2, not_mod2 = cache.get_preview(win)
+        self.assertFalse(not_mod2)
         self.assertIs(f1, f2)
         self.assertEqual(count, 1)
 
+        # Matching ETag returns 304 Not Modified sentinel
+        f3, not_mod3 = cache.get_preview(win, if_none_match=f1.etag)
+        self.assertIsNone(f3)
+        self.assertTrue(not_mod3)
+        self.assertEqual(count, 1)
+
+        # After invalidate(), next request captures once
+        new_ver = cache.invalidate()
+        self.assertEqual(new_ver, 2)
+        f4, not_mod4 = cache.get_preview(win, if_none_match=f1.etag)
+        self.assertFalse(not_mod4)
+        assert f4 is not None
+        self.assertEqual(f4.data, b"frame-2")
+        self.assertEqual(count, 2)
+
+        cache.clear()
         disabled = PreviewCache(enabled=False, capturer=fake_cap)
-        self.assertIsNone(disabled.get_preview(win))
+        self.assertEqual(disabled.get_preview(win), (None, False))
 
 
 if __name__ == "__main__":

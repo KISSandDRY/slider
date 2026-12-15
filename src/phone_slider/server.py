@@ -1,4 +1,4 @@
-"""HTTP server and request handler for Phone Slider."""
+"""HTTP server, SSE event stream, and request handlers for Phone Slider."""
 
 from __future__ import annotations
 
@@ -9,21 +9,23 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 import json
 import logging
+import queue
 import secrets
 import sys
 import threading
 import time
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
 from .backends.base import BackendError, InputBackend
 from .client_info import ClientResolver
 from .config import ActionConfig, RemoteConfig
+from .events import EventBus
 from .network import is_loopback_host
 from .presentation import DeckError, PresentationState
 from .preview import PreviewCache
-from .window_info import WindowInspector
+from .window_info import WindowInfo, WindowInspector
 
 logger = logging.getLogger(__name__)
 
@@ -34,15 +36,23 @@ STATIC_MIME_TYPES: dict[str, str] = {
 }
 
 MAX_JSON_BODY_BYTES = 4096
+_CSP_HEADER = (
+    "default-src 'self'; style-src 'self'; script-src 'self'; "
+    "img-src 'self' data:; object-src 'none'; frame-ancestors 'none'"
+)
 
 
 def _load_web_asset(filename: str) -> bytes:
     return resources.files("phone_slider.web").joinpath(filename).read_bytes()
 
 
+def _window_fingerprint(win: WindowInfo) -> tuple[str, str, int | None, int | None]:
+    return (win.app_id, win.title, win.parsed_slide, win.parsed_total)
+
+
 @dataclass
 class ServerState:
-    """Thread-safe shared state across HTTP request handler threads."""
+    """Thread-safe shared state, event bus, and caches across HTTP handler threads."""
 
     config: RemoteConfig
     backend: InputBackend
@@ -51,11 +61,17 @@ class ServerState:
     window_inspector: WindowInspector = field(default_factory=WindowInspector)
     presentation: PresentationState | None = None
     preview_cache: PreviewCache | None = None
+    event_bus: EventBus = field(default_factory=EventBus)
     hotspot_info: dict[str, Any] | None = None
     authorized_ip: str | None = None
     started_at: float = field(default_factory=time.time)
     _ip_lock: threading.Lock = field(default_factory=threading.Lock)
     _input_lock: threading.Lock = field(default_factory=threading.Lock)
+    _timer_lock: threading.Lock = field(default_factory=threading.Lock)
+    _preview_timer: threading.Timer | None = None
+    _stop_event: threading.Event = field(default_factory=threading.Event)
+    _watcher_started: bool = False
+    _last_win_fp: tuple[str, str, int | None, int | None] | None = None
     _actions_by_id: dict[str, ActionConfig] = field(init=False)
     _assets: dict[str, bytes] = field(init=False)
 
@@ -67,6 +83,7 @@ class ServerState:
                 current_slide=self.config.initial_slide,
                 jump_mode=self.config.jump_mode,
             )
+        self.presentation.on_change = self._on_presentation_async_update
         if self.preview_cache is None:
             self.preview_cache = PreviewCache(enabled=self.config.enable_preview)
         self._assets = {
@@ -75,6 +92,111 @@ class ServerState:
             "app.js": _load_web_asset("app.js"),
             "favicon.svg": _load_web_asset("favicon.svg"),
         }
+
+    def ensure_desktop_watcher(self) -> None:
+        """Start the lightweight desktop metadata watcher once a presentation client subscribes."""
+        if not self.config.presentation_hud or self._stop_event.is_set():
+            return
+        with self._timer_lock:
+            if self._watcher_started:
+                return
+            self._watcher_started = True
+        threading.Thread(target=self._desktop_watcher_loop, daemon=True).start()
+
+    def _desktop_watcher_loop(self) -> None:
+        """Poll window metadata at 1.5s intervals only while SSE subscribers exist.
+
+        Does nothing (zero screenshots, zero events) unless the active window
+        title, app, or parsed slide number actually changed.
+        """
+        while not self._stop_event.wait(1.5):
+            if self.event_bus.subscriber_count == 0:
+                continue
+            win = self.window_inspector.get_active_window(force_refresh=True)
+            fp = _window_fingerprint(win)
+            if fp == self._last_win_fp:
+                # On Windows PowerPoint Slide Show, slide transitions may leave title unchanged.
+                if (
+                    self.presentation is not None
+                    and sys.platform == "win32"
+                    and win.icon_key == "powerpoint"
+                ):
+                    self.presentation.sync_from_window(win)
+                continue
+            self._last_win_fp = fp
+            if self.presentation is not None:
+                self.presentation.sync_from_window(win)
+            self.notify_state_changed(invalidate_preview=True, delay_preview_s=0.0)
+
+    def _on_presentation_async_update(self) -> None:
+        self.notify_state_changed(invalidate_preview=True, delay_preview_s=0.05)
+
+    def notify_state_changed(
+        self,
+        *,
+        invalidate_preview: bool = False,
+        delay_preview_s: float = 0.15,
+    ) -> None:
+        """Broadcast a state update immediately and optionally schedule debounced preview invalidation."""
+        if self._stop_event.is_set():
+            return
+        preview_ver = self.preview_cache.version if self.preview_cache else 0
+        self.event_bus.publish(
+            "state",
+            {
+                "preview_version": preview_ver,
+                "current_slide": self.presentation.current_slide if self.presentation else 1,
+                "total_slides": self.presentation.total_slides if self.presentation else None,
+            },
+        )
+        if not invalidate_preview or self.preview_cache is None or not self.preview_cache.enabled:
+            return
+
+        if delay_preview_s <= 0:
+            new_ver = self.preview_cache.invalidate()
+            self.event_bus.publish("preview", {"preview_version": new_ver})
+            return
+
+        def _invalidate() -> None:
+            if self._stop_event.is_set() or self.preview_cache is None:
+                return
+            win = self.window_inspector.get_active_window(force_refresh=True)
+            fp = _window_fingerprint(win)
+            if fp != self._last_win_fp:
+                self._last_win_fp = fp
+                if self.presentation is not None:
+                    self.presentation.sync_from_window(win)
+            new_ver = self.preview_cache.invalidate()
+            self.event_bus.publish(
+                "state",
+                {
+                    "preview_version": new_ver,
+                    "current_slide": self.presentation.current_slide if self.presentation else 1,
+                    "total_slides": self.presentation.total_slides if self.presentation else None,
+                },
+            )
+            self.event_bus.publish("preview", {"preview_version": new_ver})
+
+        with self._timer_lock:
+            if self._preview_timer is not None:
+                self._preview_timer.cancel()
+            timer = threading.Timer(delay_preview_s, _invalidate)
+            timer.daemon = True
+            self._preview_timer = timer
+            timer.start()
+
+    def close(self) -> None:
+        """Stop background watcher/timers, wake SSE subscribers, and free caches."""
+        self._stop_event.set()
+        with self._timer_lock:
+            if self._preview_timer is not None:
+                self._preview_timer.cancel()
+                self._preview_timer = None
+        self.event_bus.close()
+        if self.preview_cache is not None:
+            self.preview_cache.clear()
+        if self.presentation is not None:
+            self.presentation.close()
 
     def authorize(
         self,
@@ -131,6 +253,7 @@ class ServerState:
             cur = self.presentation.apply_action(action.id)
             tot = self.presentation.total_slides
             slide_tag = f" [slide={cur}/{tot}]" if tot else f" [slide={cur}]"
+            self.notify_state_changed(invalidate_preview=True, delay_preview_s=0.15)
 
         logger.info(
             "Action %r (%s) triggered by %s%s in %.1f ms",
@@ -168,6 +291,7 @@ class ServerState:
             identity.format_log_tag(),
             elapsed_ms,
         )
+        self.notify_state_changed(invalidate_preview=True, delay_preview_s=0.18)
         return new_slide
 
     def is_debug_allowed(self, client_ip: str) -> bool:
@@ -181,7 +305,9 @@ class ServerState:
     def click_mouse(self, button: str, *, client_ip: str = "unknown", user_agent: str = "") -> None:
         with self._input_lock:
             self.backend.click_mouse(button)
-        identity = self.client_resolver.observe(client_ip, user_agent=user_agent, action_id=f"mouse:{button}")
+        identity = self.client_resolver.observe(
+            client_ip, user_agent=user_agent, action_id=f"mouse:{button}"
+        )
         logger.info("Mouse click %r triggered by %s", button, identity.format_log_tag())
 
     def scroll_mouse(self, dy: int, *, client_ip: str = "unknown", user_agent: str = "") -> None:
@@ -192,11 +318,15 @@ class ServerState:
     def get_presentation_snapshot(self, *, force_window_refresh: bool = False) -> dict[str, Any]:
         assert self.presentation is not None
         window = self.window_inspector.get_active_window(force_refresh=force_window_refresh)
+        self._last_win_fp = _window_fingerprint(window)
         self.presentation.sync_from_window(window)
-        return self.presentation.to_public_dict(
+        payload = self.presentation.to_public_dict(
             window=window,
             preview_available=bool(self.preview_cache and self.preview_cache.enabled),
         )
+        payload["state_version"] = self.event_bus.version
+        payload["preview_version"] = self.preview_cache.version if self.preview_cache else 0
+        return payload
 
     def get_debug_snapshot(self) -> dict[str, Any]:
         window = self.window_inspector.get_active_window()
@@ -208,6 +338,7 @@ class ServerState:
             "lock_ip": self.config.lock_ip,
             "authorized_ip": self.authorized_ip,
             "uptime_s": round(max(0.0, time.time() - self.started_at), 1),
+            "sse_subscribers": self.event_bus.subscriber_count,
             "window_source": self.window_inspector.detect_source_name(),
             "window": window.to_public_dict(),
             "clients": self.client_resolver.snapshot_all(),
@@ -219,7 +350,10 @@ class ServerState:
                 "jump_mode": self.presentation.jump_mode,
                 "deck": self.presentation.deck.source_path.name if self.presentation.deck else None,
                 "thumbs_ready": self.presentation.deck.thumbs_ready if self.presentation.deck else False,
+                "preview_version": self.preview_cache.version if self.preview_cache else 0,
             }
+        if self.config.touchpad_mode:
+            payload["touchpad"] = {"scroll_mode": self.config.scroll_mode}
         if self.hotspot_info:
             payload["hotspot"] = self.hotspot_info
         return payload
@@ -244,7 +378,7 @@ class PhoneSliderHTTPServer(ThreadingHTTPServer):
 
 
 class RemoteRequestHandler(BaseHTTPRequestHandler):
-    """HTTP handler serving the remote UI and dispatching action triggers."""
+    """HTTP handler serving the remote UI, SSE updates, and control endpoints."""
 
     server: PhoneSliderHTTPServer
 
@@ -266,8 +400,10 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             length = int(raw_len)
         except ValueError:
             return None
-        if length <= 0 or length > MAX_JSON_BODY_BYTES:
-            return {} if length == 0 else None
+        if length == 0:
+            return {}
+        if length < 0 or length > MAX_JSON_BODY_BYTES:
+            return None
         raw = self.rfile.read(length)
         try:
             data = json.loads(raw.decode("utf-8"))
@@ -282,23 +418,33 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         content_type: str,
         *,
         send_body: bool = True,
+        cache_control: str = "no-store",
+        etag: str | None = None,
     ) -> None:
         try:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", cache_control)
+            if etag is not None:
+                self.send_header("ETag", etag)
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header(
-                "Content-Security-Policy",
-                "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'",
-            )
+            self.send_header("Content-Security-Policy", _CSP_HEADER)
             self.end_headers()
-            if send_body:
+            if send_body and body:
                 self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
             logger.debug("Client disconnected before response completed (%s)", self.client_address[0])
+
+    def _send_not_modified(self, etag: str, *, cache_control: str = "no-store") -> None:
+        try:
+            self.send_response(HTTPStatus.NOT_MODIFIED)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", cache_control)
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def _send_json(self, status: HTTPStatus, payload: dict[str, Any], *, send_body: bool = True) -> None:
         encoded = json.dumps(payload).encode("utf-8")
@@ -312,8 +458,157 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             send_body=send_body,
         )
 
+    def _handle_sse_events(self) -> None:
+        self.server.state.ensure_desktop_watcher()
+        sub = self.server.state.event_bus.subscribe()
+        try:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+
+            initial = self.server.state.get_presentation_snapshot()
+            self.wfile.write(f"event: state\ndata: {json.dumps(initial)}\n\n".encode())
+            self.wfile.flush()
+
+            while True:
+                try:
+                    msg = sub.get(timeout=25.0)
+                except queue.Empty:
+                    self.wfile.write(b": ping\n\n")
+                    self.wfile.flush()
+                    continue
+                if msg is None:
+                    break
+                payload = json.dumps(msg.data)
+                self.wfile.write(f"event: {msg.event}\ndata: {payload}\n\n".encode())
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            logger.debug("SSE client disconnected (%s)", self.client_address[0])
+        finally:
+            sub.close()
+
+    def _handle_api_get(self, subpath: list[str], query: str, *, send_body: bool) -> None:
+        if subpath == ["api", "config"]:
+            self._send_json(
+                HTTPStatus.OK,
+                self.server.state.config.to_public_dict(client_ip=self.client_address[0]),
+                send_body=send_body,
+            )
+            return
+
+        if subpath == ["api", "health"]:
+            self._send_json(
+                HTTPStatus.OK,
+                {"ok": True, "backend": self.server.state.backend.name},
+                send_body=send_body,
+            )
+            return
+
+        if subpath == ["api", "state"]:
+            self._send_json(
+                HTTPStatus.OK,
+                self.server.state.get_presentation_snapshot(),
+                send_body=send_body,
+            )
+            return
+
+        if subpath == ["api", "events"] and send_body:
+            self._handle_sse_events()
+            return
+
+        if subpath == ["api", "preview"]:
+            cache = self.server.state.preview_cache
+            if cache is None or not cache.enabled:
+                self._send_json(
+                    HTTPStatus.NOT_FOUND, {"ok": False, "error": "Preview disabled"}, send_body=send_body
+                )
+                return
+            qs = parse_qs(query)
+            force = qs.get("force", ["0"])[0] in ("1", "true")
+            window = self.server.state.window_inspector.get_active_window()
+            frame, not_modified = cache.get_preview(
+                window,
+                force=force,
+                if_none_match=self.headers.get("If-None-Match"),
+            )
+            if not_modified:
+                self._send_not_modified(f'"{cache.version}"')
+                return
+            if frame is None:
+                self._send_json(
+                    HTTPStatus.NOT_FOUND,
+                    {"ok": False, "error": "Preview unavailable"},
+                    send_body=send_body,
+                )
+                return
+            self._send_bytes(
+                HTTPStatus.OK,
+                frame.data,
+                frame.content_type,
+                send_body=send_body,
+                etag=frame.etag,
+            )
+            return
+
+        if subpath == ["api", "debug"]:
+            if not self.server.state.is_debug_allowed(self.client_address[0]):
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"ok": False, "error": "Debug info is restricted to the host machine."},
+                    send_body=send_body,
+                )
+                return
+            self._send_json(HTTPStatus.OK, self.server.state.get_debug_snapshot(), send_body=send_body)
+            return
+
+        if (
+            len(subpath) == 4
+            and subpath[0] == "api"
+            and subpath[1] == "slides"
+            and subpath[3] == "thumb"
+        ):
+            try:
+                slide_num = int(subpath[2])
+            except ValueError:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error": "Invalid slide number"},
+                    send_body=send_body,
+                )
+                return
+            pres = self.server.state.presentation
+            deck = pres.deck if pres else None
+            thumb = deck.get_thumbnail_bytes(slide_num) if deck else None
+            if thumb is None or deck is None:
+                self._send_json(
+                    HTTPStatus.NOT_FOUND,
+                    {"ok": False, "error": "Thumbnail not available"},
+                    send_body=send_body,
+                )
+                return
+            etag = f'"{deck.source_path.name}-{slide_num}"'
+            if etag in (self.headers.get("If-None-Match") or ""):
+                self._send_not_modified(etag, cache_control="private, max-age=300")
+                return
+            self._send_bytes(
+                HTTPStatus.OK,
+                thumb,
+                "image/jpeg",
+                send_body=send_body,
+                cache_control="private, max-age=300",
+                etag=etag,
+            )
+            return
+
+        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"}, send_body=send_body)
+
     def _handle_get_or_head(self, *, send_body: bool) -> None:
-        raw_path = urlsplit(self.path).path
+        parsed = urlsplit(self.path)
+        raw_path = parsed.path
         if raw_path == "/favicon.ico":
             self.send_response(HTTPStatus.NO_CONTENT)
             self.send_header("Cache-Control", "no-store")
@@ -351,79 +646,127 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if subpath == ["api", "config"]:
-            self._send_json(
-                HTTPStatus.OK,
-                self.server.state.config.to_public_dict(client_ip=self.client_address[0]),
-                send_body=send_body,
-            )
-            return
-
-        if subpath == ["api", "health"]:
-            self._send_json(
-                HTTPStatus.OK,
-                {"ok": True, "backend": self.server.state.backend.name},
-                send_body=send_body,
-            )
-            return
-
-        if subpath == ["api", "state"]:
-            self._send_json(
-                HTTPStatus.OK,
-                self.server.state.get_presentation_snapshot(),
-                send_body=send_body,
-            )
-            return
-
-        if subpath == ["api", "preview"]:
-            cache = self.server.state.preview_cache
-            if cache is None or not cache.enabled:
-                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Preview disabled"}, send_body=send_body)
-                return
-            window = self.server.state.window_inspector.get_active_window()
-            frame = cache.get_preview(window)
-            if frame is None:
-                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Preview unavailable"}, send_body=send_body)
-                return
-            self._send_bytes(HTTPStatus.OK, frame.data, frame.content_type, send_body=send_body)
-            return
-
-        if subpath == ["api", "debug"]:
-            if not self.server.state.is_debug_allowed(self.client_address[0]):
-                self._send_json(
-                    HTTPStatus.FORBIDDEN,
-                    {"ok": False, "error": "Debug info is restricted to the host machine."},
-                    send_body=send_body,
-                )
-                return
-            self._send_json(
-                HTTPStatus.OK,
-                self.server.state.get_debug_snapshot(),
-                send_body=send_body,
-            )
-            return
-
-        if len(subpath) == 4 and subpath[0] == "api" and subpath[1] == "slides" and subpath[3] == "thumb":
-            try:
-                slide_num = int(subpath[2])
-            except ValueError:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid slide number"}, send_body=send_body)
-                return
-            pres = self.server.state.presentation
-            thumb = pres.deck.get_thumbnail_bytes(slide_num) if pres and pres.deck else None
-            if thumb is None:
-                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Thumbnail not available"}, send_body=send_body)
-                return
-            self._send_bytes(HTTPStatus.OK, thumb, "image/jpeg", send_body=send_body)
-            return
-
-        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"}, send_body=send_body)
+        self._handle_api_get(subpath, parsed.query, send_body=send_body)
 
     def do_GET(self) -> None:
         self._handle_get_or_head(send_body=True)
 
     def do_HEAD(self) -> None:
         self._handle_get_or_head(send_body=False)
+
+    def _handle_mouse_post(self, endpoint: str, client_ip: str, user_agent: str) -> None:
+        body = self._read_json_body()
+        if body is None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON payload"})
+            return
+
+        try:
+            if endpoint == "move":
+                raw_dx, raw_dy = body.get("dx", 0), body.get("dy", 0)
+                if (
+                    isinstance(raw_dx, bool)
+                    or isinstance(raw_dy, bool)
+                    or not isinstance(raw_dx, int)
+                    or not isinstance(raw_dy, int)
+                ):
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST, {"ok": False, "error": "'dx' and 'dy' must be integers"}
+                    )
+                    return
+                self.server.state.move_mouse(
+                    max(-500, min(500, raw_dx)),
+                    max(-500, min(500, raw_dy)),
+                    client_ip=client_ip,
+                    user_agent=user_agent,
+                )
+                self._send_json(HTTPStatus.OK, {"ok": True})
+                return
+
+            if endpoint == "click":
+                button = str(body.get("button", "left"))
+                self.server.state.click_mouse(button, client_ip=client_ip, user_agent=user_agent)
+                self._send_json(HTTPStatus.OK, {"ok": True, "button": button})
+                return
+
+            if endpoint == "scroll":
+                raw_dy = body.get("dy", 0)
+                if isinstance(raw_dy, bool) or not isinstance(raw_dy, int):
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST, {"ok": False, "error": "'dy' must be an integer"}
+                    )
+                    return
+                self.server.state.scroll_mouse(
+                    max(-20, min(20, raw_dy)),
+                    client_ip=client_ip,
+                    user_agent=user_agent,
+                )
+                self._send_json(HTTPStatus.OK, {"ok": True})
+                return
+        except BackendError as exc:
+            status = (
+                HTTPStatus.BAD_REQUEST
+                if "Unsupported mouse button" in str(exc)
+                else HTTPStatus.INTERNAL_SERVER_ERROR
+            )
+            self._send_json(status, {"ok": False, "error": str(exc)})
+            return
+
+        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Unknown mouse endpoint"})
+
+    def _handle_jump_post(self, client_ip: str, user_agent: str) -> None:
+        body = self._read_json_body()
+        if body is None or "slide" not in body:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": 'Expected JSON {"slide": N}'})
+            return
+        raw_slide = body.get("slide")
+        if isinstance(raw_slide, bool) or not isinstance(raw_slide, int):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "'slide' must be an integer"})
+            return
+        try:
+            if "jump_mode" in body and self.server.state.presentation is not None:
+                self.server.state.presentation.set_jump_mode(str(body["jump_mode"]))
+            new_slide = self.server.state.jump_to_slide(
+                raw_slide,
+                client_ip=client_ip,
+                user_agent=user_agent,
+            )
+        except DeckError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            return
+        except BackendError as exc:
+            logger.error("Backend error jumping to slide %s: %s", raw_slide, exc)
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+            return
+
+        payload = self.server.state.get_presentation_snapshot()
+        payload["ok"] = True
+        payload["current_slide"] = new_slide
+        self._send_json(HTTPStatus.OK, payload)
+
+    def _handle_state_post(self) -> None:
+        body = self._read_json_body()
+        if body is None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON payload"})
+            return
+        pres = self.server.state.presentation
+        assert pres is not None
+        try:
+            cur = body.get("current_slide")
+            tot = body.get("total_slides")
+            if cur is not None and (isinstance(cur, bool) or not isinstance(cur, int)):
+                raise DeckError("'current_slide' must be an integer.")
+            if tot is not None and (isinstance(tot, bool) or not isinstance(tot, int)):
+                raise DeckError("'total_slides' must be an integer.")
+            pres.update_bounds(current_slide=cur, total_slides=tot)
+            if "jump_mode" in body:
+                pres.set_jump_mode(str(body["jump_mode"]))
+        except DeckError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            return
+        self.server.state.notify_state_changed(invalidate_preview=False)
+        payload = self.server.state.get_presentation_snapshot()
+        payload["ok"] = True
+        self._send_json(HTTPStatus.OK, payload)
 
     def do_POST(self) -> None:
         subpath = self._parse_authorized_subpath()
@@ -434,109 +777,16 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         client_ip = self.client_address[0]
         user_agent = self.headers.get("User-Agent", "")
 
-        if subpath == ["api", "jump"]:
-            body = self._read_json_body()
-            if body is None or "slide" not in body:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Expected JSON {\"slide\": N}"})
-                return
-            raw_slide = body.get("slide")
-            if isinstance(raw_slide, bool) or not isinstance(raw_slide, int):
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "'slide' must be an integer"})
-                return
-            try:
-                if "jump_mode" in body and self.server.state.presentation is not None:
-                    self.server.state.presentation.set_jump_mode(str(body["jump_mode"]))
-                new_slide = self.server.state.jump_to_slide(
-                    raw_slide,
-                    client_ip=client_ip,
-                    user_agent=user_agent,
-                )
-            except DeckError as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-                return
-            except BackendError as exc:
-                logger.error("Backend error jumping to slide %s: %s", raw_slide, exc)
-                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
-                return
+        if len(subpath) == 3 and subpath[0] == "api" and subpath[1] == "mouse":
+            self._handle_mouse_post(subpath[2], client_ip, user_agent)
+            return
 
-            payload = self.server.state.get_presentation_snapshot()
-            payload["ok"] = True
-            payload["current_slide"] = new_slide
-            self._send_json(HTTPStatus.OK, payload)
+        if subpath == ["api", "jump"]:
+            self._handle_jump_post(client_ip, user_agent)
             return
 
         if subpath == ["api", "state"]:
-            body = self._read_json_body()
-            if body is None:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON payload"})
-                return
-            pres = self.server.state.presentation
-            assert pres is not None
-            try:
-                cur = body.get("current_slide")
-                tot = body.get("total_slides")
-                if cur is not None and (isinstance(cur, bool) or not isinstance(cur, int)):
-                    raise DeckError("'current_slide' must be an integer.")
-                if tot is not None and (isinstance(tot, bool) or not isinstance(tot, int)):
-                    raise DeckError("'total_slides' must be an integer.")
-                pres.update_bounds(current_slide=cur, total_slides=tot)
-                if "jump_mode" in body:
-                    pres.set_jump_mode(str(body["jump_mode"]))
-            except DeckError as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-                return
-            payload = self.server.state.get_presentation_snapshot()
-            payload["ok"] = True
-            self._send_json(HTTPStatus.OK, payload)
-            return
-
-        if subpath == ["api", "mouse", "move"]:
-            body = self._read_json_body()
-            if body is None:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON payload"})
-                return
-            raw_dx, raw_dy = body.get("dx", 0), body.get("dy", 0)
-            if isinstance(raw_dx, bool) or isinstance(raw_dy, bool) or not isinstance(raw_dx, int) or not isinstance(raw_dy, int):
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "'dx' and 'dy' must be integers"})
-                return
-            dx = max(-500, min(500, raw_dx))
-            dy = max(-500, min(500, raw_dy))
-            try:
-                self.server.state.move_mouse(dx, dy, client_ip=client_ip, user_agent=user_agent)
-            except BackendError as exc:
-                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
-                return
-            self._send_json(HTTPStatus.OK, {"ok": True})
-            return
-
-        if subpath == ["api", "mouse", "click"]:
-            body = self._read_json_body() or {}
-            button = str(body.get("button", "left"))
-            try:
-                self.server.state.click_mouse(button, client_ip=client_ip, user_agent=user_agent)
-            except BackendError as exc:
-                status = HTTPStatus.BAD_REQUEST if "Unsupported mouse button" in str(exc) else HTTPStatus.INTERNAL_SERVER_ERROR
-                self._send_json(status, {"ok": False, "error": str(exc)})
-                return
-            self._send_json(HTTPStatus.OK, {"ok": True, "button": button})
-            return
-
-        if subpath == ["api", "mouse", "scroll"]:
-            body = self._read_json_body()
-            if body is None:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON payload"})
-                return
-            raw_dy = body.get("dy", 0)
-            if isinstance(raw_dy, bool) or not isinstance(raw_dy, int):
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "'dy' must be an integer"})
-                return
-            dy = max(-20, min(20, raw_dy))
-            try:
-                self.server.state.scroll_mouse(dy, client_ip=client_ip, user_agent=user_agent)
-            except BackendError as exc:
-                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
-                return
-            self._send_json(HTTPStatus.OK, {"ok": True})
+            self._handle_state_post()
             return
 
         action_id: str | None = None

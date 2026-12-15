@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider.hotspot import (  # noqa: E402
+from phone_slider.hotspot import (
     HotspotSession,
     detect_hotspot_capability,
     format_wifi_qr_payload,
@@ -53,7 +53,9 @@ class HotspotTests(unittest.TestCase):
 
     def test_detect_capability_ethernet_to_wifi(self) -> None:
         def fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
-            return SimpleNamespace(returncode=0, stdout="wlan0:wifi:disconnected\neth0:ethernet:connected\n", stderr="")
+            return SimpleNamespace(
+                returncode=0, stdout="wlan0:wifi:disconnected\neth0:ethernet:connected\n", stderr=""
+            )
 
         cap = detect_hotspot_capability(
             platform="linux",
@@ -72,6 +74,7 @@ class HotspotTests(unittest.TestCase):
                 if "nmcli" in cmd[0]:
                     return SimpleNamespace(returncode=0, stdout="wlan0:wifi:connected\n", stderr="")
                 return SimpleNamespace(returncode=0, stdout=iw_out, stderr="")
+
             return fake_run
 
         cap_ok = detect_hotspot_capability(
@@ -104,7 +107,9 @@ class HotspotTests(unittest.TestCase):
             if "iw" in cmd[0] and "info" in cmd:
                 return SimpleNamespace(returncode=0, stdout="\tchannel 6 (2437 MHz)\n", stderr="")
             if "ip" in cmd[0]:
-                return SimpleNamespace(returncode=0, stdout="9: ps-ap0 inet 10.42.0.1/24 scope global\n", stderr="")
+                return SimpleNamespace(
+                    returncode=0, stdout="9: ps-ap0 inet 10.42.0.1/24 scope global\n", stderr=""
+                )
             return SimpleNamespace(returncode=0, stdout="", stderr="")
 
         with patch("phone_slider.hotspot.detect_linux_default_interface", return_value="wlan0"):
@@ -129,7 +134,11 @@ class HotspotTests(unittest.TestCase):
         self.assertEqual(start_cmds[0][-2:], ["bg", "6"])
 
         self.assertTrue(session.stop())
-        stop_cmds = [c for c in calls if c[0].endswith("pkexec") and any("nmcli connection down" in arg for arg in c)]
+        stop_cmds = [
+            c
+            for c in calls
+            if c[0].endswith("pkexec") and any("nmcli connection down" in arg for arg in c)
+        ]
         self.assertEqual(len(stop_cmds), 1)
 
     def test_windows_hotspot_start_and_stop(self) -> None:

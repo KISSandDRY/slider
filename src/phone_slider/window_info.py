@@ -76,13 +76,48 @@ def infer_icon_key(app_id: str, title: str = "") -> str:
         return "onlyoffice"
     if "keynote" in haystack:
         return "keynote"
-    if any(k in haystack for k in ("google slides", "slides -", "presentation", "canva", "pitch", "reveal.js")):
+    if any(
+        k in haystack
+        for k in ("google slides", "slides -", "presentation", "canva", "pitch", "reveal.js")
+    ):
         return "slides"
-    if any(k in haystack for k in ("okular", "evince", "zathura", "mupdf", "acrobat", "foxit", "sumatra", ".pdf")):
+    if any(
+        k in haystack
+        for k in ("okular", "evince", "zathura", "mupdf", "acrobat", "foxit", "sumatra", ".pdf")
+    ):
         return "pdf"
-    if any(k in haystack for k in ("firefox", "librewolf", "zen", "floorp", "chromium", "chrome", "brave", "vivaldi", "safari", "msedge", "edge")):
+    if any(
+        k in haystack
+        for k in (
+            "firefox",
+            "librewolf",
+            "zen",
+            "floorp",
+            "chromium",
+            "chrome",
+            "brave",
+            "vivaldi",
+            "safari",
+            "msedge",
+            "edge",
+        )
+    ):
         return "browser"
-    if any(k in haystack for k in ("foot", "kitty", "alacritty", "wezterm", "iterm", "terminal", "powershell", "cmd.exe", "windowsterminal", "konsole")):
+    if any(
+        k in haystack
+        for k in (
+            "foot",
+            "kitty",
+            "alacritty",
+            "wezterm",
+            "iterm",
+            "terminal",
+            "powershell",
+            "cmd.exe",
+            "windowsterminal",
+            "konsole",
+        )
+    ):
         return "terminal"
     if any(k in haystack for k in ("code", "vscode", "neovim", "nvim", "vim", "emacs", "pycharm")):
         return "editor"
@@ -149,7 +184,12 @@ def parse_sway_tree_focused(tree_json: str) -> WindowInfo | None:
     rect: tuple[int, int, int, int] | None = None
     if isinstance(raw_rect, dict):
         try:
-            x, y, w, h = int(raw_rect["x"]), int(raw_rect["y"]), int(raw_rect["width"]), int(raw_rect["height"])
+            x, y, w, h = (
+                int(raw_rect["x"]),
+                int(raw_rect["y"]),
+                int(raw_rect["width"]),
+                int(raw_rect["height"]),
+            )
             if w > 0 and h > 0:
                 rect = (x, y, w, h)
         except (KeyError, TypeError, ValueError):
@@ -232,7 +272,9 @@ def _query_windows_foreground() -> WindowInfo | None:
                 finally:
                     kernel32.CloseHandle(handle)
 
-        return _make_window_info(title, app_id, "win32", pid=int(pid.value) or None, wid=int(hwnd), rect=rect)
+        return _make_window_info(
+            title, app_id, "win32", pid=int(pid.value) or None, wid=int(hwnd), rect=rect
+        )
     except Exception:
         return None
 
@@ -322,7 +364,7 @@ class WindowInspector:
                 "try\n"
                 "set winTitle to name of front window of frontApp\n"
                 "end try\n"
-                'return appName & linefeed & winTitle\n'
+                "return appName & linefeed & winTitle\n"
                 "end tell"
             )
             out = self._run_quiet([osascript, "-e", script], timeout=1.5)
@@ -340,7 +382,10 @@ class WindowInspector:
 
     def _probe_linux(self) -> WindowInfo | None:
         swaymsg = self._which("swaymsg")
-        if swaymsg and (os.environ.get("SWAYSOCK") or os.environ.get("XDG_CURRENT_DESKTOP", "").lower().startswith("sway")):
+        if swaymsg and (
+            os.environ.get("SWAYSOCK")
+            or os.environ.get("XDG_CURRENT_DESKTOP", "").lower().startswith("sway")
+        ):
             out = self._run_quiet([swaymsg, "-t", "get_tree"])
             if out:
                 parsed = parse_sway_tree_focused(out)

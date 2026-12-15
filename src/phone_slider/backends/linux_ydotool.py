@@ -200,9 +200,7 @@ class YdotoolBackend(InputBackend):
     def _start_managed_daemon(self) -> None:
         ydotoold_bin = shutil.which("ydotoold")
         if not ydotoold_bin:
-            raise BackendError(
-                "No running ydotoold socket found and 'ydotoold' binary is not in PATH."
-            )
+            raise BackendError("No running ydotoold socket found and 'ydotoold' binary is not in PATH.")
 
         runtime_root = os.environ.get("XDG_RUNTIME_DIR")
         base_dir = runtime_root if runtime_root and os.access(runtime_root, os.W_OK) else None

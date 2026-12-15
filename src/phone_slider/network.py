@@ -98,7 +98,7 @@ def detect_local_ip() -> str:
         hostname = socket.gethostname()
         for info in socket.getaddrinfo(hostname, None, family=socket.AF_INET):
             ip = info[4][0]
-            if ip and not ip.startswith("127."):
+            if isinstance(ip, str) and ip and not ip.startswith("127."):
                 return ip
     except OSError:
         pass
@@ -121,7 +121,7 @@ def render_terminal_qr(url: str, *, unicode_blocks: bool | None = None) -> str |
     use_unicode = _supports_unicode_blocks() if unicode_blocks is None else unicode_blocks
 
     try:
-        import qrcode  # type: ignore[import-not-found]
+        import qrcode
     except ImportError:
         qrcode = None
 

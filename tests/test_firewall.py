@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider.firewall import TemporaryFirewallPort, detect_firewall_advice  # noqa: E402
+from phone_slider.firewall import TemporaryFirewallPort, detect_firewall_advice
 
 
 def _make_systemd_runner(active_unit: str | None) -> object:
@@ -121,6 +121,7 @@ class FirewallTests(unittest.TestCase):
 
     def test_nftables_and_iptables_detection(self) -> None:
         for svc in ("nftables", "iptables"):
+
             def fake_run(cmd: list[str], target: str = svc, **kwargs: object) -> SimpleNamespace:
                 lines = "\n".join("active" if s == target else "inactive" for s in cmd[2:])
                 return SimpleNamespace(returncode=1, stdout=lines + "\n", stderr="")

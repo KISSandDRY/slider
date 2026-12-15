@@ -22,11 +22,16 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class PreviewFrame:
-    """Captured preview image bytes and MIME content type."""
+    """Captured preview image bytes, MIME content type, and cache version."""
 
     data: bytes
     content_type: str
     captured_at: float
+    version: int = 1
+
+    @property
+    def etag(self) -> str:
+        return f'"{self.version}"'
 
 
 def encode_rgb24_bmp(width: int, height: int, bottom_up_bgr: bytes) -> bytes:
@@ -208,33 +213,77 @@ def capture_window_preview(
 
 
 class PreviewCache:
-    """Rate-limited cache for live presentation window preview captures."""
+    """Event-driven preview cache that only captures when invalidated (dirty) or forced."""
 
     def __init__(
         self,
         *,
-        ttl_seconds: float = 0.8,
         enabled: bool = True,
+        min_interval_seconds: float = 0.25,
         capturer: Callable[[WindowInfo], tuple[bytes, str] | None] | None = None,
     ) -> None:
-        self._ttl = ttl_seconds
+        self._min_interval = min_interval_seconds
         self.enabled = enabled
         self._capturer = capturer or capture_window_preview
         self._lock = threading.Lock()
+        self._version = 1
+        self._dirty = True
         self._latest: PreviewFrame | None = None
 
-    def get_preview(self, window: WindowInfo, *, force: bool = False) -> PreviewFrame | None:
+    @property
+    def version(self) -> int:
+        with self._lock:
+            return self._version
+
+    def invalidate(self) -> int:
+        """Mark the cached frame dirty and bump the preview version."""
+        with self._lock:
+            self._version += 1
+            self._dirty = True
+            return self._version
+
+    def clear(self) -> None:
+        """Release cached frame bytes from memory."""
+        with self._lock:
+            self._latest = None
+            self._dirty = True
+
+    def get_preview(
+        self,
+        window: WindowInfo,
+        *,
+        force: bool = False,
+        if_none_match: str | None = None,
+    ) -> tuple[PreviewFrame | None, bool]:
+        """Return ``(frame, not_modified)`` without re-capturing when state is unchanged."""
         if not self.enabled:
-            return None
+            return None, False
+
         now = time.monotonic()
         with self._lock:
-            if not force and self._latest is not None and (now - self._latest.captured_at) < self._ttl:
-                return self._latest
+            cached = self._latest
+            dirty = self._dirty
+            target_version = self._version
+            recently_captured = cached is not None and (now - cached.captured_at) < self._min_interval
+
+            if not force and cached is not None and (not dirty or recently_captured):
+                if if_none_match and cached.etag in if_none_match:
+                    return None, True
+                return cached, False
 
         captured = self._capturer(window)
         if captured is None:
-            return None
-        frame = PreviewFrame(data=captured[0], content_type=captured[1], captured_at=time.monotonic())
+            return None, False
+
+        frame = PreviewFrame(
+            data=captured[0],
+            content_type=captured[1],
+            captured_at=time.monotonic(),
+            version=target_version,
+        )
         with self._lock:
+            # Only clear dirty if no newer invalidation happened mid-capture.
+            if self._version == target_version:
+                self._dirty = False
             self._latest = frame
-        return frame
+        return frame, False

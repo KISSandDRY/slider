@@ -9,7 +9,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider.client_info import (  # noqa: E402
+from phone_slider.client_info import (
     ClientResolver,
     parse_dnsmasq_leases,
     parse_proc_net_arp,
@@ -70,6 +70,21 @@ class ClientInfoTests(unittest.TestCase):
         self.assertIn("host=alex-phone.lan", tag)
         self.assertIn("mac=aa:bb:cc:dd:ee:ff", tag)
         self.assertIn("device=iPhone/Safari", tag)
+
+    def test_client_resolver_bounds_memory_with_eviction(self) -> None:
+        resolver = ClientResolver(
+            max_clients=2,
+            enable_dns=False,
+            mac_lookup=lambda _ip: None,
+            lease_lookup=lambda _ip: None,
+        )
+        resolver.observe("10.0.0.1")
+        time.sleep(0.01)
+        resolver.observe("10.0.0.2")
+        time.sleep(0.01)
+        resolver.observe("10.0.0.3")
+        ips = {c["ip"] for c in resolver.snapshot_all()}
+        self.assertEqual(ips, {"10.0.0.2", "10.0.0.3"})
 
 
 if __name__ == "__main__":

@@ -13,17 +13,17 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider.backends.base import BackendError, normalize_combo, run_input_command  # noqa: E402
-from phone_slider.backends.factory import detect_backend_name  # noqa: E402
-from phone_slider.backends.linux_wtype import build_wtype_args  # noqa: E402
-from phone_slider.backends.linux_xdotool import format_xdotool_combo  # noqa: E402
-from phone_slider.backends.linux_ydotool import (  # noqa: E402
+from phone_slider.backends.base import BackendError, normalize_combo, run_input_command
+from phone_slider.backends.factory import detect_backend_name
+from phone_slider.backends.linux_wtype import build_wtype_args
+from phone_slider.backends.linux_xdotool import format_xdotool_combo
+from phone_slider.backends.linux_ydotool import (
     is_unix_socket_alive,
     resolve_ydotool_keycodes,
 )
-from phone_slider.backends.macos import MacOSBackend, resolve_macos_events  # noqa: E402
-from phone_slider.backends.mock import MockBackend  # noqa: E402
-from phone_slider.backends.windows import (  # noqa: E402
+from phone_slider.backends.macos import MacOSBackend, resolve_macos_events
+from phone_slider.backends.mock import MockBackend
+from phone_slider.backends.windows import (
     INPUT,
     INPUT_KEYBOARD,
     INPUT_MOUSE,

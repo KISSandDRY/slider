@@ -10,7 +10,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider.window_info import (  # noqa: E402
+from phone_slider.window_info import (
     WindowInspector,
     infer_icon_key,
     parse_hyprctl_activewindow,
@@ -35,13 +35,23 @@ class WindowInfoTests(unittest.TestCase):
         self.assertEqual(infer_icon_key("footclient", "foot"), "terminal")
 
     def test_parse_sway_hyprland_and_xprop(self) -> None:
-        tree = json.dumps({
-            "nodes": [
-                {"name": "root", "focused": False, "nodes": [
-                    {"name": "Architecture.pdf (3 / 12)", "app_id": "org.kde.okular", "focused": True}
-                ]}
-            ]
-        })
+        tree = json.dumps(
+            {
+                "nodes": [
+                    {
+                        "name": "root",
+                        "focused": False,
+                        "nodes": [
+                            {
+                                "name": "Architecture.pdf (3 / 12)",
+                                "app_id": "org.kde.okular",
+                                "focused": True,
+                            }
+                        ],
+                    }
+                ]
+            }
+        )
         sway_win = parse_sway_tree_focused(tree)
         self.assertIsNotNone(sway_win)
         assert sway_win is not None
@@ -54,7 +64,10 @@ class WindowInfoTests(unittest.TestCase):
         assert hypr_win is not None
         self.assertEqual(hypr_win.icon_key, "keynote")
 
-        self.assertEqual(parse_xprop_wm_class('WM_CLASS(STRING) = "soffice", "libreoffice-impress"'), "libreoffice-impress")
+        self.assertEqual(
+            parse_xprop_wm_class('WM_CLASS(STRING) = "soffice", "libreoffice-impress"'),
+            "libreoffice-impress",
+        )
 
     def test_macos_inspector_parses_osascript_output(self) -> None:
         def fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:

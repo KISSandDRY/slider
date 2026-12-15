@@ -211,6 +211,7 @@ body {
 }
 
 .preview-card {
+  position: relative;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 14px;
@@ -243,6 +244,22 @@ body {
   color: var(--muted);
 }
 
+.preview-refresh-btn {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: rgba(15, 17, 21, 0.75);
+  color: var(--text);
+  font-size: 0.9rem;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+}
+
 .touchpad-panel {
   flex: 1;
   display: flex;
@@ -257,7 +274,7 @@ body {
 
 .touchpad-surface {
   flex: 1;
-  min-height: 220px;
+  min-height: 210px;
   background: linear-gradient(180deg, #1b202a 0%, #141820 100%);
   border: 1px solid var(--border);
   border-radius: 18px;
@@ -291,7 +308,7 @@ body {
   background: var(--surface-2);
   color: var(--text);
   border-radius: 14px;
-  min-height: 54px;
+  min-height: 52px;
   font-weight: 700;
   font-size: 0.95rem;
   cursor: pointer;
@@ -302,20 +319,55 @@ body {
   transform: scale(0.98);
 }
 
-.speed-bar {
+.touchpad-settings {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.speed-bar {
+  flex: 1;
+  min-width: 170px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
   font-size: 0.8rem;
   color: var(--muted);
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 12px;
-  padding: 6px 12px;
+  padding: 6px 10px;
 }
 
 .speed-bar input {
   flex: 1;
+  min-width: 60px;
+}
+
+.segmented {
+  display: inline-flex;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 3px;
+  gap: 3px;
+}
+
+.seg-btn {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 5px 10px;
+  border-radius: 9px;
+  cursor: pointer;
+}
+
+.seg-btn.active {
+  background: var(--accent);
+  color: #ffffff;
 }
 
 .controls {
@@ -440,6 +492,7 @@ body {
   flex-direction: column;
   gap: 10px;
   z-index: 1;
+  overflow: hidden;
 }
 
 .modal-header {
@@ -575,19 +628,127 @@ body {
 
 .debug-toolbar {
   display: flex;
-  justify-content: flex-end;
+  align-items: center;
+  justify-content: space-between;
 }
 
-.debug-content {
-  margin: 0;
+.debug-summary {
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.debug-cards {
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 55vh;
+  padding-right: 2px;
+}
+
+.debug-section {
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: 12px;
   padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.debug-section-title {
   font-size: 0.76rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+
+.debug-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(125px, 1fr));
+  gap: 8px;
+}
+
+.debug-kv {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 7px 9px;
+  min-width: 0;
+}
+
+.debug-k {
+  font-size: 0.68rem;
+  color: var(--muted);
+}
+
+.debug-v {
+  font-size: 0.82rem;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.device-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.device-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.device-ip {
+  font-weight: 700;
+  font-size: 0.86rem;
+  color: #93c5fd;
+}
+
+.device-badge {
+  font-size: 0.7rem;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px 8px;
+  color: var(--text);
+}
+
+.device-meta {
+  font-size: 0.74rem;
+  color: var(--muted);
+  word-break: break-all;
+}
+
+.debug-raw-wrap {
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.debug-raw-wrap summary {
+  cursor: pointer;
+  padding: 2px 0;
+}
+
+.debug-content {
+  margin: 6px 0 0;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px;
+  font-size: 0.74rem;
   color: #d1d5db;
   overflow: auto;
-  max-height: 60vh;
+  max-height: 26vh;
   white-space: pre-wrap;
   word-break: break-word;
   user-select: text;

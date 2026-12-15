@@ -18,6 +18,7 @@ VALID_ACTION_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
 VALID_COLOR_RE = re.compile(r"^[a-zA-Z0-9#(),.% -]{1,40}$")
 VALID_SIZES = frozenset({"large", "normal", "compact"})
 VALID_JUMP_MODES = frozenset({"digits_enter", "relative_steps"})
+VALID_SCROLL_MODES = frozenset({"natural", "regular"})
 
 
 class ConfigError(ValueError):
@@ -37,9 +38,7 @@ class ActionConfig:
 
     def __post_init__(self) -> None:
         if not VALID_ACTION_ID_RE.match(self.id):
-            raise ConfigError(
-                f"Invalid action id {self.id!r}: must match {VALID_ACTION_ID_RE.pattern}"
-            )
+            raise ConfigError(f"Invalid action id {self.id!r}: must match {VALID_ACTION_ID_RE.pattern}")
         if not self.label.strip():
             raise ConfigError(f"Action {self.id!r} must have a non-empty label.")
         if not self.keys or any(not k.strip() for k in self.keys):
@@ -50,9 +49,7 @@ class ActionConfig:
                 f"expected one of {sorted(VALID_SIZES)}."
             )
         if not VALID_COLOR_RE.match(self.color):
-            raise ConfigError(
-                f"Invalid color {self.color!r} for action {self.id!r}."
-            )
+            raise ConfigError(f"Invalid color {self.color!r} for action {self.id!r}.")
 
     def to_public_dict(self) -> dict[str, Any]:
         """Serialize safe action metadata for the web UI."""
@@ -101,10 +98,23 @@ PROFILES: dict[str, ProfileDefinition] = {
     "media": ProfileDefinition(
         title="Media Remote",
         actions=(
-            ActionConfig("media_prev", "Prev", ("media_prev",), color="#37474f", size="normal", icon="⏮"),
-            ActionConfig("play_pause", "Play / Pause", ("media_play_pause",), color="#2e7d32", size="large", icon="⏯"),
-            ActionConfig("media_next", "Next", ("media_next",), color="#37474f", size="normal", icon="⏭"),
-            ActionConfig("vol_down", "Vol -", ("volume_down",), color="#1565c0", size="compact", icon="🔉"),
+            ActionConfig(
+                "media_prev", "Prev", ("media_prev",), color="#37474f", size="normal", icon="⏮"
+            ),
+            ActionConfig(
+                "play_pause",
+                "Play / Pause",
+                ("media_play_pause",),
+                color="#2e7d32",
+                size="large",
+                icon="⏯",
+            ),
+            ActionConfig(
+                "media_next", "Next", ("media_next",), color="#37474f", size="normal", icon="⏭"
+            ),
+            ActionConfig(
+                "vol_down", "Vol -", ("volume_down",), color="#1565c0", size="compact", icon="🔉"
+            ),
             ActionConfig("mute", "Mute", ("mute",), color="#b71c1c", size="compact", icon="🔇"),
             ActionConfig("vol_up", "Vol +", ("volume_up",), color="#1565c0", size="compact", icon="🔊"),
         ),
@@ -150,6 +160,7 @@ class RemoteConfig:
     total_slides: int | None = None
     initial_slide: int = 1
     jump_mode: str = "digits_enter"
+    scroll_mode: str = "natural"
     deck_path: str | None = None
     presentation_hud: bool | None = None
     touchpad_mode: bool | None = None
@@ -160,7 +171,9 @@ class RemoteConfig:
         if isinstance(self.port, bool) or not (0 <= self.port <= 65535):
             raise ConfigError(f"Port must be between 0 and 65535, got {self.port!r}.")
         if not self.token or any(c.isspace() or c in "/?#&" for c in self.token):
-            raise ConfigError("Token must be a non-empty URL-safe string without '/', '?', '#', or whitespace.")
+            raise ConfigError(
+                "Token must be a non-empty URL-safe string without '/', '?', '#', or whitespace."
+            )
         if self.total_slides is not None and (
             isinstance(self.total_slides, bool) or not (1 <= self.total_slides <= 9999)
         ):
@@ -170,6 +183,10 @@ class RemoteConfig:
         if self.jump_mode not in VALID_JUMP_MODES:
             raise ConfigError(
                 f"Invalid jump_mode {self.jump_mode!r}; expected one of {sorted(VALID_JUMP_MODES)}."
+            )
+        if self.scroll_mode not in VALID_SCROLL_MODES:
+            raise ConfigError(
+                f"Invalid scroll_mode {self.scroll_mode!r}; expected one of {sorted(VALID_SCROLL_MODES)}."
             )
 
         profile_def = get_profile(self.profile)
@@ -213,8 +230,11 @@ class RemoteConfig:
             "profile": self.profile,
             "presentation_hud": bool(self.presentation_hud),
             "touchpad_mode": bool(self.touchpad_mode),
+            "scroll_mode": self.scroll_mode,
             "enable_preview": bool(self.enable_preview),
-            "show_debug_button": bool(self.allow_client_debug or (client_ip and is_loopback_host(client_ip))),
+            "show_debug_button": bool(
+                self.allow_client_debug or (client_ip and is_loopback_host(client_ip))
+            ),
             "actions": [action.to_public_dict() for action in self.actions],
             "swipe": {
                 "left": self.swipe_left_action,
@@ -240,12 +260,15 @@ def _parse_actions(raw_actions: Any) -> tuple[ActionConfig, ...]:
         if not isinstance(item, dict):
             raise ConfigError(f"Action at index {index} must be a mapping/table.")
         raw_keys = item.get("keys")
+        keys: tuple[str, ...]
         if isinstance(raw_keys, str):
             keys = (raw_keys.strip().lower(),)
         elif isinstance(raw_keys, list):
             keys = tuple(str(k).strip().lower() for k in raw_keys)
         else:
-            raise ConfigError(f"Action {item.get('id', index)!r} must define 'keys' as a list or string.")
+            raise ConfigError(
+                f"Action {item.get('id', index)!r} must define 'keys' as a list or string."
+            )
         parsed.append(
             ActionConfig(
                 id=str(item.get("id", "")),
@@ -273,9 +296,7 @@ def load_config_file(path: str | Path) -> dict[str, Any]:
         elif suffix == ".json":
             data = json.loads(raw_bytes.decode("utf-8"))
         else:
-            raise ConfigError(
-                f"Unsupported config format {suffix!r}; expected '.toml' or '.json'."
-            )
+            raise ConfigError(f"Unsupported config format {suffix!r}; expected '.toml' or '.json'.")
     except (UnicodeDecodeError, tomllib.TOMLDecodeError, json.JSONDecodeError) as exc:
         raise ConfigError(f"Failed to parse config file {file_path}: {exc}") from exc
 
@@ -298,6 +319,7 @@ def build_config(
     total_slides: int | None = None,
     initial_slide: int | None = None,
     jump_mode: str | None = None,
+    scroll_mode: str | None = None,
     deck_path: str | None = None,
     allow_client_debug: bool | None = None,
     enable_preview: bool | None = None,
@@ -310,20 +332,18 @@ def build_config(
     selected_profile = profile or str(raw.get("profile", "presentation"))
     profile_def = get_profile(selected_profile)
 
-    actions: tuple[ActionConfig, ...] = ()
-    if "actions" in raw:
-        actions = _parse_actions(raw["actions"])
-    else:
-        actions = profile_def.actions
-
-    resolved_title = (
-        title
-        if title is not None
-        else str(raw.get("title", profile_def.title))
+    actions: tuple[ActionConfig, ...] = (
+        _parse_actions(raw["actions"]) if "actions" in raw else profile_def.actions
     )
 
-    swipe_left = raw.get("swipe_left_action", profile_def.swipe_left_action if "actions" not in raw else None)
-    swipe_right = raw.get("swipe_right_action", profile_def.swipe_right_action if "actions" not in raw else None)
+    resolved_title = title if title is not None else str(raw.get("title", profile_def.title))
+
+    swipe_left = raw.get(
+        "swipe_left_action", profile_def.swipe_left_action if "actions" not in raw else None
+    )
+    swipe_right = raw.get(
+        "swipe_right_action", profile_def.swipe_right_action if "actions" not in raw else None
+    )
 
     raw_port = raw.get("port", DEFAULT_PORT)
     if port is None:
@@ -342,9 +362,7 @@ def build_config(
         profile=selected_profile,
         backend=backend if backend is not None else str(raw.get("backend", "auto")),
         auto_ydotoold=(
-            auto_ydotoold
-            if auto_ydotoold is not None
-            else bool(raw.get("auto_ydotoold", True))
+            auto_ydotoold if auto_ydotoold is not None else bool(raw.get("auto_ydotoold", True))
         ),
         actions=actions,
         swipe_left_action=swipe_left,
@@ -352,6 +370,7 @@ def build_config(
         total_slides=total_slides if total_slides is not None else raw.get("total_slides"),
         initial_slide=initial_slide if initial_slide is not None else raw.get("initial_slide", 1),
         jump_mode=jump_mode if jump_mode is not None else str(raw.get("jump_mode", "digits_enter")),
+        scroll_mode=scroll_mode if scroll_mode is not None else str(raw.get("scroll_mode", "natural")),
         deck_path=deck_path if deck_path is not None else raw.get("deck_path"),
         presentation_hud=raw.get("presentation_hud"),
         touchpad_mode=raw.get("touchpad_mode"),
@@ -361,8 +380,6 @@ def build_config(
             else bool(raw.get("allow_client_debug", False))
         ),
         enable_preview=(
-            enable_preview
-            if enable_preview is not None
-            else bool(raw.get("enable_preview", True))
+            enable_preview if enable_preview is not None else bool(raw.get("enable_preview", True))
         ),
     )
