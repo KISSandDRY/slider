@@ -23,8 +23,9 @@ src/phone_slider/
 ├── preview.py                  # Event-driven live window preview capture & ETag/dirty cache
 ├── qr.py                       # Pure-Python ISO/IEC 18004 QR encoder (Versions 1-9, Unicode/ASCII)
 ├── server.py                   # ThreadingHTTPServer (HTTP/HTTPS), WS/SSE, routing & security
-├── state.py                    # Thread-safe ServerState, admin/ban/mute/kick, mouse coalescer
+├── state.py                    # Thread-safe ServerState, admin/ban/mute, policies, mouse coalescer
 ├── tls.py                      # Custom PEM & ephemeral openssl self-signed LAN TLS helpers
+├── trust_store.py              # Atomic XDG/AppData JSON persistence for trusted MAC addresses
 ├── window_info.py              # Active window title/app/slide inspector (Linux/Windows/macOS)
 ├── ws.py                       # Pure-Python RFC 6455 WebSocket framing codec
 ├── backends/
@@ -48,7 +49,7 @@ tests/                          # Standard-library unittest suite (zero external
    - Keep functions single-purpose with early returns. Extract shared helpers rather than duplicating privilege-elevation or HTTP response logic.
 3. **Explicit domain errors:** Raise `ConfigError` for invalid user configuration and `BackendError` for input-dispatch or daemon failures. Never swallow backend errors silently or return HTTP 2xx when key injection fails.
 4. **Thread safety:** `ServerState` serves concurrent requests under `ThreadingHTTPServer`. Protect `authorized_ip` updates with `_ip_lock` and serialize OS input injection with `_input_lock`.
-5. **Cross-platform parity:** Keep canonical key names in `backends/base.py` consistent across Windows (`windows.py`), macOS (`macos.py`), and Linux (`linux_ydotool.py`, `linux_xdotool.py`, `linux_wtype.py`). Verify Win32 `ctypes` `INPUT` struct sizes (`40` bytes on 64-bit, `28` bytes on 32-bit) in tests.
+5. **Cross-platform parity:** Keep canonical key names in `backends/base.py` consistent across Windows (`windows.py`), macOS (`macos.py`), and Linux (`linux_ydotool.py`, `linux_xdotool.py`, `linux_wtype.py`). Verify Win32 `ctypes` `INPUT` struct sizes (`40` bytes on 64-bit, `28` bytes on 32-bit) and bind explicit `.argtypes`/`.restype` on all Win32 `ctypes` handles/functions (`HWND`/`HANDLE`/`HDC`/`HBITMAP`) to prevent 64-bit truncation.
 6. **Non-blocking request hot path:** Never run slow synchronous DNS (`gethostbyaddr`) or heavy IPC synchronously inside `do_POST` without caching/TTL. `ClientResolver` enriches hostnames in a background thread and `WindowInspector` caches for `0.5s`.
 
 ## Security, Privacy & Firewall Invariants
@@ -76,5 +77,6 @@ Always run the full test suite and diagnostics check after making changes:
 .venv/bin/python -m unittest discover -s tests -v
 .venv/bin/python main.py --doctor
 .venv/bin/ruff check src tests main.py
+.venv/bin/ruff format --check src tests main.py
 .venv/bin/mypy src
 ```

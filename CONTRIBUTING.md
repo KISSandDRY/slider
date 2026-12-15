@@ -58,7 +58,7 @@ See [AGENTS.md](AGENTS.md) for the full architecture map and invariants:
 - **Non-blocking hot path:** Never run synchronous reverse DNS or heavy desktop IPC on button-press handlers without TTL caching or background workers.
 - **Security invariants:**
   - Compare URL tokens with `secrets.compare_digest`.
-  - Never expose `/api/debug` to non-loopback clients unless `--allow-client-debug` is explicitly set.
+  - Protect Admin Console APIs (`/<token>/admin`, `/api/admin/*`) behind `--admin-mode` (`first` or `password`), `HttpOnly` session cookies, WebSocket `Origin` checks, and `429` login/token brute-force lockouts.
   - Keep `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, and `Content-Security-Policy` headers intact.
   - Never create `--permanent` firewall rules or invoke Polkit-prompting commands during `--doctor`.
 - **Cross-platform tests:** Add unit tests in `tests/` (with mocked OS/subprocess layers where needed) for every new feature or bug fix.

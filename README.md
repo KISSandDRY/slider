@@ -10,12 +10,14 @@ A lightweight, secure, cross-platform Wi-Fi remote control that turns your phone
   - **Linux (X11):** Uses `xdotool`.
   - **macOS:** Uses native CoreGraphics `CGEvent` via `ctypes` (with `osascript` fallback for media/volume keys).
 - **Rich Presentation Mode (`presentation` profile):**
-  - Displays the active desktop window title, mini app icon, **event-driven live slide preview** (`Preview` toggle + `↻` refresh, captured only when slides/windows change via SSE + `ETag` caching; powered by `grim` on Wayland, `import` on X11, built-in `BitBlt` on Windows, or `screencapture` on macOS), and a dynamic slide counter (`Slide X` or `Slide X / Y` auto-discovered from LibreOffice, OnlyOffice, PowerPoint COM, PDF viewers, or browser titles), plus a **Jump to Slide** control and an **All Slides** overview grid (opened via tap or **swipe up**).
+  - Displays the active presentation window title, mini app icon, **event-driven live slide preview** (`Preview` toggle + `↻` refresh when presenting; captured on slide/window changes via SSE + `ETag` caching using `grim` on Wayland, `import` on X11, built-in `BitBlt` on Windows, or `screencapture` on macOS, plus synced Black Screen state), and a dynamic slide counter (`Slide X` or `Slide X / Y` auto-discovered from LibreOffice, OnlyOffice, PowerPoint COM, PDF viewers, or browser titles).
+  - Swipe up (or tap **All Slides** / **Notes**) to open the unified **All Slides & Speaker Notes** drawer, swipe left/right between the thumbnail grid and private `.pptx`/`.odp` speaker notes, and swipe down on mobile touch devices to open a slide-down **Laser Pointer** touchpad (swipe up to close).
 - **Desktop Remote Mode (`remote` profile, alias `touchpad`):**
-  - Turn your phone screen into a full wireless desktop remote with a large touchpad (low-latency WebSocket + direct kernel `/dev/uinput` mouse streaming on Linux, cursor movement, tap-to-click, two-finger scroll/right-click, **Natural / Regular scroll toggle** via `--scroll-mode`, adjustable cursor speed, and physical click buttons), a **pop-out mobile keyboard** (`⌨ Keys` for multilingual Android/iOS soft-keyboard typing and shortcut chips like `Ctrl+C`/`Alt+Tab`), and quick volume/media/escape controls.
+  - Turn your phone screen into a full wireless desktop remote with a large touchpad (low-latency WebSocket + direct kernel `/dev/uinput` mouse streaming on Linux, adaptive binary WebSocket live preview frames during active touch gestures, cursor movement, tap-to-click, two-finger scroll/right-click, **Natural / Regular scroll toggle** via `--scroll-mode`, adjustable persisted cursor speed, and physical click buttons), a **pop-out mobile keyboard** (`⌨ Keys` for multilingual Android/iOS soft-keyboard typing and shortcut chips like `Ctrl+C`/`Alt+Tab`), and quick volume/media/escape controls.
 - **Admin Console & Live Telemetry (`/<token>/admin`):**
-  - Logs client IP, hostname (non-blocking DNS + DHCP lease lookup), MAC address (ARP/neighbor table), and device/browser hint, plus a live searchable/exportable in-memory server log stream.
-  - **Two Admin Modes:** **Automatic first-join (default)** grants Admin Console access (`🛡` button and `/<token>/admin`) only to the host (`127.0.0.1`) and the first connected device; or set `--admin-password <secret>` so every friend uses the regular QR link while anyone opening `/<token>/admin` can unlock the Admin Console (with client **Mute**, **Kick**, **Ban/Unban**, **Make Admin**, and **Release IP Lock** controls).
+  - Logs client IP, hostname (non-blocking DNS + DHCP lease lookup), MAC address (ARP/neighbor table), live online/left presence, and device/browser hint, plus a filterable/searchable in-memory server log stream with `.log` export and a **Share QR** invite card.
+  - **Two Admin Modes:** **Automatic first-join (default)** grants Admin Console access (`🛡` button → `/<token>/admin`) only to the host (`127.0.0.1`) and the first connected device; or set `--admin-password <secret>` so every participant uses the main QR link while admins unlock `/<token>/admin` separately.
+  - **Live Moderation & Trust Controls:** Mute/Unmute individual or all clients, Ban/Unban IPs, set a **Default Join Policy** (`--join-policy allow|muted|reject`), auto-allow returning devices via a persistent MAC trust store (`--trust-store` / `--no-trust-store`), transfer Admin rights with a timed confirmation modal (`--transfer-password` / `--transfer-timeout`), or release the IP lock.
 - **Optional LAN HTTPS/WSS (`--tls` / `--tls-cert` / `--tls-key`):**
   - Pass `--tls` for an automatic per-session self-signed ECDSA certificate via `openssl` (encrypts LAN HTTP/WebSockets and unlocks mobile `wakeLock`), or pass `--tls-cert` & `--tls-key` to use an existing Let's Encrypt, `mkcert`, or custom CA certificate cleanly.
 - **General & Customizable:**
@@ -64,7 +66,7 @@ uv sync --extra qr
 ## Usage Examples
 
 ```bash
-# Default presentation remote (Prev, Next, Start/F5, Black/B, Esc + slide tracker & All Slides grid)
+# Default presentation remote (Prev, Next, Black/B, Esc + live preview, All Slides grid & Speaker Notes)
 python main.py
 
 # Load slide titles & thumbnails from a deck file (.pptx, .odp, or .pdf)
@@ -98,8 +100,8 @@ python main.py --hotspot
 # Desktop Remote (touchpad + pop-out phone keyboard + volume/media controls; alias: touchpad)
 python main.py --profile remote --scroll-mode regular
 
-# Multi-user remote with password-protected Admin Console at https://<ip>:<port>/<token>/admin
-python main.py --no-ip-lock --admin-password mysecret --tls
+# Multi-user remote with password-protected Admin Console, join policy & HTTPS
+python main.py --no-ip-lock --admin-password mysecret --join-policy muted --tls
 
 # Use an existing Let's Encrypt or mkcert PEM certificate chain
 python main.py --tls-cert fullchain.pem --tls-key privkey.pem
@@ -194,14 +196,14 @@ Campus, corporate, and conference Wi-Fi networks often enable **AP/Client Isolat
 ### Windows
 
 - Works with standard Python 3.11+ (`python main.py`) with no extra installations.
+- **Presentations on Windows:** Supports live **PowerPoint COM** slide sync + file discovery via PowerShell, built-in `BitBlt`/`StretchBlt` DPI-aware active-window previews, and LibreOffice headless thumbnail conversion (auto-detecting `soffice.exe` under `Program Files` as well as `PATH` when `pdftoppm` is available).
 - **Windows Defender Firewall:**
   1. Ensure your Wi-Fi network profile is set to **Private** (Windows Settings → Network & internet → Wi-Fi → Network profile type → **Private**). New Wi-Fi networks often default to **Public**, which blocks incoming LAN connections.
-  2. When Python opens port `41458` for the first time, click **Allow access** in the Windows Security Alert dialog.
-  3. If you prefer an explicit temporary rule in an Administrator PowerShell:
+  2. When running from an Administrator terminal, Phone Slider automatically adds a temporary inbound rule for the active port and removes it on exit. Otherwise, click **Allow access** in the Windows Security Alert dialog or run in an Administrator PowerShell:
      ```powershell
-     New-NetFirewallRule -DisplayName "Phone Slider" -Direction Inbound -Protocol TCP -LocalPort 41458 -Action Allow -Profile Private
+     New-NetFirewallRule -DisplayName "Phone Slider (TCP 41458)" -Direction Inbound -Protocol TCP -LocalPort 41458 -Action Allow -Profile Private
      # Remove when done:
-     Remove-NetFirewallRule -DisplayName "Phone Slider"
+     Remove-NetFirewallRule -DisplayName "Phone Slider (TCP 41458)"
      ```
 - **UAC note:** Windows blocks `SendInput` from controlling elevated (Administrator) windows unless `python` is also running with the same privilege level.
 
@@ -231,8 +233,9 @@ phone_slider/
 │   ├── preview.py              # Event-driven live active-window slide preview capture & ETag cache
 │   ├── qr.py                   # Built-in pure-Python QR code encoder
 │   ├── server.py               # ThreadingHTTPServer (HTTP/HTTPS), WS/SSE & routing
-│   ├── state.py                # Thread-safe ServerState, admin/ban/mute, mouse coalescing
+│   ├── state.py                # Thread-safe ServerState, admin/ban/mute, policies & mouse coalescing
 │   ├── tls.py                  # Custom PEM & automatic ephemeral LAN HTTPS certificate helpers
+│   ├── trust_store.py          # Atomic XDG/AppData JSON persistence for trusted MAC addresses
 │   ├── window_info.py          # Cross-platform active window title/icon inspector
 │   ├── ws.py                   # Pure-Python RFC 6455 WebSocket framing helper
 │   ├── backends/               # Windows SendInput, macOS CGEvent, Linux ydotool/xdotool/wtype, Mock
