@@ -6,8 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-16
+
 ### Added
-- Display Git commit hash alongside semantic version (`1.1.0 (<sha>)`) in `--version`, `--doctor`, startup banner, TUI header, Tray QR window, `slider status`, Web Admin Console, `/api/admin/state`, and PyInstaller standalone binaries (via bundled `_build_info.json` and pure-Python `.git/HEAD` reader).
+- Display Git commit hash alongside semantic version (`1.2.0 (<sha>)`) in `--version`, `--doctor`, startup banner, TUI header, Tray QR window, `slider status`, Web Admin Console, `/api/admin/state`, and PyInstaller standalone binaries (via bundled `_build_info.json` and pure-Python `.git/HEAD` reader).
 
 ### Security
 - Replaced the `sock.bind()` local-host check in `network.py` with kernel interface enumeration (`getifaddrs` / `getaddrinfo`), preventing `net.ipv4.ip_nonlocal_bind=1` from spoofing local host status.
@@ -18,9 +20,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 - Fixed `LogBufferHandler` lock-free rotating spool files, $O(N)$ streaming log export, Windows temp-dir finalizer cleanup, and `Subscription.push(None)` shutdown delivery under full queues.
-- Fixed `ServerState.authorize()` first-admin/join-policy TOCTOU race, ban-time SSE disconnection and pending transfer cancellation, unmuting individually muted clients under global mute, `PointerCoalescer` click-before-move ordering, `PreviewCache` concurrent capture coalescing and matched ETag `304` responses, and `PresentationState` parsed slide preservation and close/load races.
-- Fixed Admin Console log race conditions (`AbortController` + request sequence + **Load newer** paging), in-place Clients card reconciliation, `403` revocation handling, lazy raw JSON formatting, authoritative `is_blacked` sync, `WakeLockSentinel` tracking/release, modal Back-button history sync, coarse touch targets (`>= 44px`), and iOS input auto-zoom prevention.
-- Fixed Linux `ydotoold` stderr pipe drain and GNOME/KDE Wayland non-ASCII clipboard fallback, macOS HID `NSSystemDefined` media keys and UTF-16 surrogate pair chunking, `_SystemAppIndicatorTray` startup cleanup and monotonic status refresh, Windows pre-existing hotspot preservation, POSIX split escape/UTF-8 buffering in TUI (`tui_console.py`), and runtime `assert` statements for `python -O` safety.
+- Fixed `ServerState.authorize()` first-admin/join-policy TOCTOU race, ban-time SSE disconnection and pending transfer cancellation, unmuting individually muted clients under global mute, atomic `_ModeSnapshot` live mode switching, `PointerCoalescer` click-before-move ordering, `PreviewCache` concurrent capture coalescing and matched ETag `304` responses, and `PresentationState` parsed slide preservation and close/load races.
+- Fixed Admin Console log race conditions (`AbortController` + request sequence + **Load newer** paging), stale `"Loading..."` text node in Clients list reconciliation (`childNodes`), `403` revocation handling, lazy raw JSON formatting, authoritative `is_blacked` sync, `WakeLockSentinel` tracking/release, modal Back-button history sync, coarse touch targets (`>= 44px`), and iOS input auto-zoom prevention.
+- Fixed Linux `ydotoold` stderr pipe drain and GNOME/KDE Wayland non-ASCII clipboard fallback, macOS HID `NSSystemDefined` media keys and UTF-16 surrogate pair chunking, `_SystemAppIndicatorTray` startup cleanup and monotonic status refresh, Windows pre-existing hotspot preservation, `--log-file` `FileHandler` cleanup on CLI exit (`WinError 32`), Windows `\\?\` symlink normalization in deck discovery, POSIX split escape/UTF-8 buffering in TUI (`tui_console.py`), and runtime `assert` statements for `python -O` safety.
 
 ### Changed
 - Extracted `src/slider/_security.py` and `src/slider/tui_console.py`, removed dead code (`_was_in_presentation`, `_count_pdf_pages`, `exportLogsToBlob`), tightened Ruff (`PERF`, `S`) and Mypy (`disallow_untyped_defs`, `warn_return_any`), added `Makefile` + `tests/conftest.py`, and upgraded GitHub Actions with least-privilege permissions, pip caching, `mypy src scripts`, `python -O` tests, and `twine check`.
