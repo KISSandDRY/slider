@@ -53,6 +53,22 @@ class VersionSyncTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 0)
         self.assertIn(phone_slider.__version__, out_buf.getvalue())
 
+    def test_resolve_version_reads_meipass_pyproject_in_frozen_bundle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle_dir = Path(tmp)
+            (bundle_dir / "pyproject.toml").write_text(
+                '[project]\nname = "phone-slider"\nversion = "3.2.1"\n',
+                encoding="utf-8",
+            )
+            fake_src = bundle_dir / "site" / "phone_slider" / "__init__.py"
+            fake_src.parent.mkdir(parents=True)
+            fake_src.write_text("", encoding="utf-8")
+            with (
+                patch.object(phone_slider, "__file__", str(fake_src)),
+                patch.object(sys, "_MEIPASS", str(bundle_dir), create=True),
+            ):
+                self.assertEqual(phone_slider._resolve_version(), "3.2.1")
+
 
 if __name__ == "__main__":
     unittest.main()

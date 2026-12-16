@@ -8,6 +8,7 @@ import gzip
 from importlib import resources
 import ipaddress
 import logging
+from pathlib import Path
 import secrets
 import socket
 import sys
@@ -80,7 +81,15 @@ WEB_ASSET_FILES: tuple[str, ...] = (
 
 
 def _load_web_asset(filename: str) -> bytes:
-    return resources.files("phone_slider.web").joinpath(filename).read_bytes()
+    try:
+        return resources.files("phone_slider.web").joinpath(filename).read_bytes()
+    except (FileNotFoundError, ModuleNotFoundError, OSError):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if isinstance(meipass, str | Path):
+            candidate = Path(meipass) / "phone_slider" / "web" / filename
+            if candidate.is_file():
+                return candidate.read_bytes()
+        raise
 
 
 def _window_fingerprint(win: WindowInfo) -> tuple[str, str, int | None, int | None]:

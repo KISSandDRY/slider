@@ -38,6 +38,9 @@ dev = [
     "pytest>=8.0",
     "ruff>=0.8",
 ]
+build = [
+    "pyinstaller>=6.12",
+]
 
 [project.urls]
 Homepage = "https://github.com/KISSandDRY/slider"

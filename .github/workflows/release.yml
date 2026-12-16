@@ -103,18 +103,54 @@ jobs:
       - if: matrix.os == 'ubuntu-latest'
         name: Lint, format, typecheck, and JS syntax check
         run: |
-          ruff check src tests main.py
-          ruff format --check src tests main.py
+          ruff check src tests scripts main.py
+          ruff format --check src tests scripts main.py
           mypy src
           node --check src/phone_slider/web/*.js
       - name: Run unit tests and doctor diagnostics
         run: |
           coverage run -m unittest discover -s tests -v
-          coverage report --skip-covered --fail-under=70
+          coverage report --skip-covered --fail-under=75
           phone-slider --doctor
 
-  build-and-publish:
+  build-binaries:
     needs: [verify-version, verify-release-tests]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install package, optional extras, and PyInstaller
+        run: python -m pip install --upgrade pip && pip install ".[qr,preview,tray]" --group build
+      - name: Build standalone executable
+        run: python scripts/build_exe.py --include-version --output-dir dist-bin
+      - name: Smoke-test standalone executable outside repo
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ needs.verify-version.outputs.version }}
+        run: |
+          BIN_PATH=$(ls dist-bin/phone-slider-* | head -n 1)
+          echo "Testing standalone binary: $BIN_PATH"
+          ABS_BIN=$(python -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve())' "$BIN_PATH")
+          (
+            cd "${RUNNER_TEMP:-/tmp}"
+            VER_OUT=$("$ABS_BIN" --version)
+            echo "Standalone binary reported: $VER_OUT"
+            [ "$VER_OUT" = "phone-slider ${EXPECTED_VERSION}" ]
+            "$ABS_BIN" --doctor
+          )
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.os }}
+          path: dist-bin/*
+
+  build-and-publish:
+    needs: [verify-version, verify-release-tests, build-binaries]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -126,6 +162,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: release-notes
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: binary-*
+          path: dist-binaries
+          merge-multiple: true
       - name: Build sdist and wheel
         run: python -m pip install --upgrade pip build && python -m build
       - name: Smoke-test installed wheel version outside repo
@@ -141,8 +182,10 @@ jobs:
             [ "$VER_OUT" = "phone-slider ${EXPECTED_VERSION}" ]
             /tmp/wheel-test/bin/phone-slider --doctor
           )
-      - name: Generate SHA256 checksums
-        run: (cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS.txt && cat SHA256SUMS.txt)
+      - name: Combine release packages, binaries, and SHA256 checksums
+        run: |
+          cp dist-binaries/* dist/
+          (cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
