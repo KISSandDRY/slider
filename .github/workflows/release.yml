@@ -139,7 +139,7 @@ jobs:
           ABS_BIN=$(python -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve())' "$BIN_PATH")
           (
             cd "${RUNNER_TEMP:-/tmp}"
-            VER_OUT=$("$ABS_BIN" --version)
+            VER_OUT=$("$ABS_BIN" --version | tr -d '\r')
             echo "Standalone binary reported: $VER_OUT"
             [ "$VER_OUT" = "phone-slider ${EXPECTED_VERSION}" ]
             "$ABS_BIN" --doctor

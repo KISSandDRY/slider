@@ -154,6 +154,9 @@ def build_pyinstaller_args(
         args.extend(["--icon", str(icon_path)])
 
     hidden_imports = [
+        "phone_slider.tui",
+        "phone_slider.ctl",
+        "phone_slider.session_file",
         "phone_slider.tray",
         "phone_slider.backends.windows",
         "phone_slider.backends.macos",

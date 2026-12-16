@@ -111,6 +111,8 @@ class CliTests(unittest.TestCase):
         pkg_logger = logging.getLogger("phone_slider")
         handlers_before = list(pkg_logger.handlers)
         with (
+            tempfile.TemporaryDirectory() as tmp_state,
+            patch.dict("os.environ", {"PHONE_SLIDER_STATE_DIR": tmp_state}),
             patch("phone_slider.cli.create_server", side_effect=_wrapping_create_server),
             patch("phone_slider.cli.TemporaryFirewallPort", return_value=fake_fw),
             contextlib.redirect_stdout(out_buf),

@@ -35,6 +35,7 @@ from phone_slider.session_file import (
     read_session_file,
     remove_session_if_pid,
     resolve_loopback_connect_host,
+    terminate_pid,
     write_session_file,
 )
 from phone_slider.state import ServerState
@@ -90,9 +91,18 @@ class SessionFileTests(unittest.TestCase):
             self.assertFalse(sess_path.exists())
 
     def test_is_pid_alive_posix_and_mocked_win32(self) -> None:
-        self.assertTrue(is_pid_alive(os.getpid(), platform="linux"))
-        self.assertFalse(is_pid_alive(-1, platform="linux"))
-        self.assertFalse(is_pid_alive(99999999, platform="linux"))
+        # Native OS check (POSIX os.kill on Unix; OpenProcess/GetExitCodeProcess on Windows)
+        self.assertTrue(is_pid_alive(os.getpid()))
+        self.assertFalse(is_pid_alive(-1))
+
+        # Test POSIX branch via mocked os.kill so Windows never executes CTRL_C_EVENT (signal 0)
+        with patch("phone_slider.session_file.os.kill", return_value=None) as mk_kill:
+            self.assertTrue(is_pid_alive(4242, platform="linux"))
+            mk_kill.assert_called_once_with(4242, 0)
+        with patch("phone_slider.session_file.os.kill", side_effect=ProcessLookupError):
+            self.assertFalse(is_pid_alive(99999999, platform="linux"))
+        with patch("phone_slider.session_file.os.kill", side_effect=PermissionError):
+            self.assertTrue(is_pid_alive(1, platform="linux"))
 
         import ctypes
 
@@ -117,6 +127,15 @@ class SessionFileTests(unittest.TestCase):
             patch.dict(sys.modules, {"ctypes.wintypes": fake_wintypes}),
         ):
             self.assertTrue(is_pid_alive(4444, platform="win32"))
+
+        fake_kernel32.TerminateProcess.return_value = 1
+        with (
+            patch("phone_slider.session_file.sys.platform", "win32"),
+            patch.object(ctypes, "WinDLL", create=True, return_value=fake_kernel32),
+            patch.dict(sys.modules, {"ctypes.wintypes": fake_wintypes}),
+        ):
+            self.assertTrue(terminate_pid(4444))
+            fake_kernel32.TerminateProcess.assert_called_once_with(42, 0)
 
 
 class CtlUnitAndServerIntegrationTests(unittest.TestCase):
