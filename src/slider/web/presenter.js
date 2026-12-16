@@ -984,6 +984,7 @@ export function createPresenterController({
       updatePreviewVisibility();
     },
     isHudEnabled: () => presentationHud,
+    isPointerMode: () => pointerMode,
     isPresenting: () => isPresenting,
     hasEventSource: () => Boolean(eventSource),
     fetchState,

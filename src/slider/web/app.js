@@ -81,13 +81,8 @@ async function reloadRemoteConfig() {
     }
     const config = await resp.json();
     renderControls(config);
-    if (pointerCtrl.isEnabled()) {
-      wsRetryMs = 800;
-      connectControlSocket();
-    } else {
-      disconnectControlSocket();
-    }
-    if (presenterCtrl.isHudEnabled() || pointerCtrl.isEnabled()) {
+    syncPointerSocket();
+    if (presenterCtrl.isHudEnabled() || presenterCtrl.isPointerMode()) {
       presenterCtrl.fetchState();
     }
   } catch (_) {
@@ -331,6 +326,17 @@ const presenterCtrl = createPresenterController({
   },
 });
 
+let lastRenderedConfig = null;
+
+function syncPointerSocket() {
+  if (pointerCtrl.isEnabled()) {
+    wsRetryMs = 800;
+    connectControlSocket();
+  } else {
+    disconnectControlSocket();
+  }
+}
+
 const pointerCtrl = createPointerController({
   sendWs,
   isWsOpen,
@@ -349,6 +355,7 @@ const pointerCtrl = createPointerController({
       connectControlSocket();
     }
   },
+  isTouchDevice: isMobileTouchDevice,
 });
 
 adminCtrl = createAdminController({
@@ -524,7 +531,23 @@ function isMobileTouchDevice() {
   return /Android|iPhone|iPad|iPod|Mobile/i.test(ua) && (navigator.maxTouchPoints || 0) > 0;
 }
 
+const coarsePointerMq =
+  typeof window.matchMedia === "function" ? window.matchMedia("(pointer: coarse)") : null;
+if (coarsePointerMq && typeof coarsePointerMq.addEventListener === "function") {
+  coarsePointerMq.addEventListener("change", () => {
+    if (isAdminRoute || !lastRenderedConfig) {
+      return;
+    }
+    renderControls(lastRenderedConfig);
+    syncPointerSocket();
+    if (presenterCtrl.isHudEnabled() || presenterCtrl.isPointerMode()) {
+      presenterCtrl.fetchState();
+    }
+  });
+}
+
 function renderControls(config) {
+  lastRenderedConfig = config;
   titleEl.textContent = config.title || "Remote";
   document.title = titleEl.textContent;
   swipeConfig = config.swipe || { left: null, right: null };

@@ -298,10 +298,20 @@
   gap: 8px;
 }
 
-.controls[data-mode="remote"] .btn-compact {
+.controls[data-mode="remote"]:not(.compact-footer) .section-compact {
+  flex: 1;
+  gap: var(--gap);
+}
+
+.controls.compact-footer[data-mode="remote"] .btn-compact {
   min-height: 46px;
   padding: 6px 8px;
   font-size: 0.86rem;
+}
+
+.controls[data-mode="remote"]:not(.compact-footer) .btn-compact {
+  min-height: 76px;
+  font-size: 1.05rem;
 }
 
 .controls[data-mode="navigation"] .section-normal {
@@ -640,7 +650,8 @@ body.is-client-muted .jump-options {
     font-size: 1rem;
   }
 
-  .btn-compact {
+  .btn-compact,
+  .controls[data-mode="remote"]:not(.compact-footer) .btn-compact {
     min-height: 44px;
     padding: 6px 10px;
   }

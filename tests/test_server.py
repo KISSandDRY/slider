@@ -1718,6 +1718,108 @@ class ServerTests(unittest.TestCase):
         finally:
             fallback_srv.server_close()
 
+    def test_remote_touchpad_hidden_on_desktop_and_visible_on_mobile(self) -> None:
+        import shutil
+        import subprocess
+
+        st, _hdrs, app_js = self._request("GET", f"/{self.token}/app.js")
+        self.assertEqual(st, 200)
+        app_src = app_js.decode("utf-8")
+        self.assertIn("isTouchDevice: isMobileTouchDevice", app_src)
+        self.assertIn("presenterCtrl.isPointerMode()", app_src)
+
+        node_bin = shutil.which("node")
+        if node_bin is None:
+            return
+
+        web_dir = Path(__file__).resolve().parents[1] / "src" / "slider" / "web"
+        mod_uri = (web_dir / "remote_pad.js").as_uri()
+        js_harness = f"""
+const elements = new Map();
+function makeEl(id) {{
+  const el = {{
+    id,
+    hidden: false,
+    value: "",
+    textContent: "",
+    style: {{}},
+    attrs: {{}},
+    classList: {{ toggle() {{}}, add() {{}}, remove() {{}} }},
+    setAttribute(k, v) {{ this.attrs[k] = String(v); }},
+    addEventListener() {{}},
+    focus() {{}},
+    blur() {{}},
+    querySelector() {{ return null; }},
+    querySelectorAll() {{ return []; }},
+  }};
+  elements.set(id, el);
+  return el;
+}}
+globalThis.document = {{
+  getElementById(id) {{
+    return elements.get(id) || makeEl(id);
+  }},
+}};
+globalThis.window = {{ addEventListener() {{}} }};
+globalThis.localStorage = {{ getItem() {{ return null; }}, setItem() {{}} }};
+const {{ createPointerController }} = await import({json.dumps(mod_uri)});
+
+let isTouch = false;
+let openedModal = null;
+const ctrl = createPointerController({{
+  sendWs: () => false,
+  isWsOpen: () => false,
+  postJson: async () => ({{}}),
+  postFastMouse: async () => true,
+  setStatus: () => {{}},
+  haptic: () => {{}},
+  openModal: (m) => {{ openedModal = m; m.hidden = false; }},
+  closeModal: (m) => {{ m.hidden = true; }},
+  isTouchDevice: () => isTouch,
+}});
+
+const panel = elements.get("pointer-panel");
+const kbdBtn = elements.get("kbd-toggle-btn");
+const kbdDrawer = elements.get("kbd-drawer");
+const laserModal = elements.get("laser-modal");
+laserModal.hidden = true;
+
+// Desktop browser in remote mode: touchpad & keyboard drawer stay hidden
+ctrl.applyConfig({{ pointer_mode: true, scroll_mode: "natural" }});
+if (!panel.hidden || !kbdBtn.hidden || !kbdDrawer.hidden || ctrl.isEnabled()) {{
+  throw new Error("Expected touchpad UI hidden on desktop browser");
+}}
+
+// Desktop browser in presentation mode: laser modal must not open
+ctrl.applyConfig({{ pointer_mode: false, scroll_mode: "natural" }});
+ctrl.openLaserModal(null);
+if (openedModal !== null || !laserModal.hidden) {{
+  throw new Error("Expected laser modal blocked on desktop browser");
+}}
+
+// Mobile touch device in remote mode: touchpad & keyboard toggle appear
+isTouch = true;
+ctrl.applyConfig({{ pointer_mode: true, scroll_mode: "natural" }});
+if (panel.hidden || kbdBtn.hidden || !ctrl.isEnabled()) {{
+  throw new Error("Expected touchpad UI visible on mobile touch device");
+}}
+
+// Mobile touch device in presentation mode: laser modal allowed
+ctrl.applyConfig({{ pointer_mode: false, scroll_mode: "natural" }});
+ctrl.openLaserModal(null);
+if (laserModal.hidden || !ctrl.isEnabled()) {{
+  throw new Error("Expected laser modal open on mobile touch device");
+}}
+"""
+        proc = subprocess.run(
+            [node_bin, "--input-type=module", "-e", js_harness],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"Node harness failed: {proc.stderr or proc.stdout}")
+
 
 if __name__ == "__main__":
     unittest.main()

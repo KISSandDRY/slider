@@ -16,6 +16,7 @@ export function createPointerController({
   closeModal,
   onLaserOpen,
   onTouchEnsureWs,
+  isTouchDevice = () => true,
 }) {
   const pointerPanel = document.getElementById("pointer-panel");
   const pointerSurface = document.getElementById("pointer-surface");
@@ -40,6 +41,7 @@ export function createPointerController({
   let pointerMode = false;
   let scrollMode = "natural";
   let currentSpeed = 1.5;
+  const canUseTouchPointer = () => Boolean(pointerMode && isTouchDevice());
 
   function setScrollMode(mode, { persist = true } = {}) {
     scrollMode = mode === "regular" ? "regular" : "natural";
@@ -553,6 +555,7 @@ export function createPointerController({
   return {
     applyConfig(config) {
       pointerMode = Boolean(config.pointer_mode);
+      const canShowTouchpad = canUseTouchPointer();
       let savedScroll = null;
       let savedSpeed = null;
       try {
@@ -562,18 +565,18 @@ export function createPointerController({
       setScrollMode(savedScroll || config.scroll_mode || "natural", { persist: false });
       setPointerSpeed(savedSpeed || "1.5", { persist: false });
 
-      kbdToggleBtn.hidden = !pointerMode;
-      if (!pointerMode) {
+      kbdToggleBtn.hidden = !canShowTouchpad;
+      if (!canShowTouchpad) {
         kbdDrawer.hidden = true;
         kbdToggleBtn.setAttribute("aria-pressed", "false");
       }
-      pointerPanel.hidden = !pointerMode;
+      pointerPanel.hidden = !canShowTouchpad;
       if (pointerMode && laserModal && !laserModal.hidden) {
         closeModal(laserModal);
       }
     },
     openLaserModal(triggerEl) {
-      if (pointerMode || !laserModal) {
+      if (pointerMode || !laserModal || !isTouchDevice()) {
         return;
       }
       openModal(laserModal, triggerEl);
@@ -581,7 +584,7 @@ export function createPointerController({
         onLaserOpen();
       }
     },
-    isEnabled: () => pointerMode || Boolean(laserModal && !laserModal.hidden),
+    isEnabled: () => canUseTouchPointer() || Boolean(laserModal && !laserModal.hidden),
     isModalOpen: () => Boolean(laserModal && !laserModal.hidden),
     modalElement: laserModal,
     hideAll() {
