@@ -329,6 +329,9 @@ class CtlUnitAndServerIntegrationTests(unittest.TestCase):
         self.assertEqual(src.set_mode("navigation"), "navigation")
         snap = src.get_snapshot()
         self.assertEqual(snap["mode"], "navigation")
+        page = src.get_logs_page(limit=10)
+        self.assertTrue(page["ok"])
+        self.assertIn("has_older", page)
         src.request_shutdown()
         self.assertTrue(self.shutdown_called.wait(timeout=1.0))
 

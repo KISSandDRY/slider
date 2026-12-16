@@ -366,6 +366,25 @@ class DirectStateSource:
             snap["tls_sha256"] = self._tls_fingerprint
         return snap
 
+    def get_logs_page(
+        self,
+        *,
+        since: int = 0,
+        before: int = 0,
+        from_start: bool = False,
+        min_level: str = "ALL",
+        query: str = "",
+        limit: int = 250,
+    ) -> dict[str, Any]:
+        return self._server.state.log_buffer.snapshot_page(
+            since=since,
+            before=before,
+            from_start=from_start,
+            min_level=min_level,
+            query=query,
+            limit=limit,
+        )
+
     def get_logs(
         self, *, since: int = 0, min_level: str = "ALL", limit: int = 300
     ) -> tuple[list[dict[str, Any]], int]:
@@ -727,6 +746,15 @@ class SliderTUI:
         self.log_wrap = True
         self.log_x_offset = 0
         self.log_scroll_offset = 0
+        self.log_has_older = False
+        self.log_has_newer = False
+        self.log_total_count = 0
+        self._log_nav_request: str | None = None
+        self._last_log_width = 80
+        self._last_log_mod_w = 12
+        self._last_log_total_rows = 0
+        self._last_log_list_rows = 24
+        self._last_entry_row_counts: dict[int, int] = {}
         self.selected_client_idx = 0
         self.command_active = False
         self.search_active = False
@@ -752,11 +780,16 @@ class SliderTUI:
         self.status_message = msg
         self.status_expires_at = time.monotonic() + ttl_s
 
+    def _reset_log_scroll(self) -> None:
+        self.log_scroll_offset = 0
+        if self.log_has_newer:
+            self._log_nav_request = "live"
+
     def _step_tab(self, delta: int) -> bool:
         idx = _TAB_ORDER.index(self.view) if self.view in _TAB_ORDER else 0
         self.view = _TAB_ORDER[(idx + delta) % len(_TAB_ORDER)]
         if self.view == "logs":
-            self.log_scroll_offset = 0
+            self._reset_log_scroll()
         return True
 
     def _filter_logs(self, logs: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -870,6 +903,9 @@ class SliderTUI:
                 cleared = self.source.clear_logs()
                 self.log_scroll_offset = 0
                 self.log_x_offset = 0
+                self.log_has_older = False
+                self.log_has_newer = False
+                self._log_nav_request = "live"
                 return f"Cleared {cleared} log entries."
             if cmd in ("wrap", "nowrap"):
                 self.log_wrap = cmd == "wrap"
@@ -1020,6 +1056,7 @@ class SliderTUI:
                     self.log_query = raw.strip()
                     self.view = "logs"
                     self.log_scroll_offset = 0
+                    self._log_nav_request = "live"
                     self.set_toast(
                         f"Log filter: {self.log_query!r}"
                         if self.log_query
@@ -1051,6 +1088,7 @@ class SliderTUI:
         if key == "ESC" and self.view == "logs" and self.log_query:
             self.log_query = ""
             self.log_scroll_offset = 0
+            self._log_nav_request = "live"
             self.set_toast("Cleared log search filter.")
             return True
 
@@ -1062,7 +1100,7 @@ class SliderTUI:
         if key in _TAB_HOTKEYS:
             self.view = _TAB_HOTKEYS[key]
             if self.view == "logs":
-                self.log_scroll_offset = 0
+                self._reset_log_scroll()
             return True
 
         if key in ("o", "O"):
@@ -1139,9 +1177,11 @@ class SliderTUI:
                 return True
             if key in ("HOME", "g"):
                 self.log_scroll_offset = 10**9
+                if self.log_has_older:
+                    self._log_nav_request = "top"
                 return True
             if key in ("END", "G"):
-                self.log_scroll_offset = 0
+                self._reset_log_scroll()
                 return True
 
         if self.view == "clients":
@@ -1469,7 +1509,7 @@ class SliderTUI:
             out.append(_clip_line(f"{left_pad}{qline}", width))
         return out
 
-    def _render_logs_view(self, width: int, body_height: int, logs: list[dict[str, Any]]) -> list[str]:
+    def _format_log_entry(self, entry: dict[str, Any], width: int, mod_col_w: int) -> list[str]:
         level_colors = {
             "DEBUG": _DIM,
             "INFO": _GREEN,
@@ -1477,6 +1517,49 @@ class SliderTUI:
             "ERROR": _RED,
             "CRITICAL": _RED,
         }
+        ts = str(entry.get("ts", ""))
+        lvl = str(entry.get("level", "INFO"))
+        mod = str(entry.get("logger", "") or "-")
+        msg = str(entry.get("message", ""))
+        clr = level_colors.get(lvl, "")
+        lvl_tag = f"[{lvl[:5]:5s}]"
+        mod_pad = mod + (" " * max(0, mod_col_w - _display_width(mod)))
+        prefix = f"{_DIM}{ts:8s}{_RESET} {clr}{lvl_tag}{_RESET} {_CYAN}{mod_pad}{_RESET} "
+        prefix_w = _ansi_len(prefix)
+
+        if not self.log_wrap:
+            msg_w = max(8, width - prefix_w)
+            if width - prefix_w < 16:
+                return [
+                    _clip_line(prefix.rstrip(), width),
+                    "  " + _slice_cells(msg, self.log_x_offset, max(8, width - 2)),
+                ]
+            return [_clip_line(prefix + _slice_cells(msg, self.log_x_offset, msg_w), width)]
+
+        out_lines: list[str] = []
+        msg_avail = width - prefix_w
+        if msg_avail >= 24:
+            wrapped = _wrap_cells(msg, msg_avail)
+            cont_indent = (" " * min(17, prefix_w)) + f"{_DIM}|{_RESET} "
+            cont_avail = max(12, width - _ansi_len(cont_indent))
+            out_lines.append(_clip_line(prefix + wrapped[0], width))
+            if len(wrapped) > 1:
+                rest_text = " ".join(wrapped[1:]) if "\n" not in msg else "\n".join(wrapped[1:])
+                for cont in _wrap_cells(rest_text, cont_avail):
+                    out_lines.append(_clip_line(cont_indent + cont, width))
+        else:
+            out_lines.append(_clip_line(prefix.rstrip(), width))
+            for cont in _wrap_cells(msg, max(12, width - 2)):
+                out_lines.append(_clip_line("  " + cont, width))
+        return out_lines
+
+    def count_entry_rows(self, entries: list[dict[str, Any]]) -> int:
+        """Count wrapped visual lines *entries* would occupy at the latest log viewport width."""
+        return sum(
+            len(self._format_log_entry(e, self._last_log_width, self._last_log_mod_w)) for e in entries
+        )
+
+    def _render_logs_view(self, width: int, body_height: int, logs: list[dict[str, Any]]) -> list[str]:
         filtered = self._filter_logs(logs)
         pills = []
         for lvl in LOG_LEVELS:
@@ -1487,11 +1570,14 @@ class SliderTUI:
                 pills.append(f"{_DIM}[{short}]{_RESET}")
         lvl_bar = " ".join(pills)
         query_chip = f"  {_BG_BADGE_YELLOW} /{self.log_query} {_RESET}" if self.log_query else ""
-        tail_badge = (
-            f"{_BRIGHT_GREEN}[LIVE]{_RESET}"
-            if self.log_scroll_offset == 0
-            else f"{_YELLOW}[+{self.log_scroll_offset}]{_RESET}"
-        )
+        if self.log_scroll_offset == 0 and not self.log_has_newer:
+            tail_badge = f"{_BRIGHT_GREEN}[LIVE]{_RESET}"
+        elif self.log_has_newer:
+            tail_badge = f"{_YELLOW}[HIST +{self.log_scroll_offset}]{_RESET}"
+        elif self.log_has_older:
+            tail_badge = f"{_YELLOW}[+{self.log_scroll_offset} ^more]{_RESET}"
+        else:
+            tail_badge = f"{_YELLOW}[+{self.log_scroll_offset}]{_RESET}"
         mode_badge = (
             f"{_DIM}WRAP{_RESET}"
             if self.log_wrap
@@ -1501,9 +1587,14 @@ class SliderTUI:
                 else f"{_DIM}1-LINE{_RESET}"
             )
         )
+        total_hint = (
+            f"{len(filtered)}/{self.log_total_count}"
+            if (not self.log_query and self.log_total_count > len(filtered))
+            else f"{len(filtered)}"
+        )
         left_hdr = (
             f"{_BOLD}Server Logs{_RESET}  {lvl_bar}{query_chip}  "
-            f"{_DIM}({len(filtered)}){_RESET}  {mode_badge}"
+            f"{_DIM}({total_hint}){_RESET}  {mode_badge}"
         )
         hdr_gap = width - _ansi_len(left_hdr) - _ansi_len(tail_badge)
         header = (
@@ -1513,7 +1604,11 @@ class SliderTUI:
         )
 
         list_rows = max(1, body_height - 1)
+        self._last_log_width = width
+        self._last_log_list_rows = list_rows
         if not filtered:
+            self._last_log_total_rows = 0
+            self._last_entry_row_counts = {}
             if self.log_query:
                 empty_msg = f"No log entries matching level={self.log_level!r} and /{self.log_query}. Press [Esc] to clear search."
             else:
@@ -1523,48 +1618,21 @@ class SliderTUI:
         mod_col_w = min(
             28, max((_display_width(str(e.get("logger") or "-")) for e in filtered), default=10)
         )
+        self._last_log_mod_w = mod_col_w
         visual_lines: list[str] = []
+        row_counts: dict[int, int] = {}
         for entry in filtered:
-            ts = str(entry.get("ts", ""))
-            lvl = str(entry.get("level", "INFO"))
-            mod = str(entry.get("logger", "") or "-")
-            msg = str(entry.get("message", ""))
-            clr = level_colors.get(lvl, "")
-            lvl_tag = f"[{lvl[:5]:5s}]"
-            mod_pad = mod + (" " * max(0, mod_col_w - _display_width(mod)))
-            prefix = f"{_DIM}{ts:8s}{_RESET} {clr}{lvl_tag}{_RESET} {_CYAN}{mod_pad}{_RESET} "
-            prefix_w = _ansi_len(prefix)
-
-            if not self.log_wrap:
-                msg_w = max(8, width - prefix_w)
-                if width - prefix_w < 16:
-                    visual_lines.append(_clip_line(prefix.rstrip(), width))
-                    visual_lines.append("  " + _slice_cells(msg, self.log_x_offset, max(8, width - 2)))
-                else:
-                    visual_lines.append(
-                        _clip_line(prefix + _slice_cells(msg, self.log_x_offset, msg_w), width)
-                    )
-                continue
-
-            msg_avail = width - prefix_w
-            if msg_avail >= 24:
-                wrapped = _wrap_cells(msg, msg_avail)
-                cont_indent = (" " * min(17, prefix_w)) + f"{_DIM}|{_RESET} "
-                cont_avail = max(12, width - _ansi_len(cont_indent))
-                visual_lines.append(_clip_line(prefix + wrapped[0], width))
-                if len(wrapped) > 1:
-                    rest_text = " ".join(wrapped[1:]) if "\n" not in msg else "\n".join(wrapped[1:])
-                    for cont in _wrap_cells(rest_text, cont_avail):
-                        visual_lines.append(_clip_line(cont_indent + cont, width))
-            else:
-                visual_lines.append(_clip_line(prefix.rstrip(), width))
-                cont_indent = "  "
-                for cont in _wrap_cells(msg, max(12, width - 2)):
-                    visual_lines.append(_clip_line(cont_indent + cont, width))
+            lines_for_entry = self._format_log_entry(entry, width, mod_col_w)
+            seq_key = int(entry.get("seq", entry.get("id", 0)) or 0)
+            if seq_key:
+                row_counts[seq_key] = len(lines_for_entry)
+            visual_lines.extend(lines_for_entry)
 
         total = len(visual_lines)
         max_offset = max(0, total - list_rows)
         self.log_scroll_offset = min(self.log_scroll_offset, max_offset)
+        self._last_log_total_rows = total
+        self._last_entry_row_counts = row_counts
         end_idx = total - self.log_scroll_offset
         start_idx = max(0, end_idx - list_rows)
         return [header, *visual_lines[start_idx:end_idx]]
@@ -1628,6 +1696,130 @@ class SliderTUI:
         return out
 
 
+TUI_LOG_WINDOW_SIZE = 500
+TUI_LOG_PAGE_SIZE = 250
+
+
+class _PagedLogWindow:
+    """Bounded sliding log window that lazily pages older/newer history into constant TUI RAM."""
+
+    def __init__(
+        self,
+        *,
+        window_size: int = TUI_LOG_WINDOW_SIZE,
+        page_size: int = TUI_LOG_PAGE_SIZE,
+    ) -> None:
+        self.window_size = max(20, window_size)
+        self.page_size = max(10, min(self.window_size, page_size))
+        self.entries: list[dict[str, Any]] = []
+        self.has_older = False
+        self.has_newer = False
+        self.total_count = 0
+        self.latest_seq = 0
+        self.generation = -1
+        self._level = ""
+        self._query = ""
+
+    def _apply_reset_page(self, page: dict[str, Any], *, level: str, query: str) -> None:
+        self.entries = list(page.get("entries") or [])[-self.window_size :]
+        self.has_older = bool(page.get("has_older", False))
+        self.has_newer = bool(page.get("has_newer", False))
+        self.total_count = int(page.get("total_count", len(self.entries)))
+        self.latest_seq = int(page.get("latest_seq", 0))
+        self.generation = int(page.get("generation", 0))
+        self._level = level
+        self._query = query
+
+    def sync(self, source: TuiDataSource, tui: SliderTUI) -> list[dict[str, Any]]:
+        """Update bounded log slice for *tui* via incremental tailing or bidirectional paging."""
+        page_fn = getattr(source, "get_logs_page", None)
+        if not callable(page_fn):
+            rows, _ = source.get_logs(since=0, min_level=tui.log_level, limit=self.window_size)
+            self.entries = list(rows)[-self.window_size :]
+            tui.log_has_older = False
+            tui.log_has_newer = False
+            tui.log_total_count = len(self.entries)
+            return self.entries
+
+        level = tui.log_level
+        query = tui.log_query
+        nav = tui._log_nav_request
+        tui._log_nav_request = None
+
+        if nav == "top":
+            page = page_fn(from_start=True, min_level=level, query=query, limit=self.page_size)
+            self._apply_reset_page(page, level=level, query=query)
+            tui.log_scroll_offset = 10**9
+        elif nav == "live" or level != self._level or query != self._query or self.generation < 0:
+            page = page_fn(since=0, min_level=level, query=query, limit=self.page_size)
+            self._apply_reset_page(page, level=level, query=query)
+        elif (
+            self.has_older
+            and self.entries
+            and tui.log_scroll_offset > 0
+            and (tui._last_log_total_rows - tui.log_scroll_offset - tui._last_log_list_rows) <= 15
+        ):
+            oldest_seq = int(self.entries[0].get("seq", 0))
+            page = page_fn(before=oldest_seq, min_level=level, query=query, limit=self.page_size)
+            older = list(page.get("entries") or [])
+            self.has_older = bool(page.get("has_older", False))
+            self.total_count = int(page.get("total_count", self.total_count))
+            if older:
+                self.entries = older + self.entries
+                if len(self.entries) > self.window_size:
+                    dropped = self.entries[self.window_size :]
+                    self.entries = self.entries[: self.window_size]
+                    self.has_newer = True
+                    dropped_rows = sum(
+                        tui._last_entry_row_counts.get(int(e.get("seq", 0)), 1) for e in dropped
+                    )
+                    tui.log_scroll_offset = max(0, tui.log_scroll_offset - dropped_rows)
+        elif self.has_newer and self.entries and tui.log_scroll_offset <= 15:
+            newest_seq = int(self.entries[-1].get("seq", 0))
+            page = page_fn(
+                since=newest_seq,
+                from_start=True,
+                min_level=level,
+                query=query,
+                limit=self.page_size,
+            )
+            newer = list(page.get("entries") or [])
+            self.has_newer = bool(page.get("has_newer", False))
+            self.total_count = int(page.get("total_count", self.total_count))
+            self.latest_seq = max(self.latest_seq, int(page.get("latest_seq", self.latest_seq)))
+            if newer:
+                added_rows = tui.count_entry_rows(newer)
+                self.entries.extend(newer)
+                tui.log_scroll_offset += added_rows
+                if len(self.entries) > self.window_size:
+                    self.entries = self.entries[-self.window_size :]
+                    self.has_older = True
+        elif not self.has_newer:
+            page = page_fn(since=self.latest_seq, min_level=level, query=query, limit=self.page_size)
+            gen = int(page.get("generation", self.generation))
+            if gen != self.generation:
+                reset_page = page_fn(since=0, min_level=level, query=query, limit=self.page_size)
+                self._apply_reset_page(reset_page, level=level, query=query)
+                tui.log_scroll_offset = 0
+            else:
+                last_seq = int(self.entries[-1].get("seq", 0)) if self.entries else 0
+                new_entries = [e for e in (page.get("entries") or []) if int(e.get("seq", 0)) > last_seq]
+                self.total_count = int(page.get("total_count", self.total_count))
+                self.latest_seq = max(self.latest_seq, int(page.get("latest_seq", self.latest_seq)))
+                if new_entries:
+                    if tui.log_scroll_offset > 0:
+                        tui.log_scroll_offset += tui.count_entry_rows(new_entries)
+                    self.entries.extend(new_entries)
+                    if len(self.entries) > self.window_size:
+                        self.entries = self.entries[-self.window_size :]
+                        self.has_older = True
+
+        tui.log_has_older = self.has_older
+        tui.log_has_newer = self.has_newer
+        tui.log_total_count = self.total_count
+        return self.entries
+
+
 def run_tui_loop(
     source: TuiDataSource,
     *,
@@ -1640,6 +1832,7 @@ def run_tui_loop(
 ) -> bool:
     """Run the interactive TUI event loop cleanly; return True if detached rather than stopping."""
     tui = SliderTUI(source, initial_view=initial_view)
+    log_window = _PagedLogWindow()
     io_ctx = console or _ConsoleIO()
     silencer_ctx = _SilencedStreamHandlers([]) if silence_logging else contextlib.nullcontext()
 
@@ -1661,7 +1854,7 @@ def run_tui_loop(
                 try:
                     cached_snap = source.get_snapshot()
                     if tui.view == "logs":
-                        cached_logs, _ = source.get_logs(since=0, min_level=tui.log_level, limit=300)
+                        cached_logs = log_window.sync(source, tui)
                 except Exception as exc:
                     tui.set_toast(f"Connection error: {exc}", ttl_s=3.0)
                     if source.supports_detach:

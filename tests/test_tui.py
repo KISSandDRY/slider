@@ -22,6 +22,7 @@ from slider.tui import (
     SliderTUI,
     _ConsoleIO,
     _display_width,
+    _PagedLogWindow,
     _SilencedStreamHandlers,
     _strip_ansi,
     run_tui_loop,
@@ -669,6 +670,65 @@ class TuiWidgetAndLoopTests(unittest.TestCase):
         self.assertTrue(
             run_tui_loop(err_src, console=err_console, silence_logging=False)  # type: ignore[arg-type]
         )
+
+    def test_paged_log_window_handles_more_than_300_logs_with_bounded_ram(self) -> None:
+        from slider.log_buffer import LogBufferHandler
+
+        buf = LogBufferHandler(maxlen=25, spool_max_bytes=65536)
+        state = ServerState(RemoteConfig(port=0, token="tui-tok"), MockBackend(), log_buffer=buf)
+        srv = SliderHTTPServer(("127.0.0.1", 0), state)
+        try:
+            for idx in range(1, 121):
+                buf.emit(
+                    logging.LogRecord(
+                        "slider.paging", logging.INFO, __file__, idx, f"Entry number {idx}", (), None
+                    )
+                )
+            src = DirectStateSource(srv, remote_url="http://127.0.0.1/tui-tok/")
+            tui = SliderTUI(src, initial_view="logs", unicode_blocks=True)
+            win = _PagedLogWindow(window_size=40, page_size=20)
+
+            # Initial sync pulls latest 20 while total retained is 120
+            entries = win.sync(src, tui)
+            self.assertEqual(len(entries), 20)
+            self.assertEqual([e["seq"] for e in entries], list(range(101, 121)))
+            self.assertTrue(tui.log_has_older)
+            self.assertFalse(tui.log_has_newer)
+            self.assertEqual(tui.log_total_count, 120)
+
+            # Render once so viewport metrics populate, then simulate scrolling up near top repeatedly
+            tui.render_frame(width=100, height=20, snap=src.get_snapshot(), logs=entries)
+            tui.log_scroll_offset = 100  # forces next sync to load older page
+            entries = win.sync(src, tui)
+            self.assertEqual(len(entries), 40)
+            self.assertEqual(entries[0]["seq"], 81)
+
+            # Load yet another older page -> bounded window drops newest end cleanly and enables has_newer
+            tui.render_frame(width=100, height=20, snap=src.get_snapshot(), logs=entries)
+            tui.log_scroll_offset = 100
+            entries = win.sync(src, tui)
+            self.assertEqual(len(entries), 40)
+            self.assertEqual(entries[0]["seq"], 61)
+            self.assertTrue(tui.log_has_newer)
+
+            # Pressing 'g' sets top nav request -> jumps straight to entry #1 cleanly in O(1) window
+            tui.handle_key("g")
+            entries = win.sync(src, tui)
+            self.assertEqual(entries[0]["seq"], 1)
+            self.assertFalse(tui.log_has_older)
+            self.assertTrue(tui.log_has_newer)
+
+            # Scrolling back down loads newer forward cleanly, and 'G' snaps back to live
+            tui.render_frame(width=100, height=20, snap=src.get_snapshot(), logs=entries)
+            tui.log_scroll_offset = 0
+            entries = win.sync(src, tui)
+            self.assertGreater(entries[-1]["seq"], 20)
+            tui.handle_key("G")
+            entries = win.sync(src, tui)
+            self.assertEqual(entries[-1]["seq"], 120)
+            self.assertFalse(tui.log_has_newer)
+        finally:
+            srv.server_close()
 
 
 if __name__ == "__main__":

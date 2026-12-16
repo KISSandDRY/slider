@@ -424,6 +424,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _main_with_parsed_args(args, raw_argv, early_log_buffer)
     finally:
         logging.getLogger("slider").removeHandler(early_log_buffer)
+        early_log_buffer.close()
 
 
 def _main_with_parsed_args(

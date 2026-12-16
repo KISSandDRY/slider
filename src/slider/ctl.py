@@ -16,6 +16,7 @@ import subprocess
 import sys
 import time
 from typing import IO, Any
+from urllib.parse import urlencode
 
 from .config import MODE_ALIASES
 from .log_buffer import LOG_LEVELS
@@ -147,13 +148,32 @@ class LoopbackControlClient:
     def get_state(self) -> dict[str, Any]:
         return self._request_json("GET", "api/admin/state")
 
+    def get_logs_page(
+        self,
+        *,
+        since: int = 0,
+        before: int = 0,
+        from_start: bool = False,
+        level: str = "ALL",
+        query: str = "",
+        limit: int = 250,
+    ) -> dict[str, Any]:
+        params = urlencode(
+            {
+                "since": since,
+                "before": before,
+                "from_start": "1" if from_start else "0",
+                "level": level,
+                "q": query,
+                "limit": limit,
+            }
+        )
+        return self._request_json("GET", f"api/admin/logs?{params}")
+
     def get_logs(
         self, *, since: int = 0, level: str = "ALL", limit: int = 200
     ) -> tuple[list[dict[str, Any]], int]:
-        data = self._request_json(
-            "GET",
-            f"api/admin/logs?since={since}&level={level}&limit={limit}",
-        )
+        data = self.get_logs_page(since=since, level=level, limit=limit)
         entries = data.get("entries")
         latest = int(data.get("latest_seq", since))
         return (entries if isinstance(entries, list) else []), latest
@@ -237,6 +257,25 @@ class HttpDaemonSource:
         if not snap.get("tls_sha256") and self.client.session.tls_sha256:
             snap["tls_sha256"] = self.client.session.tls_sha256
         return snap
+
+    def get_logs_page(
+        self,
+        *,
+        since: int = 0,
+        before: int = 0,
+        from_start: bool = False,
+        min_level: str = "ALL",
+        query: str = "",
+        limit: int = 250,
+    ) -> dict[str, Any]:
+        return self.client.get_logs_page(
+            since=since,
+            before=before,
+            from_start=from_start,
+            level=min_level,
+            query=query,
+            limit=limit,
+        )
 
     def get_logs(
         self, *, since: int = 0, min_level: str = "ALL", limit: int = 300

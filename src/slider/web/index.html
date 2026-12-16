@@ -317,6 +317,14 @@
             <button id="admin-logs-export-btn" class="mini-btn" type="button">Download</button>
             <button id="admin-logs-clear-btn" class="mini-btn" type="button">Clear</button>
           </div>
+          <div id="admin-logs-meta" class="logs-meta-bar">
+            <span id="admin-logs-count" class="logs-count-label"></span>
+            <div class="logs-meta-actions">
+              <button id="admin-logs-older-btn" class="mini-btn" type="button" hidden>Load older</button>
+              <button id="admin-logs-top-btn" class="mini-btn" type="button" hidden>Oldest</button>
+              <button id="admin-logs-live-btn" class="mini-btn primary" type="button" hidden>↓ Live</button>
+            </div>
+          </div>
           <div id="admin-logs-feed" class="log-feed" role="log" aria-live="polite">Loading logs...</div>
         </div>
       </div>

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from datetime import datetime
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs
@@ -39,14 +40,65 @@ def handle_admin_get(
         except ValueError:
             since = 0
         try:
-            limit = int(qs.get("limit", ["200"])[0])
+            before = int(qs.get("before", ["0"])[0])
         except ValueError:
-            limit = 200
+            before = 0
+        try:
+            limit = int(qs.get("limit", ["250"])[0])
+        except ValueError:
+            limit = 250
+        from_start = qs.get("from_start", ["0"])[0].strip().lower() in ("1", "true", "yes")
         level = qs.get("level", ["ALL"])[0]
-        entries, latest_seq = state.log_buffer.snapshot(since=since, min_level=level, limit=limit)
+        query_text = qs.get("q", [""])[0]
+        page = state.log_buffer.snapshot_page(
+            since=since,
+            before=before,
+            from_start=from_start,
+            min_level=level,
+            query=query_text,
+            limit=limit,
+        )
         handler._send_json(
             HTTPStatus.OK,
-            {"ok": True, "entries": entries, "latest_seq": latest_seq},
+            {"ok": True, **page},
+            send_body=send_body,
+        )
+        return True
+
+    if subpath == ["api", "admin", "logs", "export"]:
+        if not handler._require_admin(send_body=send_body):
+            return True
+        qs = parse_qs(query)
+        level = qs.get("level", ["ALL"])[0]
+        query_text = qs.get("q", [""])[0]
+        stamp = datetime.now().strftime("%Y-%m-%d-%H%M")
+
+        def _stream_log_chunks() -> Iterator[bytes]:
+            cursor = 0
+            while True:
+                page = state.log_buffer.snapshot_page(
+                    since=cursor,
+                    from_start=True,
+                    min_level=level,
+                    query=query_text,
+                    limit=400,
+                )
+                entries = page["entries"]
+                if not entries:
+                    break
+                lines = [
+                    f"{e.get('ts', '')} [{e.get('level', 'INFO')}] "
+                    f"{f'{mod}: ' if (mod := e.get('logger')) else ''}{e.get('message', '')}\n"
+                    for e in entries
+                ]
+                yield "".join(lines).encode("utf-8")
+                cursor = int(entries[-1]["seq"])
+                if not page["has_newer"]:
+                    break
+
+        handler._send_chunked_text_stream(
+            _stream_log_chunks(),
+            content_disposition=f'attachment; filename="slider-{stamp}.log"',
             send_body=send_body,
         )
         return True

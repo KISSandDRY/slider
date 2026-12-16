@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 import contextlib
 import errno
 import gzip
@@ -217,6 +217,11 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             return None
         return data if isinstance(data, dict) else None
 
+    def _send_security_headers(self) -> None:
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", _CSP_HEADER)
+
     def _send_bytes(
         self,
         status: HTTPStatus,
@@ -256,14 +261,46 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             if extra_headers:
                 for hdr_k, hdr_v in extra_headers.items():
                     self.send_header(hdr_k, hdr_v)
-            self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Security-Policy", _CSP_HEADER)
+            self._send_security_headers()
             self.end_headers()
             if send_body and out_body:
                 self.wfile.write(out_body)
         except (BrokenPipeError, ConnectionResetError, ssl.SSLError, OSError):
             logger.debug("Client disconnected before response completed (%s)", self.client_address[0])
+
+    def _send_chunked_text_stream(
+        self,
+        chunks: Iterable[bytes],
+        *,
+        content_type: str = "text/plain; charset=utf-8",
+        content_disposition: str | None = None,
+        send_body: bool = True,
+    ) -> None:
+        try:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Cache-Control", "no-store")
+            if content_disposition:
+                self.send_header("Content-Disposition", content_disposition)
+            if send_body:
+                self.send_header("Transfer-Encoding", "chunked")
+            else:
+                self.send_header("Content-Length", "0")
+            self._send_security_headers()
+            self.end_headers()
+            if not send_body:
+                return
+            for chunk in chunks:
+                if not chunk:
+                    continue
+                self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii"))
+                self.wfile.write(chunk)
+                self.wfile.write(b"\r\n")
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ssl.SSLError, OSError):
+            self.close_connection = True
+            logger.debug("Client disconnected during log export (%s)", self.client_address[0])
 
     def _is_same_origin(self) -> bool:
         sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()

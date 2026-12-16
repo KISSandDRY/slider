@@ -1820,6 +1820,222 @@ if (laserModal.hidden || !ctrl.isEnabled()) {{
         )
         self.assertEqual(proc.returncode, 0, f"Node harness failed: {proc.stderr or proc.stdout}")
 
+    def test_log_buffer_spool_pagination_search_rotation_and_export(self) -> None:
+        import logging
+
+        from slider.log_buffer import LogBufferHandler
+
+        buf = LogBufferHandler(maxlen=15, spool_max_bytes=4096)
+        try:
+            for idx in range(1, 101):
+                lvl = logging.ERROR if idx == 22 else logging.INFO
+                msg = f"Event #{idx} payload={'SPECIAL_NEEDLE' if idx == 22 else 'ok'}"
+                rec = logging.LogRecord("slider.test", lvl, __file__, idx, msg, (), None)
+                buf.emit(rec)
+
+            # In-memory hot deque stays strictly capped at 15 while older entries spill to disk
+            self.assertEqual(len(buf._entries), 15)
+            self.assertGreater(buf.count, 15)
+            self.assertLessEqual(buf.spool_bytes, 4096)
+            self.assertIsNotNone(buf._temp_dir)
+            spool_path = Path(buf._temp_dir.name)
+            self.assertTrue(spool_path.is_dir())
+
+            # Latest page + backward cursor pagination walks seamlessly from RAM into disk spool
+            p1 = buf.snapshot_page(limit=10)
+            self.assertEqual([e["seq"] for e in p1["entries"]], list(range(91, 101)))
+            self.assertTrue(p1["has_older"])
+            self.assertFalse(p1["has_newer"])
+
+            p2 = buf.snapshot_page(before=p1["oldest_seq"], limit=10)
+            self.assertEqual([e["seq"] for e in p2["entries"]], list(range(81, 91)))
+            self.assertTrue(p2["has_newer"])
+
+            # Forward from_start jumps to oldest retained log without intermediate pages
+            oldest = buf.snapshot_page(from_start=True, limit=5)
+            self.assertEqual(len(oldest["entries"]), 5)
+            self.assertFalse(oldest["has_older"])
+            self.assertTrue(oldest["has_newer"])
+            first_seq = oldest["entries"][0]["seq"]
+            self.assertGreaterEqual(first_seq, 1)
+
+            # Query search finds ERROR/needle that may be outside hot RAM if retained in spool
+            page_needle = buf.snapshot_page(query="SPECIAL_NEEDLE", min_level="ERROR", limit=5)
+            if first_seq <= 22:
+                self.assertEqual(len(page_needle["entries"]), 1)
+                self.assertEqual(page_needle["entries"][0]["seq"], 22)
+
+            # Lagged since fallback and incremental hot path both behave identically
+            lagged, latest_seq = buf.snapshot(since=80, limit=50)
+            self.assertEqual(latest_seq, 100)
+            self.assertEqual([e["seq"] for e in lagged], list(range(81, 101)))
+
+            # Clear removes both hot and spooled entries and bumps generation
+            prev_gen = p1["generation"]
+            cleared = buf.clear()
+            self.assertEqual(cleared, p1["total_count"])
+            self.assertEqual(buf.count, 0)
+            after_clear = buf.snapshot_page(limit=10)
+            self.assertEqual(after_clear["entries"], [])
+            self.assertGreater(after_clear["generation"], prev_gen)
+        finally:
+            buf.close()
+        self.assertFalse(spool_path.exists())
+
+        # Verify HTTP /api/admin/logs pagination and chunked /api/admin/logs/export
+        buf2 = self.server.state.log_buffer
+        old_hot = buf2._hot_maxlen
+        old_entries = buf2._entries
+        try:
+            buf2._hot_maxlen = 5
+            buf2._entries = old_entries.__class__(old_entries, maxlen=5)
+            for idx in range(1, 26):
+                buf2.emit(
+                    logging.LogRecord(
+                        "slider.http_test", logging.INFO, __file__, idx, f"line-{idx}", (), None
+                    )
+                )
+
+            st, _h, raw = self._request("GET", f"/{self.token}/api/admin/logs?limit=4")
+            self.assertEqual(st, 200)
+            body = json.loads(raw)
+            self.assertTrue(body["ok"])
+            self.assertEqual(len(body["entries"]), 4)
+            self.assertTrue(body["has_older"])
+            self.assertGreaterEqual(body["total_count"], 25)
+
+            st_b, _hb, raw_b = self._request(
+                "GET",
+                f"/{self.token}/api/admin/logs?before={body['oldest_seq']}&limit=4",
+            )
+            self.assertEqual(st_b, 200)
+            body_b = json.loads(raw_b)
+            self.assertEqual(len(body_b["entries"]), 4)
+            self.assertLess(body_b["newest_seq"], body["oldest_seq"])
+
+            st_exp, hdrs_exp, raw_exp = self._request(
+                "GET", f"/{self.token}/api/admin/logs/export?level=INFO&q=line-1"
+            )
+            self.assertEqual(st_exp, 200)
+            self.assertIn("text/plain", hdrs_exp.get("content-type", ""))
+            self.assertIn("attachment; filename=", hdrs_exp.get("content-disposition", ""))
+            exported_text = raw_exp.decode("utf-8")
+            self.assertIn("line-1", exported_text)
+            self.assertNotIn("line-20", exported_text)
+        finally:
+            buf2.clear()
+            buf2._hot_maxlen = old_hot
+            buf2._entries = old_entries.__class__(maxlen=old_hot)
+
+    def test_admin_logs_incremental_and_anchored_prepend(self) -> None:
+        import shutil
+        import subprocess
+
+        st, _h, html_raw = self._request("GET", f"/{self.token}/admin")
+        self.assertEqual(st, 200)
+        html = html_raw.decode("utf-8")
+        for elem_id in (
+            "admin-logs-count",
+            "admin-logs-older-btn",
+            "admin-logs-top-btn",
+            "admin-logs-live-btn",
+        ):
+            self.assertIn(f'id="{elem_id}"', html)
+
+        node_bin = shutil.which("node")
+        if node_bin is None:
+            return
+
+        web_dir = Path(__file__).resolve().parents[1] / "src" / "slider" / "web"
+        mod_uri = (web_dir / "admin_logs.js").as_uri()
+        js_harness = f"""
+function makeNode(tag) {{
+  return {{
+    tag,
+    className: "",
+    textContent: "",
+    dataset: {{}},
+    children: [],
+    parent: null,
+    appendChild(child) {{
+      if (child.tag === "#frag") {{
+        child.children.forEach((c) => this.appendChild(c));
+        child.children = [];
+        return;
+      }}
+      child.parent = this;
+      this.children.push(child);
+    }},
+    remove() {{
+      if (this.parent) {{
+        this.parent.children = this.parent.children.filter((c) => c !== this);
+        this.parent = null;
+      }}
+    }},
+    get firstElementChild() {{ return this.children[0] || null; }},
+    get lastElementChild() {{ return this.children[this.children.length - 1] || null; }},
+    get scrollHeight() {{ return this.children.length * 20; }},
+    querySelector(sel) {{
+      return sel === ".log-line" ? (this.children.find((c) => c.className === "log-line") || null) : null;
+    }},
+    replaceChildren(node) {{
+      this.children = [];
+      this.appendChild(node);
+    }},
+    prepend(node) {{
+      const items = node.tag === "#frag" ? node.children : [node];
+      items.forEach((c) => {{ c.parent = this; }});
+      this.children = [...items, ...this.children];
+    }},
+  }};
+}}
+globalThis.document = {{
+  createElement: (tag) => makeNode(tag),
+  createDocumentFragment: () => makeNode("#frag"),
+}};
+const {{ appendLogsIncremental, prependLogsWithAnchor }} = await import({json.dumps(mod_uri)});
+const feedEl = makeNode("div");
+feedEl.clientHeight = 100;
+feedEl.scrollTop = 0;
+
+appendLogsIncremental({{
+  feedEl,
+  newEntries: [4, 5, 6].map((seq) => ({{ seq, ts: "12:00:00", level: "INFO", logger: "srv", message: `m${{seq}}` }})),
+  maxDomNodes: 4,
+}});
+if (feedEl.children.length !== 3) throw new Error("Expected 3 initial appended rows");
+
+appendLogsIncremental({{
+  feedEl,
+  newEntries: [7, 8].map((seq) => ({{ seq, ts: "12:00:01", level: "INFO", logger: "srv", message: `m${{seq}}` }})),
+  maxDomNodes: 4,
+}});
+if (feedEl.children.length !== 4 || feedEl.children[0].dataset.seq !== "5") {{
+  throw new Error("Expected sliding DOM cap at 4 keeping seqs 5..8");
+}}
+
+feedEl.scrollTop = 10;
+const trimmed = prependLogsWithAnchor({{
+  feedEl,
+  olderEntries: [2, 3].map((seq) => ({{ seq, ts: "11:59:59", level: "INFO", logger: "srv", message: `m${{seq}}` }})),
+  maxDomNodes: 4,
+}});
+if (trimmed !== 2 || feedEl.children.length !== 4 || feedEl.children[0].dataset.seq !== "2") {{
+  throw new Error("Expected anchored prepend trimming bottom to keep DOM <= 4");
+}}
+if (feedEl.scrollTop !== 50) {{
+  throw new Error(`Expected anchored scrollTop preservation (+40px prepended), got ${{feedEl.scrollTop}}`);
+}}
+"""
+        proc = subprocess.run(
+            [node_bin, "--input-type=module", "-e", js_harness],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"Node harness failed: {proc.stderr or proc.stdout}")
+
 
 if __name__ == "__main__":
     unittest.main()

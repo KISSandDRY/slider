@@ -486,6 +486,27 @@
   -webkit-user-select: text;
 }
 
+.logs-meta-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-height: 28px;
+}
+
+.logs-count-label {
+  font-size: 0.78rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.logs-meta-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .log-feed {
   background: var(--bg);
   border: 1px solid var(--border);

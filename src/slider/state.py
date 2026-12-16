@@ -624,6 +624,7 @@ class ServerState:
         self._mode_wake_event.set()
         self._pointer_activity_event.set()
         logging.getLogger("slider").removeHandler(self.log_buffer)
+        self.log_buffer.close()
         self.pointer.wake_all()
         self.presence.close()
         self.admin_policy.close()
