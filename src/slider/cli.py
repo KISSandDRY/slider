@@ -14,8 +14,10 @@ import shutil
 import signal
 import sys
 import threading
+from typing import Any
 
 from . import __version__
+from ._security import format_host_for_url, mask_token_in_text
 from .backends import AVAILABLE_BACKENDS, BackendError, create_backend, detect_backend_name
 from .backends.linux_ydotool import candidate_ydotool_sockets, is_unix_socket_alive
 from .backends.macos import is_macos_accessibility_trusted
@@ -307,7 +309,14 @@ def _configure_logging(
     level = getattr(logging, resolved.upper(), logging.INFO)
     handlers: list[logging.Handler] = [logging.StreamHandler()]
     if log_file:
-        handlers.append(logging.FileHandler(log_file, encoding="utf-8"))
+        log_path = Path(log_file).expanduser()
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        if sys.platform != "win32":
+            fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with contextlib.suppress(OSError):
+                os.fchmod(fd, 0o600)
+            os.close(fd)
+        handlers.append(logging.FileHandler(log_path, encoding="utf-8"))
     logging.basicConfig(
         level=level,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -439,6 +448,20 @@ def _main_with_parsed_args(
             port=args.port if args.port is not None else DEFAULT_PORT,
         )
 
+    if args.daemon_child:
+        env_token = os.environ.pop("SLIDER_TOKEN", None)
+        if args.token is None and env_token is not None:
+            args.token = env_token
+        env_admin_pw = os.environ.pop("SLIDER_ADMIN_PASSWORD", None)
+        if args.admin_password is None and env_admin_pw is not None:
+            args.admin_password = env_admin_pw
+        env_transfer_pw = os.environ.pop("SLIDER_TRANSFER_PASSWORD", None)
+        if args.transfer_password is None and env_transfer_pw is not None:
+            args.transfer_password = env_transfer_pw
+        env_hs_pw = os.environ.pop("SLIDER_HOTSPOT_PASSWORD", None)
+        if args.hotspot_password is None and env_hs_pw is not None:
+            args.hotspot_password = env_hs_pw
+
     try:
         config = build_config(
             config_path=args.config,
@@ -472,6 +495,8 @@ def _main_with_parsed_args(
         logger.error("Configuration error: %s", exc)
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
+
+    early_log_buffer.set_redacted_token(config.token)
 
     if args.background and not args.daemon_child:
         return launch_background_server(raw_argv, no_qr=bool(args.no_qr))
@@ -573,7 +598,10 @@ def _main_with_parsed_args(
         logger.info("Received SIGTERM; shutting down")
         raise KeyboardInterrupt
 
-    previous_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+    try:
+        previous_sigterm: Any = signal.signal(signal.SIGTERM, _handle_sigterm)
+    except ValueError:
+        previous_sigterm = None
     try:
         if args.hotspot:
             candidate_hs = HotspotSession(
@@ -626,7 +654,8 @@ def _main_with_parsed_args(
                 return 2
 
         scheme = "https" if server.is_tls else "http"
-        url = f"{scheme}://{display_ip}:{actual_port}/{config.token}/"
+        url_host = format_host_for_url(display_ip)
+        url = f"{scheme}://{url_host}:{actual_port}/{config.token}/"
         server.state.invite_url = url
         _persist_runtime_session(
             server=server,
@@ -646,7 +675,7 @@ def _main_with_parsed_args(
 
         logger.info(
             "Server listening on %s (mode=%s, backend=%s, ip_lock=%s, admin=%s)",
-            url,
+            mask_token_in_text(url, config.token),
             config.mode,
             backend.name,
             "on" if config.lock_ip else "off",
@@ -685,7 +714,7 @@ def _main_with_parsed_args(
                     run_tui_loop(
                         tui_source,
                         initial_view=args.view,
-                        stop_event=server.state._stop_event,
+                        stop_event=server.state.stop_event,
                     )
                 finally:
                     _shutdown_server_async()
@@ -707,7 +736,9 @@ def _main_with_parsed_args(
     except KeyboardInterrupt:
         print("\nShutting down Slider...")
     finally:
-        signal.signal(signal.SIGTERM, previous_sigterm)
+        if previous_sigterm is not None:
+            with contextlib.suppress(ValueError):
+                signal.signal(signal.SIGTERM, previous_sigterm)
         remove_session_if_pid(pid)
         server.state.close()
         server.server_close()

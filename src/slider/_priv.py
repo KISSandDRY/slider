@@ -75,12 +75,14 @@ def run_privileged_command(
     cmd = list(base_cmd)
     if mode == "pkexec":
         pkexec = which("pkexec")
-        if pkexec:
-            cmd = [pkexec, *cmd]
+        if not pkexec:
+            raise FileNotFoundError("Privilege helper 'pkexec' not found in PATH.")
+        cmd = [pkexec, *cmd]
     elif mode == "sudo":
         sudo = which("sudo")
-        if sudo:
-            cmd = [sudo, *cmd]
+        if not sudo:
+            raise FileNotFoundError("Privilege helper 'sudo' not found in PATH.")
+        cmd = [sudo, *cmd]
 
     interactive_tty = mode == "sudo"
     timeout = None if interactive_tty else (15.0 if mode == "direct" else gui_timeout)

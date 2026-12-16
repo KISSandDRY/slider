@@ -8,6 +8,7 @@ import logging
 import os
 import shutil
 import subprocess
+import sys
 import time
 
 logger = logging.getLogger(__name__)
@@ -245,6 +246,59 @@ def try_linux_mpris_media(
     return False
 
 
+def copy_text_to_clipboard(
+    text: str,
+    *,
+    platform: str | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+    run: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
+) -> bool:
+    """Copy *text* to the system clipboard (Windows/macOS/Linux Wayland/X11)."""
+    if not text:
+        return True
+    plat = platform if platform is not None else sys.platform
+    cmd: list[str] | None = None
+    if plat == "win32":
+        clip = which("clip")
+        if clip:
+            cmd = [clip]
+    elif plat == "darwin":
+        pbcopy = which("pbcopy")
+        if pbcopy:
+            cmd = [pbcopy]
+    else:
+        wl_copy = which("wl-copy")
+        xclip = which("xclip")
+        xsel = which("xsel")
+        if os.environ.get("WAYLAND_DISPLAY") and wl_copy:
+            cmd = [wl_copy]
+        elif xclip:
+            cmd = [xclip, "-selection", "clipboard", "-in"]
+        elif xsel:
+            cmd = [xsel, "--clipboard", "--input"]
+        elif wl_copy:
+            cmd = [wl_copy]
+
+    if cmd is None:
+        return False
+
+    kwargs: dict[str, object] = {
+        "input": text.encode("utf-8"),
+        "stdin": None,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "timeout": 1.5,
+        "check": False,
+    }
+    if plat != "win32":
+        kwargs["start_new_session"] = True
+    try:
+        res = run(cmd, **kwargs)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return res.returncode == 0
+
+
 def try_linux_clipboard_type(
     text: str,
     press_fn: Callable[[Sequence[str]], None],
@@ -258,39 +312,7 @@ def try_linux_clipboard_type(
     if not text:
         return True
 
-    wl_copy = which("wl-copy")
-    xclip = which("xclip")
-    xsel = which("xsel")
-
-    cmd: list[str] | None = None
-    if os.environ.get("WAYLAND_DISPLAY") and wl_copy:
-        cmd = [wl_copy]
-    elif xclip:
-        cmd = [xclip, "-selection", "clipboard", "-in"]
-    elif xsel:
-        cmd = [xsel, "--clipboard", "--input"]
-    elif wl_copy:
-        cmd = [wl_copy]
-
-    if cmd is None:
-        return False
-
-    try:
-        # Redirect stdout/stderr to DEVNULL so background-forked wl-copy/xclip never stalls pipes.
-        res = run(
-            cmd,
-            input=text.encode("utf-8"),
-            stdin=None,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-            timeout=1.5,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-    if res.returncode != 0:
+    if not copy_text_to_clipboard(text, platform="linux", which=which, run=run):
         return False
 
     sleep(0.025)

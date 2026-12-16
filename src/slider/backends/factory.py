@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import os
 import shutil
 import sys
@@ -23,7 +24,7 @@ def detect_backend_name(
     session_type: str | None = None,
     wayland_display: str | None = None,
     x11_display: str | None = None,
-    which=shutil.which,
+    which: Callable[[str], str | None] = shutil.which,
 ) -> str:
     """Select the best backend name for the current OS and display server."""
     plat = platform if platform is not None else sys.platform

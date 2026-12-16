@@ -57,20 +57,22 @@ class WtypeBackend(InputBackend):
         if not self._wtype_bin:
             raise BackendError("'wtype' binary not found in PATH. Install wtype or use ydotool.")
 
+    def _ensure_ready(self) -> str:
+        if self._wtype_bin is None:
+            self.start()
+        if self._wtype_bin is None:
+            raise BackendError("wtype backend failed to initialize.")
+        return self._wtype_bin
+
     def press_keys(self, keys: Sequence[str]) -> None:
         if try_linux_mpris_media(keys):
             return
-        if self._wtype_bin is None:
-            self.start()
-        assert self._wtype_bin is not None
-
+        wtype_bin = self._ensure_ready()
         args = build_wtype_args(keys)
-        run_input_command([self._wtype_bin, *args], tool_name="wtype")
+        run_input_command([wtype_bin, *args], tool_name="wtype")
 
     def type_text(self, text: str) -> None:
         if not text:
             return
-        if self._wtype_bin is None:
-            self.start()
-        assert self._wtype_bin is not None
-        run_input_command([self._wtype_bin, "-"], tool_name="wtype", input_text=text)
+        wtype_bin = self._ensure_ready()
+        run_input_command([wtype_bin, "-"], tool_name="wtype", input_text=text)

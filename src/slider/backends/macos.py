@@ -7,7 +7,7 @@ import ctypes
 import ctypes.util
 import logging
 import sys
-from typing import Any
+from typing import Any, cast
 
 from .base import MODIFIER_KEYS, BackendError, InputBackend, normalize_combo, run_input_command
 
@@ -92,14 +92,30 @@ MACOS_MODIFIER_FLAGS: dict[str, int] = {
     "super": 0x00100000,  # kCGEventFlagMaskCommand
 }
 
-# Media / volume keys handled reliably via AppleScript / System Events
+
+def _build_hid_media_jxa(nx_keytype: int) -> str:
+    """Build a JXA script dispatching genuine macOS HID NSSystemDefined media events."""
+    return (
+        'ObjC.import("AppKit");'
+        'ObjC.import("CoreGraphics");'
+        f"var k={nx_keytype};"
+        "[0x0A,0x0B].forEach(function(st){"
+        "var d1=(k<<16)|(st<<8);"
+        "var ev=$.NSEvent.otherEventWithTypeLocationModifierFlagsTimestampWindowNumberContextSubtypeData1Data2("
+        "14,$.NSZeroPoint,st<<8,0,0,null,8,d1,-1);"
+        "$.CGEventPost(0,ev.CGEvent);"
+        "});"
+    )
+
+
+# Media / volume keys handled via AppleScript (volume) or JXA HID NSSystemDefined events (transport).
 MACOS_MEDIA_SCRIPTS: dict[str, str] = {
     "volume_up": "set volume output volume ((output volume of (get volume settings)) + 6) --",
     "volume_down": "set volume output volume ((output volume of (get volume settings)) - 6) --",
     "mute": "set volume output muted (not (output muted of (get volume settings)))",
-    "media_play_pause": 'tell application "System Events" to key code 100',
-    "media_next": 'tell application "System Events" to key code 101',
-    "media_prev": 'tell application "System Events" to key code 98',
+    "media_play_pause": _build_hid_media_jxa(16),  # NX_KEYTYPE_PLAY
+    "media_next": _build_hid_media_jxa(17),  # NX_KEYTYPE_NEXT
+    "media_prev": _build_hid_media_jxa(18),  # NX_KEYTYPE_PREVIOUS
 }
 
 
@@ -222,84 +238,87 @@ class MacOSBackend(InputBackend):
             cg.CGEventKeyboardSetUnicodeString.restype = None
         self._cg = cg
 
+    def _require_cg(self) -> Any:
+        if self._cg is None:
+            self.start()
+        if self._cg is None:
+            raise BackendError("macOS CoreGraphics backend is not initialized.")
+        return self._cg
+
     def _current_mouse_location(self) -> _CGPoint:
-        assert self._cg is not None
-        ev = self._cg.CGEventCreate(None)
+        cg = self._require_cg()
+        ev = cg.CGEventCreate(None)
         if not ev:
             return _CGPoint(0.0, 0.0)
         try:
-            return self._cg.CGEventGetLocation(ev)
+            return cast(_CGPoint, cg.CGEventGetLocation(ev))
         finally:
-            self._cg.CFRelease(ev)
+            cg.CFRelease(ev)
 
     def move_mouse(self, dx: int, dy: int) -> None:
         if dx == 0 and dy == 0:
             return
-        if self._cg is None:
-            self.start()
-        assert self._cg is not None
+        cg = self._require_cg()
         cur = self._current_mouse_location()
         target = _CGPoint(cur.x + dx, cur.y + dy)
-        ev = self._cg.CGEventCreateMouseEvent(None, _K_CG_EVENT_MOUSE_MOVED, target, 0)
+        ev = cg.CGEventCreateMouseEvent(None, _K_CG_EVENT_MOUSE_MOVED, target, 0)
         if not ev:
             raise BackendError("CGEventCreateMouseEvent failed for move.")
         try:
-            self._cg.CGEventPost(_K_CG_HID_EVENT_TAP, ev)
+            cg.CGEventPost(_K_CG_HID_EVENT_TAP, ev)
         finally:
-            self._cg.CFRelease(ev)
+            cg.CFRelease(ev)
 
     def click_mouse(self, button: str = "left") -> None:
         try:
             down_type, up_type, btn_idx = _MACOS_MOUSE_BUTTONS[button]
         except KeyError as exc:
             raise BackendError(f"Unsupported mouse button {button!r}.") from exc
-        if self._cg is None:
-            self.start()
-        assert self._cg is not None
+        cg = self._require_cg()
         loc = self._current_mouse_location()
         for ev_type in (down_type, up_type):
-            ev = self._cg.CGEventCreateMouseEvent(None, ev_type, loc, btn_idx)
+            ev = cg.CGEventCreateMouseEvent(None, ev_type, loc, btn_idx)
             if not ev:
                 raise BackendError("CGEventCreateMouseEvent failed for click.")
             try:
-                self._cg.CGEventPost(_K_CG_HID_EVENT_TAP, ev)
+                cg.CGEventPost(_K_CG_HID_EVENT_TAP, ev)
             finally:
-                self._cg.CFRelease(ev)
+                cg.CFRelease(ev)
 
     def scroll_mouse(self, dy: int) -> None:
         if dy == 0:
             return
-        if self._cg is None:
-            self.start()
-        assert self._cg is not None
-        ev = self._cg.CGEventCreateScrollWheelEvent(None, _K_CG_SCROLL_EVENT_UNIT_LINE, 1, dy)
+        cg = self._require_cg()
+        ev = cg.CGEventCreateScrollWheelEvent(None, _K_CG_SCROLL_EVENT_UNIT_LINE, 1, dy)
         if not ev:
             raise BackendError("CGEventCreateScrollWheelEvent failed.")
         try:
-            self._cg.CGEventPost(_K_CG_HID_EVENT_TAP, ev)
+            cg.CGEventPost(_K_CG_HID_EVENT_TAP, ev)
         finally:
-            self._cg.CFRelease(ev)
+            cg.CFRelease(ev)
 
     def press_keys(self, keys: Sequence[str]) -> None:
         steps, media_scripts = resolve_macos_events(keys)
         if media_scripts:
             for script in media_scripts:
-                run_input_command(["osascript", "-e", script], tool_name="osascript")
+                if script.startswith("ObjC.import("):
+                    cmd = ["osascript", "-l", "JavaScript", "-e", script]
+                else:
+                    cmd = ["osascript", "-e", script]
+                run_input_command(cmd, tool_name="osascript")
             return
 
-        if self._cg is None:
-            self.start()
-        assert self._cg is not None
+        cg = self._require_cg()
 
         for keycode, is_down, flags in steps:
-            event = self._cg.CGEventCreateKeyboardEvent(None, keycode, is_down)
+            event = cg.CGEventCreateKeyboardEvent(None, keycode, is_down)
             if not event:
                 raise BackendError(f"CGEventCreateKeyboardEvent failed for keycode {keycode}.")
             try:
-                self._cg.CGEventSetFlags(event, flags)
-                self._cg.CGEventPost(_K_CG_HID_EVENT_TAP, event)
+                cg.CGEventSetFlags(event, flags)
+                cg.CGEventPost(_K_CG_HID_EVENT_TAP, event)
             finally:
-                self._cg.CFRelease(event)
+                cg.CFRelease(event)
         logger.debug("CGEvent dispatched %d events for keys=%s", len(steps), list(keys))
 
     def type_text(self, text: str) -> None:
@@ -314,9 +333,15 @@ class MacOSBackend(InputBackend):
         ):
             encoded = text.encode("utf-16-le")
             units = [int.from_bytes(encoded[i : i + 2], "little") for i in range(0, len(encoded), 2)]
-            # CGEventKeyboardSetUnicodeString supports up to 20 UTF-16 code units per event.
-            for offset in range(0, len(units), 20):
-                chunk = units[offset : offset + 20]
+            # CGEventKeyboardSetUnicodeString supports up to 20 UTF-16 code units per event;
+            # never split a UTF-16 surrogate pair across chunk boundaries.
+            offset = 0
+            while offset < len(units):
+                end = min(offset + 20, len(units))
+                if end < len(units) and 0xD800 <= units[end - 1] <= 0xDBFF and end > offset + 1:
+                    end -= 1
+                chunk = units[offset:end]
+                offset = end
                 arr = (ctypes.c_uint16 * len(chunk))(*chunk)
                 for is_down in (True, False):
                     ev = self._cg.CGEventCreateKeyboardEvent(None, 0, is_down)

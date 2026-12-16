@@ -17,44 +17,57 @@ from .network import detect_linux_default_interface
 
 logger = logging.getLogger(__name__)
 
-VALID_IFACE_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,15}$")
+VALID_IFACE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$")
 _IW_CHANNEL_RE = re.compile(r"\bchannel\s+(\d+)\s+\((\d+)\s+MHz\)")
 _IP_ADDR_RE = re.compile(r"\binet\s+(\d+\.\d+\.\d+\.\d+)/")
 
 _LINUX_CONCURRENT_START_SCRIPT = """
 set -e
+IW_BIN="${8:-iw}"
+NMCLI_BIN="${9:-nmcli}"
 AP_IFACE="$2"
 CON_NAME="$3"
 cleanup() {
-  nmcli connection delete "$CON_NAME" >/dev/null 2>&1 || true
-  iw dev "$AP_IFACE" del >/dev/null 2>&1 || true
+  "$NMCLI_BIN" connection delete "$CON_NAME" >/dev/null 2>&1 || true
+  "$IW_BIN" dev "$AP_IFACE" del >/dev/null 2>&1 || true
 }
-iw dev "$1" interface add "$AP_IFACE" type __ap
+"$IW_BIN" dev "$1" interface add "$AP_IFACE" type __ap
 trap cleanup EXIT
-nmcli device set "$AP_IFACE" managed yes >/dev/null 2>&1 || true
+"$NMCLI_BIN" device set "$AP_IFACE" managed yes >/dev/null 2>&1 || true
 if [ -n "$6" ] && [ -n "$7" ]; then
-  nmcli connection add type wifi ifname "$AP_IFACE" con-name "$CON_NAME" autoconnect no \
+  "$NMCLI_BIN" connection add type wifi ifname "$AP_IFACE" con-name "$CON_NAME" autoconnect no \
     ssid "$4" mode ap ipv4.method shared \
     wifi.band "$6" wifi.channel "$7" \
     wifi-sec.key-mgmt wpa-psk wifi-sec.psk "$5" >/dev/null
 else
-  nmcli connection add type wifi ifname "$AP_IFACE" con-name "$CON_NAME" autoconnect no \
+  "$NMCLI_BIN" connection add type wifi ifname "$AP_IFACE" con-name "$CON_NAME" autoconnect no \
     ssid "$4" mode ap ipv4.method shared \
     wifi-sec.key-mgmt wpa-psk wifi-sec.psk "$5" >/dev/null
 fi
-nmcli connection up "$CON_NAME" >/dev/null
+"$NMCLI_BIN" connection up "$CON_NAME" >/dev/null
 trap - EXIT
 """.strip()
 
 _LINUX_CONCURRENT_STOP_SCRIPT = """
-nmcli connection down "$1" >/dev/null 2>&1 || true
-nmcli connection delete "$1" >/dev/null 2>&1 || true
-iw dev "$2" del >/dev/null 2>&1 || true
+set -e
+NMCLI_BIN="${3:-nmcli}"
+IW_BIN="${4:-iw}"
+if "$NMCLI_BIN" connection show "$1" >/dev/null 2>&1; then
+  "$NMCLI_BIN" connection down "$1" >/dev/null 2>&1 || true
+  "$NMCLI_BIN" connection delete "$1" >/dev/null
+fi
+if "$IW_BIN" dev "$2" info >/dev/null 2>&1; then
+  "$IW_BIN" dev "$2" del
+fi
 """.strip()
 
 _LINUX_HOTSPOT_STOP_SCRIPT = """
-nmcli connection down "$1" >/dev/null 2>&1 || true
-nmcli connection delete "$1" >/dev/null 2>&1 || true
+set -e
+NMCLI_BIN="${2:-nmcli}"
+if "$NMCLI_BIN" connection show "$1" >/dev/null 2>&1; then
+  "$NMCLI_BIN" connection down "$1" >/dev/null 2>&1 || true
+  "$NMCLI_BIN" connection delete "$1" >/dev/null
+fi
 """.strip()
 
 _WINDOWS_TETHER_START_PS = """
@@ -73,7 +86,8 @@ $profile = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networkin
 if (-not $profile) { throw 'No active internet connection profile found.' }
 $mgr = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]::CreateFromConnectionProfile($profile)
 $cfg = $mgr.GetCurrentAccessPointConfiguration()
-if ($mgr.TetheringOperationalState -ne 'On') {
+$wasOn = if ($mgr.TetheringOperationalState -eq 'On') { '1' } else { '0' }
+if ($wasOn -eq '0') {
   $res = Await-WinRT ($mgr.StartTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult])
   if ($res.Status -ne 'Success') { throw "StartTethering failed: $($res.Status) $($res.AdditionalErrorMessage)" }
 }
@@ -83,6 +97,7 @@ $ip = if ($ipObj) { $ipObj.IPAddress } else { '192.168.137.1' }
 Write-Output ("SSID=" + $cfg.Ssid)
 Write-Output ("PASS=" + $cfg.Passphrase)
 Write-Output ("IP=" + $ip)
+Write-Output ("WAS_ON=" + $wasOn)
 """.strip()
 
 _WINDOWS_TETHER_STOP_PS = """
@@ -156,12 +171,7 @@ def parse_iw_concurrency(iw_list_text: str) -> tuple[bool, bool, int]:
             in_combos = True
             continue
         if in_combos:
-            if (
-                (not raw_line.startswith(("\t", " ")) or (line and not line.startswith("*")))
-                and line
-                and not line.startswith(("*", "#"))
-                and "total <=" not in line
-            ):
+            if line and not line.startswith(("*", "#")) and "total <=" not in line:
                 in_combos = False
                 continue
             has_managed = "managed" in line
@@ -387,6 +397,7 @@ class HotspotSession:
         self._has_tty = has_tty
 
         self._active = False
+        self._win_was_on = False
         self._con_name = f"slider-ap-{secrets.token_hex(2)}"
         self._ap_iface = ""
         self._concurrent_virtual = False
@@ -445,6 +456,7 @@ class HotspotSession:
                 parsed[k.strip()] = v.strip()
 
         self._active = True
+        self._win_was_on = parsed.get("WAS_ON") == "1"
         return HotspotStartResult(
             started=True,
             ssid=parsed.get("SSID", ""),
@@ -483,6 +495,15 @@ class HotspotSession:
                 started=False,
                 reason="WPA2 hotspot password must be at least 8 characters",
             )
+        if (
+            len(self._password) > 63
+            or self._password.startswith("-")
+            or any(ord(ch) < 32 or ord(ch) > 126 for ch in self._password)
+        ):
+            return HotspotStartResult(
+                started=False,
+                reason="WPA2 hotspot password must be 8-63 printable ASCII characters (not starting with '-')",
+            )
 
         if cap.mode == "standalone_only":
             return HotspotStartResult(
@@ -505,7 +526,11 @@ class HotspotSession:
 
     def _start_linux_nm_hotspot(self, wifi_iface: str) -> HotspotStartResult:
         nmcli = self._which("nmcli")
-        assert nmcli is not None
+        if not nmcli:
+            return HotspotStartResult(
+                started=False,
+                reason="NetworkManager ('nmcli') not found.",
+            )
         mode = select_privilege_mode(
             platform="linux",
             which=self._which,
@@ -567,7 +592,8 @@ class HotspotSession:
 
     def _start_linux_concurrent(self, wifi_iface: str, max_channels: int) -> HotspotStartResult:
         iw = self._which("iw")
-        if not iw or not self._which("nmcli"):
+        nmcli = self._which("nmcli")
+        if not iw or not nmcli:
             return HotspotStartResult(
                 started=False,
                 reason="Both 'iw' and 'nmcli' are required for AP+STA concurrent hotspot.",
@@ -604,9 +630,10 @@ class HotspotSession:
                 fallback_advice="Connect your laptop to your phone's hotspot instead.",
             )
 
-        ap_iface = "ps-ap0"
+        ap_iface = "slider-ap0"
+        sh_bin = self._which("sh") or "/bin/sh"
         cmd = [
-            "sh",
+            sh_bin,
             "-c",
             _LINUX_CONCURRENT_START_SCRIPT,
             "_",
@@ -617,6 +644,8 @@ class HotspotSession:
             self._password,
             band or "",
             str(channel) if channel else "",
+            iw,
+            nmcli,
         ]
         try:
             res = run_privileged_command(cmd, mode, which=self._which, run=self._run)
@@ -659,6 +688,8 @@ class HotspotSession:
         self._active = False
 
         if self._platform == "win32":
+            if self._win_was_on:
+                return True
             ps = self._which("powershell.exe") or self._which("powershell")
             if not ps:
                 return False
@@ -683,10 +714,22 @@ class HotspotSession:
                 return False
 
         mode = self._priv_mode or "direct"
+        sh_bin = self._which("sh") or "/bin/sh"
+        nmcli_bin = self._which("nmcli") or "nmcli"
+        iw_bin = self._which("iw") or "iw"
         if self._concurrent_virtual:
-            cmd = ["sh", "-c", _LINUX_CONCURRENT_STOP_SCRIPT, "_", self._con_name, self._ap_iface]
+            cmd = [
+                sh_bin,
+                "-c",
+                _LINUX_CONCURRENT_STOP_SCRIPT,
+                "_",
+                self._con_name,
+                self._ap_iface,
+                nmcli_bin,
+                iw_bin,
+            ]
         else:
-            cmd = ["sh", "-c", _LINUX_HOTSPOT_STOP_SCRIPT, "_", self._con_name]
+            cmd = [sh_bin, "-c", _LINUX_HOTSPOT_STOP_SCRIPT, "_", self._con_name, nmcli_bin]
         try:
             res = run_privileged_command(cmd, mode, which=self._which, run=self._run, gui_timeout=30.0)
             return res.returncode == 0

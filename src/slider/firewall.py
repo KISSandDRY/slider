@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import logging
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -163,7 +164,7 @@ def _build_ufw_advice(
             if status.returncode == 0:
                 if "Status: inactive" in status.stdout:
                     return None
-                if re.search(rf"(?m)^\s*{port}(?:/tcp)?\b.*\bALLOW\b", status.stdout):
+                if re.search(rf"(?m)^\s*{port}(?:/tcp)?\s+ALLOW\s+(?:IN\s+)?Anywhere\b", status.stdout):
                     return None
         except (OSError, subprocess.SubprocessError):
             pass
@@ -292,13 +293,14 @@ def detect_firewall_advice(
 
     if plat == "darwin":
         fw_bin = "/usr/libexec/ApplicationFirewall/socketfilterfw"
+        py_exe = shlex.quote(sys.executable)
         return FirewallAdvice(
             manager="macos-alf",
             state="active",
             message=(
                 "[TIP] On macOS, if incoming connections are blocked by Application Firewall, "
                 "allow Python in System Settings -> Network -> Firewall (or run):\n"
-                f"  sudo {fw_bin} --add {sys.executable} && sudo {fw_bin} --unblockapp {sys.executable}"
+                f"  sudo {fw_bin} --add {py_exe} && sudo {fw_bin} --unblockapp {py_exe}"
             ),
         )
 

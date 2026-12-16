@@ -15,7 +15,9 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from typing import IO
 
 from .base import (
     BackendError,
@@ -216,7 +218,7 @@ class _UInputMouse:
             return None
         fd: int | None = None
         try:
-            fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+            fd = os.open("/dev/uinput", os.O_WRONLY)
             for evbit in (_EV_SYN, _EV_KEY, _EV_REL):
                 fcntl.ioctl(fd, _UI_SET_EVBIT, evbit)
             for btn in _UINPUT_MOUSE_BTNS.values():
@@ -250,7 +252,17 @@ class _UInputMouse:
         buf = bytearray()
         for ev_type, code, value in (*events, (_EV_SYN, _SYN_REPORT, 0)):
             buf.extend(bytes(_InputEvent(0, 0, ev_type, code, value)))
-        os.write(self._fd, bytes(buf))
+        view = memoryview(buf)
+        written = 0
+        while written < len(view):
+            try:
+                n = os.write(self._fd, view[written:])
+            except BlockingIOError:
+                time.sleep(0.001)
+                continue
+            if n <= 0:
+                raise OSError("short write to /dev/uinput")
+            written += n
 
     def move(self, dx: int, dy: int) -> None:
         events: list[tuple[int, int, int]] = []
@@ -382,6 +394,8 @@ class YdotoolBackend(InputBackend):
         while time.monotonic() < deadline:
             if is_unix_socket_alive(socket_path):
                 self._set_socket(socket_path)
+                if proc.stderr is not None:
+                    self._start_stderr_drain(proc.stderr)
                 if not self._atexit_registered:
                     atexit.register(self.stop)
                     self._atexit_registered = True
@@ -403,10 +417,25 @@ class YdotoolBackend(InputBackend):
         detail = f" Details: {stderr_text}" if stderr_text else ""
         raise BackendError(f"Failed to start ydotoold automatically.{detail} {hint}")
 
+    @staticmethod
+    def _start_stderr_drain(stream: IO[bytes]) -> None:
+        def _drain() -> None:
+            try:
+                while stream.read(4096):
+                    pass
+            except (OSError, ValueError):
+                pass
+            finally:
+                with contextlib.suppress(OSError, ValueError):
+                    stream.close()
+
+        threading.Thread(target=_drain, name="slider-ydotoold-stderr", daemon=True).start()
+
     def stop(self) -> None:
         if self._uinput_mouse is not None:
             self._uinput_mouse.close()
             self._uinput_mouse = None
+        self._uinput_probed = False
         proc = self._daemon_proc
         self._daemon_proc = None
         if proc is not None and proc.poll() is None:
@@ -418,7 +447,8 @@ class YdotoolBackend(InputBackend):
                 proc.kill()
                 proc.wait(timeout=2.0)
         if proc is not None and proc.stderr is not None:
-            proc.stderr.close()
+            with contextlib.suppress(OSError, ValueError):
+                proc.stderr.close()
 
         if self._temp_dir is not None:
             self._temp_dir.cleanup()
@@ -427,7 +457,8 @@ class YdotoolBackend(InputBackend):
     def _ensure_ready(self) -> str:
         if self._ydotool_bin is None:
             self.start()
-        assert self._ydotool_bin is not None
+        if self._ydotool_bin is None:
+            raise BackendError("ydotool backend failed to initialize.")
         if self._daemon_proc is not None and self._daemon_proc.poll() is not None:
             raise BackendError("Managed ydotoold daemon exited unexpectedly.")
         return self._ydotool_bin
@@ -447,10 +478,13 @@ class YdotoolBackend(InputBackend):
         if not text:
             return
         if not text.isascii():
-            wtype_bin = shutil.which("wtype")
+            wtype_bin = shutil.which("wtype") if os.environ.get("WAYLAND_DISPLAY") else None
             if wtype_bin:
-                run_input_command([wtype_bin, "-"], tool_name="wtype", input_text=text)
-                return
+                try:
+                    run_input_command([wtype_bin, "-"], tool_name="wtype", input_text=text)
+                    return
+                except BackendError as exc:
+                    logger.debug("wtype failed for Unicode text (%s); trying clipboard fallback.", exc)
             if try_linux_clipboard_type(text, self.press_keys, paste_keys=self._paste_keys):
                 return
             raise BackendError(

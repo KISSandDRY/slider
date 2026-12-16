@@ -246,7 +246,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             flush=True,
         )
 
-    with tempfile.TemporaryDirectory(prefix="ps-build-") as tmp_dir:
+    with tempfile.TemporaryDirectory(prefix="slider-build-") as tmp_dir:
         tmp_path = Path(tmp_dir)
         ico_path: Path | None = None
         if sys.platform == "win32" and not args.minimal and not args.dry_run:

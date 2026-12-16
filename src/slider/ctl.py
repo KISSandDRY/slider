@@ -10,7 +10,6 @@ import http.client
 import json
 import os
 from pathlib import Path
-import secrets
 import ssl
 import subprocess
 import sys
@@ -18,6 +17,7 @@ import time
 from typing import IO, Any
 from urllib.parse import urlencode
 
+from ._security import const_eq, format_host_for_url, sanitize_terminal_text
 from .config import MODE_ALIASES
 from .log_buffer import LOG_LEVELS
 from .network import render_terminal_qr
@@ -84,22 +84,25 @@ class LoopbackControlClient:
         if not self.session.is_tls:
             return http.client.HTTPConnection(host, self.session.port, timeout=self.timeout)
 
+        if not self.session.tls_sha256:
+            raise ControlError(
+                "Refusing TLS control connection without a pinned certificate fingerprint."
+            )
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         conn = http.client.HTTPSConnection(host, self.session.port, timeout=self.timeout, context=ctx)
         conn.connect()
-        if self.session.tls_sha256:
-            sock = conn.sock
-            der = sock.getpeercert(binary_form=True) if sock is not None else None
-            if not der:
-                conn.close()
-                raise ControlError("Server did not present a TLS certificate.")
-            actual_fp = _der_sha256_colon(der)
-            if not secrets.compare_digest(actual_fp, self.session.tls_sha256):
-                conn.close()
-                raise ControlError("Server TLS fingerprint mismatch; refusing control request.")
+        sock = conn.sock
+        der = sock.getpeercert(binary_form=True) if sock is not None else None
+        if not der:
+            conn.close()
+            raise ControlError("Server did not present a TLS certificate.")
+        actual_fp = _der_sha256_colon(der)
+        if not const_eq(actual_fp, self.session.tls_sha256):
+            conn.close()
+            raise ControlError("Server TLS fingerprint mismatch; refusing control request.")
         return conn
 
     def _request_json(
@@ -231,7 +234,8 @@ class HttpDaemonSource:
     def remote_url(self) -> str:
         sess = self.client.session
         scheme = "https" if sess.is_tls else "http"
-        return sess.invite_url or f"{scheme}://{sess.connect_host}:{sess.port}/{sess.token}/"
+        host = format_host_for_url(sess.connect_host or "127.0.0.1")
+        return sess.invite_url or f"{scheme}://{host}:{sess.port}/{sess.token}/"
 
     @property
     def admin_url(self) -> str:
@@ -304,6 +308,79 @@ class HttpDaemonSource:
         self.client.shutdown()
 
 
+_DAEMON_SKIP_FLAGS = frozenset({"-d", "--background", "--tui", "--no-tui", "--plain", "--_daemon-child"})
+_VALUE_TAKING_FLAGS = frozenset(
+    {
+        "-m",
+        "--mode",
+        "--profile",
+        "--config",
+        "--host",
+        "--port",
+        "--token",
+        "--backend",
+        "--title",
+        "--deck",
+        "--slides",
+        "--initial-slide",
+        "--jump-mode",
+        "--scroll-mode",
+        "--admin-mode",
+        "--admin-password",
+        "--transfer-password",
+        "--join-policy",
+        "--trust-store",
+        "--tls-cert",
+        "--tls-key",
+        "--hotspot-ssid",
+        "--hotspot-password",
+        "--hotspot-ifname",
+        "--log-file",
+        "--log-level",
+    }
+)
+_DAEMON_SECRET_FLAG_ENV: dict[str, str] = {
+    "--token": "SLIDER_TOKEN",
+    "--admin-password": "SLIDER_ADMIN_PASSWORD",
+    "--transfer-password": "SLIDER_TRANSFER_PASSWORD",
+    "--hotspot-password": "SLIDER_HOTSPOT_PASSWORD",
+}
+
+
+def split_daemon_secret_flags(argv: Sequence[str]) -> tuple[list[str], dict[str, str]]:
+    """Move secret CLI flag values out of *argv* into ``SLIDER_*`` environment variables."""
+    cleaned: list[str] = []
+    secret_env: dict[str, str] = {}
+    idx = 0
+    n = len(argv)
+    while idx < n:
+        tok = argv[idx]
+        if tok == "--":
+            cleaned.extend(argv[idx:])
+            break
+        if tok in _DAEMON_SECRET_FLAG_ENV and idx + 1 < n:
+            secret_env[_DAEMON_SECRET_FLAG_ENV[tok]] = argv[idx + 1]
+            idx += 2
+            continue
+        matched_eq = False
+        for flag, env_key in _DAEMON_SECRET_FLAG_ENV.items():
+            prefix = f"{flag}="
+            if tok.startswith(prefix):
+                secret_env[env_key] = tok[len(prefix) :]
+                matched_eq = True
+                break
+        if matched_eq:
+            idx += 1
+            continue
+        cleaned.append(tok)
+        if tok in _VALUE_TAKING_FLAGS and idx + 1 < n:
+            cleaned.append(argv[idx + 1])
+            idx += 2
+            continue
+        idx += 1
+    return cleaned, secret_env
+
+
 def build_daemon_child_argv(
     raw_argv: Sequence[str],
     *,
@@ -312,11 +389,22 @@ def build_daemon_child_argv(
 ) -> list[str]:
     """Translate user CLI flags into detached background child command arguments."""
     filtered: list[str] = []
-    skip_flags = {"-d", "--background", "--tui", "--no-tui", "--plain", "--_daemon-child"}
-    for tok in raw_argv:
-        if tok in skip_flags:
+    idx = 0
+    n = len(raw_argv)
+    while idx < n:
+        tok = raw_argv[idx]
+        if tok == "--":
+            filtered.extend(raw_argv[idx:])
+            break
+        if tok in _DAEMON_SKIP_FLAGS:
+            idx += 1
             continue
         filtered.append(tok)
+        if tok in _VALUE_TAKING_FLAGS and idx + 1 < n:
+            filtered.append(raw_argv[idx + 1])
+            idx += 2
+            continue
+        idx += 1
     filtered.extend(["--plain", "--_daemon-child"])
 
     is_frozen = bool(getattr(sys, "frozen", False)) if frozen is None else frozen
@@ -361,8 +449,10 @@ def launch_background_server(
         with contextlib.suppress(OSError):
             os.chmod(target_log.parent, 0o700)
 
-    cmd = build_daemon_child_argv(raw_argv)
+    safe_argv, secret_env = split_daemon_secret_flags(raw_argv)
+    cmd = build_daemon_child_argv(safe_argv)
     env = os.environ.copy()
+    env.update(secret_env)
     repo_src = str(Path(__file__).resolve().parents[1])
     if not getattr(sys, "frozen", False):
         prev_py = env.get("PYTHONPATH", "")
@@ -378,10 +468,12 @@ def launch_background_server(
     else:
         popen_extra["start_new_session"] = True
 
-    with target_log.open("w", encoding="utf-8") as log_fp:
-        if sys.platform != "win32":
-            with contextlib.suppress(OSError):
-                os.chmod(target_log, 0o600)
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    log_fd = os.open(target_log, open_flags, 0o600)
+    if sys.platform != "win32":
+        with contextlib.suppress(OSError):
+            os.fchmod(log_fd, 0o600)
+    with os.fdopen(log_fd, "w", encoding="utf-8") as log_fp:
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
@@ -429,6 +521,15 @@ def launch_background_server(
             return 0
         time.sleep(0.1)
 
+    with contextlib.suppress(OSError):
+        proc.terminate()
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            proc.kill()
+        with contextlib.suppress(subprocess.SubprocessError):
+            proc.wait(timeout=2.0)
     print(
         f"Timed out waiting for background server (PID {proc.pid}) to write {sess_file}.\n"
         f"Check log: {target_log}",
@@ -495,10 +596,10 @@ def build_ctl_parser() -> argparse.ArgumentParser:
 
 
 def _print_log_entry(entry: dict[str, Any], out: IO[str]) -> None:
-    ts = entry.get("ts", "")
-    lvl = entry.get("level", "INFO")
-    mod = entry.get("logger", "")
-    msg = entry.get("message", "")
+    ts = sanitize_terminal_text(str(entry.get("ts", "")))
+    lvl = sanitize_terminal_text(str(entry.get("level", "INFO")))
+    mod = sanitize_terminal_text(str(entry.get("logger", "")))
+    msg = sanitize_terminal_text(str(entry.get("message", "")))
     prefix = f"{mod}: " if mod else ""
     print(f"{ts} [{lvl}] {prefix}{msg}", file=out, flush=True)
 
@@ -602,11 +703,11 @@ def ctl_main(
                     or "ok"
                 )
                 status = "ws" if c.get("ws") else ("online" if c.get("online") else "left")
-                c_ip = str(c.get("ip", "?"))
-                c_host = str(c.get("hostname") or "-")
-                c_mac = str(c.get("mac") or "-")
-                c_role = str(c.get("role", "client"))
-                c_last = str(c.get("last_action") or "")
+                c_ip = sanitize_terminal_text(str(c.get("ip", "?")))
+                c_host = sanitize_terminal_text(str(c.get("hostname") or "-"))
+                c_mac = sanitize_terminal_text(str(c.get("mac") or "-"))
+                c_role = sanitize_terminal_text(str(c.get("role", "client")))
+                c_last = sanitize_terminal_text(str(c.get("last_action") or ""))
                 print(
                     f"{c_ip:15s} {c_host:16s} {c_mac:17s} {status:6s} {c_role:6s} [{flags}] {c_last}",
                     file=stream,
@@ -653,6 +754,17 @@ def ctl_main(
                 time.sleep(0.1)
             if is_pid_alive(sess.pid):
                 terminate_pid(sess.pid)
+                kill_deadline = time.monotonic() + 2.0
+                while time.monotonic() < kill_deadline:
+                    if not is_pid_alive(sess.pid):
+                        break
+                    time.sleep(0.1)
+            if is_pid_alive(sess.pid):
+                print(
+                    f"Slider (PID {sess.pid}) did not exit after stop signal; session file preserved.",
+                    file=err_stream,
+                )
+                return 1
             remove_session_if_pid(sess.pid, path=session_path)
             print(f"Stopped Slider (PID {sess.pid}).", file=stream)
             return 0

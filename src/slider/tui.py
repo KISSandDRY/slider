@@ -2,34 +2,77 @@
 
 from __future__ import annotations
 
-from collections import deque
 from collections.abc import Callable
 import contextlib
 from dataclasses import dataclass
-import importlib
-import logging
-import os
-import re
 import shlex
-import shutil
-import signal
-import sys
 import time
-from typing import IO, TYPE_CHECKING, Any, Protocol
-import unicodedata
+from typing import TYPE_CHECKING, Any, Protocol
 import webbrowser
 
 from . import __version__
+from ._security import sanitize_terminal_text
 from .config import MODE_ALIASES
 from .log_buffer import LOG_LEVEL_BADGES, LOG_LEVELS
-from .network import _supports_unicode_blocks, render_terminal_qr
+from .network import render_terminal_qr, supports_unicode_blocks
 from .tray import copy_text_to_clipboard
+from .tui_console import (
+    _ANSI_RE,
+    _BG_ACCENT,
+    _BG_BADGE_GREEN,
+    _BG_BADGE_RED,
+    _BG_BADGE_YELLOW,
+    _BG_ROW_SEL,
+    _BG_TAB,
+    _BLUE,
+    _BOLD,
+    _BRIGHT_CYAN,
+    _BRIGHT_GREEN,
+    _CYAN,
+    _DIM,
+    _GREEN,
+    _RED,
+    _RESET,
+    _SGR_TOKEN_RE,
+    _YELLOW,
+    _ansi_len,
+    _box_card,
+    _char_display_width,
+    _clip_line,
+    _ConsoleIO,
+    _display_width,
+    _pad_ansi,
+    _SilencedStreamHandlers,
+    _slice_cells,
+    _strip_ansi,
+    _wrap_cells,
+)
 
 if TYPE_CHECKING:
     from .server import SliderHTTPServer
 
-_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-_SGR_TOKEN_RE = re.compile(r"(\x1b\[[0-9;]*m)")
+__all__ = [
+    "TUI_LOG_PAGE_SIZE",
+    "TUI_LOG_WINDOW_SIZE",
+    "_ANSI_RE",
+    "_SGR_TOKEN_RE",
+    "DirectStateSource",
+    "SliderTUI",
+    "TuiDataSource",
+    "_ConsoleIO",
+    "_PagedLogWindow",
+    "_SilencedStreamHandlers",
+    "_ansi_len",
+    "_box_card",
+    "_char_display_width",
+    "_clip_line",
+    "_display_width",
+    "_pad_ansi",
+    "_slice_cells",
+    "_strip_ansi",
+    "_wrap_cells",
+    "run_tui_loop",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,185 +97,6 @@ _TABS: tuple[_TabSpec, ...] = (
 )
 _TAB_ORDER: tuple[str, ...] = tuple(t.tab_id for t in _TABS)
 _TAB_HOTKEYS: dict[str, str] = {k: spec.tab_id for spec in _TABS for k in spec.keys}
-
-_CSI = "\x1b["
-_RESET = "\x1b[0m"
-_BOLD = "\x1b[1m"
-_DIM = "\x1b[2m"
-_RED = "\x1b[31m"
-_GREEN = "\x1b[32m"
-_YELLOW = "\x1b[33m"
-_BLUE = "\x1b[34m"
-_MAGENTA = "\x1b[35m"
-_CYAN = "\x1b[36m"
-_BRIGHT_GREEN = "\x1b[92m"
-_BRIGHT_CYAN = "\x1b[96m"
-_BG_ACCENT = "\x1b[44;97m"
-_BG_TAB = "\x1b[100;97m"
-_BG_BADGE_GREEN = "\x1b[42;30m"
-_BG_BADGE_YELLOW = "\x1b[43;30m"
-_BG_BADGE_RED = "\x1b[41;97m"
-_BG_ROW_SEL = "\x1b[48;5;24;97m"
-
-
-def _char_display_width(ch: str) -> int:
-    """Return terminal cell width (0, 1, or 2) for a single Unicode scalar."""
-    if not ch or ord(ch) < 32 or ord(ch) == 127:
-        return 0
-    if unicodedata.category(ch) in ("Mn", "Me", "Cf"):
-        return 0
-    if unicodedata.east_asian_width(ch) in ("W", "F"):
-        return 2
-    return 1
-
-
-def _display_width(text: str) -> int:
-    return sum(_char_display_width(ch) for ch in text)
-
-
-def _strip_ansi(text: str) -> str:
-    return _ANSI_RE.sub("", text)
-
-
-def _ansi_len(text: str) -> int:
-    return _display_width(_strip_ansi(text))
-
-
-def _clip_line(text: str, max_width: int) -> str:
-    """Clip *text* to *max_width* visible columns while preserving open ANSI styles."""
-    if max_width <= 0:
-        return ""
-    if _ansi_len(text) <= max_width:
-        return text
-    if max_width == 1:
-        plain = _strip_ansi(text)
-        return plain[:1] if plain and _char_display_width(plain[0]) <= 1 else ""
-
-    budget = max_width - 1
-    parts: list[str] = []
-    used = 0
-    saw_ansi = False
-    for chunk in _SGR_TOKEN_RE.split(text):
-        if not chunk:
-            continue
-        if _SGR_TOKEN_RE.fullmatch(chunk):
-            parts.append(chunk)
-            saw_ansi = True
-            continue
-        # Strip non-SGR escapes safely inside visible segments
-        visible = _ANSI_RE.sub("", chunk)
-        for ch in visible:
-            cw = _char_display_width(ch)
-            if used + cw > budget:
-                break
-            parts.append(ch)
-            used += cw
-        else:
-            continue
-        break
-    suffix = f"…{_RESET}" if saw_ansi else "…"
-    return "".join(parts) + suffix
-
-
-def _pad_ansi(text: str, target_width: int) -> str:
-    """Clip or right-pad *text* with spaces to exact visible column width."""
-    clipped = _clip_line(text, target_width)
-    pad = max(0, target_width - _ansi_len(clipped))
-    return clipped + (" " * pad)
-
-
-def _wrap_cells(text: str, max_width: int) -> list[str]:
-    """Wrap plain *text* across lines of at most *max_width* terminal display cells."""
-    w = max(8, max_width)
-    out: list[str] = []
-    for raw_para in (text or "").splitlines() or [""]:
-        if not raw_para:
-            out.append("")
-            continue
-        buf: list[str] = []
-        used = 0
-        last_space_idx = -1
-        for ch in raw_para:
-            cw = _char_display_width(ch)
-            if used + cw > w and buf:
-                if last_space_idx >= len(buf) // 3:
-                    line = "".join(buf[:last_space_idx]).rstrip()
-                    rem = buf[last_space_idx + 1 :]
-                    out.append(line)
-                    buf = list(rem)
-                    used = sum(_char_display_width(c) for c in buf)
-                    last_space_idx = -1
-                    for idx, c in enumerate(buf):
-                        if c == " ":
-                            last_space_idx = idx
-                    if cw == 1 and ch == " " and not buf:
-                        continue
-                else:
-                    out.append("".join(buf))
-                    buf = []
-                    used = 0
-                    last_space_idx = -1
-            buf.append(ch)
-            if ch == " ":
-                last_space_idx = len(buf) - 1
-            used += cw
-        if buf:
-            out.append("".join(buf))
-    return out or [""]
-
-
-def _slice_cells(text: str, start_col: int, max_width: int) -> str:
-    """Return substring of plain *text* starting at display cell *start_col*, clipped to *max_width*."""
-    if max_width <= 0:
-        return ""
-    if start_col <= 0:
-        return _clip_line(text, max_width)
-    col = 0
-    idx = 0
-    for i, ch in enumerate(text):
-        if col >= start_col:
-            idx = i
-            break
-        col += _char_display_width(ch)
-    else:
-        return ""
-    sliced = text[idx:]
-    if not sliced:
-        return ""
-    if max_width > 2:
-        return "< " + _clip_line(sliced, max_width - 2)
-    return _clip_line(sliced, max_width)
-
-
-def _box_card(
-    title: str,
-    inner_lines: list[str],
-    outer_width: int,
-    *,
-    unicode_box: bool,
-    border_color: str = _DIM,
-    title_color: str = _CYAN,
-) -> list[str]:
-    """Render a framed rounded/ASCII card with a titled top border."""
-    w = max(12, outer_width)
-    tl, h, tr, v, bl, br = (
-        ("╭", "─", "╮", "│", "╰", "╯") if unicode_box else ("+", "-", "+", "|", "+", "+")
-    )
-    inner_w = w - 4
-    title_text = f" {title} " if title else ""
-    max_title = max(0, w - 4)
-    if _display_width(title_text) > max_title:
-        title_text = _clip_line(title_text, max_title)
-    top_fill = max(0, w - 3 - _display_width(title_text))
-    top_line = (
-        f"{border_color}{tl}{h}{_RESET}{_BOLD}{title_color}{title_text}{_RESET}"
-        f"{border_color}{h * top_fill}{tr}{_RESET}"
-    )
-    out = [top_line]
-    for line in inner_lines:
-        out.append(f"{border_color}{v}{_RESET} {_pad_ansi(line, inner_w)} {border_color}{v}{_RESET}")
-    out.append(f"{border_color}{bl}{h * (w - 2)}{br}{_RESET}")
-    return out
 
 
 def _overlay_confirm_dialog(
@@ -376,13 +240,15 @@ class DirectStateSource:
         query: str = "",
         limit: int = 250,
     ) -> dict[str, Any]:
-        return self._server.state.log_buffer.snapshot_page(
-            since=since,
-            before=before,
-            from_start=from_start,
-            min_level=min_level,
-            query=query,
-            limit=limit,
+        return dict(
+            self._server.state.log_buffer.snapshot_page(
+                since=since,
+                before=before,
+                from_start=from_start,
+                min_level=min_level,
+                query=query,
+                limit=limit,
+            )
         )
 
     def get_logs(
@@ -417,314 +283,11 @@ class DirectStateSource:
         return self._server.state.release_ip_lock()
 
     def request_shutdown(self) -> None:
-        self._server.state._stop_event.set()
         if self._on_quit is not None:
+            self._server.state.stop_event.set()
             self._on_quit()
-
-
-class _ConsoleIO:
-    """Cross-platform raw/cbreak key reader + ANSI terminal context (Linux, macOS, Windows)."""
-
-    def __init__(self, *, out: IO[str] | None = None, platform: str | None = None) -> None:
-        self.out = out if out is not None else sys.stdout
-        self._platform = platform or sys.platform
-        self._posix_fd: int | None = None
-        self._posix_orig: Any = None
-        self._win_handle: Any = None
-        self._win_orig_mode: int | None = None
-        self._resize_flag = False
-        self._prev_winch: Any = None
-        self._key_queue: deque[str] = deque()
-
-    def __enter__(self) -> _ConsoleIO:
-        if self._platform == "win32":
-            self._setup_windows()
         else:
-            self._setup_posix()
-        with contextlib.suppress(OSError, ValueError):
-            self.out.write("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H")
-            self.out.flush()
-        return self
-
-    def __exit__(self, *_args: object) -> None:
-        with contextlib.suppress(OSError, ValueError):
-            self.out.write("\x1b[?25h\x1b[?1049l")
-            self.out.flush()
-        if self._platform == "win32":
-            self._restore_windows()
-        else:
-            self._restore_posix()
-
-    def _setup_windows(self) -> None:
-        try:
-            import ctypes
-            from ctypes import wintypes
-
-            win_dll = getattr(ctypes, "WinDLL", None)
-            if win_dll is None:
-                return
-            kernel32 = win_dll("kernel32", use_last_error=True)
-            kernel32.GetStdHandle.argtypes = (wintypes.DWORD,)
-            kernel32.GetStdHandle.restype = wintypes.HANDLE
-            kernel32.GetConsoleMode.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
-            kernel32.GetConsoleMode.restype = wintypes.BOOL
-            kernel32.SetConsoleMode.argtypes = (wintypes.HANDLE, wintypes.DWORD)
-            kernel32.SetConsoleMode.restype = wintypes.BOOL
-
-            std_output_handle = 0xFFFFFFF5  # -11
-            enable_vt = 0x0004
-            handle = kernel32.GetStdHandle(std_output_handle)
-            mode = wintypes.DWORD(0)
-            if handle and kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
-                self._win_handle = handle
-                self._win_orig_mode = int(mode.value)
-                kernel32.SetConsoleMode(handle, mode.value | enable_vt)
-        except Exception:
-            pass
-
-    def _restore_windows(self) -> None:
-        if self._win_handle is None or self._win_orig_mode is None:
-            return
-        with contextlib.suppress(Exception):
-            import ctypes
-            from ctypes import wintypes
-
-            win_dll = getattr(ctypes, "WinDLL", None)
-            if win_dll is None:
-                return
-            kernel32 = win_dll("kernel32", use_last_error=True)
-            kernel32.SetConsoleMode.argtypes = (wintypes.HANDLE, wintypes.DWORD)
-            kernel32.SetConsoleMode.restype = wintypes.BOOL
-            kernel32.SetConsoleMode(self._win_handle, self._win_orig_mode)
-
-    def _setup_posix(self) -> None:
-        try:
-            import termios
-            import tty
-
-            if sys.stdin is not None and sys.stdin.isatty():
-                fd = sys.stdin.fileno()
-                self._posix_orig = termios.tcgetattr(fd)
-                self._posix_fd = fd
-                tty.setcbreak(fd)
-        except Exception:
-            self._posix_fd = None
-            self._posix_orig = None
-
-        if hasattr(signal, "SIGWINCH"):
-            with contextlib.suppress(ValueError, OSError):
-
-                def _on_winch(_sig: int, _frame: object) -> None:
-                    self._resize_flag = True
-
-                self._prev_winch = signal.signal(signal.SIGWINCH, _on_winch)
-
-    def _restore_posix(self) -> None:
-        if self._posix_fd is not None and self._posix_orig is not None:
-            with contextlib.suppress(Exception):
-                import termios
-
-                termios.tcsetattr(self._posix_fd, termios.TCSADRAIN, self._posix_orig)
-        if hasattr(signal, "SIGWINCH") and self._prev_winch is not None:
-            with contextlib.suppress(ValueError, OSError):
-                signal.signal(signal.SIGWINCH, self._prev_winch)
-
-    def consume_resize(self) -> bool:
-        was = self._resize_flag
-        self._resize_flag = False
-        return was
-
-    def terminal_size(self) -> tuple[int, int]:
-        sz = shutil.get_terminal_size(fallback=(80, 24))
-        return max(40, sz.columns), max(12, sz.lines)
-
-    def read_key(self, timeout: float = 0.08) -> str | None:
-        if self._platform == "win32":
-            return self._read_key_windows(timeout)
-        return self._read_key_posix(timeout)
-
-    def _read_key_windows(self, timeout: float) -> str | None:
-        try:
-            msvcrt: Any = importlib.import_module("msvcrt")
-        except ImportError:
-            time.sleep(timeout)
-            return None
-        deadline = time.monotonic() + timeout
-        while True:
-            if msvcrt.kbhit():
-                ch = msvcrt.getwch()
-                if ch == "\x03":
-                    raise KeyboardInterrupt
-                if ch in ("\xe0", "\x00"):
-                    ext = msvcrt.getwch()
-                    return {
-                        "H": "UP",
-                        "P": "DOWN",
-                        "K": "LEFT",
-                        "M": "RIGHT",
-                        "I": "PGUP",
-                        "Q": "PGDN",
-                        "G": "HOME",
-                        "O": "END",
-                    }.get(ext)
-                ctrl_map = {
-                    "\t": "TAB",
-                    "\x15": "CTRL_U",
-                    "\x04": "CTRL_D",
-                    "\x02": "CTRL_B",
-                    "\x06": "CTRL_F",
-                }
-                if ch in ctrl_map:
-                    return ctrl_map[ch]
-                if ch in ("\r", "\n"):
-                    return "ENTER"
-                if ch in ("\x08", "\x7f"):
-                    return "BACKSPACE"
-                if ch == "\x1b":
-                    return "ESC"
-                return str(ch)
-            if time.monotonic() >= deadline:
-                return None
-            time.sleep(min(0.015, max(0.0, deadline - time.monotonic())))
-
-    @staticmethod
-    def parse_posix_keys(raw: bytes) -> list[str]:
-        """Parse a chunk of POSIX terminal bytes (pasted text + ANSI/SS3/Ctrl sequences)."""
-        keys: list[str] = []
-        i = 0
-        n = len(raw)
-        while i < n:
-            b = raw[i]
-            if b == 0x1B:
-                if i + 1 < n and raw[i + 1] == ord("["):
-                    tail = raw[i + 2 : i + 8].decode("ascii", errors="ignore")
-                    matched = None
-                    step = 0
-                    for seq, name in (
-                        ("A", "UP"),
-                        ("B", "DOWN"),
-                        ("C", "RIGHT"),
-                        ("D", "LEFT"),
-                        ("Z", "SHIFT_TAB"),
-                        ("5~", "PGUP"),
-                        ("6~", "PGDN"),
-                        ("1~", "HOME"),
-                        ("4~", "END"),
-                        ("H", "HOME"),
-                        ("F", "END"),
-                    ):
-                        if tail.startswith(seq):
-                            matched = name
-                            step = 2 + len(seq)
-                            break
-                    if matched is not None:
-                        keys.append(matched)
-                        i += step
-                        continue
-                    # Advance safely past unknown CSI sequence to its final byte (0x40..0x7E)
-                    j = i + 2
-                    while j < n and not (0x40 <= raw[j] <= 0x7E):
-                        j += 1
-                    i = min(n, j + 1)
-                    continue
-                if i + 1 < n and raw[i + 1] == ord("O"):
-                    ss3_map = {
-                        ord("A"): "UP",
-                        ord("B"): "DOWN",
-                        ord("C"): "RIGHT",
-                        ord("D"): "LEFT",
-                        ord("H"): "HOME",
-                        ord("F"): "END",
-                    }
-                    if i + 2 < n and raw[i + 2] in ss3_map:
-                        keys.append(ss3_map[raw[i + 2]])
-                        i += 3
-                        continue
-                    i += 2
-                    continue
-                keys.append("ESC")
-                i += 1
-                continue
-            ctrl_bytes = {
-                9: "TAB",
-                21: "CTRL_U",
-                4: "CTRL_D",
-                2: "CTRL_B",
-                6: "CTRL_F",
-            }
-            if b in ctrl_bytes:
-                keys.append(ctrl_bytes[b])
-                i += 1
-                continue
-            if b in (13, 10):
-                keys.append("ENTER")
-                i += 1
-                continue
-            if b in (127, 8):
-                keys.append("BACKSPACE")
-                i += 1
-                continue
-            # Decode UTF-8 scalar cleanly
-            end = i + 1
-            if b >= 0xC0:
-                if b < 0xE0:
-                    end = min(n, i + 2)
-                elif b < 0xF0:
-                    end = min(n, i + 3)
-                else:
-                    end = min(n, i + 4)
-            ch = raw[i:end].decode("utf-8", errors="ignore")
-            if ch:
-                keys.append(ch)
-            i = end
-        return keys
-
-    def _read_key_posix(self, timeout: float) -> str | None:
-        import select
-
-        if self._key_queue:
-            return self._key_queue.popleft()
-        if self._posix_fd is None:
-            if timeout > 0:
-                time.sleep(timeout)
-            return None
-        try:
-            ready, _, _ = select.select([self._posix_fd], [], [], timeout)
-        except (OSError, ValueError):
-            return None
-        if not ready:
-            return None
-        try:
-            raw = os.read(self._posix_fd, 128)
-        except OSError:
-            return None
-        if not raw:
-            return None
-        self._key_queue.extend(self.parse_posix_keys(raw))
-        return self._key_queue.popleft() if self._key_queue else None
-
-
-@dataclass
-class _SilencedStreamHandlers:
-    """Temporarily detach console StreamHandlers while the TUI owns stdout."""
-
-    removed: list[tuple[logging.Logger, logging.Handler]]
-
-    def __enter__(self) -> _SilencedStreamHandlers:
-        root = logging.getLogger()
-        for lg in (root, logging.getLogger("slider")):
-            for h in list(lg.handlers):
-                if isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler):
-                    stream = getattr(h, "stream", None)
-                    if stream in (sys.stdout, sys.stderr):
-                        lg.removeHandler(h)
-                        self.removed.append((lg, h))
-        return self
-
-    def __exit__(self, *_args: object) -> None:
-        for lg, h in self.removed:
-            if h not in lg.handlers:
-                lg.addHandler(h)
+            self._server.state.request_shutdown()
 
 
 class SliderTUI:
@@ -764,7 +327,7 @@ class SliderTUI:
         self.status_expires_at = 0.0
         self._browser_opener = browser_opener
         self._clipboard_fn = clipboard_fn
-        self._unicode = _supports_unicode_blocks() if unicode_blocks is None else unicode_blocks
+        self._unicode = supports_unicode_blocks() if unicode_blocks is None else unicode_blocks
         self._cached_qr_url = ""
         self._cached_qr_lines: list[str] = []
         self._last_client_count = -1
@@ -1201,19 +764,20 @@ class SliderTUI:
                 ip = str(selected_client["ip"])
                 target_muted = not bool(selected_client.get("muted"))
                 cmd_name = "mute" if target_muted else "unmute"
-                self.set_toast(self.execute_command(f"{cmd_name} {ip}"))
+                self.set_toast(self.execute_command(f"{cmd_name} {shlex.quote(ip)}"))
                 return True
             if key in ("x", "X") and selected_client and selected_client.get("ip"):
                 ip = str(selected_client["ip"])
                 target_banned = not bool(selected_client.get("banned"))
                 if target_banned:
+                    safe_ip = sanitize_terminal_text(ip)
                     return self._ask_confirm(
                         title="Confirm Ban",
-                        message=f"Ban client {ip} and drop its active connections?",
+                        message=f"Ban client {safe_ip} and drop its active connections?",
                         confirm_label="Ban IP",
-                        action=lambda: self.execute_command(f"ban {ip}"),
+                        action=lambda: self.execute_command(f"ban {shlex.quote(ip)}"),
                     )
-                self.set_toast(self.execute_command(f"unban {ip}"))
+                self.set_toast(self.execute_command(f"unban {shlex.quote(ip)}"))
                 return True
 
         return False
@@ -1311,7 +875,8 @@ class SliderTUI:
 
         lines.append(_DIM + (h * draw_w) + _RESET)
         if active_toast:
-            lines.append(_clip_line(f"{_YELLOW}{_BOLD}{dot_on} {active_toast}{_RESET}", draw_w))
+            safe_toast = sanitize_terminal_text(active_toast)
+            lines.append(_clip_line(f"{_YELLOW}{_BOLD}{dot_on} {safe_toast}{_RESET}", draw_w))
 
         cursor = "\x1b[7m \x1b[0m"
         if self.pending_confirm is not None:
@@ -1382,8 +947,8 @@ class SliderTUI:
             else None
         )
         if isinstance(hs, dict) and hs.get("ssid"):
-            hs_ssid = hs.get("ssid")
-            hs_ap = hs.get("ap_ip", "")
+            hs_ssid = sanitize_terminal_text(str(hs.get("ssid", "")))
+            hs_ap = sanitize_terminal_text(str(hs.get("ap_ip", "")))
             out.append(f"{_BOLD}Hotspot:{_RESET}     SSID={hs_ssid}  |  AP={hs_ap}")
 
         pres = snap.get("presentation")
@@ -1392,7 +957,7 @@ class SliderTUI:
             s_tot = pres.get("total_slides")
             s_cur = pres.get("current_slide", 1)
             slide_info = f"Slide {s_cur}/{s_tot}" if s_tot else f"Slide {s_cur}"
-            win_title = str(win.get("title") or pres.get("deck") or "").strip()
+            win_title = sanitize_terminal_text(str(win.get("title") or pres.get("deck") or "")).strip()
             dash = "—" if self._unicode else "-"
             focus_txt = f"{slide_info} {dash} {win_title}" if win_title else slide_info
             out.append(f"{_BOLD}Deck/Focus:{_RESET}  {focus_txt}")
@@ -1517,10 +1082,10 @@ class SliderTUI:
             "ERROR": _RED,
             "CRITICAL": _RED,
         }
-        ts = str(entry.get("ts", ""))
-        lvl = str(entry.get("level", "INFO"))
-        mod = str(entry.get("logger", "") or "-")
-        msg = str(entry.get("message", ""))
+        ts = sanitize_terminal_text(str(entry.get("ts", "")))
+        lvl = sanitize_terminal_text(str(entry.get("level", "INFO")))
+        mod = sanitize_terminal_text(str(entry.get("logger", "") or "-"))
+        msg = sanitize_terminal_text(str(entry.get("message", "")))
         clr = level_colors.get(lvl, "")
         lvl_tag = f"[{lvl[:5]:5s}]"
         mod_pad = mod + (" " * max(0, mod_col_w - _display_width(mod)))
@@ -1545,12 +1110,14 @@ class SliderTUI:
             out_lines.append(_clip_line(prefix + wrapped[0], width))
             if len(wrapped) > 1:
                 rest_text = " ".join(wrapped[1:]) if "\n" not in msg else "\n".join(wrapped[1:])
-                for cont in _wrap_cells(rest_text, cont_avail):
-                    out_lines.append(_clip_line(cont_indent + cont, width))
+                out_lines.extend(
+                    _clip_line(cont_indent + cont, width) for cont in _wrap_cells(rest_text, cont_avail)
+                )
         else:
             out_lines.append(_clip_line(prefix.rstrip(), width))
-            for cont in _wrap_cells(msg, max(12, width - 2)):
-                out_lines.append(_clip_line("  " + cont, width))
+            out_lines.extend(
+                _clip_line("  " + cont, width) for cont in _wrap_cells(msg, max(12, width - 2))
+            )
         return out_lines
 
     def count_entry_rows(self, entries: list[dict[str, Any]]) -> int:
@@ -1589,7 +1156,7 @@ class SliderTUI:
         )
         total_hint = (
             f"{len(filtered)}/{self.log_total_count}"
-            if (not self.log_query and self.log_total_count > len(filtered))
+            if self.log_total_count > len(filtered)
             else f"{len(filtered)}"
         )
         left_hdr = (
@@ -1667,10 +1234,10 @@ class SliderTUI:
             c = clients[idx]
             is_sel = idx == self.selected_client_idx
             prefix = arrow if is_sel else " "
-            ip = str(c.get("ip", "?"))
-            host = str(c.get("hostname") or "-")
-            mac = str(c.get("mac") or "-")
-            role = str(c.get("role", "client"))
+            ip = sanitize_terminal_text(str(c.get("ip", "?")))
+            host = sanitize_terminal_text(str(c.get("hostname") or "-"))
+            mac = sanitize_terminal_text(str(c.get("mac") or "-"))
+            role = sanitize_terminal_text(str(c.get("role", "client")))
             online = bool(c.get("online"))
             tx = "WS" if c.get("ws") else ("HTTP" if online else "Left")
             flags = []
@@ -1681,7 +1248,7 @@ class SliderTUI:
             if c.get("trusted"):
                 flags.append("TRUSTED")
             flag_str = ",".join(flags) if flags else "OK"
-            last_act = str(c.get("last_action") or "-")
+            last_act = sanitize_terminal_text(str(c.get("last_action") or "-"))
             row = f"{prefix} {ip:15s} {host[:14]:14s} {mac:17s} {tx:5s} {role:6s} {flag_str:11s} {last_act}"
             if is_sel:
                 out.append(_clip_line(f"{_BG_ROW_SEL}{_BOLD}{row}{_RESET}", width))
@@ -1841,6 +1408,7 @@ def run_tui_loop(
         cached_snap: dict[str, Any] = {}
         cached_logs: list[dict[str, Any]] = []
         dirty = True
+        consecutive_errors = 0
 
         while not tui._should_exit:
             if stop_event is not None and stop_event.is_set():
@@ -1855,10 +1423,11 @@ def run_tui_loop(
                     cached_snap = source.get_snapshot()
                     if tui.view == "logs":
                         cached_logs = log_window.sync(source, tui)
+                    consecutive_errors = 0
                 except Exception as exc:
+                    consecutive_errors += 1
                     tui.set_toast(f"Connection error: {exc}", ttl_s=3.0)
-                    if source.supports_detach:
-                        tui._detached = True
+                    if source.supports_detach and consecutive_errors >= 3:
                         break
                 last_refresh = now
                 w, h = term.terminal_size()

@@ -63,7 +63,8 @@ class XdotoolBackend(InputBackend):
     def _ensure_ready(self) -> str:
         if self._xdotool_bin is None:
             self.start()
-        assert self._xdotool_bin is not None
+        if self._xdotool_bin is None:
+            raise BackendError("xdotool backend failed to initialize.")
         return self._xdotool_bin
 
     def press_keys(self, keys: Sequence[str]) -> None:

@@ -11,15 +11,19 @@ import logging
 import os
 from pathlib import Path
 import queue
+import select
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from typing import IO, TYPE_CHECKING, Any
 import webbrowser
 
 from . import __version__
+from ._security import mask_token_in_text
+from .backends.base import copy_text_to_clipboard as _os_copy_to_clipboard
 from .qr import encode_qr_matrix
 
 if TYPE_CHECKING:
@@ -211,6 +215,8 @@ class _SystemAppIndicatorTray:
         init_status: str,
         on_action: Callable[[str], None],
     ) -> None:
+        self._stopped = False
+        self._write_lock = threading.Lock()
         self._tmp_dir = tempfile.TemporaryDirectory(prefix="slider-tray-")
         icon_path = Path(self._tmp_dir.name) / "slider.png"
         icon_img.save(icon_path, "PNG")
@@ -230,7 +236,16 @@ class _SystemAppIndicatorTray:
             stderr=subprocess.PIPE,
             text=True,
         )
-        ready_line = self._proc.stdout.readline().strip() if self._proc.stdout else ""
+        ready_line = ""
+        if self._proc.stdout is not None:
+            can_read = True
+            try:
+                ready_fds, _, _ = select.select([self._proc.stdout], [], [], 5.0)
+                can_read = bool(ready_fds)
+            except (OSError, ValueError, TypeError):
+                can_read = True
+            if can_read:
+                ready_line = self._proc.stdout.readline().strip()
         if ready_line != "ready" or self._proc.poll() is not None:
             err = ""
             if self._proc.stderr is not None:
@@ -238,9 +253,6 @@ class _SystemAppIndicatorTray:
                     err = self._proc.stderr.read(200).strip()
             self.stop()
             raise RuntimeError(err or "AppIndicator bridge failed to start")
-
-        self._stopped = False
-        self._write_lock = threading.Lock()
 
         def _pump_stdout() -> None:
             if self._proc.stdout is None:
@@ -253,9 +265,23 @@ class _SystemAppIndicatorTray:
             except (OSError, ValueError):
                 pass
 
+        def _drain_stderr() -> None:
+            if self._proc.stderr is None:
+                return
+            try:
+                while self._proc.stderr.read(4096):
+                    pass
+            except (OSError, ValueError):
+                pass
+
         threading.Thread(
             target=_pump_stdout,
             name="slider-appindicator-events",
+            daemon=True,
+        ).start()
+        threading.Thread(
+            target=_drain_stderr,
+            name="slider-appindicator-stderr",
             daemon=True,
         ).start()
 
@@ -282,6 +308,17 @@ class _SystemAppIndicatorTray:
         if self._proc.poll() is None:
             with contextlib.suppress(OSError):
                 self._proc.terminate()
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                self._proc.wait(timeout=1.0)
+        if self._proc.poll() is None:
+            with contextlib.suppress(OSError):
+                self._proc.kill()
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                self._proc.wait(timeout=1.0)
+        for pipe in (self._proc.stdout, self._proc.stderr):
+            if pipe is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    pipe.close()
         self._tmp_dir.cleanup()
 
 
@@ -357,35 +394,7 @@ def copy_text_to_clipboard(text: str, *, tk_root: Any = None) -> bool:
             return True
         except Exception:
             pass
-
-    commands: list[list[str]] = []
-    if sys.platform == "win32":
-        commands.append(["clip"])
-    elif sys.platform == "darwin":
-        commands.append(["pbcopy"])
-    else:
-        if os.environ.get("WAYLAND_DISPLAY"):
-            commands.append(["wl-copy"])
-        commands.append(["xclip", "-selection", "clipboard"])
-        commands.append(["xsel", "--clipboard", "--input"])
-
-    for cmd in commands:
-        if shutil.which(cmd[0]) is None:
-            continue
-        try:
-            res = subprocess.run(
-                cmd,
-                input=text.encode("utf-8"),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=2.0,
-                check=False,
-            )
-            if res.returncode == 0:
-                return True
-        except (OSError, subprocess.SubprocessError):
-            continue
-    return False
+    return _os_copy_to_clipboard(text)
 
 
 class TkQrWindow:
@@ -792,7 +801,8 @@ def run_server_with_tray(
         try:
             browser_opener(target_url)
         except Exception as exc:
-            logger.warning("Could not open browser for %s: %s", target_url, exc)
+            safe_url = mask_token_in_text(target_url, server.state.config.token)
+            logger.warning("Could not open browser for %s: %s", safe_url, exc)
 
     def status_line() -> str:
         snap = server.state.get_admin_snapshot()
@@ -966,11 +976,11 @@ def run_server_with_tray(
             out=stream,
         )
 
-    refresh_accum = 0.0
+    last_refresh_at = time.monotonic()
     last_tray_status = status_line()
 
     def _tick_tray() -> None:
-        nonlocal refresh_accum, last_tray_status
+        nonlocal last_refresh_at, last_tray_status
         while not ui_queue.empty():
             action = ui_queue.get_nowait()
             if action == "quit":
@@ -982,9 +992,9 @@ def run_server_with_tray(
                 qr_window.copy_url()
         if qr_window is not None:
             qr_window.pump_once()
-        refresh_accum += 0.08
-        if refresh_accum >= 1.0:
-            refresh_accum = 0.0
+        now = time.monotonic()
+        if now - last_refresh_at >= 1.0:
+            last_refresh_at = now
             if qr_window is not None:
                 qr_window.refresh_status()
             cur_status = status_line()

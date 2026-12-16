@@ -256,10 +256,11 @@ class WindowsSendInputBackend(InputBackend):
     def _dispatch_inputs(self, events: Sequence[INPUT]) -> int:
         if self._user32 is None:
             self.start()
-        assert self._user32 is not None
+        if self._user32 is None:
+            raise BackendError("Windows SendInput backend is not initialized.")
         array_type = INPUT * len(events)
         payload = array_type(*events)
-        sent = self._user32.SendInput(len(events), payload, ctypes.sizeof(INPUT))
+        sent = int(self._user32.SendInput(len(events), payload, ctypes.sizeof(INPUT)))
         if sent != len(events):
             err = getattr(ctypes, "get_last_error", lambda: 0)() if sys.platform == "win32" else 0
             raise BackendError(f"SendInput dispatched {sent}/{len(events)} events (WinError={err}).")
