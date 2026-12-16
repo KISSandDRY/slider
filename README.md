@@ -134,8 +134,19 @@ python main.py --tls-cert fullchain.pem --tls-key privkey.pem
 # Write detailed debug logs to a file
 python main.py --log-level debug --log-file phone-slider.log
 
-# Show a desktop tray icon + clickable QR window (terminal logs & commands remain active)
+# Show a desktop tray icon + clickable QR window (terminal TUI/logs & commands remain active)
 python main.py --tray
+
+# Interactive TUI options (auto-enabled on interactive terminals)
+python main.py --view logs                # Start directly on Logs tab (or --plain / --no-tui for classic stream)
+
+# Detached background daemon + second-terminal CLI control (Linux & Windows)
+python main.py -d --profile presentation  # Start in background, print URL + QR, return to shell
+python main.py status                     # Inspect profile, URL, IP lock, and active clients
+python main.py logs -f --level INFO       # Follow live server logs from any terminal
+python main.py profile remote             # Switch profile live (or mute/unmute/ban/policy/unlock)
+python main.py attach                     # Re-attach the Interactive TUI (press 'd' to detach)
+python main.py stop                       # Gracefully stop the background server
 ```
 
 ## Custom Config Example (`remote.toml`)
@@ -254,9 +265,10 @@ phone_slider/
 │   ├── _priv.py                # Shared privilege-elevation helpers
 │   ├── admin_policy.py         # Admin auth cookies, brute-force lockouts & role transfers
 │   ├── admin_routes.py         # /api/admin/* GET/POST route handlers
-│   ├── cli.py                  # Argument parsing, --doctor diagnostics & --tray lifecycle
+│   ├── cli.py                  # Argument parsing, --doctor diagnostics, --background & --tray
 │   ├── client_info.py          # Bounded IP -> hostname, MAC, and User-Agent resolver
 │   ├── config.py               # Profiles, validation, TOML/JSON loader
+│   ├── ctl.py                  # Detached background launcher & loopback CLI control subcommands
 │   ├── deck_discovery.py       # OS process, PowerPoint COM & browser deck auto-discovery
 │   ├── deck_parsers.py         # .pptx/.odp/.pdf parsers, LibreOffice/pdftoppm & disk cache
 │   ├── events.py               # Thread-safe EventBus pub/sub with idle wakeup signaling
@@ -270,10 +282,12 @@ phone_slider/
 │   ├── preview.py              # Event-driven live active-window preview capture & Pillow fast path
 │   ├── qr.py                   # Built-in pure-Python QR code encoder
 │   ├── server.py               # ThreadingHTTPServer (HTTP/HTTPS), routing & HTTP hardening
+│   ├── session_file.py         # Atomic 0o600 local session metadata & OS PID supervision
 │   ├── state.py                # Thread-safe ServerState coordinator & watcher loops
 │   ├── tls.py                  # Custom PEM & automatic ephemeral LAN HTTPS certificate helpers
 │   ├── tray.py                 # Optional pystray + Pillow tray icon, Tk QR card & TTY commands
 │   ├── trust_store.py          # Atomic XDG/AppData JSON persistence for trusted MAC addresses
+│   ├── tui.py                  # Zero-dep cross-platform Interactive Terminal UI (Info/QR, Logs, Clients)
 │   ├── window_info.py          # Cross-platform active window title/icon inspector
 │   ├── ws.py                   # Pure-Python RFC 6455 WebSocket framing helper
 │   ├── ws_handler.py           # WebSocket upgrade handshake, Origin check & message dispatch

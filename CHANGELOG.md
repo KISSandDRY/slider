@@ -6,9 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-## [Unreleased]
-
 ### Added
+- Zero-dependency cross-platform Interactive Terminal UI (`tui.py`, auto-enabled on TTY with `--tui` / `--plain` / `--view`) with **Info/QR**, filterable **Logs**, interactive **Clients**, and inline `:` host commands across Linux, macOS, and Windows.
+- Detached background mode (`-d` / `--background`) with owner-only `session.json` + TLS-pinned loopback CLI control (`ctl.py`, `session_file.py`) supporting `status`, `qr`, `logs [-f]`, `clients`, `profile`, `mute`/`unmute`, `ban`/`unban`, `policy`, `unlock`, `attach`, and `stop` without consuming first-device IP lock.
 - Fixed `Ctrl+C` exit and Wayland (`Sway`/`Waybar`) tray docking in `--tray` by detecting missing X11 `_NET_SYSTEM_TRAY` managers, running `pystray` cleanly in daemon threads, and bridging `AppIndicator3` via system Python when a virtualenv lacks `PyGObject`.
 - Standalone single-file executable packaging via PyInstaller (`scripts/build_exe.py`, PEP 735 `build` dependency group, `_MEIPASS` resource/version resolution, and automated Windows `.exe` + Linux binary builds in `.github/workflows/release.yml`).
 - Automatic responsive **Tablet / Landscape Presenter Stage** (`>= 768×520`) in `presentation` mode displaying Current Slide, Next Slide thumbnail preview, and scrollable Speaker Notes side-by-side without affecting mobile layouts.

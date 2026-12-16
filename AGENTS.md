@@ -18,9 +18,10 @@ src/phone_slider/
 ├── _priv.py                    # Shared privilege-elevation helpers (root/Admin/Polkit/pkexec/sudo)
 ├── admin_policy.py             # Admin cookies, brute-force throttles, timed role transfers
 ├── admin_routes.py             # /api/admin/* HTTP GET/POST route handlers
-├── cli.py                      # Argparse CLI, logging setup, --doctor diagnostics, --tray loop
+├── cli.py                      # Argparse CLI, --doctor, --tui, --background & ctl routing
 ├── client_info.py              # Bounded LRU cache for IP -> hostname, MAC & User-Agent
 ├── config.py                   # ActionConfig/RemoteConfig, built-in profiles, TOML/JSON loader
+├── ctl.py                      # Background daemon launcher & TLS-pinned loopback CLI control client
 ├── deck_discovery.py           # OS process / COM / browser / recently-used deck auto-discovery
 ├── deck_parsers.py             # .pptx/.odp/.pdf parsers, LibreOffice/pdftoppm & LRU disk cache
 ├── events.py                   # Thread-safe EventBus pub/sub with idle subscriber signaling
@@ -34,10 +35,12 @@ src/phone_slider/
 ├── preview.py                  # Event-driven live window preview capture, ETag cache & Pillow fast path
 ├── qr.py                       # Pure-Python ISO/IEC 18004 QR encoder (Versions 1-9, Unicode/ASCII)
 ├── server.py                   # ThreadingHTTPServer (HTTP/HTTPS), static/API routing & security
+├── session_file.py             # Owner-only session.json persistence & Win32/POSIX PID supervision
 ├── state.py                    # Thread-safe ServerState coordinator & background watcher loops
 ├── tls.py                      # Custom PEM & ephemeral openssl self-signed LAN TLS helpers
 ├── tray.py                     # Optional pystray + Pillow desktop tray icon, Tk QR card & TTY commands
 ├── trust_store.py              # Atomic XDG/AppData JSON persistence for trusted MAC addresses
+├── tui.py                      # Zero-dep cross-platform Interactive Terminal UI (Info/QR, Logs, Clients)
 ├── window_info.py              # Active window title/app/slide inspector (Linux/Windows/macOS)
 ├── ws.py                       # Pure-Python RFC 6455 WebSocket framing codec
 ├── ws_handler.py               # WebSocket upgrade handshake, Origin check & input frame dispatch
