@@ -1258,7 +1258,9 @@ class ServerState:
         self.notify_state_changed(invalidate_preview=False)
         return bool(locked)
 
-    def trust_client(self, *, mac: str = "", ip: str = "", trusted: bool) -> dict[str, Any]:
+    def trust_client(
+        self, *, mac: str = "", ip: str = "", trusted: bool, label: str = ""
+    ) -> dict[str, Any]:
         """Add or remove a client MAC in the persistent local TrustStore."""
         if self.trust_store is None:
             raise ValueError("Trust store is disabled on this server.")
@@ -1269,17 +1271,20 @@ class ServerState:
         if not resolved_mac:
             raise ValueError("MAC address is not available for this device yet.")
 
-        label = ""
+        resolved_label = label.strip()
         if trusted:
             clients = self.client_resolver.snapshot_all()
-            for item in clients:
-                item_mac = str(item.get("mac") or "").lower()
-                if item_mac == resolved_mac.lower() or (
-                    target_ip and str(item.get("ip", "")) == target_ip
-                ):
-                    label = str(item.get("hostname") or item.get("device") or item.get("ip") or "")
-                    break
-            entry = self.trust_store.trust(resolved_mac, label=label)
+            if not resolved_label:
+                for item in clients:
+                    item_mac = str(item.get("mac") or "").lower()
+                    if item_mac == resolved_mac.lower() or (
+                        target_ip and str(item.get("ip", "")) == target_ip
+                    ):
+                        resolved_label = str(
+                            item.get("hostname") or item.get("device") or item.get("ip") or ""
+                        )
+                        break
+            entry = self.trust_store.trust(resolved_mac, label=resolved_label)
             norm_mac = entry.mac
             with self._ip_lock:
                 for item in clients:
@@ -1288,7 +1293,9 @@ class ServerState:
                     if c_ip and (c_mac == norm_mac or (target_ip and c_ip == target_ip)):
                         self._muted_ips.discard(c_ip)
                         self._unmuted_ips.add(c_ip)
-            logger.info("Trusted MAC %s (%s) by admin", norm_mac, label or target_ip or "device")
+            logger.info(
+                "Trusted MAC %s (%s) by admin", norm_mac, resolved_label or target_ip or "device"
+            )
         else:
             self.trust_store.untrust(resolved_mac)
             logger.info("Untrusted MAC %s by admin", resolved_mac.lower())

@@ -93,16 +93,44 @@
   flex-direction: column;
   gap: 10px;
   min-height: 0;
-}
-
-.admin-page-host {
   flex: 1;
 }
 
-.admin-page-host .admin-cards,
+.admin-tab-pane {
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  padding: 0 2px 12px 0;
+}
+
+#admin-tab-logs {
+  overflow: hidden;
+  padding: 0;
+}
+
+.admin-tab-pane .admin-section,
+.admin-tab-pane .admin-kv-grid,
+.admin-tab-pane .admin-kv,
+.admin-tab-pane .device-card,
+.admin-tab-pane button,
+.admin-tab-pane summary {
+  touch-action: pan-y;
+}
+
+.admin-page-host .admin-cards {
+  overflow: visible;
+  max-height: none;
+  flex: 0 0 auto;
+  padding-right: 0;
+}
+
 .admin-page-host .log-feed {
   max-height: none;
   flex: 1;
+  min-height: 180px;
+  touch-action: pan-y;
+  -webkit-overflow-scrolling: touch;
 }
 
 .admin-tabs {
@@ -371,6 +399,23 @@
 
 .admin-trusted-section[hidden] {
   display: none;
+}
+
+.trust-mac-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.trust-mac-input {
+  flex: 1 1 165px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.78rem;
+}
+
+.trust-label-input {
+  flex: 1 1 120px;
 }
 
 .invite-lock-banner {

@@ -78,6 +78,13 @@ export function createAdminController({
   const adminProfileSwitchEl = document.getElementById("admin-profile-switch");
   const adminJoinPolicyEl = document.getElementById("admin-join-policy");
   const adminTrustedSection = document.getElementById("admin-trusted-section");
+  const adminTrustedTitle = document.getElementById("admin-trusted-title");
+  const adminTrustedStatus = document.getElementById("admin-trusted-status");
+  const trustMacForm = document.getElementById("trust-mac-form");
+  const trustMacInput = document.getElementById("trust-mac-input");
+  const trustLabelInput = document.getElementById("trust-label-input");
+  const trustMacSubmit = document.getElementById("trust-mac-submit");
+  const adminTrustedList = document.getElementById("admin-trusted-list");
   const inviteModal = document.getElementById("invite-modal");
   const inviteLockBanner = document.getElementById("invite-lock-banner");
   const inviteUnlockBtn = document.getElementById("invite-unlock-btn");
@@ -110,6 +117,8 @@ export function createAdminController({
   let transferExpiresAtMs = 0;
   let cachedClients = [];
   let cachedLogs = [];
+  let lastStatusLayoutKey = "";
+  let lastTrustedSig = "";
   let adminPollInFlight = false;
   const activeClientFilters = new Set();
 
@@ -194,10 +203,53 @@ export function createAdminController({
     }
   }
 
+  function formatKvValue(val) {
+    return val === null || val === undefined || val === "" ? "—" : String(val);
+  }
+
+  function updateStatusCardsInPlace(sections) {
+    const layoutKey = sections
+      .map((s) => `${s.key}:${s.actionKeys || ""}:${s.pairs.map(([k]) => k).join("|")}`)
+      .join("::");
+    if (
+      layoutKey === lastStatusLayoutKey &&
+      adminStatusCardsEl.children.length === sections.length
+    ) {
+      sections.forEach((secSpec, idx) => {
+        const secEl = adminStatusCardsEl.children[idx];
+        const valEls = secEl.querySelectorAll(".admin-v");
+        secSpec.pairs.forEach(([_k, v], pIdx) => {
+          if (valEls[pIdx]) {
+            const nextText = formatKvValue(v);
+            if (valEls[pIdx].textContent !== nextText) {
+              valEls[pIdx].textContent = nextText;
+            }
+          }
+        });
+        if (secSpec.syncActions) {
+          secSpec.syncActions(secEl);
+        }
+      });
+      return;
+    }
+
+    lastStatusLayoutKey = layoutKey;
+    const frag = document.createDocumentFragment();
+    sections.forEach((secSpec) => {
+      frag.appendChild(
+        makeAdminSection(
+          secSpec.title,
+          makeKvGrid(secSpec.pairs),
+          secSpec.buildActions ? secSpec.buildActions() : null
+        )
+      );
+    });
+    adminStatusCardsEl.replaceChildren(frag);
+  }
+
   function renderAdminState(data) {
     adminSummaryEl.textContent = `v${data.version || "?"} • ${data.profile || "?"} • ${data.backend || "?"} • ${data.admin_mode || "first"}`;
     adminRawEl.textContent = JSON.stringify(data, null, 2);
-    adminStatusCardsEl.replaceChildren();
     clientsMuted = Boolean(data.clients_muted);
     currentProfile = data.profile || "";
     currentJoinPolicy = data.join_policy || "allow";
@@ -228,48 +280,84 @@ export function createAdminController({
       adminMuteAllBtn.setAttribute("aria-pressed", String(clientsMuted));
     }
 
-    const overviewActions = document.createElement("div");
-    overviewActions.className = "admin-toolbar-actions";
+    const canReleaseIp = Boolean(data.lock_ip && data.authorized_ip);
+    const overviewPairs = [
+      ["Profile", data.profile],
+      ["Backend", data.backend],
+      ["Platform", data.platform],
+      ["Admin Mode", data.admin_mode === "password" ? "Password" : "First Join"],
+      ["Uptime", `${data.uptime_s ?? 0}s`],
+      ["IP Lock", data.lock_ip ? data.authorized_ip || "Waiting" : "Disabled"],
+      ["Audience Input", clientsMuted ? "Muted (view-only)" : "Active"],
+      ["New Joiners Policy", currentJoinPolicy],
+      ["Trusted MACs", trustStoreEnabled ? cachedTrustedDevices.length : "Disabled"],
+      ["WS Clients", data.ws_clients ?? 0],
+      ["SSE Clients", data.sse_subscribers ?? 0],
+      ["Muted / Banned", `${data.muted_count ?? 0} / ${data.banned_count ?? 0}`],
+      ["Log Lines", data.log_count ?? 0],
+    ];
 
-    const muteAllOverviewBtn = document.createElement("button");
-    muteAllOverviewBtn.type = "button";
-    muteAllOverviewBtn.className = `mini-btn client-action-btn${clientsMuted ? " primary" : " warn"}`;
-    muteAllOverviewBtn.textContent = clientsMuted ? "Unmute All" : "Mute All";
-    muteAllOverviewBtn.addEventListener("click", () => toggleMuteAll(muteAllOverviewBtn));
-    overviewActions.appendChild(muteAllOverviewBtn);
+    const sections = [
+      {
+        key: "overview",
+        title: "Server Overview",
+        actionKeys: `${canReleaseIp ? "rel" : ""}|${trustStoreEnabled ? "trust" : ""}`,
+        pairs: overviewPairs,
+        buildActions() {
+          const overviewActions = document.createElement("div");
+          overviewActions.className = "admin-toolbar-actions";
 
-    if (data.lock_ip && data.authorized_ip) {
-      const releaseLockBtn = document.createElement("button");
-      releaseLockBtn.type = "button";
-      releaseLockBtn.className = "mini-btn client-action-btn warn";
-      releaseLockBtn.textContent = "Release IP lock";
-      releaseLockBtn.addEventListener("click", () => {
-        postAdmin("ip-lock/release", {}, "IP lock released");
-      });
-      overviewActions.appendChild(releaseLockBtn);
-    }
+          const muteAllOverviewBtn = document.createElement("button");
+          muteAllOverviewBtn.type = "button";
+          muteAllOverviewBtn.dataset.ovAction = "mute";
+          muteAllOverviewBtn.className = `mini-btn client-action-btn${clientsMuted ? " primary" : " warn"}`;
+          muteAllOverviewBtn.textContent = clientsMuted ? "Unmute All" : "Mute All";
+          muteAllOverviewBtn.addEventListener("click", () => toggleMuteAll(muteAllOverviewBtn));
+          overviewActions.appendChild(muteAllOverviewBtn);
 
-    adminStatusCardsEl.appendChild(
-      makeAdminSection(
-        "Server Overview",
-        makeKvGrid([
-          ["Profile", data.profile],
-          ["Backend", data.backend],
-          ["Platform", data.platform],
-          ["Admin Mode", data.admin_mode === "password" ? "Password" : "First Join"],
-          ["Uptime", `${data.uptime_s ?? 0}s`],
-          ["IP Lock", data.lock_ip ? data.authorized_ip || "Waiting" : "Disabled"],
-          ["Audience Input", clientsMuted ? "Muted (view-only)" : "Active"],
-          ["New Joiners Policy", currentJoinPolicy],
-          ["Trusted MACs", trustStoreEnabled ? cachedTrustedDevices.length : "Disabled"],
-          ["WS Clients", data.ws_clients ?? 0],
-          ["SSE Clients", data.sse_subscribers ?? 0],
-          ["Muted / Banned", `${data.muted_count ?? 0} / ${data.banned_count ?? 0}`],
-          ["Log Lines", data.log_count ?? 0],
-        ]),
-        overviewActions
-      )
-    );
+          if (canReleaseIp) {
+            const releaseLockBtn = document.createElement("button");
+            releaseLockBtn.type = "button";
+            releaseLockBtn.dataset.ovAction = "release-ip";
+            releaseLockBtn.className = "mini-btn client-action-btn warn";
+            releaseLockBtn.textContent = "Release IP lock";
+            releaseLockBtn.addEventListener("click", () => {
+              postAdmin("ip-lock/release", {}, "IP lock released");
+            });
+            overviewActions.appendChild(releaseLockBtn);
+          }
+
+          if (trustStoreEnabled) {
+            const trustedJumpBtn = document.createElement("button");
+            trustedJumpBtn.type = "button";
+            trustedJumpBtn.dataset.ovAction = "trusted";
+            trustedJumpBtn.className = "mini-btn client-action-btn trust";
+            trustedJumpBtn.textContent = `Trusted (${cachedTrustedDevices.length})`;
+            trustedJumpBtn.addEventListener("click", () => {
+              setAdminTab("clients");
+              if (adminTrustedSection) {
+                requestAnimationFrame(() => {
+                  adminTrustedSection.scrollIntoView({ behavior: "smooth", block: "start" });
+                });
+              }
+            });
+            overviewActions.appendChild(trustedJumpBtn);
+          }
+          return overviewActions;
+        },
+        syncActions(secEl) {
+          const muteBtn = secEl.querySelector('[data-ov-action="mute"]');
+          if (muteBtn) {
+            muteBtn.className = `mini-btn client-action-btn${clientsMuted ? " primary" : " warn"}`;
+            muteBtn.textContent = clientsMuted ? "Unmute All" : "Mute All";
+          }
+          const trustedBtn = secEl.querySelector('[data-ov-action="trusted"]');
+          if (trustedBtn) {
+            trustedBtn.textContent = `Trusted (${cachedTrustedDevices.length})`;
+          }
+        },
+      },
+    ];
 
     const win = data.window || {};
     const pres = data.presentation || null;
@@ -285,21 +373,22 @@ export function createAdminController({
     if (data.pointer) {
       winPairs.push(["Scroll Mode", data.pointer.scroll_mode]);
     }
-    adminStatusCardsEl.appendChild(makeAdminSection("Desktop & Mode State", makeKvGrid(winPairs)));
+    sections.push({ key: "desktop", title: "Desktop & Mode State", pairs: winPairs });
 
     if (data.hotspot) {
-      adminStatusCardsEl.appendChild(
-        makeAdminSection(
-          "Hotspot",
-          makeKvGrid([
-            ["SSID", data.hotspot.ssid],
-            ["Interface", data.hotspot.ap_iface],
-            ["AP IP", data.hotspot.ap_ip],
-            ["Passthrough", data.hotspot.passthrough ? "Yes" : "No"],
-          ])
-        )
-      );
+      sections.push({
+        key: "hotspot",
+        title: "Hotspot",
+        pairs: [
+          ["SSID", data.hotspot.ssid],
+          ["Interface", data.hotspot.ap_iface],
+          ["AP IP", data.hotspot.ap_ip],
+          ["Passthrough", data.hotspot.passthrough ? "Yes" : "No"],
+        ],
+      });
     }
+
+    updateStatusCardsInPlace(sections);
 
     const clients = Array.isArray(data.clients) ? data.clients : [];
     cachedClients = clients;
@@ -340,17 +429,40 @@ export function createAdminController({
   }
 
   function renderTrustedDevices() {
-    if (!adminTrustedSection) {
-      return;
-    }
-    if (!trustStoreEnabled || cachedTrustedDevices.length === 0) {
-      adminTrustedSection.hidden = true;
-      adminTrustedSection.replaceChildren();
+    if (!adminTrustedSection || !adminTrustedList) {
       return;
     }
     adminTrustedSection.hidden = false;
-    const listWrap = document.createElement("div");
-    listWrap.className = "admin-cards";
+    if (adminTrustedTitle) {
+      adminTrustedTitle.textContent = `Trusted MACs (${cachedTrustedDevices.length})`;
+    }
+    if (adminTrustedStatus) {
+      adminTrustedStatus.className = `device-badge ${trustStoreEnabled ? "is-trusted" : "is-offline"}`;
+      adminTrustedStatus.textContent = trustStoreEnabled ? "Active" : "Disabled";
+    }
+    if (trustMacForm) {
+      trustMacForm.hidden = !trustStoreEnabled;
+    }
+    const sig = `${trustStoreEnabled ? 1 : 0}:${JSON.stringify(cachedTrustedDevices)}`;
+    if (sig === lastTrustedSig) {
+      return;
+    }
+    lastTrustedSig = sig;
+    if (!trustStoreEnabled) {
+      const disabledMsg = document.createElement("div");
+      disabledMsg.className = "device-meta";
+      disabledMsg.textContent = "Trust store is disabled (--no-trust-store).";
+      adminTrustedList.replaceChildren(disabledMsg);
+      return;
+    }
+    if (cachedTrustedDevices.length === 0) {
+      const emptyMsg = document.createElement("div");
+      emptyMsg.className = "device-meta";
+      emptyMsg.textContent = "No trusted MACs yet. Add one above or tap Trust MAC on a client card.";
+      adminTrustedList.replaceChildren(emptyMsg);
+      return;
+    }
+    const frag = document.createDocumentFragment();
     cachedTrustedDevices.forEach((dev) => {
       const row = document.createElement("div");
       row.className = "device-card";
@@ -374,11 +486,15 @@ export function createAdminController({
       top.appendChild(title);
       top.appendChild(untrustBtn);
       row.appendChild(top);
-      listWrap.appendChild(row);
+      if (dev.trusted_at) {
+        const meta = document.createElement("div");
+        meta.className = "device-meta";
+        meta.textContent = `Trusted at: ${dev.trusted_at}`;
+        row.appendChild(meta);
+      }
+      frag.appendChild(row);
     });
-    adminTrustedSection.replaceChildren(
-      makeAdminSection(`Trusted Devices (${cachedTrustedDevices.length})`, listWrap)
-    );
+    adminTrustedList.replaceChildren(frag);
   }
 
   function syncFilterButtons() {
@@ -514,46 +630,48 @@ export function createAdminController({
       meta.textContent = `${macText} • ${actText} • ${client.requests} reqs • ${client.last_seen_ago_s}s ago`;
       card.appendChild(meta);
 
-      if (client.role === "client") {
+      if (client.role !== "host") {
         const actionsRow = document.createElement("div");
         actionsRow.className = "device-actions";
 
-        const muteBtn = document.createElement("button");
-        muteBtn.type = "button";
-        muteBtn.className = `mini-btn client-action-btn${client.muted ? "" : " warn"}`;
-        muteBtn.textContent = client.muted ? "Unmute" : "Mute";
-        muteBtn.addEventListener("click", () => {
-          postAdmin(
-            "clients/mute",
-            { ip: client.ip, muted: !client.muted },
-            `${client.muted ? "Unmuted" : "Muted"} ${client.ip}`,
-            muteBtn
-          );
-        });
-        actionsRow.appendChild(muteBtn);
-
-        if (adminMode === "first" && !client.banned) {
-          const makeAdminBtn = document.createElement("button");
-          makeAdminBtn.type = "button";
-          makeAdminBtn.className = "mini-btn client-action-btn";
-          const hasPending = Boolean(pendingTransferState);
-          makeAdminBtn.disabled = !client.online || hasPending;
-          makeAdminBtn.textContent =
-            pendingTransferState && pendingTransferState.target_ip === client.ip
-              ? `Waiting (${pendingTransferState.expires_in_s}s)`
-              : "Make Admin";
-          if (!client.online) {
-            makeAdminBtn.title = "Cannot transfer: client has left";
-          }
-          makeAdminBtn.addEventListener("click", () => {
+        if (client.role === "client") {
+          const muteBtn = document.createElement("button");
+          muteBtn.type = "button";
+          muteBtn.className = `mini-btn client-action-btn${client.muted ? "" : " warn"}`;
+          muteBtn.textContent = client.muted ? "Unmute" : "Mute";
+          muteBtn.addEventListener("click", () => {
             postAdmin(
-              "transfer/request",
-              { ip: client.ip },
-              `Transfer confirmation sent to ${client.ip}`,
-              makeAdminBtn
+              "clients/mute",
+              { ip: client.ip, muted: !client.muted },
+              `${client.muted ? "Unmuted" : "Muted"} ${client.ip}`,
+              muteBtn
             );
           });
-          actionsRow.appendChild(makeAdminBtn);
+          actionsRow.appendChild(muteBtn);
+
+          if (adminMode === "first" && !client.banned) {
+            const makeAdminBtn = document.createElement("button");
+            makeAdminBtn.type = "button";
+            makeAdminBtn.className = "mini-btn client-action-btn";
+            const hasPending = Boolean(pendingTransferState);
+            makeAdminBtn.disabled = !client.online || hasPending;
+            makeAdminBtn.textContent =
+              pendingTransferState && pendingTransferState.target_ip === client.ip
+                ? `Waiting (${pendingTransferState.expires_in_s}s)`
+                : "Make Admin";
+            if (!client.online) {
+              makeAdminBtn.title = "Cannot transfer: client has left";
+            }
+            makeAdminBtn.addEventListener("click", () => {
+              postAdmin(
+                "transfer/request",
+                { ip: client.ip },
+                `Transfer confirmation sent to ${client.ip}`,
+                makeAdminBtn
+              );
+            });
+            actionsRow.appendChild(makeAdminBtn);
+          }
         }
 
         if (trustStoreEnabled && client.mac) {
@@ -572,21 +690,25 @@ export function createAdminController({
           actionsRow.appendChild(trustBtn);
         }
 
-        const banBtn = document.createElement("button");
-        banBtn.type = "button";
-        banBtn.className = `mini-btn client-action-btn${client.banned ? "" : " danger"}`;
-        banBtn.textContent = client.banned ? "Unban" : "Ban";
-        banBtn.addEventListener("click", () => {
-          postAdmin(
-            "clients/ban",
-            { ip: client.ip, banned: !client.banned },
-            `${client.banned ? "Unbanned" : "Banned"} ${client.ip}`,
-            banBtn
-          );
-        });
-        actionsRow.appendChild(banBtn);
+        if (client.role === "client") {
+          const banBtn = document.createElement("button");
+          banBtn.type = "button";
+          banBtn.className = `mini-btn client-action-btn${client.banned ? "" : " danger"}`;
+          banBtn.textContent = client.banned ? "Unban" : "Ban";
+          banBtn.addEventListener("click", () => {
+            postAdmin(
+              "clients/ban",
+              { ip: client.ip, banned: !client.banned },
+              `${client.banned ? "Unbanned" : "Banned"} ${client.ip}`,
+              banBtn
+            );
+          });
+          actionsRow.appendChild(banBtn);
+        }
 
-        card.appendChild(actionsRow);
+        if (actionsRow.children.length > 0) {
+          card.appendChild(actionsRow);
+        }
       }
       adminClientsListEl.appendChild(card);
     });
@@ -943,6 +1065,31 @@ export function createAdminController({
 
   if (adminMuteAllBtn) {
     adminMuteAllBtn.addEventListener("click", () => toggleMuteAll(adminMuteAllBtn));
+  }
+
+  if (trustMacForm && trustMacInput) {
+    trustMacForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const macVal = trustMacInput.value.trim();
+      const labelVal = trustLabelInput ? trustLabelInput.value.trim() : "";
+      if (!macVal) {
+        showToast("Enter a MAC address");
+        trustMacInput.focus();
+        return;
+      }
+      const res = await postAdmin(
+        "trust",
+        { mac: macVal, label: labelVal, trusted: true },
+        `Trusted ${macVal}`,
+        trustMacSubmit
+      );
+      if (res) {
+        trustMacInput.value = "";
+        if (trustLabelInput) {
+          trustLabelInput.value = "";
+        }
+      }
+    });
   }
 
   adminLoginForm.addEventListener("submit", async (e) => {

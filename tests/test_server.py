@@ -1567,6 +1567,24 @@ class ServerTests(unittest.TestCase):
         finally:
             sse_conn.close()
 
+    def test_manual_trust_mac_with_custom_label(self) -> None:
+        from phone_slider.trust_store import TrustStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self.server.state.trust_store = TrustStore(Path(tmp) / "trust.json")
+            st, _, raw = self._request(
+                "POST",
+                f"/{self.token}/api/admin/trust",
+                body=json.dumps(
+                    {"mac": "AA-BB-CC-11-22-33", "label": "Stage Tablet", "trusted": True}
+                ).encode(),
+            )
+            self.assertEqual(st, 200)
+            devices = json.loads(raw)["state"]["trusted_devices"]
+            self.assertEqual(len(devices), 1)
+            self.assertEqual(devices[0]["mac"], "aa:bb:cc:11:22:33")
+            self.assertEqual(devices[0]["label"], "Stage Tablet")
+
 
 if __name__ == "__main__":
     unittest.main()

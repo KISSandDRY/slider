@@ -614,7 +614,7 @@ document.addEventListener("visibilitychange", () => {
 document.addEventListener(
   "touchstart",
   (e) => {
-    if (pointerCtrl.isEnabled() || getActiveModal()) {
+    if (isAdminRoute || pointerCtrl.isEnabled() || getActiveModal()) {
       return;
     }
     if (e.touches.length === 1) {
@@ -628,7 +628,13 @@ document.addEventListener(
 document.addEventListener(
   "touchmove",
   (e) => {
-    if (pointerCtrl.isEnabled() || touchStartY === null || e.touches.length !== 1 || getActiveModal()) {
+    if (isAdminRoute || pointerCtrl.isEnabled() || touchStartY === null || e.touches.length !== 1 || getActiveModal()) {
+      return;
+    }
+    if (
+      e.target instanceof Element &&
+      e.target.closest(".admin-page, .modal-sheet, .log-feed, .slides-grid, .speaker-notes-body")
+    ) {
       return;
     }
     if (document.documentElement.scrollHeight <= window.innerHeight + 2) {
@@ -642,6 +648,7 @@ document.addEventListener(
   "touchend",
   (e) => {
     if (
+      isAdminRoute ||
       pointerCtrl.isEnabled() ||
       getActiveModal() ||
       touchStartX === null ||

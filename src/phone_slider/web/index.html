@@ -265,7 +265,21 @@
             <button class="filter-chip" type="button" aria-pressed="false" data-client-filter="banned">Banned</button>
           </div>
           <div id="admin-clients-list" class="admin-cards">Loading...</div>
-          <div id="admin-trusted-section" class="admin-trusted-section" hidden></div>
+          <div id="admin-trusted-section" class="admin-trusted-section">
+            <div class="admin-section">
+              <div class="admin-section-header">
+                <div id="admin-trusted-title" class="admin-section-title">Trusted MACs (0)</div>
+                <span id="admin-trusted-status" class="device-badge is-trusted">Active</span>
+              </div>
+              <p class="device-meta">Trusted devices bypass Mute and Reject join policies automatically on reconnect.</p>
+              <form id="trust-mac-form" class="trust-mac-form">
+                <input id="trust-mac-input" class="log-search-input trust-mac-input" type="text" placeholder="MAC e.g. aa:bb:cc:dd:ee:ff" aria-label="Device MAC address" autocomplete="off" spellcheck="false">
+                <input id="trust-label-input" class="log-search-input trust-label-input" type="text" placeholder="Label (optional)" aria-label="Trusted device label" maxlength="80">
+                <button id="trust-mac-submit" class="mini-btn client-action-btn trust" type="submit">Trust MAC</button>
+              </form>
+              <div id="admin-trusted-list" class="admin-cards"></div>
+            </div>
+          </div>
         </div>
         <div id="admin-tab-logs" class="admin-tab-pane" hidden>
           <div class="logs-toolbar">

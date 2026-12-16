@@ -973,14 +973,24 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 return
             raw_mac = body.get("mac", "")
             raw_ip = body.get("ip", "")
-            if not isinstance(raw_mac, str) or not isinstance(raw_ip, str):
+            raw_label = body.get("label", "")
+            if (
+                not isinstance(raw_mac, str)
+                or not isinstance(raw_ip, str)
+                or not isinstance(raw_label, str)
+            ):
                 self._send_json(
                     HTTPStatus.BAD_REQUEST,
-                    {"ok": False, "error": "'mac' and 'ip' must be strings"},
+                    {"ok": False, "error": "'mac', 'ip', and 'label' must be strings"},
                 )
                 return
             try:
-                snap = self.server.state.trust_client(mac=raw_mac, ip=raw_ip, trusted=body["trusted"])
+                snap = self.server.state.trust_client(
+                    mac=raw_mac,
+                    ip=raw_ip,
+                    trusted=body["trusted"],
+                    label=raw_label,
+                )
             except ValueError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                 return
