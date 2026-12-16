@@ -237,6 +237,31 @@ class ServerTests(unittest.TestCase):
         self.assertTrue(self.server.state.authorize(self.token, "192.168.1.10"))
         self.assertFalse(self.server.state.authorize(self.token, "192.168.1.20"))
 
+    def test_host_connect_first_never_locks_out_phone_qr(self) -> None:
+        from unittest.mock import patch
+
+        with patch(
+            "phone_slider.state.is_local_host_ip",
+            side_effect=lambda ip: ip in ("127.0.0.1", "192.168.0.111"),
+        ):
+            # Host opens UI/Admin via loopback and LAN IP before scanning on phone
+            self.assertTrue(self.server.state.authorize(self.token, "127.0.0.1"))
+            self.assertTrue(self.server.state.authorize(self.token, "192.168.0.111"))
+            self.assertIsNone(self.server.state.authorized_ip)
+            self.assertIsNone(self.server.state.admin_ip)
+
+            # Phone scanning QR succeeds and locks onto the phone IP cleanly
+            self.assertTrue(
+                self.server.state.authorize(self.token, "192.168.0.112", user_agent="Android")
+            )
+            self.assertEqual(self.server.state.authorized_ip, "192.168.0.112")
+            self.assertEqual(self.server.state.admin_ip, "192.168.0.112")
+
+            # Another phone is still rejected by IP lock, while host retains full access
+            self.assertFalse(self.server.state.authorize(self.token, "192.168.0.113"))
+            self.assertTrue(self.server.state.authorize(self.token, "192.168.0.111"))
+            self.assertTrue(self.server.state.authorize(self.token, "127.0.0.1"))
+
     def test_admin_first_join_ban_mute_and_transfer(self) -> None:
         self.assertEqual(self.config.admin_mode, "first")
         # Host loopback has admin access without claiming the first remote phone slot.
@@ -1275,8 +1300,8 @@ class ServerTests(unittest.TestCase):
                     cfg_raw = cfg_r.read().decode()
                     self.assertNotIn("policy-tok", cfg_raw)
 
-                    # Second IP blocked while lock_ip=True is held by host loopback
-                    self.assertFalse(state.authorize("policy-tok", "203.0.113.20"))
+                    # Host loopback never claims the phone IP lock slot
+                    self.assertIsNone(state.authorized_ip)
 
                     # Admin POST /api/admin/ip-lock disables lock_ip at runtime
                     conn.request(

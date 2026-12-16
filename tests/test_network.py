@@ -18,6 +18,7 @@ from phone_slider.network import (
     _supports_unicode_blocks,
     detect_linux_default_interface,
     detect_local_ip,
+    is_local_host_ip,
     is_loopback_host,
     render_terminal_qr,
 )
@@ -111,6 +112,15 @@ class NetworkTests(unittest.TestCase):
         ):
             self.assertEqual(detect_local_ip(), "10.20.30.40")
         self.assertIsInstance(struct.pack("!I", 0), bytes)
+
+    def test_is_local_host_ip_loopback_and_nonlocal(self) -> None:
+        self.assertTrue(is_local_host_ip("127.0.0.1"))
+        self.assertTrue(is_local_host_ip("::1"))
+        self.assertFalse(is_local_host_ip(""))
+        self.assertFalse(is_local_host_ip("not-an-ip"))
+        self.assertFalse(is_local_host_ip("203.0.113.99"))
+        local_ip = detect_local_ip()
+        self.assertTrue(is_local_host_ip(local_ip))
 
 
 if __name__ == "__main__":

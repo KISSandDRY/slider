@@ -10,7 +10,7 @@ import secrets
 import tomllib
 from typing import Any
 
-from .network import is_loopback_host
+from .network import is_local_host_ip
 
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 41458
@@ -273,7 +273,7 @@ class RemoteConfig:
         resolved_admin = (
             bool(is_admin)
             if is_admin is not None
-            else (self.admin_mode == "first" and bool(client_ip) and is_loopback_host(client_ip))
+            else (self.admin_mode == "first" and bool(client_ip) and is_local_host_ip(client_ip))
         )
         return {
             "title": self.title,

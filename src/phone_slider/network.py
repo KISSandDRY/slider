@@ -3,21 +3,65 @@
 from __future__ import annotations
 
 import io
+import ipaddress
 from pathlib import Path
 import shutil
 import socket
 import struct
 import subprocess
 import sys
+import threading
+import time
 
 from .qr import encode_qr_matrix, format_qr_terminal
 
 SIOCGIFADDR = 0x8915
+_LOCAL_IP_TTL_S = 5.0
+_MAX_LOCAL_IP_CACHE = 256
+_local_ip_cache: dict[str, tuple[bool, float]] = {}
+_local_ip_lock = threading.Lock()
 
 
 def is_loopback_host(host: str) -> bool:
     """Return True if *host* binds exclusively to loopback."""
     return host in ("127.0.0.1", "::1", "localhost")
+
+
+def is_local_host_ip(host: str) -> bool:
+    """Return True when *host* belongs to this machine (loopback or a local interface IP)."""
+    cleaned = host.strip()
+    if not cleaned:
+        return False
+    if is_loopback_host(cleaned):
+        return True
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return False
+    if addr.is_loopback:
+        return True
+
+    now = time.monotonic()
+    with _local_ip_lock:
+        cached = _local_ip_cache.get(cleaned)
+        if cached is not None and (now - cached[1]) < _LOCAL_IP_TTL_S:
+            return cached[0]
+
+    family = socket.AF_INET6 if addr.version == 6 else socket.AF_INET
+    is_local = False
+    try:
+        # Non-connecting UDP bind verifies kernel local NIC ownership with zero outbound traffic.
+        with socket.socket(family, socket.SOCK_DGRAM) as sock:
+            sock.bind((cleaned, 0))
+            is_local = True
+    except OSError:
+        is_local = False
+
+    with _local_ip_lock:
+        if len(_local_ip_cache) >= _MAX_LOCAL_IP_CACHE:
+            _local_ip_cache.clear()
+        _local_ip_cache[cleaned] = (is_local, now)
+    return is_local
 
 
 def detect_linux_default_interface() -> str | None:

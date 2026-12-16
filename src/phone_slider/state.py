@@ -38,7 +38,7 @@ from .config import (
 )
 from .events import EventBus
 from .log_buffer import LogBufferHandler
-from .network import is_loopback_host
+from .network import is_local_host_ip, is_loopback_host
 from .pointer_worker import PointerCoalescer
 from .presence import HTTP_PRESENCE_TTL_S, PresenceHub, encode_binary_preview_packet
 from .presentation import PresentationState
@@ -685,7 +685,7 @@ class ServerState:
         return bool(self.trust_store is not None and self.trust_store.is_trusted(mac))
 
     def is_ip_trusted(self, client_ip: str) -> bool:
-        if is_loopback_host(client_ip):
+        if is_local_host_ip(client_ip):
             return True
         if self.trust_store is None:
             return False
@@ -713,6 +713,7 @@ class ServerState:
         ):
             return True
 
+        is_host_client = is_local_host_ip(client_ip)
         with self._ip_lock:
             if client_ip in self._banned_ips:
                 return False
@@ -720,12 +721,12 @@ class ServerState:
             policy = self.join_policy
 
         trusted = False
-        if not already_admitted and not is_loopback and policy != "allow":
+        if not already_admitted and not is_host_client and policy != "allow":
             trusted = self.is_ip_trusted(client_ip)
 
         with self._admin_lock:
             will_claim_first_admin = (
-                self.config.admin_mode == "first" and not is_loopback and self.admin_ip is None
+                self.config.admin_mode == "first" and not is_host_client and self.admin_ip is None
             )
 
         rejected_by_policy = False
@@ -734,7 +735,12 @@ class ServerState:
             if client_ip in self._banned_ips:
                 return False
             already_admitted = client_ip in self._admitted_ips
-            if not already_admitted and not is_loopback and not will_claim_first_admin and not trusted:
+            if (
+                not already_admitted
+                and not is_host_client
+                and not will_claim_first_admin
+                and not trusted
+            ):
                 if self.join_policy == "reject":
                     rejected_by_policy = True
                 elif self.join_policy == "muted":
@@ -745,7 +751,7 @@ class ServerState:
             if rejected_by_policy:
                 return False
 
-            if self.config.lock_ip:
+            if self.config.lock_ip and not is_host_client:
                 newly_locked = False
                 if self.authorized_ip is None:
                     self.authorized_ip = client_ip
@@ -780,7 +786,7 @@ class ServerState:
             if self.on_client_locked is not None:
                 self.on_client_locked(identity.format_log_tag())
 
-        if self.config.admin_mode == "first" and not is_loopback:
+        if self.config.admin_mode == "first" and not is_host_client:
             assigned_admin = False
             with self._admin_lock:
                 if self.admin_ip is None:
@@ -951,8 +957,8 @@ class ServerState:
         ip = target_ip.strip()
         if not ip:
             raise ValueError("Target client IP is required.")
-        if is_loopback_host(ip):
-            raise ValueError(f"Cannot {verb} host loopback address.")
+        if is_local_host_ip(ip):
+            raise ValueError(f"Cannot {verb} the host address.")
         current_admin = self.admin_policy.get_admin_ip()
         if current_admin is not None and ip == current_admin:
             raise ValueError(f"Cannot {verb} the active Admin device.")
@@ -1150,8 +1156,8 @@ class ServerState:
         if self.config.admin_mode != "first":
             raise ValueError("Admin transfer is only available in automatic first-join mode.")
         ip = target_ip.strip()
-        if not ip or is_loopback_host(ip):
-            raise ValueError("Admin role can only be transferred to a connected non-loopback IP.")
+        if not ip or is_local_host_ip(ip):
+            raise ValueError("Admin role can only be transferred to a connected remote client IP.")
         is_left, is_live = self.presence.is_ip_left_or_unknown(ip)
         if is_left or (not is_live and not self.client_resolver.has_client(ip)):
             raise ValueError("Cannot transfer Admin role: client is not connected.")
@@ -1283,7 +1289,7 @@ class ServerState:
             entry["ws"] = c_ip in ws_ips
             entry["left"] = (c_ip in left_snapshot) and (c_ip not in live_ips)
             entry["trusted"] = self.is_mac_trusted(entry.get("mac"))
-            if is_loopback_host(c_ip):
+            if is_local_host_ip(c_ip):
                 entry["role"] = "host"
             elif self.config.admin_mode == "first" and current_admin_ip and c_ip == current_admin_ip:
                 entry["role"] = "admin"

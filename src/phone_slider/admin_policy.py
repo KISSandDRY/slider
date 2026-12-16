@@ -13,7 +13,7 @@ import time
 from typing import Any
 
 from .config import RemoteConfig
-from .network import is_loopback_host
+from .network import is_local_host_ip
 
 logger = logging.getLogger(__name__)
 
@@ -143,7 +143,7 @@ class AdminAuthPolicy:
             return self.has_valid_admin_cookie(cookie_header)
         with self._admin_lock:
             current_admin = self.admin_ip
-        return is_loopback_host(client_ip) or (current_admin is not None and client_ip == current_admin)
+        return is_local_host_ip(client_ip) or (current_admin is not None and client_ip == current_admin)
 
     def attempt_admin_login(self, client_ip: str, password: str) -> tuple[bool, int, str]:
         """Verify preset admin password with rate limiting and return session token or error."""
