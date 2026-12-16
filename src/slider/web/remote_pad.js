@@ -420,15 +420,17 @@ export function createPointerController({
     let kbdQueue = Promise.resolve();
 
     function postKeyboard(endpoint, payload) {
-      kbdQueue = kbdQueue.then(async () => {
-        const wsMsg =
-          endpoint === "type" ? { t: "kt", text: payload.text } : { t: "kk", keys: payload.keys };
-        if (sendWs(wsMsg)) {
-          setStatus("connected");
-          return;
-        }
-        await postJson(`/api/keyboard/${endpoint}`, payload);
-      });
+      kbdQueue = kbdQueue
+        .then(async () => {
+          const wsMsg =
+            endpoint === "type" ? { t: "kt", text: payload.text } : { t: "kk", keys: payload.keys };
+          if (sendWs(wsMsg)) {
+            setStatus("connected");
+            return;
+          }
+          await postJson(`/api/keyboard/${endpoint}`, payload);
+        })
+        .catch(() => {});
     }
 
     function sendKeyCombo(keys) {
@@ -480,7 +482,7 @@ export function createPointerController({
     kbdCloseBtn.addEventListener("click", () => setKeyboardOpen(false));
     kbdBkspBtn.addEventListener("click", () => {
       if (kbdInput.value.length > 0) {
-        kbdInput.value = kbdInput.value.slice(0, -1);
+        kbdInput.value = Array.from(kbdInput.value).slice(0, -1).join("");
         flushKbdDiff();
       } else {
         sendKeyCombo(["backspace"]);
@@ -584,8 +586,27 @@ export function createPointerController({
         onLaserOpen();
       }
     },
-    isEnabled: () => canUseTouchPointer() || Boolean(laserModal && !laserModal.hidden),
-    isModalOpen: () => Boolean(laserModal && !laserModal.hidden),
+    isEnabled: () =>
+      canUseTouchPointer() ||
+      Boolean(
+        laserModal &&
+          !laserModal.hidden &&
+          !(
+            laserModal.classList &&
+            typeof laserModal.classList.contains === "function" &&
+            laserModal.classList.contains("is-closing")
+          )
+      ),
+    isModalOpen: () =>
+      Boolean(
+        laserModal &&
+          !laserModal.hidden &&
+          !(
+            laserModal.classList &&
+            typeof laserModal.classList.contains === "function" &&
+            laserModal.classList.contains("is-closing")
+          )
+      ),
     modalElement: laserModal,
     hideAll() {
       kbdToggleBtn.hidden = true;

@@ -55,6 +55,8 @@ export function createPresenterController({
   const slidesModal = document.getElementById("slides-modal");
   const slidesDrawerTabs = document.getElementById("slides-drawer-tabs");
   const slidesPagerTrack = document.getElementById("slides-pager-track");
+  const drawerPaneSlides = document.getElementById("drawer-pane-slides");
+  const drawerPaneNotes = document.getElementById("drawer-pane-notes");
   const notesTabDot = document.getElementById("notes-tab-dot");
   const notesSlideBadge = document.getElementById("notes-slide-badge");
   const speakerNotesBody = document.getElementById("speaker-notes-body");
@@ -85,6 +87,11 @@ export function createPresenterController({
   let lastNextThumbKey = "";
   let hasNotesForSlide = false;
   let activeDrawerPane = "slides";
+  let lastIconKey = "";
+  let fetchStateSeq = 0;
+  let lastAppliedStateVersion = -1;
+  let fetchStateInFlight = false;
+  let fetchStatePending = false;
 
   const tabletStageMq =
     typeof window.matchMedia === "function"
@@ -114,6 +121,12 @@ export function createPresenterController({
       slidesPagerTrack.style.transition = "";
       slidesPagerTrack.style.transform =
         activeDrawerPane === "notes" ? "translateX(-50%)" : "translateX(0%)";
+    }
+    if (drawerPaneSlides) {
+      drawerPaneSlides.inert = activeDrawerPane !== "slides";
+    }
+    if (drawerPaneNotes) {
+      drawerPaneNotes.inert = activeDrawerPane !== "notes";
     }
   }
 
@@ -243,7 +256,12 @@ export function createPresenterController({
   }
 
   function renderWindowIcon(iconKey) {
-    const spec = ICON_SPECS[iconKey] || ICON_SPECS.window;
+    const normalized = ICON_SPECS[iconKey] ? iconKey : "window";
+    if (normalized === lastIconKey && windowIconEl.childElementCount > 0) {
+      return;
+    }
+    lastIconKey = normalized;
+    const spec = ICON_SPECS[normalized];
     const svgNS = "http://www.w3.org/2000/svg";
     const svg = document.createElementNS(svgNS, "svg");
     svg.setAttribute("viewBox", "0 0 24 24");
@@ -519,10 +537,20 @@ export function createPresenterController({
   }
 
   function renderPresenterState(state) {
-    latestState = state;
     if (!state) {
       return;
     }
+    if (
+      typeof state.state_version === "number" &&
+      state.state_version < lastAppliedStateVersion &&
+      (!state.mode || !currentMode || state.mode === currentMode)
+    ) {
+      return;
+    }
+    if (typeof state.state_version === "number") {
+      lastAppliedStateVersion = state.state_version;
+    }
+    latestState = state;
     if (state.mode && currentMode && state.mode !== currentMode) {
       if (onConfigChanged) {
         onConfigChanged(state.mode);
@@ -606,13 +634,30 @@ export function createPresenterController({
   }
 
   async function fetchState() {
+    if (fetchStateInFlight) {
+      fetchStatePending = true;
+      return;
+    }
+    fetchStateInFlight = true;
+    const reqSeq = ++fetchStateSeq;
     try {
       const resp = await fetch(`${basePath}/api/state`);
-      if (!resp.ok) {
+      if (!resp.ok || reqSeq !== fetchStateSeq) {
         return;
       }
-      renderPresenterState(await resp.json());
-    } catch (_) {}
+      const data = await resp.json();
+      if (reqSeq !== fetchStateSeq) {
+        return;
+      }
+      renderPresenterState(data);
+    } catch (_) {
+    } finally {
+      fetchStateInFlight = false;
+      if (fetchStatePending) {
+        fetchStatePending = false;
+        fetchState();
+      }
+    }
   }
 
   async function jumpToSlide(targetSlide) {
@@ -745,8 +790,13 @@ export function createPresenterController({
             }
             if (presentationHud || pointerMode) {
               fetchState();
-            } else if (onAdminStateChanged) {
+            } else if (onAdminStateChanged && !currentMode) {
               onAdminStateChanged();
+            } else {
+              fetchState();
+              if (onAdminStateChanged) {
+                onAdminStateChanged();
+              }
             }
           }
           setStatus("connected");
@@ -782,6 +832,17 @@ export function createPresenterController({
     }, 3000);
   }
 
+  function disconnectEvents() {
+    if (eventSource) {
+      try {
+        eventSource.close();
+      } catch (_) {}
+      eventSource = null;
+    }
+    clearInterval(fallbackPollTimer);
+    fallbackPollTimer = null;
+  }
+
   previewToggleBtn.addEventListener("click", () => {
     previewVisible = !previewVisible;
     updatePreviewVisibility();
@@ -792,12 +853,31 @@ export function createPresenterController({
   slidesOpenBtn.addEventListener("click", () => openSlidesModal(slidesOpenBtn));
 
   if (slidesDrawerTabs) {
-    slidesDrawerTabs.querySelectorAll("[data-drawer-pane]").forEach((btn) => {
+    const drawerTabBtns = Array.from(slidesDrawerTabs.querySelectorAll("[data-drawer-pane]"));
+    drawerTabBtns.forEach((btn, idx) => {
       btn.addEventListener("click", () => {
         const pane = btn.getAttribute("data-drawer-pane");
         if (pane && pane !== activeDrawerPane) {
           haptic();
           setDrawerPane(pane);
+        }
+      });
+      btn.addEventListener("keydown", (e) => {
+        if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) {
+          return;
+        }
+        e.preventDefault();
+        let nextIdx = idx;
+        if (e.key === "ArrowRight") nextIdx = (idx + 1) % drawerTabBtns.length;
+        else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + drawerTabBtns.length) % drawerTabBtns.length;
+        else if (e.key === "Home") nextIdx = 0;
+        else if (e.key === "End") nextIdx = drawerTabBtns.length - 1;
+        const targetBtn = drawerTabBtns[nextIdx];
+        const pane = targetBtn.getAttribute("data-drawer-pane");
+        if (pane) {
+          haptic();
+          setDrawerPane(pane);
+          targetBtn.focus();
         }
       });
     });
@@ -986,9 +1066,10 @@ export function createPresenterController({
     isHudEnabled: () => presentationHud,
     isPointerMode: () => pointerMode,
     isPresenting: () => isPresenting,
-    hasEventSource: () => Boolean(eventSource),
+    hasEventSource: () => Boolean(eventSource && eventSource.readyState !== 2),
     fetchState,
     connectEvents,
+    disconnectEvents,
     handleBinaryPreview,
     openSlidesModal: () => openSlidesModal(slidesOpenBtn),
     hideAll() {

@@ -1,6 +1,6 @@
 // Status cards, overview telemetry, and mode/join-policy controls for Admin Console
 
-export function makeAdminSection(titleText, childNode, headerAction = null) {
+function makeAdminSection(titleText, childNode, headerAction = null) {
   const sec = document.createElement("div");
   sec.className = "admin-section";
   const header = document.createElement("div");
@@ -17,11 +17,11 @@ export function makeAdminSection(titleText, childNode, headerAction = null) {
   return sec;
 }
 
-export function formatKvValue(val) {
+function formatKvValue(val) {
   return val === null || val === undefined || val === "" ? "—" : String(val);
 }
 
-export function makeKvGrid(pairs) {
+function makeKvGrid(pairs) {
   const grid = document.createElement("div");
   grid.className = "admin-kv-grid";
   pairs.forEach(([key, val]) => {

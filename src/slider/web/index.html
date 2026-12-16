@@ -126,15 +126,15 @@
     </div>
   </section>
 
-  <main id="controls" class="controls" aria-live="polite"></main>
+  <main id="controls" class="controls"></main>
 
   <div id="slides-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="drawer-tab-slides" hidden>
     <div class="modal-backdrop" data-close="slides-modal"></div>
     <div class="modal-sheet slides-sheet">
       <div class="modal-header">
         <div id="slides-drawer-tabs" class="segmented drawer-tabs" role="tablist" aria-label="Presenter drawer view">
-          <button id="drawer-tab-slides" class="seg-btn active" type="button" role="tab" aria-selected="true" data-drawer-pane="slides">All Slides</button>
-          <button id="drawer-tab-notes" class="seg-btn drawer-notes-tab" type="button" role="tab" aria-selected="false" data-drawer-pane="notes">
+          <button id="drawer-tab-slides" class="seg-btn active" type="button" role="tab" aria-selected="true" aria-controls="drawer-pane-slides" data-drawer-pane="slides">All Slides</button>
+          <button id="drawer-tab-notes" class="seg-btn drawer-notes-tab" type="button" role="tab" aria-selected="false" aria-controls="drawer-pane-notes" data-drawer-pane="notes">
             <span>Notes</span>
             <span id="notes-tab-dot" class="notes-btn-dot" hidden aria-hidden="true"></span>
           </button>
@@ -227,7 +227,7 @@
         >
         <button id="admin-login-submit" class="mini-btn primary" type="submit">Unlock Console</button>
       </form>
-      <div id="admin-login-error" class="admin-auth-error" hidden></div>
+      <div id="admin-login-error" class="admin-auth-error" role="alert" hidden></div>
     </div>
 
     <div id="admin-denied-card" class="admin-auth-card" hidden>
@@ -246,11 +246,11 @@
           </div>
         </div>
         <div class="segmented admin-tabs" role="tablist" aria-label="Admin Console sections">
-          <button class="seg-btn active" type="button" role="tab" aria-selected="true" data-admin-tab="status">Status</button>
-          <button class="seg-btn" type="button" role="tab" aria-selected="false" data-admin-tab="clients">Clients</button>
-          <button class="seg-btn" type="button" role="tab" aria-selected="false" data-admin-tab="logs">Logs</button>
+          <button id="admin-tab-btn-status" class="seg-btn active" type="button" role="tab" aria-selected="true" aria-controls="admin-tab-status" data-admin-tab="status">Status</button>
+          <button id="admin-tab-btn-clients" class="seg-btn" type="button" role="tab" aria-selected="false" aria-controls="admin-tab-clients" data-admin-tab="clients">Clients</button>
+          <button id="admin-tab-btn-logs" class="seg-btn" type="button" role="tab" aria-selected="false" aria-controls="admin-tab-logs" data-admin-tab="logs">Logs</button>
         </div>
-        <div id="admin-tab-status" class="admin-tab-pane">
+        <div id="admin-tab-status" class="admin-tab-pane" role="tabpanel" aria-labelledby="admin-tab-btn-status">
           <div class="join-policy-row mode-switch-row">
             <span class="join-policy-label">Remote mode</span>
             <div id="admin-mode-switch" class="segmented mode-switch-seg" role="group" aria-label="Switch active remote mode live">
@@ -267,7 +267,7 @@
             <pre id="admin-raw" class="admin-content"></pre>
           </details>
         </div>
-        <div id="admin-tab-clients" class="admin-tab-pane" hidden>
+        <div id="admin-tab-clients" class="admin-tab-pane" role="tabpanel" aria-labelledby="admin-tab-btn-clients" hidden>
           <div class="join-policy-row">
             <span class="join-policy-label">New joiners</span>
             <div id="admin-join-policy" class="segmented join-policy-seg" role="group" aria-label="Default policy for new connections">
@@ -305,7 +305,7 @@
             </div>
           </div>
         </div>
-        <div id="admin-tab-logs" class="admin-tab-pane" hidden>
+        <div id="admin-tab-logs" class="admin-tab-pane" role="tabpanel" aria-labelledby="admin-tab-btn-logs" hidden>
           <div class="logs-toolbar">
             <select id="admin-log-level" class="log-level-select" aria-label="Minimum log level">
               <option value="ALL">All levels</option>
@@ -322,6 +322,7 @@
             <div class="logs-meta-actions">
               <button id="admin-logs-older-btn" class="mini-btn" type="button" hidden>Load older</button>
               <button id="admin-logs-top-btn" class="mini-btn" type="button" hidden>Oldest</button>
+              <button id="admin-logs-newer-btn" class="mini-btn" type="button" hidden>Load newer</button>
               <button id="admin-logs-live-btn" class="mini-btn primary" type="button" hidden>↓ Live</button>
             </div>
           </div>
@@ -340,7 +341,7 @@
       <p id="transfer-modal-desc" class="admin-auth-desc"></p>
       <form id="transfer-accept-form" class="transfer-form">
         <input id="transfer-pass-input" class="kbd-input" type="password" autocomplete="off" placeholder="Transfer password" aria-label="Transfer password" hidden>
-        <div id="transfer-error" class="admin-auth-error" hidden></div>
+        <div id="transfer-error" class="admin-auth-error" role="alert" hidden></div>
         <div class="transfer-actions">
           <button id="transfer-decline-btn" class="mini-btn client-action-btn danger" type="button">Decline</button>
           <button id="transfer-accept-btn" class="mini-btn client-action-btn primary" type="submit">Accept</button>

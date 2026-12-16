@@ -441,7 +441,9 @@
 
 .modal.modal-top .modal-sheet {
   border-radius: 0 0 20px 20px;
+  height: calc(100vh - 86px);
   height: calc(100dvh - 86px);
+  max-height: 100vh;
   max-height: 100dvh;
   padding-bottom: 12px;
   transform: translateY(-100%);
@@ -571,6 +573,18 @@ body.is-client-muted .controls,
 body.is-client-muted .pointer-panel,
 body.is-client-muted .jump-options {
   opacity: 0.55;
+}
+
+@media (pointer: coarse) {
+  .text-pill,
+  .kbd-chip {
+    min-height: 44px;
+  }
+
+  .icon-pill {
+    width: 44px;
+    height: 44px;
+  }
 }
 
 @media (hover: hover) {

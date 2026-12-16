@@ -2,7 +2,7 @@
 
 export const MAX_WEB_LOG_WINDOW = 600;
 
-export function filterLogs(logs, rawQuery) {
+function filterLogs(logs, rawQuery) {
   const q = (rawQuery || "").trim().toLowerCase();
   if (!q) {
     return logs;
@@ -13,7 +13,7 @@ export function filterLogs(logs, rawQuery) {
   });
 }
 
-export function makeLogLineElement(entry) {
+function makeLogLineElement(entry) {
   const line = document.createElement("div");
   line.className = "log-line";
   if (entry.seq !== undefined) {
@@ -58,27 +58,37 @@ export function renderFilteredLogs({ feedEl, searchEl, logs }) {
   }
 }
 
-export function appendLogsIncremental({ feedEl, newEntries, maxDomNodes = MAX_WEB_LOG_WINDOW }) {
+export function appendLogsIncremental({
+  feedEl,
+  newEntries,
+  maxDomNodes = MAX_WEB_LOG_WINDOW,
+  autoScroll = true,
+}) {
   if (!newEntries || newEntries.length === 0) {
-    return;
+    return 0;
   }
   if (!feedEl.querySelector(".log-line")) {
     const frag = document.createDocumentFragment();
     newEntries.forEach((entry) => frag.appendChild(makeLogLineElement(entry)));
     feedEl.replaceChildren(frag);
-    feedEl.scrollTop = feedEl.scrollHeight;
-    return;
+    if (autoScroll) {
+      feedEl.scrollTop = feedEl.scrollHeight;
+    }
+    return 0;
   }
-  const nearBottom = feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight < 40;
+  const nearBottom = autoScroll && feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight < 40;
   const frag = document.createDocumentFragment();
   newEntries.forEach((entry) => frag.appendChild(makeLogLineElement(entry)));
   feedEl.appendChild(frag);
+  let trimmedFromTop = 0;
   while (feedEl.children.length > maxDomNodes && feedEl.firstElementChild) {
     feedEl.firstElementChild.remove();
+    trimmedFromTop += 1;
   }
   if (nearBottom) {
     feedEl.scrollTop = feedEl.scrollHeight;
   }
+  return trimmedFromTop;
 }
 
 export function prependLogsWithAnchor({ feedEl, olderEntries, maxDomNodes = MAX_WEB_LOG_WINDOW }) {
@@ -98,21 +108,4 @@ export function prependLogsWithAnchor({ feedEl, olderEntries, maxDomNodes = MAX_
   }
   feedEl.scrollTop = prevTop + (heightAfterPrepend - prevHeight);
   return trimmedFromBottom;
-}
-
-export function exportLogsToBlob(logs, rawQuery) {
-  const lines = filterLogs(logs, rawQuery).map(
-    (e) => `${e.ts || ""} [${e.level || "INFO"}] ${e.logger ? `${e.logger}: ` : ""}${e.message || ""}`
-  );
-  const blob = new Blob([lines.join("\n") + (lines.length ? "\n" : "")], {
-    type: "text/plain;charset=utf-8",
-  });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = `slider-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.log`;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }

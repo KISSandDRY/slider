@@ -76,6 +76,7 @@ summary {
   font-family: inherit;
 }
 
+a:focus-visible,
 button:focus-visible,
 input:focus-visible,
 select:focus-visible,

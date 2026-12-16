@@ -54,6 +54,9 @@ let lastWsAttemptAt = 0;
 let wsOpenedOnce = false;
 let wsFallbackNoticeShown = false;
 let configReloadInFlight = false;
+let configReloadPending = false;
+let wakeLockSentinel = null;
+let pendingHistoryBack = 0;
 
 function disconnectControlSocket() {
   clearTimeout(wsReconnectTimer);
@@ -70,7 +73,11 @@ function disconnectControlSocket() {
 }
 
 async function reloadRemoteConfig() {
-  if (isAdminRoute || configReloadInFlight) {
+  if (isAdminRoute) {
+    return;
+  }
+  if (configReloadInFlight) {
+    configReloadPending = true;
     return;
   }
   configReloadInFlight = true;
@@ -88,6 +95,10 @@ async function reloadRemoteConfig() {
   } catch (_) {
   } finally {
     configReloadInFlight = false;
+    if (configReloadPending) {
+      configReloadPending = false;
+      reloadRemoteConfig();
+    }
   }
 }
 let swipeConfig = { left: null, right: null };
@@ -211,7 +222,7 @@ function openModal(modalEl, triggerEl) {
   lastFocusedTrigger = triggerEl || document.activeElement;
   modalEl.classList.remove("is-closing");
   modalEl.hidden = false;
-  if (wasClosed && !isAdminRoute && modalEl.id) {
+  if (wasClosed && modalEl.id) {
     if (!(history.state && history.state.psModal === modalEl.id)) {
       history.pushState({ psModal: modalEl.id }, "");
     }
@@ -235,13 +246,13 @@ function closeModal(modalEl, { fromDrag = false, fromPopstate = false } = {}) {
   if (modalEl.hidden || modalEl.classList.contains("is-closing")) {
     return;
   }
-  if (!fromPopstate && !isAdminRoute && modalEl.id && history.state && history.state.psModal === modalEl.id) {
+  if (!fromPopstate && modalEl.id && history.state && history.state.psModal === modalEl.id) {
+    pendingHistoryBack += 1;
     history.back();
   }
+  const isLaserModal = Boolean(pointerCtrl && modalEl === pointerCtrl.modalElement);
   const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const sheet = modalEl.querySelector(".modal-sheet");
-  const laserClosed = !pointerCtrl || !pointerCtrl.isModalOpen();
-  const adminClosed = !adminCtrl || !adminCtrl.isModalOpen();
   if (reduced) {
     modalEl.classList.remove("is-open", "is-closing");
     if (sheet) {
@@ -249,6 +260,11 @@ function closeModal(modalEl, { fromDrag = false, fromPopstate = false } = {}) {
       sheet.style.transition = "";
     }
     modalEl.hidden = true;
+    if (isLaserModal) {
+      syncPointerSocket();
+    }
+    const laserClosed = !pointerCtrl || !pointerCtrl.isModalOpen();
+    const adminClosed = !adminCtrl || !adminCtrl.isModalOpen();
     if (slidesModal.hidden && laserClosed && adminClosed && lastFocusedTrigger && typeof lastFocusedTrigger.focus === "function") {
       const target = lastFocusedTrigger;
       lastFocusedTrigger = null;
@@ -259,6 +275,9 @@ function closeModal(modalEl, { fromDrag = false, fromPopstate = false } = {}) {
 
   modalEl.classList.add("is-closing");
   modalEl.classList.remove("is-open");
+  if (isLaserModal) {
+    syncPointerSocket();
+  }
   if (sheet) {
     sheet.style.transition = "";
     if (fromDrag) {
@@ -277,6 +296,9 @@ function closeModal(modalEl, { fromDrag = false, fromPopstate = false } = {}) {
     if (sheet) {
       sheet.style.transform = "";
       sheet.style.transition = "";
+    }
+    if (isLaserModal) {
+      syncPointerSocket();
     }
     const stillLaserClosed = !pointerCtrl || !pointerCtrl.isModalOpen();
     const stillAdminClosed = !adminCtrl || !adminCtrl.isModalOpen();
@@ -372,8 +394,12 @@ adminCtrl = createAdminController({
     pointerCtrl.hideAll();
   },
   onAdminAuthChange(isAdmin) {
-    if (isAdmin && !presenterCtrl.hasEventSource()) {
-      presenterCtrl.connectEvents();
+    if (isAdmin) {
+      if (!presenterCtrl.hasEventSource()) {
+        presenterCtrl.connectEvents();
+      }
+    } else if (isAdminRoute) {
+      presenterCtrl.disconnectEvents();
     }
   },
 });
@@ -452,7 +478,9 @@ async function triggerAction(actionId, buttonEl) {
   if (!data) {
     return false;
   }
-  if (actionId === "blank") {
+  if (typeof data.is_blacked === "boolean") {
+    setBlackScreenState(data.is_blacked);
+  } else if (actionId === "blank") {
     setBlackScreenState(!isBlackScreen);
   } else if (actionId === "exit") {
     setBlackScreenState(false);
@@ -528,13 +556,14 @@ function isMobileTouchDevice() {
     return true;
   }
   const ua = navigator.userAgent || "";
-  return /Android|iPhone|iPad|iPod|Mobile/i.test(ua) && (navigator.maxTouchPoints || 0) > 0;
+  const isIpadOs = navigator.platform === "MacIntel" && (navigator.maxTouchPoints || 0) > 1;
+  return (isIpadOs || /Android|iPhone|iPad|iPod|Mobile/i.test(ua)) && (navigator.maxTouchPoints || 0) > 0;
 }
 
 const coarsePointerMq =
   typeof window.matchMedia === "function" ? window.matchMedia("(pointer: coarse)") : null;
-if (coarsePointerMq && typeof coarsePointerMq.addEventListener === "function") {
-  coarsePointerMq.addEventListener("change", () => {
+if (coarsePointerMq) {
+  const onCoarsePointerChange = () => {
     if (isAdminRoute || !lastRenderedConfig) {
       return;
     }
@@ -543,7 +572,12 @@ if (coarsePointerMq && typeof coarsePointerMq.addEventListener === "function") {
     if (presenterCtrl.isHudEnabled() || presenterCtrl.isPointerMode()) {
       presenterCtrl.fetchState();
     }
-  });
+  };
+  if (typeof coarsePointerMq.addEventListener === "function") {
+    coarsePointerMq.addEventListener("change", onCoarsePointerChange);
+  } else if (typeof coarsePointerMq.addListener === "function") {
+    coarsePointerMq.addListener(onCoarsePointerChange);
+  }
 }
 
 function renderControls(config) {
@@ -597,11 +631,31 @@ function renderControls(config) {
 }
 
 async function requestWakeLock() {
+  if (isAdminRoute || wakeLockSentinel || document.visibilityState !== "visible") {
+    return;
+  }
   if (navigator.wakeLock && typeof navigator.wakeLock.request === "function") {
     try {
-      await navigator.wakeLock.request("screen");
+      const sentinel = await navigator.wakeLock.request("screen");
+      wakeLockSentinel = sentinel;
+      sentinel.addEventListener("release", () => {
+        if (wakeLockSentinel === sentinel) {
+          wakeLockSentinel = null;
+        }
+      });
     } catch (_) {}
   }
+}
+
+async function releaseWakeLock() {
+  if (!wakeLockSentinel) {
+    return;
+  }
+  const sentinel = wakeLockSentinel;
+  wakeLockSentinel = null;
+  try {
+    await sentinel.release();
+  } catch (_) {}
 }
 
 async function refreshHealth() {
@@ -624,111 +678,132 @@ document.querySelectorAll("[data-close]").forEach((el) => {
 });
 
 document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") {
+    releaseWakeLock();
+    return;
+  }
   if (document.visibilityState === "visible") {
-    requestWakeLock();
     refreshHealth();
+    if (isAdminRoute) {
+      adminCtrl.refreshIfOpen();
+      return;
+    }
+    requestWakeLock();
     wsRetryMs = 800;
-    connectControlSocket();
+    if (isWsOpen()) {
+      sendWs({ t: "ping" });
+    } else {
+      connectControlSocket();
+    }
+    if (!presenterCtrl.hasEventSource()) {
+      presenterCtrl.connectEvents();
+    }
     presenterCtrl.fetchState();
-    adminCtrl.refreshIfOpen();
   }
 });
 
-document.addEventListener(
-  "touchstart",
-  (e) => {
-    if (isAdminRoute || pointerCtrl.isEnabled() || getActiveModal()) {
-      return;
-    }
-    if (e.touches.length === 1) {
-      touchStartX = e.touches[0].clientX;
-      touchStartY = e.touches[0].clientY;
-    }
-  },
-  { passive: true }
-);
+let allowTouchMovePrevent = false;
+if (!isAdminRoute) {
+  document.addEventListener(
+    "touchstart",
+    (e) => {
+      if (pointerCtrl.isEnabled() || getActiveModal()) {
+        allowTouchMovePrevent = false;
+        return;
+      }
+      if (e.touches.length === 1) {
+        touchStartX = e.touches[0].clientX;
+        touchStartY = e.touches[0].clientY;
+        const inScrollable =
+          e.target instanceof Element &&
+          Boolean(e.target.closest(".admin-page, .modal-sheet, .log-feed, .slides-grid, .speaker-notes-body"));
+        allowTouchMovePrevent =
+          !inScrollable && document.documentElement.scrollHeight <= window.innerHeight + 2;
+      }
+    },
+    { passive: true }
+  );
 
-document.addEventListener(
-  "touchmove",
-  (e) => {
-    if (isAdminRoute || pointerCtrl.isEnabled() || touchStartY === null || e.touches.length !== 1 || getActiveModal()) {
-      return;
-    }
-    if (
-      e.target instanceof Element &&
-      e.target.closest(".admin-page, .modal-sheet, .log-feed, .slides-grid, .speaker-notes-body")
-    ) {
-      return;
-    }
-    if (document.documentElement.scrollHeight <= window.innerHeight + 2) {
+  document.addEventListener(
+    "touchmove",
+    (e) => {
+      if (!allowTouchMovePrevent || pointerCtrl.isEnabled() || touchStartY === null || e.touches.length !== 1 || getActiveModal()) {
+        return;
+      }
       e.preventDefault();
-    }
-  },
-  { passive: false }
-);
+    },
+    { passive: false }
+  );
 
-document.addEventListener(
-  "touchend",
-  (e) => {
-    if (
-      isAdminRoute ||
-      pointerCtrl.isEnabled() ||
-      getActiveModal() ||
-      touchStartX === null ||
-      touchStartY === null ||
-      e.changedTouches.length !== 1
-    ) {
+  document.addEventListener(
+    "touchend",
+    (e) => {
+      allowTouchMovePrevent = false;
+      if (
+        pointerCtrl.isEnabled() ||
+        getActiveModal() ||
+        touchStartX === null ||
+        touchStartY === null ||
+        e.changedTouches.length !== 1
+      ) {
+        touchStartX = null;
+        touchStartY = null;
+        return;
+      }
+      const dx = e.changedTouches[0].clientX - touchStartX;
+      const dy = e.changedTouches[0].clientY - touchStartY;
       touchStartX = null;
       touchStartY = null;
-      return;
-    }
-    const dx = e.changedTouches[0].clientX - touchStartX;
-    const dy = e.changedTouches[0].clientY - touchStartY;
+
+      if (Math.abs(dx) > 65 && Math.abs(dx) > Math.abs(dy) * 1.6) {
+        const targetAction = dx < 0 ? swipeConfig.left : swipeConfig.right;
+        if (targetAction) {
+          lastSwipeAt = Date.now();
+          const btn = controlsEl.querySelector(`[data-action-id="${CSS.escape(targetAction)}"]`);
+          triggerAction(targetAction, btn);
+        }
+      } else if (
+        presenterCtrl.isHudEnabled() &&
+        presenterCtrl.isPresenting() &&
+        dy < -70 &&
+        Math.abs(dy) > Math.abs(dx) * 1.6
+      ) {
+        lastSwipeAt = Date.now();
+        haptic();
+        presenterCtrl.openSlidesModal();
+      } else if (
+        presenterCtrl.isHudEnabled() &&
+        isMobileTouchDevice() &&
+        dy > 70 &&
+        Math.abs(dy) > Math.abs(dx) * 1.6
+      ) {
+        lastSwipeAt = Date.now();
+        haptic();
+        pointerCtrl.openLaserModal();
+      }
+    },
+    { passive: true }
+  );
+
+  document.addEventListener("touchcancel", () => {
+    allowTouchMovePrevent = false;
     touchStartX = null;
     touchStartY = null;
-
-    if (Math.abs(dx) > 65 && Math.abs(dx) > Math.abs(dy) * 1.6) {
-      const targetAction = dx < 0 ? swipeConfig.left : swipeConfig.right;
-      if (targetAction) {
-        lastSwipeAt = Date.now();
-        const btn = controlsEl.querySelector(`[data-action-id="${CSS.escape(targetAction)}"]`);
-        triggerAction(targetAction, btn);
-      }
-    } else if (
-      presenterCtrl.isHudEnabled() &&
-      presenterCtrl.isPresenting() &&
-      dy < -70 &&
-      Math.abs(dy) > Math.abs(dx) * 1.6
-    ) {
-      lastSwipeAt = Date.now();
-      haptic();
-      presenterCtrl.openSlidesModal();
-    } else if (
-      presenterCtrl.isHudEnabled() &&
-      isMobileTouchDevice() &&
-      dy > 70 &&
-      Math.abs(dy) > Math.abs(dx) * 1.6
-    ) {
-      lastSwipeAt = Date.now();
-      haptic();
-      pointerCtrl.openLaserModal();
-    }
-  },
-  { passive: true }
-);
-
-document.addEventListener("touchcancel", () => {
-  touchStartX = null;
-  touchStartY = null;
-});
+  });
+}
 
 window.addEventListener("popstate", () => {
-  if (isAdminRoute) {
+  if (pendingHistoryBack > 0) {
+    pendingHistoryBack -= 1;
     return;
   }
   const activeModal = getActiveModal();
   if (activeModal) {
-    closeModal(activeModal, { fromPopstate: true });
+    if (adminCtrl && activeModal === adminCtrl.transferModalElement) {
+      adminCtrl.closeTransferPrompt();
+    } else {
+      closeModal(activeModal, { fromPopstate: true });
+    }
   }
 });
 
@@ -736,22 +811,27 @@ document.addEventListener("keydown", (e) => {
   const activeModal = getActiveModal();
   if (activeModal) {
     if (e.key === "Escape") {
-      closeModal(activeModal);
+      if (adminCtrl && activeModal === adminCtrl.transferModalElement) {
+        adminCtrl.closeTransferPrompt();
+      } else {
+        closeModal(activeModal);
+      }
       return;
     }
     if (e.key === "Tab") {
       const focusables = Array.from(
         activeModal.querySelectorAll(
-          '.modal-sheet button:not([disabled]), .modal-sheet input:not([disabled]), .modal-sheet select:not([disabled]), .modal-sheet summary, .modal-sheet [tabindex]:not([tabindex="-1"])'
+          '.modal-sheet button:not([disabled]), .modal-sheet a[href], .modal-sheet input:not([disabled]), .modal-sheet select:not([disabled]), .modal-sheet textarea:not([disabled]), .modal-sheet summary, .modal-sheet [tabindex]:not([tabindex="-1"])'
         )
-      ).filter((el) => el.offsetParent !== null);
+      ).filter((el) => el.offsetParent !== null && !el.closest("[inert]"));
       if (focusables.length > 0) {
         const first = focusables[0];
         const last = focusables[focusables.length - 1];
-        if (e.shiftKey && (document.activeElement === first || !activeModal.contains(document.activeElement))) {
+        const inside = activeModal.contains(document.activeElement);
+        if (e.shiftKey && (document.activeElement === first || !inside)) {
           e.preventDefault();
           last.focus();
-        } else if (!e.shiftKey && document.activeElement === last) {
+        } else if (!e.shiftKey && (document.activeElement === last || !inside)) {
           e.preventDefault();
           first.focus();
         }

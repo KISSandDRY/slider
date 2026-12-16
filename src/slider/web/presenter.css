@@ -327,6 +327,7 @@ body:has(#pointer-panel:not([hidden])) .preview-img {
 }
 
 .slides-sheet {
+  height: 76vh;
   height: 76dvh;
   max-height: 86vh;
   min-height: 360px;
@@ -471,6 +472,18 @@ body:has(#pointer-panel:not([hidden])) .preview-img {
   background: var(--border);
 }
 
+@media (pointer: coarse) {
+  .slides-pill,
+  .drawer-tabs .seg-btn {
+    min-height: 44px;
+  }
+
+  .preview-refresh-btn {
+    width: 44px;
+    height: 44px;
+  }
+}
+
 @media (hover: hover) {
   .preview-refresh-btn:hover,
   .slide-card:hover {
@@ -481,7 +494,8 @@ body:has(#pointer-panel:not([hidden])) .preview-img {
 
 @media (prefers-reduced-motion: reduce) {
   .preview-img,
-  .slide-thumb {
+  .slide-thumb,
+  .slides-pager-track {
     transition: none;
   }
 
@@ -580,6 +594,7 @@ body:has(#pointer-panel:not([hidden])) .preview-img {
     gap: var(--gap);
     flex: 1.2 1 0;
     min-height: 290px;
+    max-height: 56vh;
     max-height: 56dvh;
   }
 
@@ -617,6 +632,7 @@ body:has(#pointer-panel:not([hidden])) .preview-img {
   .presenter-stage.is-tablet-stage {
     grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.95fr) minmax(250px, 1.05fr);
     grid-template-rows: minmax(200px, 1fr);
+    max-height: 48vh;
     max-height: 48dvh;
   }
 
