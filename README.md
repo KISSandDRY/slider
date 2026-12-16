@@ -12,6 +12,8 @@ A lightweight, secure, cross-platform Wi-Fi remote control that turns your phone
 - **Rich Presentation Mode (`presentation` profile):**
   - Displays the active presentation window title, mini app icon, **event-driven live slide preview** (`Preview` toggle + `↻` refresh when presenting; captured on slide/window changes via SSE + `ETag` caching using `grim` on Wayland, `import` on X11, built-in `BitBlt` on Windows, or `screencapture` on macOS, plus synced Black Screen state), and a dynamic slide counter (`Slide X` or `Slide X / Y` auto-discovered from LibreOffice, OnlyOffice, PowerPoint COM, PDF viewers, or browser titles).
   - Swipe up (or tap **All Slides** / **Notes**) to open the unified **All Slides & Speaker Notes** drawer, swipe left/right between the thumbnail grid and private `.pptx`/`.odp` speaker notes, and swipe down on mobile touch devices to open a slide-down **Laser Pointer** touchpad (swipe up to close).
+  - **Automatic Tablet / Landscape Presenter Stage:** On wide/tablet screens (`>= 768×520`), `presentation` mode automatically switches to a 3-pane cockpit showing **Current Slide**, **Next Slide**, and scrollable **Speaker Notes** side-by-side without affecting mobile layouts.
+  - **Persistent Deck Disk Cache & Zero-Idle Background Watcher:** Rendered `.pptx`/`.odp`/`.pdf` thumbnails and visual sync signatures are cached in a bounded LRU folder (`~/.cache/phone_slider/decks` / `%LOCALAPPDATA%\phone_slider\Cache\decks`) keyed by file timestamp and size, and the desktop polling loop sleeps with zero wakeups when no client UI is connected.
 - **Desktop Remote Mode (`remote` profile, alias `touchpad`):**
   - Turn your phone screen into a full wireless desktop remote with a large touchpad (low-latency WebSocket + direct kernel `/dev/uinput` mouse streaming on Linux, adaptive binary WebSocket live preview frames during active touch gestures, cursor movement, tap-to-click, two-finger scroll/right-click, **Natural / Regular scroll toggle** via `--scroll-mode`, adjustable persisted cursor speed, and physical click buttons), a **pop-out mobile keyboard** (`⌨ Keys` for multilingual Android/iOS soft-keyboard typing and shortcut chips like `Ctrl+C`/`Alt+Tab`), and quick volume/media/escape controls.
 - **Admin Console & Live Telemetry (`/<token>/admin`):**
@@ -25,9 +27,10 @@ A lightweight, secure, cross-platform Wi-Fi remote control that turns your phone
   - Custom `.toml` or `.json` layouts with custom buttons, colors, icons, sizes, and key combinations (e.g. `["ctrl", "f5"]`).
 - **Mobile-first Web UI:**
   - Responsive touch buttons, swipe left/right/up gestures, haptic vibration, connection status indicator, and screen wake lock.
-- **Security:**
-  - Random per-session URL token verified with constant-time comparison (`secrets.compare_digest`).
-  - Automatic first-device IP lock (optional `--no-ip-lock`).
+- **Security & Privacy:**
+  - Random per-session URL token verified with constant-time comparison (`secrets.compare_digest`), automatic first-device IP lock (optional `--no-ip-lock`), Origin-checked WebSockets, optional `--tls` HTTPS/WSS, and session-scoped firewall rules — see [SECURITY.md](SECURITY.md) for the full LAN threat model.
+- **Optional Desktop Tray & QR Control Window (`--tray`):**
+  - Launch with `--tray` (and optional `pip install "phone-slider[tray]"`) to display a cross-platform `pystray` system-tray icon (`Show QR Code`, `Open Admin Console`, `Open Remote UI`, `Copy Remote URL`, `Quit`) and a clickable Tkinter QR popup window on Linux and Windows — while keeping terminal logs, interactive TTY commands (`qr`, `status`, `quit`), and `Ctrl+C` active.
 - **Terminal QR Code (Windows & Linux out of the box):**
   - Built-in pure-Python QR encoder ([qr.py](src/phone_slider/qr.py)) works immediately on Windows PowerShell, Windows CMD (with automatic ASCII fallback for non-UTF-8 codepages), and Linux without extra packages — or uses optional `qrcode` / `qrencode` if installed.
 
@@ -57,10 +60,14 @@ pip install -e .
 # Optional: include third-party `qrcode` library (useful for very long URLs > 230 chars)
 pip install -e ".[qr]"
 
-# Optional: install dev tools (pytest, ruff) via PEP 735 dependency-groups (pip >= 25.1 or uv)
+# Optional: C-speed Pillow image scaling/encoding for live previews (`[preview]`)
+# or pystray + Pillow system-tray icon (`[tray]`)
+pip install -e ".[preview,tray]"
+
+# Optional: install dev tools (pytest, ruff, mypy, coverage) via PEP 735 dependency-groups (pip >= 25.1 or uv)
 pip install -e . --group dev
 # or with uv:
-uv sync --extra qr
+uv sync --extra qr --extra preview --extra tray
 ```
 
 ## Usage Examples
@@ -108,6 +115,9 @@ python main.py --tls-cert fullchain.pem --tls-key privkey.pem
 
 # Write detailed debug logs to a file
 python main.py --log-level debug --log-file phone-slider.log
+
+# Show a desktop tray icon + clickable QR window (terminal logs & commands remain active)
+python main.py --tray
 ```
 
 ## Custom Config Example (`remote.toml`)
@@ -218,28 +228,37 @@ Campus, corporate, and conference Wi-Fi networks often enable **AP/Client Isolat
 ```text
 phone_slider/
 ├── main.py                     # Direct launcher wrapper
-├── pyproject.toml              # Package metadata & CLI script entry
+├── pyproject.toml              # Package metadata, optional extras & CLI script entry
+├── SECURITY.md                 # LAN threat model, TLS/token/Admin security controls
 ├── src/phone_slider/
 │   ├── _priv.py                # Shared privilege-elevation helpers
-│   ├── cli.py                  # Argument parsing & lifecycle management
+│   ├── admin_policy.py         # Admin auth cookies, brute-force lockouts & role transfers
+│   ├── admin_routes.py         # /api/admin/* GET/POST route handlers
+│   ├── cli.py                  # Argument parsing, --doctor diagnostics & --tray lifecycle
 │   ├── client_info.py          # Bounded IP -> hostname, MAC, and User-Agent resolver
 │   ├── config.py               # Profiles, validation, TOML/JSON loader
-│   ├── events.py               # Thread-safe EventBus pub/sub for SSE & cache invalidation
+│   ├── deck_discovery.py       # OS process, PowerPoint COM & browser deck auto-discovery
+│   ├── deck_parsers.py         # .pptx/.odp/.pdf parsers, LibreOffice/pdftoppm & disk cache
+│   ├── events.py               # Thread-safe EventBus pub/sub with idle wakeup signaling
 │   ├── firewall.py             # Cross-distro Linux, Windows & macOS firewall advisor
 │   ├── hotspot.py              # Temporary Wi-Fi hotspot & AP+STA capability checks
 │   ├── log_buffer.py           # Bounded in-memory log ring buffer for Admin Console
 │   ├── network.py              # Offline-safe LAN IP & QR helpers
-│   ├── presentation.py         # .pptx/.odp/.pdf deck loader, auto-discovery, thumbnails, and jump state
-│   ├── preview.py              # Event-driven live active-window slide preview capture & ETag cache
+│   ├── pointer_worker.py       # Coalesced background mouse/scroll input worker
+│   ├── presence.py             # WS/SSE/HTTP presence hub & binary preview framing
+│   ├── presentation.py         # PresentationState HUD, visual slide matching & jump state
+│   ├── preview.py              # Event-driven live active-window preview capture & Pillow fast path
 │   ├── qr.py                   # Built-in pure-Python QR code encoder
-│   ├── server.py               # ThreadingHTTPServer (HTTP/HTTPS), WS/SSE & routing
-│   ├── state.py                # Thread-safe ServerState, admin/ban/mute, policies & mouse coalescing
+│   ├── server.py               # ThreadingHTTPServer (HTTP/HTTPS), routing & HTTP hardening
+│   ├── state.py                # Thread-safe ServerState coordinator & watcher loops
 │   ├── tls.py                  # Custom PEM & automatic ephemeral LAN HTTPS certificate helpers
+│   ├── tray.py                 # Optional pystray + Pillow tray icon, Tk QR card & TTY commands
 │   ├── trust_store.py          # Atomic XDG/AppData JSON persistence for trusted MAC addresses
 │   ├── window_info.py          # Cross-platform active window title/icon inspector
 │   ├── ws.py                   # Pure-Python RFC 6455 WebSocket framing helper
+│   ├── ws_handler.py           # WebSocket upgrade handshake, Origin check & message dispatch
 │   ├── backends/               # Windows SendInput, macOS CGEvent, Linux ydotool/xdotool/wtype, Mock
-│   └── web/                    # ES-module remote & Admin Console UI + SVG favicon
+│   └── web/                    # Modular CSS (tokens/style/presenter/admin) & ES modules + favicon
 └── tests/                      # Automated unit & integration tests
 ```
 

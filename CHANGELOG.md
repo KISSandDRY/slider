@@ -6,6 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [Unreleased]
+
+### Added
+- Automatic responsive **Tablet / Landscape Presenter Stage** (`>= 768×520`) in `presentation` mode displaying Current Slide, Next Slide thumbnail preview, and scrollable Speaker Notes side-by-side without affecting mobile layouts.
+- Optional desktop tray & QR control window via `--tray` (`pystray` + `Pillow` tray icon styled after `favicon.svg` + stdlib Tkinter QR card), keeping terminal logs, interactive TTY commands (`qr`, `open`, `admin`, `status`, `quit`), and `Ctrl+C` active, with clean headless/missing-package fallback.
+- Optional `[project.optional-dependencies]` extras `preview = ["pillow>=11.0"]` (in-process C JPEG encoding/decoding in `preview.py`) and `tray = ["pystray>=0.19", "pillow>=11.0"]`.
+- Security policy & threat-model documentation in `SECURITY.md`.
+
+### Changed
+- Modularized backend architecture cleanly across `deck_parsers.py`, `deck_discovery.py`, `admin_policy.py`, `presence.py`, `pointer_worker.py`, `admin_routes.py`, and `ws_handler.py`, keeping `ServerState`, `PresentationState`, and `RemoteRequestHandler` cohesive and backwards-compatible.
+- Split frontend UI into `web/tokens.css`, `web/presenter.css`, `web/admin_status.js`, `web/admin_clients.js`, and `web/admin_logs.js` (removing duplicate CSS rules).
+
+### Performance
+- Added bounded LRU disk cache for rendered `.pptx`/`.odp`/`.pdf` slide thumbnails and visual signatures under XDG Cache / `LOCALAPPDATA` keyed by `(path, mtime_ns, size)`.
+- Switched `_desktop_watcher_loop` to zero-wakeup idle waiting via `EventBus.wait_for_subscribers()` when no SSE browser tab is open or the active profile does not need desktop polling.
+- Cached live capture tool resolution (`grim` / `import` / `screencapture`) and added optional Pillow in-process decode/encode paths in `preview.py`.
+
 ## [1.0.0] - 2026-12-16
 
 ### Added

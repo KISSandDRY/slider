@@ -9,27 +9,36 @@ main.py                         # Root wrapper adding src/ to sys.path -> phone_
 pyproject.toml                  # Single-source version & PEP 621/735 metadata, Ruff/Mypy/Coverage
 CHANGELOG.md                    # Keep a Changelog history synced with v* release tags
 CONTRIBUTING.md                 # Developer setup, lint/type/test & release guide
+SECURITY.md                     # LAN threat model, token/TLS/Admin defenses & vulnerability policy
 .github/workflows/ci.yml        # Cross-platform Linux/Windows CI matrix
 .github/workflows/release.yml   # Tag-triggered v* verification, wheel/sdist build & GH Release
 src/phone_slider/
 ├── _priv.py                    # Shared privilege-elevation helpers (root/Admin/Polkit/pkexec/sudo)
-├── cli.py                      # Argparse CLI, logging setup, --doctor diagnostics, lifecycle
+├── admin_policy.py             # Admin cookies, brute-force throttles, timed role transfers
+├── admin_routes.py             # /api/admin/* HTTP GET/POST route handlers
+├── cli.py                      # Argparse CLI, logging setup, --doctor diagnostics, --tray loop
 ├── client_info.py              # Bounded LRU cache for IP -> hostname, MAC & User-Agent
 ├── config.py                   # ActionConfig/RemoteConfig, built-in profiles, TOML/JSON loader
-├── events.py                   # Thread-safe EventBus pub/sub for SSE & cache invalidation
+├── deck_discovery.py           # OS process / COM / browser / recently-used deck auto-discovery
+├── deck_parsers.py             # .pptx/.odp/.pdf parsers, LibreOffice/pdftoppm & LRU disk cache
+├── events.py                   # Thread-safe EventBus pub/sub with idle subscriber signaling
 ├── firewall.py                 # Cross-distro Linux, Windows & macOS firewall advisor
 ├── hotspot.py                  # Temporary Wi-Fi hotspot w/ internet passthrough & capability checks
 ├── log_buffer.py               # Bounded thread-safe in-memory log ring buffer
 ├── network.py                  # Default interface/LAN IP detection (/proc/net/route + fallbacks) & QR
-├── presentation.py             # .pptx/.odp/.pdf deck parser, auto-discovery, thumbnails & jump state
-├── preview.py                  # Event-driven live window preview capture & ETag/dirty cache
+├── pointer_worker.py           # Background mouse/scroll coalescing worker for smooth low-latency motion
+├── presence.py                 # WS/SSE/HTTP presence tracking & binary WebSocket preview frames
+├── presentation.py             # PresentationState HUD, visual NCC slide matching & re-exports
+├── preview.py                  # Event-driven live window preview capture, ETag cache & Pillow fast path
 ├── qr.py                       # Pure-Python ISO/IEC 18004 QR encoder (Versions 1-9, Unicode/ASCII)
-├── server.py                   # ThreadingHTTPServer (HTTP/HTTPS), WS/SSE, routing & security
-├── state.py                    # Thread-safe ServerState, admin/ban/mute, policies, mouse coalescer
+├── server.py                   # ThreadingHTTPServer (HTTP/HTTPS), static/API routing & security
+├── state.py                    # Thread-safe ServerState coordinator & background watcher loops
 ├── tls.py                      # Custom PEM & ephemeral openssl self-signed LAN TLS helpers
+├── tray.py                     # Optional pystray + Pillow desktop tray icon, Tk QR card & TTY commands
 ├── trust_store.py              # Atomic XDG/AppData JSON persistence for trusted MAC addresses
 ├── window_info.py              # Active window title/app/slide inspector (Linux/Windows/macOS)
 ├── ws.py                       # Pure-Python RFC 6455 WebSocket framing codec
+├── ws_handler.py               # WebSocket upgrade handshake, Origin check & input frame dispatch
 ├── backends/
 │   ├── base.py                 # InputBackend ABC, BackendError, key normalization, run_input_command
 │   ├── factory.py              # OS / display-server auto-detection
@@ -39,7 +48,7 @@ src/phone_slider/
 │   ├── linux_xdotool.py        # X11 xdotool
 │   ├── linux_wtype.py          # Wayland wtype
 │   └── mock.py                 # In-memory dry-run backend for testing
-└── web/                        # Static HTML/CSS/JS loaded via importlib.resources
+└── web/                        # Modular CSS (tokens/style/presenter/admin) & ES modules + SVG favicon
 tests/                          # Standard-library unittest suite (zero external test deps required)
 ```
 

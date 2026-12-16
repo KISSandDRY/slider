@@ -54,9 +54,9 @@ pre-commit install
 
 See [AGENTS.md](AGENTS.md) for the full architecture map and invariants:
 
-- **DRY & shallow nesting:** Share input command execution and key tables in `src/phone_slider/backends/base.py`, privilege elevation in `src/phone_slider/_priv.py`, and HTTP helpers in `src/phone_slider/server.py`.
+- **DRY & shallow nesting:** Share input command execution and key tables in `src/phone_slider/backends/base.py`, privilege elevation in `src/phone_slider/_priv.py`, admin auth/policy in `src/phone_slider/admin_policy.py`, and HTTP helpers across `src/phone_slider/server.py`, `admin_routes.py`, and `ws_handler.py`.
 - **Non-blocking hot path:** Never run synchronous reverse DNS or heavy desktop IPC on button-press handlers without TTL caching or background workers.
-- **Security invariants:**
+- **Security invariants:** See [SECURITY.md](SECURITY.md) for the full threat model and expectations:
   - Compare URL tokens with `secrets.compare_digest`.
   - Protect Admin Console APIs (`/<token>/admin`, `/api/admin/*`) behind `--admin-mode` (`first` or `password`), `HttpOnly` session cookies, WebSocket `Origin` checks, and `429` login/token brute-force lockouts.
   - Keep `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, and `Content-Security-Policy` headers intact.
