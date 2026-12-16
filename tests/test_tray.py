@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import io
 from pathlib import Path
 import sys
@@ -12,11 +13,13 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from phone_slider import tray as tray_mod
 from phone_slider.backends.mock import MockBackend
 from phone_slider.config import RemoteConfig
 from phone_slider.server import create_server
 from phone_slider.tray import (
     TrayCapability,
+    _has_x11_systray,
     build_tray_icon_image,
     compute_qr_canvas_layout,
     detect_tray_capability,
@@ -297,6 +300,200 @@ class TrayTests(unittest.TestCase):
             self.assertIn("System tray icon active", out.getvalue())
         finally:
             srv.server_close()
+
+    def test_has_x11_systray_and_daemon_run_fallback_paths(self) -> None:
+        # 1) Missing Xlib -> False without crashing
+        with patch("phone_slider.tray.importlib.import_module", side_effect=ImportError("no Xlib")):
+            self.assertFalse(_has_x11_systray())
+
+        # 2) Mocked Xlib selection owner -> True when != NONE, False when == NONE
+        fake_disp_ok = SimpleNamespace(
+            get_default_screen=lambda: 0,
+            intern_atom=lambda _name: 42,
+            get_selection_owner=lambda _atom: 1234,
+            close=lambda: None,
+        )
+        fake_disp_none = SimpleNamespace(
+            get_default_screen=lambda: 0,
+            intern_atom=lambda _name: 42,
+            get_selection_owner=lambda _atom: 0,
+            close=lambda: None,
+        )
+        fake_x = SimpleNamespace(NONE=0)
+        with patch(
+            "phone_slider.tray.importlib.import_module",
+            side_effect=lambda name: (
+                fake_x if name == "Xlib.X" else SimpleNamespace(Display=lambda: fake_disp_ok)
+            ),
+        ):
+            self.assertTrue(_has_x11_systray())
+        with patch(
+            "phone_slider.tray.importlib.import_module",
+            side_effect=lambda name: (
+                fake_x if name == "Xlib.X" else SimpleNamespace(Display=lambda: fake_disp_none)
+            ),
+        ):
+            self.assertFalse(_has_x11_systray())
+
+        # 3) Real icon with .run() executes on a daemon thread and cleans up cleanly
+        cfg = RemoteConfig(host="127.0.0.1", port=0, token="daemon-tok", profile="presentation")
+        srv = create_server(cfg, MockBackend())
+        port = srv.server_address[1]
+        img_mod, draw_mod, _ = _make_fake_pil()
+        tk_mod, roots = _make_fake_tk()
+        run_info: dict[str, object] = {}
+
+        class _DaemonRunIcon:
+            def __init__(self, name: str, icon: object, title: str, menu: object = None) -> None:
+                self.menu = menu
+                self.stop_evt = threading.Event()
+
+            def run(self) -> None:
+                run_info["is_daemon"] = threading.current_thread().daemon
+                for item in self.menu.items:
+                    if getattr(item, "text", None) == "Quit Server":
+                        item.action(self, item)
+                self.stop_evt.wait(timeout=2.0)
+
+            def stop(self) -> None:
+                self.stop_evt.set()
+
+            def update_menu(self) -> None:
+                pass
+
+        fake_pystray = SimpleNamespace(
+            Icon=_DaemonRunIcon,
+            Menu=SimpleNamespace(SEPARATOR="---"),
+            MenuItem=lambda text, action, **_kw: SimpleNamespace(text=text, action=action),
+        )
+        # Menu must still be callable/iterable:
+        fake_pystray.Menu = type(
+            "_M",
+            (),
+            {
+                "SEPARATOR": "---",
+                "__init__": lambda self, *items: setattr(self, "items", items),
+            },
+        )
+        out = io.StringIO()
+        try:
+            with patch("phone_slider.tray.sys.platform", "linux"):
+                run_server_with_tray(
+                    srv,
+                    remote_url=f"http://127.0.0.1:{port}/{cfg.token}/",
+                    capability=TrayCapability(True, True, True, True),
+                    pystray_mod=fake_pystray,
+                    pil_modules=(img_mod, draw_mod),
+                    tk_mod=tk_mod,
+                    out=out,
+                )
+            self.assertTrue(run_info.get("is_daemon"))
+            self.assertEqual(len(roots), 1)
+            self.assertTrue(roots[0].destroyed)
+        finally:
+            srv.server_close()
+
+    def test_xorg_without_x11_systray_bridges_to_appindicator_or_falls_back_cleanly(self) -> None:
+        cfg = RemoteConfig(host="127.0.0.1", port=0, token="wl-tok", profile="presentation")
+        srv = create_server(cfg, MockBackend())
+        port = srv.server_address[1]
+        img_mod, draw_mod, _ = _make_fake_pil()
+        tk_mod, roots = _make_fake_tk()
+
+        class _XorgIcon:
+            __module__ = "pystray._xorg"
+
+            def __init__(self, *_a: object, **_kw: object) -> None:
+                raise AssertionError("pystray._xorg must not launch without X11 systray")
+
+        fake_pystray = SimpleNamespace(
+            Icon=_XorgIcon,
+            Menu=lambda *items: items,
+            MenuItem=lambda text, action, **_kw: SimpleNamespace(text=text, action=action),
+        )
+        fake_pystray.Menu = type("_M", (), {"SEPARATOR": "---", "__init__": lambda self, *items: None})
+
+        # Case A: No X11 systray and no system AppIndicator -> clean fallback to QR window + quit via WM_DELETE_WINDOW
+        roots.clear()
+        out_fallback = io.StringIO()
+        try:
+            with (
+                patch("phone_slider.tray._has_x11_systray", return_value=False),
+                patch("phone_slider.tray._find_system_gi_python", return_value=None),
+                patch.object(
+                    tray_mod.importlib,
+                    "import_module",
+                    side_effect=lambda name: (
+                        fake_pystray if name == "pystray" else importlib.import_module(name)
+                    ),
+                ),
+            ):
+
+                def _close_win_soon() -> None:
+                    for _ in range(40):
+                        if roots and "WM_DELETE_WINDOW" in roots[0].protocols:
+                            roots[0].protocols["WM_DELETE_WINDOW"]()
+                            return
+                        threading.Event().wait(0.02)
+
+                threading.Thread(target=_close_win_soon, daemon=True).start()
+                run_server_with_tray(
+                    srv,
+                    remote_url=f"http://127.0.0.1:{port}/{cfg.token}/",
+                    capability=TrayCapability(True, True, True, True),
+                    pil_modules=(img_mod, draw_mod),
+                    tk_mod=tk_mod,
+                    out=out_fallback,
+                )
+            self.assertIn("showing QR window only", out_fallback.getvalue())
+            self.assertFalse(roots[0].withdrawn)
+            self.assertTrue(roots[0].destroyed)
+        finally:
+            srv.server_close()
+
+        # Case B: No X11 systray, but system AppIndicator bridge succeeds
+        cfg2 = RemoteConfig(host="127.0.0.1", port=0, token="wl-tok2", profile="presentation")
+        srv2 = create_server(cfg2, MockBackend())
+        port2 = srv2.server_address[1]
+        roots.clear()
+        bridge_stopped = threading.Event()
+
+        class _FakeBridge:
+            def __init__(self, *, on_action: object, **_kw: object) -> None:
+                threading.Timer(0.05, lambda: on_action("quit")).start()  # type: ignore[operator]
+
+            def set_status(self, _text: str) -> None:
+                pass
+
+            def stop(self) -> None:
+                bridge_stopped.set()
+
+        out_bridge = io.StringIO()
+        try:
+            with (
+                patch("phone_slider.tray._has_x11_systray", return_value=False),
+                patch("phone_slider.tray._find_system_gi_python", return_value="/usr/bin/python3"),
+                patch("phone_slider.tray._SystemAppIndicatorTray", _FakeBridge),
+                patch.object(
+                    tray_mod.importlib,
+                    "import_module",
+                    side_effect=lambda name: (
+                        fake_pystray if name == "pystray" else importlib.import_module(name)
+                    ),
+                ),
+            ):
+                run_server_with_tray(
+                    srv2,
+                    remote_url=f"http://127.0.0.1:{port2}/{cfg2.token}/",
+                    capability=TrayCapability(True, True, True, True),
+                    pil_modules=(img_mod, draw_mod),
+                    tk_mod=tk_mod,
+                    out=out_bridge,
+                )
+            self.assertIn("System tray icon active (AppIndicator)", out_bridge.getvalue())
+            self.assertTrue(bridge_stopped.is_set())
+        finally:
+            srv2.server_close()
 
 
 if __name__ == "__main__":

@@ -9,10 +9,12 @@ import importlib
 import importlib.util
 import logging
 import os
+from pathlib import Path
 import queue
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 from typing import IO, TYPE_CHECKING, Any
 import webbrowser
@@ -55,6 +57,232 @@ def detect_tray_capability() -> TrayCapability:
         has_pillow=importlib.util.find_spec("PIL") is not None,
         has_tkinter=importlib.util.find_spec("tkinter") is not None,
     )
+
+
+def _has_x11_systray() -> bool:
+    """Return True if an X11 ``_NET_SYSTEM_TRAY_S<screen>`` manager owns the tray selection."""
+    try:
+        xlib_x = importlib.import_module("Xlib.X")
+        xlib_display = importlib.import_module("Xlib.display")
+        disp = xlib_display.Display()
+    except Exception:
+        return False
+    try:
+        screen = disp.get_default_screen()
+        atom = disp.intern_atom(f"_NET_SYSTEM_TRAY_S{screen}")
+        owner = disp.get_selection_owner(atom)
+        return bool(owner != xlib_x.NONE)
+    except Exception:
+        return False
+    finally:
+        with contextlib.suppress(Exception):
+            disp.close()
+
+
+_SYSTEM_APPINDICATOR_SCRIPT = """
+import signal, sys
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import GLib, Gtk
+AppIndicator = None
+for ns in ("AyatanaAppIndicator3", "AppIndicator3"):
+    try:
+        gi.require_version(ns, "0.1")
+        AppIndicator = __import__("gi.repository." + ns, fromlist=[ns])
+        break
+    except ValueError:
+        continue
+if AppIndicator is None:
+    sys.exit(2)
+
+icon_path, title, has_qr, init_status = sys.argv[1:5]
+ind = AppIndicator.Indicator.new(
+    "phone-slider",
+    "",
+    AppIndicator.IndicatorCategory.APPLICATION_STATUS,
+)
+ind.set_icon_full(icon_path, title)
+ind.set_title(title)
+ind.set_status(AppIndicator.IndicatorStatus.ACTIVE)
+
+def emit(cmd):
+    sys.stdout.write(cmd + "\\n")
+    sys.stdout.flush()
+
+menu = Gtk.Menu()
+status_item = Gtk.MenuItem.new_with_label(init_status)
+status_item.set_sensitive(False)
+menu.append(status_item)
+menu.append(Gtk.SeparatorMenuItem())
+if has_qr == "1":
+    qr_item = Gtk.MenuItem.new_with_label("Show QR Code")
+    qr_item.connect("activate", lambda *_: emit("show"))
+    menu.append(qr_item)
+for label, act in (
+    ("Open Admin Console", "admin"),
+    ("Open Remote UI", "remote"),
+    ("Copy Remote URL", "copy"),
+):
+    mi = Gtk.MenuItem.new_with_label(label)
+    mi.connect("activate", lambda *_a, a=act: emit(a))
+    menu.append(mi)
+menu.append(Gtk.SeparatorMenuItem())
+quit_item = Gtk.MenuItem.new_with_label("Quit Server")
+quit_item.connect("activate", lambda *_: emit("quit"))
+menu.append(quit_item)
+menu.show_all()
+ind.set_menu(menu)
+
+buf = ""
+def on_stdin(fd, cond):
+    global buf
+    try:
+        import os
+        chunk = os.read(fd, 1024).decode("utf-8", errors="ignore")
+    except OSError:
+        chunk = ""
+    if not chunk:
+        Gtk.main_quit()
+        return False
+    buf += chunk
+    while "\\n" in buf:
+        line, buf = buf.split("\\n", 1)
+        if line == "quit":
+            Gtk.main_quit()
+            return False
+        if line.startswith("status:"):
+            status_item.set_label(line[7:])
+    return True
+
+GLib.io_add_watch(sys.stdin.fileno(), GLib.IO_IN | GLib.IO_HUP, on_stdin)
+sys.stdout.write("ready\\n")
+sys.stdout.flush()
+Gtk.main()
+"""
+
+
+def _find_system_gi_python() -> str | None:
+    """Return a Linux system Python path with ``gi`` + ``AppIndicator3``/``AyatanaAppIndicator3``."""
+    if not sys.platform.startswith("linux") or sys.prefix == sys.base_prefix:
+        return None
+    cur_exe = str(sys.executable or "")
+    candidates: list[str] = []
+    for raw in ("/usr/bin/python3", shutil.which("python3") or ""):
+        if not raw or raw in candidates or raw == cur_exe:
+            continue
+        if Path(raw).is_file():
+            candidates.append(raw)
+
+    probe_script = (
+        "import gi; gi.require_version('Gtk', '3.0'); "
+        "from gi.repository import Gtk\n"
+        "for ns in ('AyatanaAppIndicator3', 'AppIndicator3'):\n"
+        "    try:\n        gi.require_version(ns, '0.1')\n"
+        "        __import__('gi.repository.' + ns)\n        raise SystemExit(0)\n"
+        "    except ValueError:\n        pass\nraise SystemExit(1)"
+    )
+    for py_bin in candidates:
+        try:
+            res = subprocess.run(
+                [py_bin, "-c", probe_script],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+                check=False,
+            )
+            if res.returncode == 0:
+                return py_bin
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return None
+
+
+class _SystemAppIndicatorTray:
+    """Bridge StatusNotifierItem/AppIndicator tray via system Python when venv lacks PyGObject."""
+
+    def __init__(
+        self,
+        *,
+        python_bin: str,
+        icon_img: Any,
+        title: str,
+        has_qr: bool,
+        init_status: str,
+        on_action: Callable[[str], None],
+    ) -> None:
+        self._tmp_dir = tempfile.TemporaryDirectory(prefix="phone-slider-tray-")
+        icon_path = Path(self._tmp_dir.name) / "phone-slider.png"
+        icon_img.save(icon_path, "PNG")
+
+        self._proc = subprocess.Popen(
+            [
+                python_bin,
+                "-c",
+                _SYSTEM_APPINDICATOR_SCRIPT,
+                str(icon_path),
+                title,
+                "1" if has_qr else "0",
+                init_status,
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        ready_line = self._proc.stdout.readline().strip() if self._proc.stdout else ""
+        if ready_line != "ready" or self._proc.poll() is not None:
+            err = ""
+            if self._proc.stderr is not None:
+                with contextlib.suppress(OSError):
+                    err = self._proc.stderr.read(200).strip()
+            self.stop()
+            raise RuntimeError(err or "AppIndicator bridge failed to start")
+
+        self._stopped = False
+        self._write_lock = threading.Lock()
+
+        def _pump_stdout() -> None:
+            if self._proc.stdout is None:
+                return
+            try:
+                for raw in self._proc.stdout:
+                    cmd = raw.strip()
+                    if cmd:
+                        on_action(cmd)
+            except (OSError, ValueError):
+                pass
+
+        threading.Thread(
+            target=_pump_stdout,
+            name="phone-slider-appindicator-events",
+            daemon=True,
+        ).start()
+
+    def set_status(self, text: str) -> None:
+        if self._stopped or self._proc.poll() is not None or self._proc.stdin is None:
+            return
+        safe = text.replace("\n", " ").replace("\r", " ")
+        with self._write_lock, contextlib.suppress(OSError, ValueError):
+            self._proc.stdin.write(f"status:{safe}\n")
+            self._proc.stdin.flush()
+
+    def stop(self) -> None:
+        if self._stopped:
+            return
+        self._stopped = True
+        with self._write_lock:
+            if self._proc.stdin is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    self._proc.stdin.write("quit\n")
+                    self._proc.stdin.flush()
+                    self._proc.stdin.close()
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            self._proc.wait(timeout=1.5)
+        if self._proc.poll() is None:
+            with contextlib.suppress(OSError):
+                self._proc.terminate()
+        self._tmp_dir.cleanup()
 
 
 def compute_qr_canvas_layout(
@@ -570,51 +798,99 @@ def run_server_with_tray(
             logger.warning("Could not initialize Tk QR window (%s)", exc)
             qr_window = None
 
+    def _dispatch_tray_action(cmd: str) -> None:
+        if cmd == "show":
+            ui_queue.put("show")
+        elif cmd == "admin":
+            open_url(admin_url)
+        elif cmd == "remote":
+            open_url(remote_url)
+        elif cmd == "copy":
+            if qr_window is not None:
+                ui_queue.put("copy")
+            else:
+                copy_text_to_clipboard(remote_url)
+        elif cmd == "quit":
+            request_quit()
+
     tray_icon: Any = None
+    appindicator_bridge: _SystemAppIndicatorTray | None = None
     if (cap.tray_ready or pystray_mod is not None) and (cap.has_pillow or pil_modules is not None):
         try:
             ps_mod = pystray_mod if pystray_mod is not None else importlib.import_module("pystray")
             img_mod, draw_mod = pil_modules if pil_modules is not None else (None, None)
             icon_img = build_tray_icon_image(64, image_mod=img_mod, draw_mod=draw_mod)
 
-            def _status_item(_icon: Any = None, _item: Any = None) -> str:
-                return status_line()
-
-            menu_items = [
-                ps_mod.MenuItem(_status_item, None, enabled=False),
-                ps_mod.Menu.SEPARATOR,
-            ]
-            if qr_window is not None:
-                menu_items.append(
-                    ps_mod.MenuItem("Show QR Code", lambda _i, _m: ui_queue.put("show"), default=True)
-                )
-            menu_items.extend(
-                [
-                    ps_mod.MenuItem("Open Admin Console", lambda _i, _m: open_url(admin_url)),
-                    ps_mod.MenuItem("Open Remote UI", lambda _i, _m: open_url(remote_url)),
-                    ps_mod.MenuItem(
-                        "Copy Remote URL",
-                        lambda _i, _m: (
-                            ui_queue.put("copy")
-                            if qr_window is not None
-                            else copy_text_to_clipboard(remote_url)
-                        ),
-                    ),
+            icon_cls_mod = getattr(ps_mod.Icon, "__module__", "")
+            need_x11_check = pystray_mod is None and icon_cls_mod == "pystray._xorg"
+            if need_x11_check and not _has_x11_systray():
+                gi_python = _find_system_gi_python()
+                if gi_python is not None:
+                    appindicator_bridge = _SystemAppIndicatorTray(
+                        python_bin=gi_python,
+                        icon_img=icon_img,
+                        title=f"Phone Slider ({server.state.config.profile})",
+                        has_qr=qr_window is not None,
+                        init_status=status_line(),
+                        on_action=_dispatch_tray_action,
+                    )
+                    print("[TRAY] System tray icon active (AppIndicator).", file=stream, flush=True)
+                else:
+                    if qr_window is not None:
+                        qr_window.set_hide_on_close(False)
+                    print(
+                        "[TRAY] No X11 systray manager or AppIndicator3 detected; showing QR window only.",
+                        file=stream,
+                        flush=True,
+                    )
+            else:
+                menu_items = [
+                    ps_mod.MenuItem(lambda _item: status_line(), None, enabled=False),
                     ps_mod.Menu.SEPARATOR,
-                    ps_mod.MenuItem("Quit Server", lambda _i, _m: request_quit()),
                 ]
-            )
-            tray_icon = ps_mod.Icon(
-                "phone-slider",
-                icon_img,
-                f"Phone Slider ({server.state.config.profile})",
-                menu=ps_mod.Menu(*menu_items),
-            )
-            tray_icon.run_detached()
-            print("[TRAY] System tray icon active.", file=stream, flush=True)
+                if qr_window is not None:
+                    menu_items.append(
+                        ps_mod.MenuItem(
+                            "Show QR Code", lambda _i, _m: ui_queue.put("show"), default=True
+                        )
+                    )
+                menu_items.extend(
+                    [
+                        ps_mod.MenuItem("Open Admin Console", lambda _i, _m: open_url(admin_url)),
+                        ps_mod.MenuItem("Open Remote UI", lambda _i, _m: open_url(remote_url)),
+                        ps_mod.MenuItem(
+                            "Copy Remote URL",
+                            lambda _i, _m: (
+                                ui_queue.put("copy")
+                                if qr_window is not None
+                                else copy_text_to_clipboard(remote_url)
+                            ),
+                        ),
+                        ps_mod.Menu.SEPARATOR,
+                        ps_mod.MenuItem("Quit Server", lambda _i, _m: request_quit()),
+                    ]
+                )
+                tray_icon = ps_mod.Icon(
+                    "phone-slider",
+                    icon_img,
+                    f"Phone Slider ({server.state.config.profile})",
+                    menu=ps_mod.Menu(*menu_items),
+                )
+                run_fn = getattr(tray_icon, "run", None)
+                if callable(run_fn) and sys.platform != "darwin":
+                    # Run pystray in a daemon thread so AppIndicator starts GLib.MainLoop and shutdown never hangs
+                    threading.Thread(
+                        target=run_fn,
+                        name="phone-slider-tray",
+                        daemon=True,
+                    ).start()
+                else:
+                    tray_icon.run_detached()
+                print("[TRAY] System tray icon active.", file=stream, flush=True)
         except Exception as exc:
             logger.warning("Could not start system tray icon (%s)", exc)
             tray_icon = None
+            appindicator_bridge = None
             if qr_window is not None:
                 qr_window.set_hide_on_close(False)
     elif not cap.tray_ready:
@@ -624,7 +900,7 @@ def run_server_with_tray(
             flush=True,
         )
 
-    if tray_icon is None and qr_window is None:
+    if tray_icon is None and appindicator_bridge is None and qr_window is None:
         print(
             "[TRAY] Desktop tray/window unavailable; continuing in terminal mode.",
             file=stream,
@@ -652,6 +928,7 @@ def run_server_with_tray(
     )
 
     refresh_accum = 0.0
+    last_tray_status = status_line()
     try:
         while not stop_event.is_set() and server_thread.is_alive():
             while not ui_queue.empty():
@@ -666,11 +943,19 @@ def run_server_with_tray(
             if qr_window is not None:
                 qr_window.pump_once()
             stop_event.wait(0.08)
-            if qr_window is not None:
-                refresh_accum += 0.08
-                if refresh_accum >= 1.0:
-                    refresh_accum = 0.0
+            refresh_accum += 0.08
+            if refresh_accum >= 1.0:
+                refresh_accum = 0.0
+                if qr_window is not None:
                     qr_window.refresh_status()
+                cur_status = status_line()
+                if cur_status != last_tray_status:
+                    last_tray_status = cur_status
+                    if appindicator_bridge is not None:
+                        appindicator_bridge.set_status(cur_status)
+                    elif tray_icon is not None:
+                        with contextlib.suppress(Exception):
+                            tray_icon.update_menu()
     except KeyboardInterrupt:
         stop_event.set()
         raise
@@ -679,6 +964,8 @@ def run_server_with_tray(
         with contextlib.suppress(Exception):
             server.shutdown()
         server_thread.join(timeout=2.0)
+        if appindicator_bridge is not None:
+            appindicator_bridge.stop()
         if tray_icon is not None:
             with contextlib.suppress(Exception):
                 tray_icon.stop()
