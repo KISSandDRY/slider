@@ -144,7 +144,10 @@ jobs:
             cd "${RUNNER_TEMP:-/tmp}"
             VER_OUT=$("$ABS_BIN" --version | tr -d '\r')
             echo "Standalone binary reported: $VER_OUT"
-            [ "$VER_OUT" = "slider ${EXPECTED_VERSION}" ]
+            case "$VER_OUT" in
+              "slider ${EXPECTED_VERSION}"|"slider ${EXPECTED_VERSION} ("*) ;;
+              *) echo "Unexpected version output: $VER_OUT" >&2; exit 1 ;;
+            esac
             "$ABS_BIN" --doctor
           )
       - uses: actions/upload-artifact@v7
@@ -182,7 +185,10 @@ jobs:
             cd /tmp
             VER_OUT=$(/tmp/wheel-test/bin/slider --version)
             echo "Installed CLI reported: $VER_OUT"
-            [ "$VER_OUT" = "slider ${EXPECTED_VERSION}" ]
+            case "$VER_OUT" in
+              "slider ${EXPECTED_VERSION}"|"slider ${EXPECTED_VERSION} ("*) ;;
+              *) echo "Unexpected version output: $VER_OUT" >&2; exit 1 ;;
+            esac
             /tmp/wheel-test/bin/slider --doctor
           )
       - name: Combine release packages, binaries, and SHA256 checksums

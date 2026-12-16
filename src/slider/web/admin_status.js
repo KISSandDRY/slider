@@ -98,6 +98,7 @@ export function buildStatusSections(
     ["Mode", data.mode],
     ["Backend", data.backend],
     ["Platform", data.platform],
+    ...(data.commit ? [["Commit", data.commit]] : []),
     ["Admin Mode", data.admin_mode === "password" ? "Password" : "First Join"],
     ["Uptime", `${data.uptime_s ?? 0}s`],
     ["IP Lock", data.lock_ip ? data.authorized_ip || "Waiting" : "Disabled"],

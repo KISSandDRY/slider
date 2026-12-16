@@ -16,7 +16,9 @@ from .ws import OP_BINARY
 HTTP_PRESENCE_TTL_S = 8.0
 MAX_HTTP_PRESENCE_IPS = 512
 MAX_WS_CONNECTIONS = 32
+MAX_WS_PER_IP = 8
 MAX_SSE_CONNECTIONS = 64
+MAX_SSE_PER_IP = 8
 
 _BINARY_PREVIEW_MAGIC = b"PSF1"
 _MIME_TO_BINARY_CODE: dict[str, int] = {
@@ -62,13 +64,25 @@ class PresenceHub:
             self._left_ips.popitem(last=False)
         self._left_ips[ip] = None
 
-    def can_accept_ws(self) -> bool:
+    def can_accept_ws(self, client_ip: str = "") -> bool:
         with self._ws_lock:
-            return len(self._ws_sockets) < MAX_WS_CONNECTIONS
+            if len(self._ws_sockets) >= MAX_WS_CONNECTIONS:
+                return False
+            if client_ip:
+                per_ip = sum(1 for ip in self._ws_sockets.values() if ip == client_ip)
+                if per_ip >= MAX_WS_PER_IP:
+                    return False
+            return True
 
-    def can_accept_sse(self) -> bool:
+    def can_accept_sse(self, client_ip: str = "") -> bool:
         with self._ws_lock:
-            return len(self._sse_clients) < MAX_SSE_CONNECTIONS
+            if len(self._sse_clients) >= MAX_SSE_CONNECTIONS:
+                return False
+            if client_ip:
+                per_ip = sum(1 for ip in self._sse_clients.values() if ip == client_ip)
+                if per_ip >= MAX_SSE_PER_IP:
+                    return False
+            return True
 
     def has_listeners(self) -> bool:
         with self._ws_lock:

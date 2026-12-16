@@ -6,10 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- Display Git commit hash alongside semantic version (`1.1.0 (<sha>)`) in `--version`, `--doctor`, startup banner, TUI header, Tray QR window, `slider status`, Web Admin Console, `/api/admin/state`, and PyInstaller standalone binaries (via bundled `_build_info.json` and pure-Python `.git/HEAD` reader).
+
 ### Security
 - Replaced the `sock.bind()` local-host check in `network.py` with kernel interface enumeration (`getifaddrs` / `getaddrinfo`), preventing `net.ipv4.ip_nonlocal_bind=1` from spoofing local host status.
-- Added shared `_security.py` utilities: UTF-8-safe constant-time comparison (`const_eq`), ANSI/OSC/CSI terminal escape sanitization across TUI/CLI/logs, token redaction (`/<token>`) in `cli.py`, `server.py`, `tray.py`, and `log_buffer.py`, IPv6 URL bracketing, and shared atomic `0o600` JSON writes.
-- Hardened HTTP, SSE, and WebSocket servers with concurrent connection caps (`MAX_CONCURRENT_CONNECTIONS`), TLS handshake timeouts (`10s`), `Sec-Fetch-Site` cross-site rejection, `Transfer-Encoding` rejection on JSON endpoints, `base-uri 'none'; form-action 'self'` CSP, RFC 6455 control-frame/fragmentation bounds, and WebSocket `OP_PING` liveness checks.
+- Added shared `_security.py` utilities: UTF-8-safe constant-time comparison (`const_eq`), ANSI/OSC/CSI terminal escape sanitization across TUI/CLI/logs, `TokenRedactingFilter` on logger/handlers plus token redaction (`/<token>`) in `cli.py`, `server.py`, `tray.py`, and `log_buffer.py`, IPv6 URL bracketing, and shared atomic `0o600` JSON writes.
+- Hardened HTTP, SSE, and WebSocket servers with global and per-IP concurrent connection caps (`MAX_CONCURRENT_CONNECTIONS`, `MAX_CONCURRENT_PER_IP`, `MAX_WS_PER_IP`, `MAX_SSE_PER_IP`), TLS handshake timeouts (`10s`), `Sec-Fetch-Site` cross-site rejection, `Transfer-Encoding` rejection on JSON endpoints, `base-uri 'none'; form-action 'self'` CSP, RFC 6455 control-frame/fragmentation bounds, WebSocket `OP_PING` liveness checks, and `slider_admin` cookie naming (with legacy `ps_admin` read compatibility).
+- Revoked explicit unmute exemptions (and restored `muted` join policy where applicable) when untrusting a client MAC in `ServerState.trust_client()`.
 - Hardened `.pptx`/`.odp` deck XML parsing against XXE/DOCTYPE expansion and streaming ZIP bombs, required pinned TLS SHA-256 fingerprints in `ctl.py`, moved detached daemon secret flags to child environment variables, opened `--log-file` and daemon `server.log` with `0o600` (`O_NOFOLLOW`), and made `_priv.py` fail fast if `pkexec`/`sudo` is missing.
 
 ### Fixed

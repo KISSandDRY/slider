@@ -127,6 +127,36 @@ class _FakeSource:
         rows = [r for r in rows if int(r["id"]) > since]  # type: ignore[call-overload]
         return rows[-limit:], len(self.logs)
 
+    def get_logs_page(
+        self,
+        *,
+        since: int = 0,
+        before: int = 0,
+        from_start: bool = False,
+        min_level: str = "ALL",
+        query: str = "",
+        limit: int = 250,
+    ) -> dict[str, object]:
+        rows = list(self.logs)
+        if min_level != "ALL":
+            rows = [r for r in rows if r["level"] == min_level]
+        if query:
+            q = query.lower()
+            rows = [r for r in rows if q in str(r.get("message", "")).lower()]
+        if since > 0:
+            rows = [r for r in rows if int(r["id"]) > since]  # type: ignore[call-overload]
+        elif before > 0:
+            rows = [r for r in rows if int(r["id"]) < before]  # type: ignore[call-overload]
+        page = rows[:limit] if from_start else rows[-limit:]
+        return {
+            "entries": page,
+            "total": len(self.logs),
+            "oldest_seq": int(page[0]["id"]) if page else 0,  # type: ignore[call-overload]
+            "newest_seq": int(page[-1]["id"]) if page else 0,  # type: ignore[call-overload]
+            "has_older": False,
+            "has_newer": False,
+        }
+
     def clear_logs(self) -> int:
         count = len(self.logs)
         self.logs.clear()

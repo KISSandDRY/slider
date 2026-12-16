@@ -584,6 +584,126 @@ assert.equal(feed.children[0].dataset.seq, "8");
         )
         self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
 
+    def test_token_redacting_filter_masks_msg_and_args(self) -> None:
+        from slider._security import TokenRedactingFilter
+
+        flt = TokenRedactingFilter("SecTok42")
+        rec1 = logging.LogRecord(
+            "slider.test", logging.INFO, "t.py", 1, "GET /SecTok42/admin from %s", ("/SecTok42/x",), None
+        )
+        self.assertTrue(flt.filter(rec1))
+        self.assertEqual(rec1.getMessage(), "GET /<token>/admin from /<token>/x")
+
+        rec2 = logging.LogRecord(
+            "slider.test",
+            logging.INFO,
+            "t.py",
+            1,
+            "URL %(url)s",
+            ({"url": "https://host/SecTok42/api"},),
+            None,
+        )
+        self.assertTrue(flt.filter(rec2))
+        self.assertEqual(rec2.getMessage(), "URL https://host/<token>/api")
+
+    def test_presence_and_server_enforce_per_ip_caps(self) -> None:
+        from slider.events import EventBus
+        from slider.presence import MAX_SSE_PER_IP, MAX_WS_PER_IP, PresenceHub
+        from slider.server import MAX_CONCURRENT_PER_IP
+
+        hub = PresenceHub(on_notify=lambda: None, on_client_offline=lambda _ip: None)
+        bus = EventBus()
+        fake_socks: list[MagicMock] = []
+        for _ in range(MAX_WS_PER_IP):
+            sock = MagicMock()
+            fake_socks.append(sock)
+            self.assertTrue(hub.can_accept_ws("198.51.100.5"))
+            hub.register_ws(sock, "198.51.100.5")
+        self.assertFalse(hub.can_accept_ws("198.51.100.5"))
+        self.assertTrue(hub.can_accept_ws("198.51.100.6"))
+
+        for _ in range(MAX_SSE_PER_IP):
+            sub = bus.subscribe()
+            self.assertTrue(hub.can_accept_sse("198.51.100.5"))
+            hub.register_sse(sub, "198.51.100.5")
+        self.assertFalse(hub.can_accept_sse("198.51.100.5"))
+        self.assertTrue(hub.can_accept_sse("198.51.100.6"))
+        hub.close()
+        bus.close()
+
+        cfg = RemoteConfig(
+            host="127.0.0.1", port=0, token="cap-tok", lock_ip=False, enable_preview=False
+        )
+        srv = create_server(cfg, MockBackend())
+        try:
+            srv._ip_conn_counts["203.0.113.9"] = MAX_CONCURRENT_PER_IP
+            dummy_req = MagicMock()
+            with patch.object(srv, "shutdown_request") as shut_mock:
+                srv.process_request(dummy_req, ("203.0.113.9", 55555))
+            shut_mock.assert_called_once_with(dummy_req)
+            srv._ip_conn_counts.clear()
+        finally:
+            srv.server_close()
+            srv.state.close()
+
+    def test_untrust_client_revokes_unmuted_exemption_and_applies_muted_policy(self) -> None:
+        from slider.trust_store import TrustStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = TrustStore(Path(tmp) / "trust.json")
+            resolver = ClientResolver(enable_dns=False)
+            state = ServerState(
+                RemoteConfig(port=0, token="ut-tok", lock_ip=False, join_policy="muted"),
+                MockBackend(),
+                client_resolver=resolver,
+                trust_store=store,
+            )
+            try:
+                state.authorize("ut-tok", "198.51.100.1")  # first admin
+                with patch.object(resolver, "resolve_mac_quick", return_value="aa:bb:cc:dd:ee:09"):
+                    state.authorize("ut-tok", "198.51.100.9")
+                    # Seed client MAC in resolver snapshot
+                    with resolver._lock:
+                        resolver._clients["198.51.100.9"].mac = "aa:bb:cc:dd:ee:09"
+                    self.assertTrue(state.is_client_muted("198.51.100.9"))
+                    state.trust_client(mac="aa:bb:cc:dd:ee:09", ip="198.51.100.9", trusted=True)
+                    self.assertFalse(state.is_client_muted("198.51.100.9"))
+
+                    # Untrusting must revoke _unmuted_ips and restore muted join policy
+                    state.trust_client(mac="AA-BB-CC-DD-EE-09", ip="198.51.100.9", trusted=False)
+                    self.assertTrue(state.is_client_muted("198.51.100.9"))
+            finally:
+                state.close()
+
+    def test_admin_cookie_supports_slider_admin_and_legacy_ps_admin(self) -> None:
+        from slider.admin_policy import AdminAuthPolicy
+
+        self.assertEqual(AdminAuthPolicy.extract_admin_cookie("slider_admin=newtok"), "newtok")
+        self.assertEqual(AdminAuthPolicy.extract_admin_cookie("ps_admin=oldtok"), "oldtok")
+        self.assertEqual(
+            AdminAuthPolicy.extract_admin_cookie("ps_admin=oldtok; slider_admin=newtok"), "newtok"
+        )
+
+    def test_set_mode_replaces_mode_snapshot_atomically(self) -> None:
+        state = ServerState(
+            RemoteConfig(port=0, token="snap-tok", mode="presentation", lock_ip=False),
+            MockBackend(),
+            client_resolver=ClientResolver(enable_dns=False),
+        )
+        try:
+            snap_before = state._mode_snapshot
+            self.assertEqual(snap_before.mode, "presentation")
+            self.assertTrue(snap_before.presentation_hud)
+            state.set_mode("media")
+            snap_after = state._mode_snapshot
+            self.assertIsNot(snap_before, snap_after)
+            self.assertEqual(snap_after.mode, "media")
+            self.assertFalse(snap_after.presentation_hud)
+            self.assertIsNotNone(state.get_action("play_pause"))
+            self.assertIsNone(state.get_action("blank"))
+        finally:
+            state.close()
+
 
 if __name__ == "__main__":
     unittest.main()

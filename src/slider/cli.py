@@ -16,7 +16,7 @@ import sys
 import threading
 from typing import Any
 
-from . import __version__
+from . import format_version
 from ._security import format_host_for_url, mask_token_in_text
 from .backends import AVAILABLE_BACKENDS, BackendError, create_backend, detect_backend_name
 from .backends.linux_ydotool import candidate_ydotool_sockets, is_unix_socket_alive
@@ -74,7 +74,7 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=epilog,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {format_version()}")
     parser.add_argument(
         "--doctor",
         action="store_true",
@@ -332,7 +332,7 @@ def _configure_logging(
 
 def run_doctor(*, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> int:
     """Print an environment & readiness diagnostic report."""
-    print(f"Slider v{__version__} Diagnostics")
+    print(f"Slider v{format_version()} Diagnostics")
     print("-" * 48)
     print(f"Python:          {platform.python_version()} ({sys.executable})")
     print(f"OS / Platform:   {platform.system()} {platform.release()} ({sys.platform})")
@@ -802,7 +802,7 @@ def _print_plain_banner(
 ) -> None:
     """Print startup banner, security summary, and QR code for plain console runs."""
     print("=" * 56)
-    print(f"Slider v{__version__} | Mode: {config.mode} | Backend: {backend_name}")  # type: ignore[attr-defined]
+    print(f"Slider v{format_version()} | Mode: {config.mode} | Backend: {backend_name}")  # type: ignore[attr-defined]
     print("=" * 56)
     print("Open this URL on your phone:")
     print(f"  {url}")

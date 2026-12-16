@@ -10,7 +10,7 @@ import time
 from typing import TYPE_CHECKING, Any, Protocol
 import webbrowser
 
-from . import __version__
+from . import format_version
 from ._security import sanitize_terminal_text
 from .config import MODE_ALIASES
 from .log_buffer import LOG_LEVEL_BADGES, LOG_LEVELS
@@ -162,6 +162,17 @@ class TuiDataSource(Protocol):
     def get_logs(
         self, *, since: int = 0, min_level: str = "ALL", limit: int = 300
     ) -> tuple[list[dict[str, Any]], int]: ...
+
+    def get_logs_page(
+        self,
+        *,
+        since: int = 0,
+        before: int = 0,
+        from_start: bool = False,
+        min_level: str = "ALL",
+        query: str = "",
+        limit: int = 250,
+    ) -> dict[str, Any]: ...
 
     def clear_logs(self) -> int: ...
 
@@ -820,7 +831,7 @@ class SliderTUI:
             conn_badge = f"{_DIM}{dot_off} Waiting (0 online){_RESET}"
 
         top_title = (
-            f"{_BG_ACCENT}{_BOLD} Slider v{__version__} {_RESET} "
+            f"{_BG_ACCENT}{_BOLD} Slider v{format_version()} {_RESET} "
             f"{_CYAN}{_BOLD}[{mode_name}]{_RESET} "
             f"{_DIM}|{_RESET} {backend_name}  "
             f"{conn_badge}"

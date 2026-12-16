@@ -638,7 +638,8 @@ def ctl_main(
             url = snap.get("invite_url") or sess.invite_url
             clients = [c for c in snap.get("clients", []) if c.get("role") != "host"]
             online = sum(1 for c in clients if c.get("online"))
-            print(f"Slider v{snap.get('version')} (PID {sess.pid})", file=stream)
+            ver_label = snap.get("version_full") or snap.get("version")
+            print(f"Slider v{ver_label} (PID {sess.pid})", file=stream)
             print(f"  Mode:       {snap.get('mode')} | Backend: {snap.get('backend')}", file=stream)
             print(f"  Remote URL: {url}", file=stream)
             print(f"  Admin URL:  {str(url).rstrip('/')}/admin", file=stream)

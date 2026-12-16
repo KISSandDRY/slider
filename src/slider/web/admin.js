@@ -269,7 +269,7 @@ export function createAdminController({
 
   function renderAdminState(data) {
     lastAdminStateData = data;
-    adminSummaryEl.textContent = `v${data.version || "?"} • ${data.mode || "?"} • ${data.backend || "?"} • ${data.admin_mode || "first"}`;
+    adminSummaryEl.textContent = `v${data.version_full || data.version || "?"} • ${data.mode || "?"} • ${data.backend || "?"} • ${data.admin_mode || "first"}`;
     if (adminRawEl && (!adminRawWrapEl || adminRawWrapEl.open)) {
       adminRawEl.textContent = JSON.stringify(data, null, 2);
     }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -49,6 +50,39 @@ def mask_token_in_text(text: str, token: str) -> str:
     if not text or not token:
         return text
     return text.replace(f"/{token}", "/<token>")
+
+
+class TokenRedactingFilter(logging.Filter):
+    """Logging filter that masks ``/<token>`` in log messages and format args."""
+
+    def __init__(self, token: str = "") -> None:
+        super().__init__()
+        self._token = token
+
+    def set_token(self, token: str) -> None:
+        self._token = token
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        token = self._token
+        if not token:
+            return True
+        if isinstance(record.msg, str) and token in record.msg:
+            record.msg = mask_token_in_text(record.msg, token)
+        args = record.args
+        if isinstance(args, tuple):
+            if any(isinstance(item, str) and token in item for item in args):
+                record.args = tuple(
+                    mask_token_in_text(item, token) if isinstance(item, str) else item for item in args
+                )
+        elif isinstance(args, dict):
+            if any(isinstance(val, str) and token in val for val in args.values()):
+                record.args = {
+                    k: (mask_token_in_text(val, token) if isinstance(val, str) else val)
+                    for k, val in args.items()
+                }
+        elif isinstance(args, str) and token in args:
+            record.args = mask_token_in_text(args, token)
+        return True
 
 
 def format_host_for_url(host: str) -> str:

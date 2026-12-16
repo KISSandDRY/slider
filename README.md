@@ -141,6 +141,9 @@ python main.py --tray
 # Interactive TUI options (auto-enabled on interactive terminals; navigate with ←/→ Arrows, Tab, or Vim h/j/k/l/g/G + '/' log filter)
 python main.py --view logs                # Start directly on Logs tab (or --plain / --no-tui for classic stream)
 
+# Show version and Git commit hash
+python main.py --version
+
 # Detached background daemon + second-terminal CLI control (Linux & Windows)
 python main.py -d --mode presentation     # Start in background, print URL + QR, return to shell
 python main.py status                     # Inspect mode, URL, IP lock, and active clients
@@ -149,6 +152,17 @@ python main.py mode remote                # Switch mode live (or mute/unmute/ban
 python main.py attach                     # Re-attach the Interactive TUI (press 'd' to detach)
 python main.py stop                       # Gracefully stop the background server
 ```
+
+### Key CLI Flags
+
+| Category | Flags |
+| --- | --- |
+| **Network & TLS** | `--host`, `--port`, `--random-port`, `--token`, `--tls`, `--tls-cert`, `--tls-key`, `--no-firewall-check` |
+| **Mode & Presentation** | `-m`/`--mode`, `-c`/`--config`, `--title`, `--deck`, `--slides`, `--slide`, `--jump-mode`, `--scroll-mode`, `--no-preview` |
+| **Access & Admin** | `--no-ip-lock`, `--admin-password`, `--join-policy allow\|muted\|reject`, `--transfer-password`, `--transfer-timeout`, `--trust-store`, `--no-trust-store` |
+| **Interface & Daemon** | `--tui`, `--plain`/`--no-tui`, `--view info\|logs\|clients`, `--tray`, `-d`/`--background`, `--no-qr`, `--version` |
+| **Hotspot & Backend** | `--hotspot`, `--hotspot-ssid`, `--hotspot-password`, `--hotspot-ifname`, `--backend`, `--no-ydotoold`, `--doctor` |
+| **Logging** | `-v`/`--verbose`, `--log-level`, `--log-file` |
 
 ## Custom Config Example (`remote.toml`)
 
@@ -188,7 +202,7 @@ size = "compact"
 Campus, corporate, and conference Wi-Fi networks often enable **AP/Client Isolation**, blocking direct connections between your phone and laptop on the same Wi-Fi.
 
 1. **Best-effort Laptop Hotspot (`--hotspot`):**
-   - **Linux:** Uses NetworkManager (`nmcli`). If you have Ethernet/USB tethering + Wi-Fi, it creates a shared Wi-Fi hotspot with NAT internet passthrough. If you are on single-radio Wi-Fi and your card supports `AP + managed` concurrency (checked by `--doctor`), it creates a temporary virtual AP interface (`ps-ap0`) on the active Wi-Fi channel and cleans it up on exit.
+   - **Linux:** Uses NetworkManager (`nmcli`). If you have Ethernet/USB tethering + Wi-Fi, it creates a shared Wi-Fi hotspot with NAT internet passthrough. If you are on single-radio Wi-Fi and your card supports `AP + managed` concurrency (checked by `--doctor`), it creates a temporary virtual AP interface (`slider-ap0`) on the active Wi-Fi channel and cleans it up on exit.
    - **Windows 10/11:** Uses Windows Mobile Hotspot via PowerShell WinRT (`NetworkOperatorTetheringManager`) when supported by your Wi-Fi driver and system policy.
    - Prints a scannable **Wi-Fi QR code** (`WIFI:...`) before the remote URL QR code.
 2. **Hardware/Policy Caveat & 100% Reliable Fallback:**

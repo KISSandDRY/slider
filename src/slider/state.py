@@ -17,8 +17,8 @@ import threading
 import time
 from typing import Any
 
-from . import __version__
-from ._security import const_eq
+from . import __commit__, __version__, format_version
+from ._security import TokenRedactingFilter, const_eq
 from .admin_policy import (
     ADMIN_SESSION_TTL_S,
     MAX_ADMIN_FAILURES,
@@ -45,7 +45,7 @@ from .pointer_worker import PointerCoalescer
 from .presence import HTTP_PRESENCE_TTL_S, PresenceHub, encode_binary_preview_packet
 from .presentation import PresentationState
 from .preview import PreviewCache, PreviewFrame
-from .trust_store import TrustStore
+from .trust_store import TrustStore, normalize_mac
 from .window_info import WindowInfo, WindowInspector
 
 __all__ = [
@@ -99,6 +99,33 @@ def _window_fingerprint(win: WindowInfo) -> tuple[str, str, int | None, int | No
     return (win.app_id, win.title, win.parsed_slide, win.parsed_total)
 
 
+@dataclass(frozen=True, slots=True)
+class _ModeSnapshot:
+    """Immutable snapshot of active mode fields replaced atomically on live switches."""
+
+    mode: str
+    title: str | None
+    actions: tuple[ActionConfig, ...]
+    actions_by_id: dict[str, ActionConfig]
+    swipe_left_action: str | None
+    swipe_right_action: str | None
+    presentation_hud: bool
+    pointer_mode: bool
+
+    @classmethod
+    def from_config(cls, config: RemoteConfig) -> _ModeSnapshot:
+        return cls(
+            mode=config.mode,
+            title=config.title,
+            actions=tuple(config.actions),
+            actions_by_id=config.action_map(),
+            swipe_left_action=config.swipe_left_action,
+            swipe_right_action=config.swipe_right_action,
+            presentation_hud=bool(config.presentation_hud),
+            pointer_mode=bool(config.pointer_mode),
+        )
+
+
 @dataclass
 class ServerState:
     """Thread-safe shared coordinator across HTTP/SSE/WebSocket handler threads."""
@@ -136,6 +163,9 @@ class ServerState:
     _last_win_fp: tuple[str, str, int | None, int | None] | None = None
     _last_watcher_grid: tuple[float, ...] | None = None
     _actions_by_id: dict[str, ActionConfig] = field(init=False)
+    _mode_snapshot: _ModeSnapshot = field(init=False)
+    _token_filter: TokenRedactingFilter = field(init=False)
+    _filtered_targets: list[logging.Filterer] = field(default_factory=list, init=False)
     _assets: dict[str, bytes] = field(init=False)
     _assets_gz: dict[str, bytes] = field(init=False)
     _admitted_ips: OrderedDict[str, None] = field(default_factory=OrderedDict)
@@ -151,7 +181,8 @@ class ServerState:
     def __post_init__(self) -> None:
         if not self.ctl_secret:
             self.ctl_secret = secrets.token_urlsafe(32)
-        self._actions_by_id = self.config.action_map()
+        self._mode_snapshot = _ModeSnapshot.from_config(self.config)
+        self._actions_by_id = self._mode_snapshot.actions_by_id
         self.join_policy = self.config.join_policy
         if self.presentation is None:
             self.presentation = PresentationState(
@@ -189,6 +220,14 @@ class ServerState:
         self.log_buffer.set_redacted_token(self.config.token)
         if self.log_buffer not in pkg_logger.handlers:
             pkg_logger.addHandler(self.log_buffer)
+        self._token_filter = TokenRedactingFilter(self.config.token)
+        filter_targets: list[logging.Filterer] = [pkg_logger]
+        for handler in list(pkg_logger.handlers) + list(logging.getLogger().handlers):
+            if handler is not self.log_buffer and handler not in filter_targets:
+                filter_targets.append(handler)
+        for target in filter_targets:
+            target.addFilter(self._token_filter)
+        self._filtered_targets = filter_targets
 
     @property
     def stop_event(self) -> threading.Event:
@@ -197,24 +236,31 @@ class ServerState:
     def is_stopping(self) -> bool:
         return self._stop_event.is_set()
 
-    def can_accept_ws(self) -> bool:
-        return self.presence.can_accept_ws()
+    def can_accept_ws(self, client_ip: str = "") -> bool:
+        return self.presence.can_accept_ws(client_ip)
 
-    def can_accept_sse(self) -> bool:
-        return self.presence.can_accept_sse()
+    def can_accept_sse(self, client_ip: str = "") -> bool:
+        return self.presence.can_accept_sse(client_ip)
 
     def get_web_asset(self, filename: str) -> tuple[bytes, bytes]:
         return self._assets[filename], self._assets_gz[filename]
 
-    def can_visual_sync(self, win: WindowInfo) -> bool:
+    def can_visual_sync(
+        self,
+        win: WindowInfo,
+        *,
+        require_match: bool = True,
+        allow_blacked: bool = False,
+    ) -> bool:
         """Return True when *win* supports visual NCC slide matching against the active deck."""
-        return bool(
-            self.config.presentation_hud
-            and self.presentation is not None
-            and win.parsed_slide is None
-            and not self._is_powerpoint_com_window(win)
-            and self.presentation.matches_active_window(win)
-        )
+        snap = self._mode_snapshot
+        if not snap.presentation_hud or self.presentation is None:
+            return False
+        if not allow_blacked and self.presentation.is_blacked:
+            return False
+        if win.parsed_slide is not None or self._is_powerpoint_com_window(win):
+            return False
+        return not (require_match and not self.presentation.matches_active_window(win))
 
     # Compatibility properties preserving internal accessors used by tests and subcomponents.
     @property
@@ -266,12 +312,11 @@ class ServerState:
         return self.admin_policy._admin_sessions
 
     def _wants_desktop_watcher(self) -> bool:
-        return bool(
-            self.config.presentation_hud or (self.config.pointer_mode and self.config.enable_preview)
-        )
+        snap = self._mode_snapshot
+        return bool(snap.presentation_hud or (snap.pointer_mode and self.config.enable_preview))
 
     def _notify_pointer_preview(self) -> None:
-        if self.config.pointer_mode and self.preview_cache and self.preview_cache.enabled:
+        if self._mode_snapshot.pointer_mode and self.preview_cache and self.preview_cache.enabled:
             self.notify_state_changed(invalidate_preview=True, delay_preview_s=0.20)
 
     def ensure_desktop_watcher(self) -> None:
@@ -367,22 +412,21 @@ class ServerState:
         return sys.platform == "win32" and win.icon_key == "powerpoint"
 
     def _should_prefer_live_preview(self, win: WindowInfo) -> bool:
-        if self.config.pointer_mode:
+        if self._mode_snapshot.pointer_mode:
             return True
         return bool(
             self.preview_cache is not None
             and self.preview_cache.enabled
-            and self.config.presentation_hud
+            and self.can_visual_sync(win, require_match=False, allow_blacked=True)
             and self.presentation is not None
-            and win.parsed_slide is None
-            and not self._is_powerpoint_com_window(win)
             and self.presentation.needs_visual_sync
         )
 
     def _should_invalidate_preview(self, win: WindowInfo, *, use_deck_thumb: bool = False) -> bool:
-        if self.config.pointer_mode:
+        snap = self._mode_snapshot
+        if snap.pointer_mode:
             return True
-        if self.config.presentation_hud and self.presentation is not None:
+        if snap.presentation_hud and self.presentation is not None:
             effective_deck = use_deck_thumb and not self._should_prefer_live_preview(win)
             return self.presentation.is_active_presentation(win) and not effective_deck
         return False
@@ -393,9 +437,7 @@ class ServerState:
             self.presentation is None
             or self.preview_cache is None
             or not self.preview_cache.enabled
-            or win.parsed_slide is not None
-            or self._is_powerpoint_com_window(win)
-            or not self.presentation.matches_active_window(win)
+            or not self.can_visual_sync(win, allow_blacked=True)
         ):
             return False
         frame, _changed, new_grid = self.preview_cache.store_if_changed(win, prev_grid=None)
@@ -423,11 +465,8 @@ class ServerState:
         now_matched = False
         if (
             now_presenting
-            and self.config.presentation_hud
             and self.presentation is not None
-            and self.presentation.matches_active_window(win)
-            and win.parsed_slide is None
-            and not self._is_powerpoint_com_window(win)
+            and self.can_visual_sync(win, allow_blacked=True)
         ):
             now_matched = True
             if changed or self.presentation.needs_visual_sync:
@@ -510,11 +549,7 @@ class ServerState:
                 now_presenting = self.presentation.is_active_presentation(win)
                 if now_presenting:
                     now_matched = self.presentation.matches_active_window(win)
-                    if (
-                        now_matched
-                        and win.parsed_slide is None
-                        and not self._is_powerpoint_com_window(win)
-                    ):
+                    if now_matched and self.can_visual_sync(win, allow_blacked=True):
                         self._resync_slide_from_capture(win)
                 else:
                     self.presentation.is_blacked = False
@@ -529,7 +564,7 @@ class ServerState:
         matched = bool(
             is_presenting and self.presentation and self.presentation.matches_active_window(win)
         )
-        if matched and win.parsed_slide is None and not self._is_powerpoint_com_window(win):
+        if matched and self.can_visual_sync(win, allow_blacked=True):
             self._resync_slide_from_capture(win)
         self.notify_state_changed(
             invalidate_preview=self._should_invalidate_preview(win, use_deck_thumb=matched),
@@ -538,7 +573,8 @@ class ServerState:
 
     def _state_event_payload(self, win: WindowInfo, preview_ver: int) -> dict[str, Any]:
         pres = self.presentation
-        hud = bool(self.config.presentation_hud)
+        snap = self._mode_snapshot
+        hud = snap.presentation_hud
         is_presenting = bool(hud and pres and pres.is_active_presentation(win))
         deck_matches = bool(is_presenting and pres is not None and pres.window_matches_loaded_deck(win))
         matched_deck = pres.deck if (deck_matches and pres is not None) else None
@@ -554,7 +590,7 @@ class ServerState:
         )
         current_admin_ip = self.admin_policy.get_admin_ip()
         return {
-            "mode": self.config.mode,
+            "mode": snap.mode,
             "is_presenting": is_presenting,
             "is_blacked": bool(hud and pres and pres.is_blacked and is_presenting),
             "admin_ip": current_admin_ip,
@@ -620,13 +656,9 @@ class ServerState:
 
             if (
                 verify_slide_on_timer
-                and self.config.presentation_hud
-                and self.presentation is not None
                 and is_presenting
-                and not self.presentation.is_blacked
-                and latest_win.parsed_slide is None
-                and not self._is_powerpoint_com_window(latest_win)
-                and self.presentation.matches_active_window(latest_win)
+                and self.presentation is not None
+                and self.can_visual_sync(latest_win)
             ):
                 frame, changed, new_grid = self.preview_cache.store_if_changed(
                     latest_win, prev_grid=None
@@ -673,6 +705,9 @@ class ServerState:
         self._mode_wake_event.set()
         self._pointer_activity_event.set()
         logging.getLogger("slider").removeHandler(self.log_buffer)
+        for target in self._filtered_targets:
+            target.removeFilter(self._token_filter)
+        self._filtered_targets.clear()
         self.log_buffer.close()
         self.pointer.wake_all()
         self.presence.close()
@@ -856,7 +891,7 @@ class ServerState:
         return not self.is_admin_request(client_ip, cookie_header)
 
     def get_action(self, action_id: str) -> ActionConfig | None:
-        return self._actions_by_id.get(action_id)
+        return self._mode_snapshot.actions_by_id.get(action_id)
 
     def trigger_action(
         self,
@@ -893,10 +928,8 @@ class ServerState:
             )
             should_verify = (
                 is_presenting
-                and not self.presentation.is_blacked
-                and win.parsed_slide is None
-                and not self._is_powerpoint_com_window(win)
                 and action.id not in ("blank", "exit")
+                and self.can_visual_sync(win, require_match=False)
             )
             self.notify_state_changed(
                 invalidate_preview=should_inv,
@@ -946,12 +979,7 @@ class ServerState:
         win = self.window_inspector.get_active_window()
         is_presenting = self.presentation.is_active_presentation(win)
         use_deck_thumb = is_presenting and self.presentation.matches_active_window(win)
-        should_verify = (
-            is_presenting
-            and not self.presentation.is_blacked
-            and win.parsed_slide is None
-            and not self._is_powerpoint_com_window(win)
-        )
+        should_verify = is_presenting and self.can_visual_sync(win, require_match=False)
         self.notify_state_changed(
             invalidate_preview=self._should_invalidate_preview(win, use_deck_thumb=use_deck_thumb),
             verify_slide_on_timer=should_verify,
@@ -1083,7 +1111,9 @@ class ServerState:
             self.config.swipe_right_action = mode_def.swipe_right_action
             self.config.presentation_hud = canonical == "presentation"
             self.config.pointer_mode = canonical == "remote"
-            self._actions_by_id = self.config.action_map()
+            next_snapshot = _ModeSnapshot.from_config(self.config)
+            self._mode_snapshot = next_snapshot
+            self._actions_by_id = next_snapshot.actions_by_id
         with self._watcher_lock:
             self._last_win_fp = None
             self._last_watcher_grid = None
@@ -1185,8 +1215,28 @@ class ServerState:
                 "Trusted MAC %s (%s) by admin", norm_mac, resolved_label or target_ip or "device"
             )
         else:
-            self.trust_store.untrust(resolved_mac)
-            logger.info("Untrusted MAC %s by admin", resolved_mac.lower())
+            norm_mac = normalize_mac(resolved_mac)
+            self.trust_store.untrust(norm_mac)
+            clients = self.client_resolver.snapshot_all()
+            current_admin = self.admin_policy.get_admin_ip()
+            with self._ip_lock:
+                matching_ips: set[str] = set()
+                for item in clients:
+                    c_ip = str(item.get("ip", ""))
+                    c_mac = str(item.get("mac") or "").lower()
+                    if c_ip and (c_mac == norm_mac or (target_ip and c_ip == target_ip)):
+                        matching_ips.add(c_ip)
+                if target_ip:
+                    matching_ips.add(target_ip)
+                for c_ip in matching_ips:
+                    self._unmuted_ips.discard(c_ip)
+                    if (
+                        self.join_policy == "muted"
+                        and not is_local_host_ip(c_ip)
+                        and c_ip != current_admin
+                    ):
+                        self._muted_ips.add(c_ip)
+            logger.info("Untrusted MAC %s by admin", norm_mac)
         self.notify_state_changed(invalidate_preview=False)
         return self.get_admin_snapshot()
 
@@ -1281,12 +1331,13 @@ class ServerState:
         self, *, force_window_refresh: bool = False, client_ip: str = ""
     ) -> dict[str, Any]:
         window = self.window_inspector.get_active_window(force_refresh=force_window_refresh)
-        if self.config.presentation_hud and self.presentation is not None:
+        snap = self._mode_snapshot
+        if snap.presentation_hud and self.presentation is not None:
             self.presentation.sync_from_window(window)
             payload = self.presentation.to_public_dict(
                 window=window,
                 preview_available=bool(self.preview_cache and self.preview_cache.enabled),
-                always_preview=bool(self.config.pointer_mode),
+                always_preview=snap.pointer_mode,
                 prefer_live_preview=self._should_prefer_live_preview(window),
             )
         else:
@@ -1302,13 +1353,13 @@ class ServerState:
                 "thumbs_ready": False,
                 "thumbs_loading": False,
                 "preview_available": bool(
-                    self.preview_cache and self.preview_cache.enabled and self.config.pointer_mode
+                    self.preview_cache and self.preview_cache.enabled and snap.pointer_mode
                 ),
                 "preview_source": "live",
                 "slides": [],
                 "window": window.to_public_dict(),
             }
-        payload["mode"] = self.config.mode
+        payload["mode"] = snap.mode
         payload["state_version"] = self.event_bus.version
         payload["preview_version"] = self.preview_cache.version if self.preview_cache else 0
         payload["pending_transfer"] = self.get_pending_transfer_public(client_ip=client_ip)
@@ -1360,6 +1411,8 @@ class ServerState:
         trusted_devices = self.trust_store.list_devices() if self.trust_store is not None else []
         payload: dict[str, Any] = {
             "version": __version__,
+            "commit": __commit__,
+            "version_full": format_version(),
             "platform": sys.platform,
             "invite_url": self.invite_url,
             "tls_sha256": self.tls_sha256,

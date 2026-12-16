@@ -21,7 +21,7 @@ import time
 from typing import IO, TYPE_CHECKING, Any
 import webbrowser
 
-from . import __version__
+from . import format_version
 from ._security import mask_token_in_text
 from .backends.base import copy_text_to_clipboard as _os_copy_to_clipboard
 from .qr import encode_qr_matrix
@@ -436,7 +436,7 @@ class TkQrWindow:
         accent = "#1d4ed8"
 
         self.root = tk_mod.Tk()
-        self.root.title(f"Slider v{__version__}")
+        self.root.title(f"Slider v{format_version()}")
         self.root.configure(bg=bg)
         self.root.resizable(False, False)
 
@@ -445,7 +445,7 @@ class TkQrWindow:
 
         header = tk_mod.Label(
             container,
-            text=f"Slider v{__version__}  •  {mode}",
+            text=f"Slider v{format_version()}  •  {mode}",
             bg=bg,
             fg=fg,
             font=("TkDefaultFont", 12, "bold"),

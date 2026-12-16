@@ -77,6 +77,7 @@ _CSP_HEADER = (
     "object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 )
 MAX_CONCURRENT_CONNECTIONS = 96
+MAX_CONCURRENT_PER_IP = 24
 TLS_HANDSHAKE_TIMEOUT_S = 10.0
 
 
@@ -110,9 +111,27 @@ class SliderHTTPServer(ThreadingHTTPServer):
         self.ssl_context = ssl_context
         self.is_tls = ssl_context is not None
         self._conn_sem = threading.BoundedSemaphore(MAX_CONCURRENT_CONNECTIONS)
+        self._ip_conn_lock = threading.Lock()
+        self._ip_conn_counts: dict[str, int] = {}
         self._bound = False
         super().__init__(server_address, RemoteRequestHandler)
         self._bound = True
+
+    @staticmethod
+    def _client_ip_from_address(client_address: Any) -> str:
+        if isinstance(client_address, tuple) and client_address:
+            return str(client_address[0])
+        return ""
+
+    def _release_ip_slot(self, client_ip: str) -> None:
+        if not client_ip:
+            return
+        with self._ip_conn_lock:
+            cur = self._ip_conn_counts.get(client_ip, 0)
+            if cur <= 1:
+                self._ip_conn_counts.pop(client_ip, None)
+            else:
+                self._ip_conn_counts[client_ip] = cur - 1
 
     def process_request(
         self, request: socket.socket | tuple[bytes, socket.socket], client_address: Any
@@ -123,18 +142,35 @@ class SliderHTTPServer(ThreadingHTTPServer):
             )
             self.shutdown_request(request)
             return
+        client_ip = self._client_ip_from_address(client_address)
+        if client_ip:
+            with self._ip_conn_lock:
+                cur = self._ip_conn_counts.get(client_ip, 0)
+                if cur >= MAX_CONCURRENT_PER_IP:
+                    self._conn_sem.release()
+                    logger.warning(
+                        "Rejected connection from %s: max concurrent per-IP connections (%d) reached",
+                        client_address,
+                        MAX_CONCURRENT_PER_IP,
+                    )
+                    self.shutdown_request(request)
+                    return
+                self._ip_conn_counts[client_ip] = cur + 1
         try:
             super().process_request(request, client_address)
         except Exception:
+            self._release_ip_slot(client_ip)
             self._conn_sem.release()
             raise
 
     def process_request_thread(
         self, request: socket.socket | tuple[bytes, socket.socket], client_address: Any
     ) -> None:
+        client_ip = self._client_ip_from_address(client_address)
         try:
             super().process_request_thread(request, client_address)
         finally:
+            self._release_ip_slot(client_ip)
             self._conn_sem.release()
 
     def finish_request(
@@ -430,7 +466,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
 
     def _admin_cookie_header(self, session_value: str, *, max_age: int | None = None) -> str:
         token = self.server.state.config.token
-        parts = [f"ps_admin={session_value}", "HttpOnly", "SameSite=Strict", f"Path=/{token}"]
+        parts = [f"slider_admin={session_value}", "HttpOnly", "SameSite=Strict", f"Path=/{token}"]
         if self.server.is_tls:
             parts.append("Secure")
         if max_age is not None:
@@ -440,7 +476,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
     def _handle_sse_events(self) -> None:
         self.close_connection = True
         client_ip = self.client_address[0]
-        if not self.server.state.can_accept_sse():
+        if not self.server.state.can_accept_sse(client_ip):
             self._send_json(
                 HTTPStatus.SERVICE_UNAVAILABLE,
                 {"ok": False, "error": "Too many active event streams"},

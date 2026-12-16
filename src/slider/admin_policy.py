@@ -133,7 +133,7 @@ class AdminAuthPolicy:
         jar: SimpleCookie = SimpleCookie()
         with contextlib.suppress(Exception):
             jar.load(cookie_header)
-        morsel = jar.get("ps_admin")
+        morsel = jar.get("slider_admin") or jar.get("ps_admin")
         return morsel.value if morsel is not None else ""
 
     def has_valid_admin_cookie(self, cookie_header: str) -> bool:

@@ -416,7 +416,7 @@
 .trust-mac-input {
   flex: 1 1 165px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 0.78rem;
+  font-size: 1rem;
 }
 
 .trust-label-input {
@@ -470,7 +470,7 @@
   flex: 1;
   min-width: 0;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 0.76rem;
+  font-size: 1rem;
 }
 
 .log-level-select,
@@ -828,6 +828,14 @@
   .log-search-input {
     min-height: 40px;
     font-size: 0.84rem;
+  }
+
+  .trust-mac-input {
+    font-size: 0.78rem;
+  }
+
+  .invite-url-input {
+    font-size: 0.76rem;
   }
 
   .logs-toolbar {

@@ -126,7 +126,7 @@ def handle_websocket(handler: RemoteRequestHandler) -> None:
     client_ip = handler.client_address[0]
     user_agent = handler.headers.get("User-Agent", "")
     state = handler.server.state
-    if not state.can_accept_ws():
+    if not state.can_accept_ws(client_ip):
         handler.send_json(
             HTTPStatus.SERVICE_UNAVAILABLE,
             {"ok": False, "error": "Too many active WebSocket connections"},

@@ -7,6 +7,7 @@ import argparse
 from collections.abc import Callable, Sequence
 import importlib.metadata
 import importlib.util
+import json
 import os
 from pathlib import Path
 import platform
@@ -108,6 +109,7 @@ def build_pyinstaller_args(
     onefile: bool = True,
     platform_name: str | None = None,
     icon_path: Path | None = None,
+    build_info_path: Path | None = None,
     include_optional: bool = True,
     find_spec: Callable[[str], object | None] = importlib.util.find_spec,
     has_dist_metadata: bool | None = None,
@@ -140,6 +142,8 @@ def build_pyinstaller_args(
         "--add-data",
         f"{repo_root / 'pyproject.toml'}{data_sep}.",
     ]
+    if build_info_path is not None:
+        args.extend(["--add-data", f"{build_info_path}{data_sep}."])
 
     if has_dist_metadata is None:
         try:
@@ -252,6 +256,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         if sys.platform == "win32" and not args.minimal and not args.dry_run:
             ico_path = _generate_windows_ico(tmp_path / "slider.ico")
 
+        build_info_path: Path | None = None
+        if str(SRC_DIR) not in sys.path:
+            sys.path.insert(0, str(SRC_DIR))
+        from slider import _resolve_commit
+
+        commit_sha = _resolve_commit(REPO_ROOT)
+        if commit_sha:
+            build_info_path = tmp_path / "_build_info.json"
+            build_info_path.write_text(
+                json.dumps({"commit": commit_sha}) + "\n",
+                encoding="utf-8",
+            )
+
         pyinstaller_args = build_pyinstaller_args(
             repo_root=REPO_ROOT,
             dist_dir=dist_dir,
@@ -260,6 +277,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             stem=stem,
             onefile=onefile,
             icon_path=ico_path,
+            build_info_path=build_info_path,
             include_optional=not args.minimal,
         )
 
