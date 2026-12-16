@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-16
+
 ### Added
 - Zero-dependency cross-platform Interactive Terminal UI (`tui.py`, auto-enabled on TTY with `--tui` / `--plain` / `--view`) with rounded/ASCII card framing, **Info/QR** side-by-side & compact layouts, filterable + `/`-searchable **Logs** (capturing early firewall/hotspot/TLS/startup messages cleanly), interactive **Clients**, confirmation dialogs on destructive actions (`q` quit, `x` ban/clear, `:stop`/`:unlock`/`:mute all`, bypassable with `!`), arrow/`Tab` + Vim navigation (`h`/`j`/`k`/`l`/`g`/`G`/`Ctrl-u`/`Ctrl-d`), and inline `:` host commands across Linux, macOS, and Windows.
 - Detached background mode (`-d` / `--background`) with owner-only `session.json` + TLS-pinned loopback CLI control (`ctl.py`, `session_file.py`) supporting `status`, `qr`, `logs [-f]`, `clients`, `mode`, `mute`/`unmute`, `ban`/`unban`, `policy`, `unlock`, `attach`, and `stop` without consuming first-device IP lock.
@@ -24,6 +26,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Split frontend UI into `web/tokens.css`, `web/presenter.css`, `web/admin_status.js`, `web/admin_clients.js`, and `web/admin_logs.js` (removing duplicate CSS rules).
 
 ### Fixed
+- Fixed `remote` mode displaying the mobile-only touchpad (`#pointer-panel`) and keyboard toggle on non-touch desktop browsers; desktops now keep live preview and a clean 2×3 remote action grid while touch devices retain the touchpad and keyboard drawer.
 - Fixed TUI log rendering silently clipping long module names (`backends.linux_ydotool`) and long messages by adding display-cell word wrapping (on by default, toggled with `w` / `:wrap`) and horizontal panning (`[` / `]`).
 - Redesigned `/<token>/admin` responsive desktop/laptop CSS layout (`>= 768px` / `>= 1024px` centered `1200px` workspace, compact segmented tabs, 2-column overview & Clients+Trusted workbench, crisp aligned log columns) while keeping the phone layout untouched.
 - Fixed host-local connections (`127.0.0.1` or the host machine's own LAN/AP interface IP) claiming `authorized_ip` or `admin_ip` when opened before scanning the phone QR code, which previously caused phones to receive `403 Forbidden`.
