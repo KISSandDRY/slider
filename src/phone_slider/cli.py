@@ -34,6 +34,7 @@ from .config import (
 from .ctl import CONTROL_SUBCOMMANDS, ctl_main, launch_background_server
 from .firewall import TemporaryFirewallPort, detect_firewall_advice
 from .hotspot import HotspotSession, detect_hotspot_capability, format_wifi_qr_payload
+from .log_buffer import LogBufferHandler
 from .network import detect_local_ip, render_terminal_qr
 from .presentation import DeckError, PresentationDeck, PresentationState, load_deck
 from .server import create_server
@@ -284,7 +285,13 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _configure_logging(*, level_name: str | None, verbose: bool, log_file: str | None) -> None:
+def _configure_logging(
+    *,
+    level_name: str | None,
+    verbose: bool,
+    log_file: str | None,
+    log_buffer: LogBufferHandler | None = None,
+) -> None:
     resolved = "debug" if verbose else (level_name or "info")
     level = getattr(logging, resolved.upper(), logging.INFO)
     handlers: list[logging.Handler] = [logging.StreamHandler()]
@@ -297,6 +304,10 @@ def _configure_logging(*, level_name: str | None, verbose: bool, log_file: str |
         handlers=handlers,
         force=True,
     )
+    if log_buffer is not None:
+        pkg_logger = logging.getLogger("phone_slider")
+        if log_buffer not in pkg_logger.handlers:
+            pkg_logger.addHandler(log_buffer)
 
 
 def run_doctor(*, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> int:
@@ -391,8 +402,25 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     parser = build_parser()
     args = parser.parse_args(raw_argv)
-    _configure_logging(level_name=args.log_level, verbose=args.verbose, log_file=args.log_file)
+    early_log_buffer = LogBufferHandler()
+    _configure_logging(
+        level_name=args.log_level,
+        verbose=args.verbose,
+        log_file=args.log_file,
+        log_buffer=early_log_buffer,
+    )
+    try:
+        return _main_with_parsed_args(args, raw_argv, early_log_buffer)
+    finally:
+        logging.getLogger("phone_slider").removeHandler(early_log_buffer)
 
+
+def _main_with_parsed_args(
+    args: argparse.Namespace,
+    raw_argv: list[str],
+    early_log_buffer: LogBufferHandler,
+) -> int:
+    """Execute validated CLI command with early log buffering attached."""
     if args.doctor:
         return run_doctor(
             host=args.host or DEFAULT_HOST,
@@ -484,14 +512,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             TrustStore(config.trust_store_path) if config.trust_store_path else TrustStore.default()
         )
 
+    is_tty = bool(sys.stdin and sys.stdout and sys.stdin.isatty() and sys.stdout.isatty())
+    use_tui = (not args.plain and not args.daemon_child) and (args.tui or is_tty)
+
     try:
         server = create_server(
             config,
             backend,
-            on_client_locked=lambda tag: print(f"[SECURE] Remote locked to device: {tag}"),
+            on_client_locked=(
+                None if use_tui else (lambda tag: print(f"[SECURE] Remote locked to device: {tag}"))
+            ),
             presentation=presentation_state,
             window_inspector=window_inspector,
             trust_store=trust_store,
+            log_buffer=early_log_buffer,
         )
     except OSError as exc:
         backend.stop()
@@ -528,7 +562,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     previous_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
     try:
         if args.hotspot:
-            print("[HOTSPOT] Starting temporary Wi-Fi hotspot with internet passthrough...")
+            logger.info("[HOTSPOT] Starting temporary Wi-Fi hotspot with internet passthrough...")
             candidate_hs = HotspotSession(
                 ssid=args.hotspot_ssid,
                 password=args.hotspot_password,
@@ -549,18 +583,27 @@ def main(argv: Sequence[str] | None = None) -> int:
                     display_ip = hs_res.ap_ip
                 if hs_res.ap_iface:
                     fw_iface = hs_res.ap_iface
-                print(
-                    f"[HOTSPOT] Active SSID: {hs_res.ssid!r} | Password: {hs_res.password!r} | AP IP: {display_ip}"
+                logger.info(
+                    "[HOTSPOT] Active SSID: %r | AP IP: %s | Passthrough: %s",
+                    hs_res.ssid,
+                    display_ip,
+                    hs_res.passthrough,
                 )
-                if not args.no_qr and hs_res.ssid:
-                    wifi_qr = render_terminal_qr(format_wifi_qr_payload(hs_res.ssid, hs_res.password))
-                    if wifi_qr:
-                        print("\n1) Scan to join Wi-Fi hotspot:")
-                        print(wifi_qr)
+                if not use_tui:
+                    print(
+                        f"[HOTSPOT] Active SSID: {hs_res.ssid!r} | Password: {hs_res.password!r} | AP IP: {display_ip}"
+                    )
+                    if not args.no_qr and hs_res.ssid:
+                        wifi_qr = render_terminal_qr(
+                            format_wifi_qr_payload(hs_res.ssid, hs_res.password)
+                        )
+                        if wifi_qr:
+                            print("\n1) Scan to join Wi-Fi hotspot:")
+                            print(wifi_qr)
             else:
-                print(f"[HOTSPOT] Could not start hotspot ({hs_res.reason}).")
+                logger.warning("[HOTSPOT] Could not start hotspot (%s).", hs_res.reason)
                 if hs_res.fallback_advice:
-                    print(f"[HOTSPOT] Tip: {hs_res.fallback_advice}")
+                    logger.warning("[HOTSPOT] Tip: %s", hs_res.fallback_advice)
 
         if config.tls or config.tls_cert:
             try:
@@ -574,6 +617,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     server.ssl_context = tls_session.create_ssl_context()
                     server.is_tls = True
                     server.state.tls_sha256 = tls_session.sha256_fingerprint
+                    cert_kind = "ephemeral self-signed" if tls_session.is_self_signed else "custom PEM"
+                    logger.info(
+                        "[TLS] Enabled (%s) SHA-256=%s",
+                        cert_kind,
+                        tls_session.sha256_fingerprint,
+                    )
             except TlsError as exc:
                 logger.error("TLS error: %s", exc)
                 print(f"TLS error: {exc}", file=sys.stderr)
@@ -605,30 +654,50 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
                 )
 
-        if not args.no_firewall_check:
+        if args.no_firewall_check:
+            logger.info("[FIREWALL] Automatic check skipped (--no-firewall-check).")
+        else:
             candidate_fw = TemporaryFirewallPort(
                 config.host,
                 actual_port,
                 default_iface=fw_iface,
             )
             advice = candidate_fw.detect()
-            if advice is not None:
-                print(
-                    f"[FIREWALL] Detected {advice.manager}; requesting temporary access for TCP port {actual_port}..."
+            if advice is None:
+                logger.info("[FIREWALL] No active local firewall detected for TCP port %d.", actual_port)
+            else:
+                logger.info(
+                    "[FIREWALL] Detected %s; requesting temporary access for TCP port %d...",
+                    advice.manager,
+                    actual_port,
                 )
                 fw_result = candidate_fw.open(advice)
                 if fw_result.opened and fw_result.manager:
                     fw_session = candidate_fw
-                    print(
-                        f"[FIREWALL] Temporarily opened TCP port {actual_port} ({fw_result.manager}); will remove on exit."
+                    logger.info(
+                        "[FIREWALL] Temporarily opened TCP port %d (%s); will remove on exit.",
+                        actual_port,
+                        fw_result.manager,
                     )
                 elif not fw_result.opened:
-                    print(f"[FIREWALL] Could not auto-open port ({fw_result.reason}).")
+                    logger.warning(
+                        "[FIREWALL] Could not auto-open port %d (%s).",
+                        actual_port,
+                        fw_result.reason,
+                    )
                     if fw_result.fallback_message:
-                        print(fw_result.fallback_message)
+                        for tip_line in fw_result.fallback_message.splitlines():
+                            if tip_line.strip():
+                                logger.warning("[FIREWALL] %s", tip_line.rstrip())
 
-        is_tty = bool(sys.stdin and sys.stdout and sys.stdin.isatty() and sys.stdout.isatty())
-        use_tui = (not args.plain and not args.daemon_child) and (args.tui or is_tty)
+        logger.info(
+            "Server listening on %s (profile=%s, backend=%s, ip_lock=%s, admin=%s)",
+            url,
+            config.profile,
+            backend.name,
+            "on" if config.lock_ip else "off",
+            config.admin_mode,
+        )
 
         if use_tui:
             tui_source = DirectStateSource(

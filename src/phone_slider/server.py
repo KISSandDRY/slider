@@ -923,6 +923,7 @@ def create_server(
     invite_url: str = "",
     ctl_secret: str = "",
     tls_sha256: str = "",
+    log_buffer: LogBufferHandler | None = None,
 ) -> PhoneSliderHTTPServer:
     """Create a configured ``PhoneSliderHTTPServer`` instance."""
     state = ServerState(
@@ -937,5 +938,6 @@ def create_server(
         invite_url=invite_url,
         ctl_secret=ctl_secret,
         tls_sha256=tls_sha256,
+        log_buffer=log_buffer or LogBufferHandler(),
     )
     return PhoneSliderHTTPServer((config.host, config.port), state, ssl_context=ssl_context)

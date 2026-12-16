@@ -181,7 +181,9 @@ class ServerState:
             on_activity=self.record_pointer_activity,
             on_delayed_preview=self._notify_pointer_preview,
         )
-        logging.getLogger("phone_slider").addHandler(self.log_buffer)
+        pkg_logger = logging.getLogger("phone_slider")
+        if self.log_buffer not in pkg_logger.handlers:
+            pkg_logger.addHandler(self.log_buffer)
 
     # Compatibility properties preserving internal accessors used by tests and subcomponents.
     @property

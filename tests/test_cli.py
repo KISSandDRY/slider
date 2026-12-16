@@ -81,6 +81,50 @@ class CliTests(unittest.TestCase):
         self.assertIn("SHA-256 AA:BB:CC", text)
         fake_tls.cleanup.assert_called_once()
 
+    def test_early_firewall_and_startup_logs_captured_in_log_buffer(self) -> None:
+        import logging
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from phone_slider.firewall import FirewallAdvice, FirewallOpenResult
+        from phone_slider.server import create_server
+
+        captured_buffers = []
+
+        def _wrapping_create_server(*args: object, **kwargs: object) -> object:
+            srv = create_server(*args, **kwargs)  # type: ignore[arg-type]
+            captured_buffers.append(srv.state.log_buffer)
+            srv.serve_forever = lambda: (_ for _ in ()).throw(KeyboardInterrupt())  # type: ignore[method-assign]
+            return srv
+
+        fake_fw = SimpleNamespace(
+            detect=lambda: FirewallAdvice(manager="firewalld", state="active", message="msg"),
+            open=lambda _adv: FirewallOpenResult(
+                opened=False,
+                manager="firewalld",
+                reason="polkit dismissed",
+                fallback_message="sudo firewall-cmd --zone=home --add-port=0/tcp",
+            ),
+            close=lambda: True,
+        )
+        out_buf = io.StringIO()
+        pkg_logger = logging.getLogger("phone_slider")
+        handlers_before = list(pkg_logger.handlers)
+        with (
+            patch("phone_slider.cli.create_server", side_effect=_wrapping_create_server),
+            patch("phone_slider.cli.TemporaryFirewallPort", return_value=fake_fw),
+            contextlib.redirect_stdout(out_buf),
+        ):
+            rc = main(["--backend", "mock", "--host", "127.0.0.1", "--port", "0", "--no-qr", "--plain"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(captured_buffers), 1)
+        entries, _ = captured_buffers[0].snapshot(since=0, min_level="ALL", limit=200)
+        joined = "\n".join(str(e["message"]) for e in entries)
+        self.assertIn("[FIREWALL] Detected firewalld", joined)
+        self.assertIn("sudo firewall-cmd --zone=home --add-port=0/tcp", joined)
+        self.assertIn("Server listening on http://127.0.0.1:", joined)
+        self.assertEqual(len(pkg_logger.handlers), len(handlers_before))
+
 
 if __name__ == "__main__":
     unittest.main()
