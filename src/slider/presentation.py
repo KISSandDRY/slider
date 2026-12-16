@@ -292,7 +292,10 @@ class PresentationState:
                     swapped_from_cache = True
             if new_deck is None:
                 try:
-                    new_deck = load_deck(probe.deck_path)
+                    new_deck = load_deck(
+                        probe.deck_path,
+                        on_thumbs_ready=self._notify_thumbs_ready,
+                    )
                 except DeckError:
                     new_deck = None
 

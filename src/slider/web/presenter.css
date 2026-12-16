@@ -253,7 +253,7 @@ body:has(#pointer-panel:not([hidden])) .preview-img {
   border: 2.5px solid var(--accent-soft);
   border-top-color: var(--accent-text);
   animation: spin-circle 0.75s linear infinite;
-  z-index: 1;
+  z-index: 2;
   pointer-events: none;
 }
 

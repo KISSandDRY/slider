@@ -356,6 +356,9 @@ def probe_windows_powerpoint(
     ps = which("powershell.exe") or which("powershell")
     if not ps:
         return None
+    extra_kw: dict[str, object] = (
+        {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if sys.platform == "win32" else {}
+    )
     try:
         res = run(
             [ps, "-NoProfile", "-Command", _WINDOWS_POWERPOINT_PROBE_PS],
@@ -366,6 +369,7 @@ def probe_windows_powerpoint(
             errors="replace",
             timeout=2.0,
             check=False,
+            **extra_kw,
         )
     except (OSError, subprocess.SubprocessError):
         return None

@@ -763,6 +763,9 @@ export function createPresenterController({
                 if (data.thumbs_ready !== undefined) {
                   latestState.thumbs_ready = data.thumbs_ready;
                 }
+                if (data.thumbs_loading !== undefined) {
+                  latestState.thumbs_loading = data.thumbs_loading;
+                }
                 if (data.current_slide !== undefined) {
                   latestState.current_slide = data.current_slide;
                 }

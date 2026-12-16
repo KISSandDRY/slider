@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+- Fixed missing slide thumbnails and loading animations on Windows `.pptx` and `.pdf` decks (where `pdftoppm` is absent): added native PowerPoint COM slide JPEG export (`Slide.Export`) for `.pptx`, built-in Windows 10/11 WinRT `PdfDocument` rendering for `.pdf`/LibreOffice fallback, race-free `on_thumbs_ready` callback wiring in `load_deck()`, `thumbs_loading` SSE propagation, and loading spinner `z-index` layering in `presenter.css`.
+
 ## [1.2.0] - 2026-12-16
 
 ### Added

@@ -602,6 +602,7 @@ class ServerState:
             "deck_name": matched_deck.source_path.name if matched_deck is not None else None,
             "current_notes": (pres.get_current_notes(win) if (hud and pres is not None) else ""),
             "thumbs_ready": bool(matched_deck and matched_deck.thumbs_ready),
+            "thumbs_loading": bool(matched_deck and matched_deck.thumbs_loading),
             "current_slide": pres.current_slide if (hud and pres) else 1,
             "total_slides": pres.total_slides if (hud and pres) else None,
         }

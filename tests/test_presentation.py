@@ -755,6 +755,182 @@ class PresentationTests(unittest.TestCase):
             self.assertEqual(len(remaining), 2)
             self.assertFalse(old_dir.exists())
 
+    def test_windows_pptx_and_pdf_thumbnails_without_pdftoppm(self) -> None:
+        from slider import deck_parsers
+
+        # Capability table across Linux vs Windows
+        self.assertTrue(
+            deck_parsers._can_render_thumbnails(
+                ".pptx",
+                which=lambda n: "powershell.exe" if n == "powershell.exe" else None,
+                platform="win32",
+            )
+        )
+        self.assertTrue(
+            deck_parsers._can_render_thumbnails(
+                ".pdf",
+                which=lambda n: "powershell.exe" if n == "powershell.exe" else None,
+                platform="win32",
+            )
+        )
+        self.assertFalse(
+            deck_parsers._can_render_thumbnails(
+                ".pptx",
+                which=lambda _n: None,
+                platform="linux",
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pptx_path = root / "windows-deck.pptx"
+            with zipfile.ZipFile(pptx_path, "w") as zf:
+                zf.writestr(
+                    "ppt/slides/slide1.xml",
+                    '<p:sld xmlns:p="http://p" xmlns:a="http://a"><a:t>Intro</a:t></p:sld>',
+                )
+                zf.writestr(
+                    "ppt/slides/slide2.xml",
+                    '<p:sld xmlns:p="http://p" xmlns:a="http://a"><a:t>Demo</a:t></p:sld>',
+                )
+            thumb_bmp = encode_rgb24_bmp(16, 9, b"\x33\x66\x99" * (16 * 9))
+            seen_envs: list[dict[str, str]] = []
+            ready_events: list[bool] = []
+            render_gate = threading.Event()
+            render_started = threading.Event()
+
+            def win_which(name: str) -> str | None:
+                if name == "powershell.exe":
+                    return "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+                return None
+
+            def fake_ppt_run(_cmd: list[str], **kwargs: object) -> SimpleNamespace:
+                env = kwargs.get("env")
+                self.assertIsInstance(env, dict)
+                if not isinstance(env, dict):
+                    return SimpleNamespace(returncode=1, stdout="", stderr="missing env")
+                seen_envs.append(dict(env))
+                render_started.set()
+                render_gate.wait(timeout=3.0)
+                out_dir = Path(env["SLIDER_EXPORT_DIR"])
+                (out_dir / "slide-1.jpg").write_bytes(thumb_bmp)
+                (out_dir / "slide-2.jpg").write_bytes(thumb_bmp)
+                return SimpleNamespace(returncode=0, stdout="EXPORTED=2\n", stderr="")
+
+            deck = load_deck(
+                pptx_path,
+                render_thumbnails=True,
+                async_thumbnails=True,
+                use_disk_cache=False,
+                on_thumbs_ready=lambda: ready_events.append(True),
+                platform="win32",
+                which=win_which,
+                run=fake_ppt_run,
+            )
+            try:
+                self.assertTrue(render_started.wait(timeout=2.0))
+                # While PowerPoint COM is exporting, thumbs_loading must be True for the UI loader
+                self.assertTrue(deck.thumbs_loading)
+                self.assertFalse(deck.thumbs_ready)
+                render_gate.set()
+                deadline = time.monotonic() + 3.0
+                while not ready_events and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(ready_events)
+                self.assertTrue(deck.thumbs_ready)
+                self.assertFalse(deck.thumbs_loading)
+                self.assertEqual(deck.get_thumbnail_bytes(1), thumb_bmp)
+                self.assertEqual(deck.get_thumbnail_bytes(2), thumb_bmp)
+                self.assertEqual(Path(seen_envs[0]["SLIDER_EXPORT_DECK"]), pptx_path.resolve())
+                self.assertEqual(len(deck._signatures), 2)
+            finally:
+                deck.close()
+
+            # Windows PDF via WinRT PdfDocument when pdftoppm is absent
+            pdf_path = root / "win-talk.pdf"
+            pdf_path.write_bytes(b"%PDF-1.4\n/Type /Page\n/Type /Page\n")
+            pdf_envs: list[dict[str, str]] = []
+
+            def fake_winrt_pdf_run(_cmd: list[str], **kwargs: object) -> SimpleNamespace:
+                env = kwargs.get("env")
+                self.assertIsInstance(env, dict)
+                if not isinstance(env, dict):
+                    return SimpleNamespace(returncode=1, stdout="", stderr="missing env")
+                pdf_envs.append(dict(env))
+                out_dir = Path(env["SLIDER_EXPORT_DIR"])
+                (out_dir / "slide-1.jpg").write_bytes(thumb_bmp)
+                (out_dir / "slide-2.jpg").write_bytes(thumb_bmp)
+                return SimpleNamespace(returncode=0, stdout="EXPORTED=2\n", stderr="")
+
+            pdf_deck = load_deck(
+                pdf_path,
+                render_thumbnails=True,
+                async_thumbnails=False,
+                use_disk_cache=False,
+                platform="win32",
+                which=win_which,
+                run=fake_winrt_pdf_run,
+            )
+            try:
+                self.assertTrue(pdf_deck.thumbs_ready)
+                self.assertFalse(pdf_deck.thumbs_loading)
+                self.assertEqual(pdf_deck.get_thumbnail_bytes(1), thumb_bmp)
+                self.assertEqual(Path(pdf_envs[0]["SLIDER_EXPORT_PDF"]), pdf_path.resolve())
+            finally:
+                pdf_deck.close()
+
+            # Windows .pptx falls back to LibreOffice + WinRT PDF if PowerPoint COM fails
+            def win_lo_which(name: str) -> str | None:
+                if name == "powershell.exe":
+                    return "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+                if name == "soffice":
+                    return "C:\\Program Files\\LibreOffice\\program\\soffice.com"
+                return None
+
+            fallback_calls: list[str] = []
+
+            def fake_fallback_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+                env = kwargs.get("env")
+                if (
+                    cmd[0].endswith("powershell.exe")
+                    and isinstance(env, dict)
+                    and "SLIDER_EXPORT_DECK" in env
+                ):
+                    fallback_calls.append("ppt_com_fail")
+                    return SimpleNamespace(returncode=1, stdout="", stderr="COM unavailable")
+                if cmd[0].endswith("soffice.com"):
+                    fallback_calls.append("soffice")
+                    out_dir = Path(cmd[cmd.index("--outdir") + 1])
+                    (out_dir / f"{pptx_path.stem}.pdf").write_bytes(b"%PDF-1.4\n")
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                if (
+                    cmd[0].endswith("powershell.exe")
+                    and isinstance(env, dict)
+                    and "SLIDER_EXPORT_PDF" in env
+                ):
+                    fallback_calls.append("winrt_pdf")
+                    out_dir = Path(env["SLIDER_EXPORT_DIR"])
+                    (out_dir / "slide-1.jpg").write_bytes(thumb_bmp)
+                    (out_dir / "slide-2.jpg").write_bytes(thumb_bmp)
+                    return SimpleNamespace(returncode=0, stdout="EXPORTED=2\n", stderr="")
+                return SimpleNamespace(returncode=1, stdout="", stderr="")
+
+            fb_deck = load_deck(
+                pptx_path,
+                render_thumbnails=True,
+                async_thumbnails=False,
+                use_disk_cache=False,
+                platform="win32",
+                which=win_lo_which,
+                run=fake_fallback_run,
+            )
+            try:
+                self.assertEqual(fallback_calls, ["ppt_com_fail", "soffice", "winrt_pdf"])
+                self.assertTrue(fb_deck.thumbs_ready)
+                self.assertEqual(fb_deck.get_thumbnail_bytes(2), thumb_bmp)
+            finally:
+                fb_deck.close()
+
 
 if __name__ == "__main__":
     unittest.main()

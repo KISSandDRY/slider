@@ -250,7 +250,7 @@ Campus, corporate, and conference Wi-Fi networks often enable **AP/Client Isolat
 ### Windows
 
 - Works with standard Python 3.11+ (`python main.py`) with no extra installations.
-- **Presentations on Windows:** Supports live **PowerPoint COM** slide sync + file discovery via PowerShell, built-in `BitBlt`/`StretchBlt` DPI-aware active-window previews, and LibreOffice headless thumbnail conversion (auto-detecting `soffice.exe` under `Program Files` as well as `PATH` when `pdftoppm` is available).
+- **Presentations on Windows:** Supports live **PowerPoint COM** slide sync, file discovery, and native **`.pptx` slide thumbnail export** via PowerShell (plus Windows 10/11 WinRT PDF thumbnail rendering when `pdftoppm` is not installed), built-in `BitBlt`/`StretchBlt` DPI-aware active-window previews, and LibreOffice headless fallback (`soffice.exe` under `Program Files` or `PATH`).
 - **Windows Defender Firewall:**
   1. Ensure your Wi-Fi network profile is set to **Private** (Windows Settings → Network & internet → Wi-Fi → Network profile type → **Private**). New Wi-Fi networks often default to **Public**, which blocks incoming LAN connections.
   2. When running from an Administrator terminal, Slider automatically adds a temporary inbound rule for the active port and removes it on exit. Otherwise, click **Allow access** in the Windows Security Alert dialog or run in an Administrator PowerShell:

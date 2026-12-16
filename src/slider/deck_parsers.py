@@ -716,17 +716,255 @@ def _read_pdf_metadata_and_pages(
     return min(_MAX_DECK_SLIDES, count), pdf_title
 
 
+_WINDOWS_POWERPOINT_EXPORT_PS = """
+$ErrorActionPreference = 'Stop'
+$deckPath = [System.IO.Path]::GetFullPath($env:SLIDER_EXPORT_DECK)
+$deckName = [System.IO.Path]::GetFileName($deckPath)
+$outDir = [System.IO.Path]::GetFullPath($env:SLIDER_EXPORT_DIR)
+$app = $null
+$createdApp = $false
+$pres = $null
+$openedPres = $false
+try {
+  try {
+    $app = [Runtime.InteropServices.Marshal]::GetActiveObject('PowerPoint.Application')
+  } catch {
+    $app = $null
+  }
+  if ($app) {
+    foreach ($p in @($app.Presentations)) {
+      try {
+        $pFull = [System.IO.Path]::GetFullPath($p.FullName)
+        if ([string]::Equals($pFull, $deckPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+          $pres = $p
+          break
+        }
+      } catch {}
+    }
+    if (-not $pres -and $app.SlideShowWindows.Count -gt 0) {
+      try {
+        $p = $app.SlideShowWindows.Item(1).Presentation
+        $pFull = [System.IO.Path]::GetFullPath($p.FullName)
+        if ([string]::Equals($pFull, $deckPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+          $pres = $p
+        }
+      } catch {}
+    }
+    if (-not $pres -and $app.ActivePresentation) {
+      try {
+        if ([string]::Equals([string]$app.ActivePresentation.Name, $deckName, [System.StringComparison]::OrdinalIgnoreCase)) {
+          $pres = $app.ActivePresentation
+        }
+      } catch {}
+    }
+  } else {
+    $app = New-Object -ComObject PowerPoint.Application
+    $createdApp = $true
+  }
+  if (-not $pres) {
+    $pres = $app.Presentations.Open($deckPath, -1, 0, 0)
+    $openedPres = $true
+  }
+  $sw = [double]$pres.PageSetup.SlideWidth
+  $sh = [double]$pres.PageSetup.SlideHeight
+  $w = 320
+  if ($sw -gt 0 -and $sh -gt 0) {
+    $h = [int][Math]::Round($w * $sh / $sw)
+    if ($h -lt 120) { $h = 120 }
+    if ($h -gt 320) { $h = 320 }
+  } else {
+    $h = 180
+  }
+  $count = [int]$pres.Slides.Count
+  for ($i = 1; $i -le $count; $i++) {
+    $slide = $pres.Slides.Item($i)
+    $dst = Join-Path $outDir ("slide-$i.jpg")
+    $slide.Export($dst, 'JPG', $w, $h)
+  }
+  Write-Output "EXPORTED=$count"
+} finally {
+  if ($openedPres -and $pres) {
+    try { $pres.Close() } catch {}
+  }
+  if ($createdApp -and $app) {
+    try { $app.Quit() } catch {}
+  }
+}
+""".strip()
+
+_WINDOWS_WINRT_PDF_EXPORT_PS = """
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+  $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+})[0]
+$asTaskAction = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+  $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction'
+})[0]
+function Await-Op($op, $resultType) {
+  $task = $asTaskGeneric.MakeGenericMethod($resultType).Invoke($null, @($op))
+  $task.Wait() | Out-Null
+  return $task.Result
+}
+function Await-Act($act) {
+  $task = $asTaskAction.Invoke($null, @($act))
+  $task.Wait() | Out-Null
+}
+[Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime] | Out-Null
+[Windows.Storage.StorageFolder,Windows.Storage,ContentType=WindowsRuntime] | Out-Null
+[Windows.Storage.CreationCollisionOption,Windows.Storage,ContentType=WindowsRuntime] | Out-Null
+[Windows.Storage.FileAccessMode,Windows.Storage,ContentType=WindowsRuntime] | Out-Null
+[Windows.Data.Pdf.PdfDocument,Windows.Data.Pdf,ContentType=WindowsRuntime] | Out-Null
+[Windows.Data.Pdf.PdfPageRenderOptions,Windows.Data.Pdf,ContentType=WindowsRuntime] | Out-Null
+[Windows.Graphics.Imaging.BitmapEncoder,Windows.Graphics.Imaging,ContentType=WindowsRuntime] | Out-Null
+$pdfPath = [System.IO.Path]::GetFullPath($env:SLIDER_EXPORT_PDF)
+$outDir = [System.IO.Path]::GetFullPath($env:SLIDER_EXPORT_DIR)
+$file = Await-Op ([Windows.Storage.StorageFile]::GetFileFromPathAsync($pdfPath)) ([Windows.Storage.StorageFile])
+$pdf = Await-Op ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)) ([Windows.Data.Pdf.PdfDocument])
+$folder = Await-Op ([Windows.Storage.StorageFolder]::GetFolderFromPathAsync($outDir)) ([Windows.Storage.StorageFolder])
+$opts = New-Object Windows.Data.Pdf.PdfPageRenderOptions
+$opts.DestinationWidth = 320
+$opts.BitmapEncoderId = [Windows.Graphics.Imaging.BitmapEncoder]::JpegEncoderId
+for ($i = 0; $i -lt $pdf.PageCount; $i++) {
+  $page = $pdf.GetPage([uint32]$i)
+  try {
+    $outFile = Await-Op ($folder.CreateFileAsync("slide-$($i + 1).jpg", [Windows.Storage.CreationCollisionOption]::ReplaceExisting)) ([Windows.Storage.StorageFile])
+    $stream = Await-Op ($outFile.OpenAsync([Windows.Storage.FileAccessMode]::ReadWrite)) ([Windows.Storage.Streams.IRandomAccessStream])
+    try {
+      Await-Act ($page.RenderToStreamAsync($stream, $opts))
+    } finally {
+      $stream.Dispose()
+    }
+  } finally {
+    $page.Dispose()
+  }
+}
+Write-Output "EXPORTED=$($pdf.PageCount)"
+""".strip()
+
+
+def _thumb_sort_key(path: Path) -> tuple[int, str]:
+    suffix_num = path.stem.rsplit("-", 1)[-1]
+    return (int(suffix_num) if suffix_num.isdigit() else 0, path.name)
+
+
+def _assign_generated_thumbnails(
+    thumb_root: Path,
+    deck: PresentationDeck,
+    source_name: str,
+) -> bool:
+    if deck.is_closed():
+        return False
+    generated = sorted(thumb_root.glob("slide-*.jpg"), key=_thumb_sort_key)
+    for slide, jpg in zip(deck.slides, generated, strict=False):
+        slide.thumbnail_path = jpg
+    deck.thumbs_ready = bool(generated)
+    if generated:
+        logger.debug("Generated %d slide thumbnails from %s", len(generated), source_name)
+    return deck.thumbs_ready
+
+
+def _windows_subprocess_kwargs() -> dict[str, Any]:
+    if sys.platform == "win32":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    return {}
+
+
+def _find_powershell(which: Callable[[str], str | None]) -> str | None:
+    return which("powershell.exe") or which("powershell")
+
+
+def _render_windows_powerpoint_thumbnails(
+    deck_path: Path,
+    deck: PresentationDeck,
+    *,
+    which: Callable[[str], str | None] = shutil.which,
+    run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> bool:
+    """Export slide thumbnails natively via Microsoft PowerPoint COM on Windows."""
+    ps = _find_powershell(which)
+    thumb_root = deck.get_thumb_dir_path()
+    if not ps or thumb_root is None:
+        return False
+    resolved_deck = deck_path.resolve()
+    env = {
+        **os.environ,
+        "SLIDER_EXPORT_DECK": str(resolved_deck),
+        "SLIDER_EXPORT_DIR": str(thumb_root),
+    }
+    try:
+        res = run(
+            [ps, "-NoProfile", "-Command", _WINDOWS_POWERPOINT_EXPORT_PS],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=45,
+            check=False,
+            env=env,
+            **_windows_subprocess_kwargs(),
+        )
+        if res.returncode != 0:
+            logger.debug("PowerPoint COM thumbnail export failed: %s", res.stderr.strip())
+            return False
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("PowerPoint COM thumbnail export error: %s", exc)
+        return False
+    return _assign_generated_thumbnails(thumb_root, deck, resolved_deck.name)
+
+
+def _render_windows_winrt_pdf_thumbnails(
+    pdf_path: Path,
+    deck: PresentationDeck,
+    *,
+    which: Callable[[str], str | None] = shutil.which,
+    run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> bool:
+    """Render PDF slide thumbnails natively via Windows 10/11 WinRT PdfDocument."""
+    ps = _find_powershell(which)
+    thumb_root = deck.get_thumb_dir_path()
+    if not ps or thumb_root is None:
+        return False
+    resolved_pdf = pdf_path.resolve()
+    env = {
+        **os.environ,
+        "SLIDER_EXPORT_PDF": str(resolved_pdf),
+        "SLIDER_EXPORT_DIR": str(thumb_root),
+    }
+    try:
+        res = run(
+            [ps, "-NoProfile", "-Command", _WINDOWS_WINRT_PDF_EXPORT_PS],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=45,
+            check=False,
+            env=env,
+            **_windows_subprocess_kwargs(),
+        )
+        if res.returncode != 0:
+            logger.debug("Windows WinRT PDF thumbnail export failed: %s", res.stderr.strip())
+            return False
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("Windows WinRT PDF thumbnail export error: %s", exc)
+        return False
+    return _assign_generated_thumbnails(thumb_root, deck, resolved_pdf.name)
+
+
 def _render_pdf_thumbnails(
     pdf_path: Path,
     deck: PresentationDeck,
     *,
     which: Callable[[str], str | None] = shutil.which,
     run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
-) -> None:
+) -> bool:
     pdftoppm = which("pdftoppm")
     thumb_root = deck.get_thumb_dir_path()
     if not pdftoppm or thumb_root is None:
-        return
+        return False
     resolved_pdf = pdf_path.resolve()
     prefix = thumb_root / "slide"
     try:
@@ -737,25 +975,15 @@ def _render_pdf_thumbnails(
             text=True,
             timeout=30,
             check=False,
+            **_windows_subprocess_kwargs(),
         )
         if res.returncode != 0:
             logger.debug("pdftoppm thumbnail generation failed: %s", res.stderr.strip())
-            return
+            return False
     except (OSError, subprocess.SubprocessError) as exc:
         logger.debug("pdftoppm execution failed: %s", exc)
-        return
-
-    def _thumb_sort_key(path: Path) -> tuple[int, str]:
-        suffix_num = path.stem.rsplit("-", 1)[-1]
-        return (int(suffix_num) if suffix_num.isdigit() else 0, path.name)
-
-    if deck.is_closed():
-        return
-    generated = sorted(thumb_root.glob("slide-*.jpg"), key=_thumb_sort_key)
-    for slide, jpg in zip(deck.slides, generated, strict=False):
-        slide.thumbnail_path = jpg
-    deck.thumbs_ready = bool(generated)
-    logger.debug("Generated %d slide thumbnails from %s", len(generated), resolved_pdf.name)
+        return False
+    return _assign_generated_thumbnails(thumb_root, deck, resolved_pdf.name)
 
 
 def _find_soffice(
@@ -780,6 +1008,26 @@ def _find_soffice(
     return None
 
 
+def _can_render_thumbnails(
+    suffix: str,
+    *,
+    which: Callable[[str], str | None],
+    platform: str | None = None,
+) -> bool:
+    """Return True when at least one thumbnail renderer is available for *suffix*."""
+    plat = platform if platform is not None else sys.platform
+    has_pdftoppm = bool(which("pdftoppm"))
+    has_win_ps = bool(plat == "win32" and _find_powershell(which))
+    if suffix == ".pdf":
+        return has_pdftoppm or has_win_ps
+    has_soffice = bool(_find_soffice(which, platform=plat))
+    if suffix == ".pptx":
+        return has_win_ps or (has_soffice and has_pdftoppm)
+    if suffix == ".odp":
+        return has_soffice and (has_pdftoppm or has_win_ps)
+    return False
+
+
 def load_deck(
     path: str | Path,
     *,
@@ -787,6 +1035,8 @@ def load_deck(
     async_thumbnails: bool = True,
     use_disk_cache: bool = True,
     cache_dir: Path | None = None,
+    on_thumbs_ready: Callable[[], None] | None = None,
+    platform: str | None = None,
     which: Callable[[str], str | None] = shutil.which,
     run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> PresentationDeck:
@@ -795,6 +1045,7 @@ def load_deck(
     if not deck_path.is_file():
         raise DeckError(f"Deck file not found: {deck_path}")
 
+    plat = platform if platform is not None else sys.platform
     suffix = deck_path.suffix.lower()
     deck_title = ""
     if suffix == ".pptx":
@@ -821,6 +1072,7 @@ def load_deck(
             deck_type=suffix.lstrip("."),
             slides=slides,
             deck_title=deck_title,
+            on_thumbs_ready=on_thumbs_ready,
         )
         if _load_cached_deck_artifacts(resolved_cache_root / key, cached_deck):
             logger.debug("Loaded %d cached thumbnails for %s", len(slides), deck_path.name)
@@ -832,57 +1084,70 @@ def load_deck(
         deck_type=suffix.lstrip("."),
         slides=slides,
         deck_title=deck_title,
+        on_thumbs_ready=on_thumbs_ready,
         _thumb_dir=thumb_dir,
     )
 
-    if render_thumbnails and which("pdftoppm"):
+    if render_thumbnails and _can_render_thumbnails(suffix, which=which, platform=plat):
         deck.thumbs_loading = True
 
         def _bg_render() -> None:
             try:
                 if deck._closed.is_set():
                     return
-                pdf_for_thumbs: Path | None = deck_path if suffix == ".pdf" else None
-                if pdf_for_thumbs is None:
-                    soffice = _find_soffice(which)
-                    thumb_root = deck.get_thumb_dir_path()
-                    if soffice and thumb_root is not None:
-                        try:
-                            res = run(
-                                [
-                                    soffice,
-                                    "--headless",
-                                    "--convert-to",
-                                    "pdf",
-                                    "--outdir",
-                                    str(thumb_root),
-                                    str(deck_path.resolve()),
-                                ],
-                                stdin=subprocess.DEVNULL,
-                                capture_output=True,
-                                text=True,
-                                errors="replace",
-                                timeout=45,
-                                check=False,
+                rendered = False
+                if suffix == ".pptx" and plat == "win32":
+                    rendered = _render_windows_powerpoint_thumbnails(
+                        deck_path, deck, which=which, run=run
+                    )
+                if not rendered and not deck.is_closed():
+                    pdf_for_thumbs: Path | None = deck_path if suffix == ".pdf" else None
+                    if pdf_for_thumbs is None:
+                        soffice = _find_soffice(which, platform=plat)
+                        thumb_root = deck.get_thumb_dir_path()
+                        if soffice and thumb_root is not None:
+                            try:
+                                res = run(
+                                    [
+                                        soffice,
+                                        "--headless",
+                                        "--convert-to",
+                                        "pdf",
+                                        "--outdir",
+                                        str(thumb_root),
+                                        str(deck_path.resolve()),
+                                    ],
+                                    stdin=subprocess.DEVNULL,
+                                    capture_output=True,
+                                    text=True,
+                                    errors="replace",
+                                    timeout=45,
+                                    check=False,
+                                    **_windows_subprocess_kwargs(),
+                                )
+                                if res.returncode == 0 and not deck.is_closed():
+                                    converted = thumb_root / f"{deck_path.stem}.pdf"
+                                    if converted.is_file():
+                                        pdf_for_thumbs = converted
+                                    else:
+                                        pdf_for_thumbs = next(thumb_root.glob("*.pdf"), None)
+                            except (OSError, subprocess.SubprocessError):
+                                pdf_for_thumbs = None
+                    if pdf_for_thumbs is not None and not deck.is_closed():
+                        if which("pdftoppm"):
+                            rendered = _render_pdf_thumbnails(pdf_for_thumbs, deck, which=which, run=run)
+                        if not rendered and plat == "win32" and not deck.is_closed():
+                            _render_windows_winrt_pdf_thumbnails(
+                                pdf_for_thumbs, deck, which=which, run=run
                             )
-                            if res.returncode == 0 and not deck.is_closed():
-                                converted = thumb_root / f"{deck_path.stem}.pdf"
-                                if converted.is_file():
-                                    pdf_for_thumbs = converted
-                                else:
-                                    pdf_for_thumbs = next(thumb_root.glob("*.pdf"), None)
-                        except (OSError, subprocess.SubprocessError):
-                            pdf_for_thumbs = None
-                if pdf_for_thumbs is not None and not deck.is_closed():
-                    _render_pdf_thumbnails(pdf_for_thumbs, deck, which=which, run=run)
-                    if deck.thumbs_ready and not deck.is_closed():
-                        deck.get_signatures()
-                        if (
-                            disk_cache_active
-                            and key is not None
-                            and _save_cached_deck_artifacts(resolved_cache_root, key, deck)
-                        ):
-                            deck.release_thumb_dir()
+                if deck.thumbs_ready and not deck.is_closed():
+                    deck.get_signatures()
+                    if (
+                        disk_cache_active
+                        and key is not None
+                        and _save_cached_deck_artifacts(resolved_cache_root, key, deck)
+                    ):
+                        deck.release_thumb_dir()
             finally:
                 deck.thumbs_loading = False
                 if deck.on_thumbs_ready is not None and not deck.is_closed():
