@@ -511,6 +511,44 @@ class TuiWidgetAndLoopTests(unittest.TestCase):
         self.assertIn(":help", plain)
         self.assertIn("< h/Left  Tabs  l/Right >", plain)
 
+    def test_logs_full_module_name_wrap_and_horizontal_pan(self) -> None:
+        src = _FakeSource()
+        src.logs = [
+            {
+                "id": 1,
+                "ts": "12:00:00",
+                "level": "INFO",
+                "logger": "backends.linux_ydotool",
+                "message": "Auto-started daemon at /tmp/ydotool-sock with parameters alpha bravo charlie END_TAIL_MARKER",
+            }
+        ]
+        tui = PhoneSliderTUI(src, initial_view="logs", unicode_blocks=True)
+
+        # Wrap ON by default: full module name + tail of long message are both visible
+        wrapped_frame = _strip_ansi(tui.render_frame(width=80, height=24, snap=src.snap, logs=src.logs))
+        self.assertIn("backends.linux_ydotool", wrapped_frame)
+        self.assertIn("END_TAIL_MARKER", wrapped_frame)
+        self.assertIn("WRAP", wrapped_frame)
+
+        # Press ']' to disable wrap and pan right so long single-line tail becomes visible
+        self.assertTrue(tui.handle_key("]"))
+        self.assertFalse(tui.log_wrap)
+        self.assertEqual(tui.log_x_offset, 16)
+        self.assertTrue(tui.handle_key("]"))
+        self.assertTrue(tui.handle_key("]"))
+        self.assertTrue(tui.handle_key("]"))
+        panned_frame = _strip_ansi(tui.render_frame(width=80, height=24, snap=src.snap, logs=src.logs))
+        self.assertIn("backends.linux_ydotool", panned_frame)
+        self.assertIn("PAN+64", panned_frame)
+        self.assertIn("END_TAIL_MARKER", panned_frame)
+
+        # Press '[' to pan left and 'w' to restore wrap
+        self.assertTrue(tui.handle_key("["))
+        self.assertEqual(tui.log_x_offset, 48)
+        self.assertTrue(tui.handle_key("w"))
+        self.assertTrue(tui.log_wrap)
+        self.assertEqual(tui.log_x_offset, 0)
+
     def test_silenced_stream_handlers_preserves_file_handler(self) -> None:
         lg = logging.getLogger("phone_slider.test_silence")
         parent = logging.getLogger("phone_slider")

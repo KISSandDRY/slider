@@ -133,6 +133,69 @@ def _pad_ansi(text: str, target_width: int) -> str:
     return clipped + (" " * pad)
 
 
+def _wrap_cells(text: str, max_width: int) -> list[str]:
+    """Wrap plain *text* across lines of at most *max_width* terminal display cells."""
+    w = max(8, max_width)
+    out: list[str] = []
+    for raw_para in (text or "").splitlines() or [""]:
+        if not raw_para:
+            out.append("")
+            continue
+        buf: list[str] = []
+        used = 0
+        last_space_idx = -1
+        for ch in raw_para:
+            cw = _char_display_width(ch)
+            if used + cw > w and buf:
+                if last_space_idx >= len(buf) // 3:
+                    line = "".join(buf[:last_space_idx]).rstrip()
+                    rem = buf[last_space_idx + 1 :]
+                    out.append(line)
+                    buf = list(rem)
+                    used = sum(_char_display_width(c) for c in buf)
+                    last_space_idx = -1
+                    for idx, c in enumerate(buf):
+                        if c == " ":
+                            last_space_idx = idx
+                    if cw == 1 and ch == " " and not buf:
+                        continue
+                else:
+                    out.append("".join(buf))
+                    buf = []
+                    used = 0
+                    last_space_idx = -1
+            buf.append(ch)
+            if ch == " ":
+                last_space_idx = len(buf) - 1
+            used += cw
+        if buf:
+            out.append("".join(buf))
+    return out or [""]
+
+
+def _slice_cells(text: str, start_col: int, max_width: int) -> str:
+    """Return substring of plain *text* starting at display cell *start_col*, clipped to *max_width*."""
+    if max_width <= 0:
+        return ""
+    if start_col <= 0:
+        return _clip_line(text, max_width)
+    col = 0
+    idx = 0
+    for i, ch in enumerate(text):
+        if col >= start_col:
+            idx = i
+            break
+        col += _char_display_width(ch)
+    else:
+        return ""
+    sliced = text[idx:]
+    if not sliced:
+        return ""
+    if max_width > 2:
+        return "< " + _clip_line(sliced, max_width - 2)
+    return _clip_line(sliced, max_width)
+
+
 def _box_card(
     title: str,
     inner_lines: list[str],
@@ -616,6 +679,8 @@ class PhoneSliderTUI:
         self.view = initial_view if initial_view in _TAB_ORDER else "info"
         self.log_level = "ALL"
         self.log_query = ""
+        self.log_wrap = True
+        self.log_x_offset = 0
         self.log_scroll_offset = 0
         self.selected_client_idx = 0
         self.command_active = False
@@ -757,7 +822,14 @@ class PhoneSliderTUI:
             if cmd == "clear":
                 cleared = self.source.clear_logs()
                 self.log_scroll_offset = 0
+                self.log_x_offset = 0
                 return f"Cleared {cleared} log entries."
+            if cmd in ("wrap", "nowrap"):
+                self.log_wrap = cmd == "wrap"
+                self.log_x_offset = 0
+                self.log_scroll_offset = 0
+                self.view = "logs"
+                return f"Log line wrap: {'ON' if self.log_wrap else 'OFF'}."
             if cmd in ("detach", "d"):
                 if not self.source.supports_detach:
                     return "Detach only applies to 'phone-slider attach'; use 'quit' to stop server."
@@ -868,6 +940,21 @@ class PhoneSliderTUI:
                 self.log_level = LOG_LEVELS[(idx + 1) % len(LOG_LEVELS)]
                 self.log_scroll_offset = 0
                 self.set_toast(f"Log filter: {self.log_level}")
+                return True
+            if key in ("w", "W"):
+                self.log_wrap = not self.log_wrap
+                self.log_x_offset = 0
+                self.log_scroll_offset = 0
+                self.set_toast(f"Log wrap: {'ON' if self.log_wrap else 'OFF'}")
+                return True
+            if key == "[":
+                if not self.log_wrap and self.log_x_offset > 0:
+                    self.log_x_offset = max(0, self.log_x_offset - 16)
+                    return True
+                return False
+            if key == "]":
+                self.log_wrap = False
+                self.log_x_offset += 16
                 return True
             if key in ("x", "X"):
                 self.set_toast(self.execute_command("clear"))
@@ -1026,8 +1113,9 @@ class PhoneSliderTUI:
         else:
             detach_hint = " | [d/q] Detach" if self.source.supports_detach else " | [q] Quit"
             if self.view == "logs":
+                wrap_lbl = "Wrap:ON" if self.log_wrap else f"Pan:+{self.log_x_offset}"
                 hints = (
-                    f"[h/l <-/->] Tabs | [j/k] Scroll | [g/G] Top/Live | [^u/^d] Page | "
+                    f"[h/l <-/->] Tabs | [j/k] Scroll | [g/G] Top/Live | [w] {wrap_lbl} | [[/]] Pan | "
                     f"[f] Lvl:{self.log_level} | [/] Search | [x] Clear{detach_hint}"
                 )
             elif self.view == "clients":
@@ -1223,7 +1311,19 @@ class PhoneSliderTUI:
             if self.log_scroll_offset == 0
             else f"{_YELLOW}[+{self.log_scroll_offset}]{_RESET}"
         )
-        left_hdr = f"{_BOLD}Server Logs{_RESET}  {lvl_bar}{query_chip}  {_DIM}({len(filtered)}){_RESET}"
+        mode_badge = (
+            f"{_DIM}WRAP{_RESET}"
+            if self.log_wrap
+            else (
+                f"{_YELLOW}PAN+{self.log_x_offset}{_RESET}"
+                if self.log_x_offset
+                else f"{_DIM}1-LINE{_RESET}"
+            )
+        )
+        left_hdr = (
+            f"{_BOLD}Server Logs{_RESET}  {lvl_bar}{query_chip}  "
+            f"{_DIM}({len(filtered)}){_RESET}  {mode_badge}"
+        )
         hdr_gap = width - _ansi_len(left_hdr) - _ansi_len(tail_badge)
         header = (
             left_hdr + (" " * hdr_gap) + tail_badge
@@ -1239,22 +1339,54 @@ class PhoneSliderTUI:
                 empty_msg = f"No log entries matching '{self.log_level}' yet."
             return [header, f"{_DIM}{empty_msg}{_RESET}"]
 
-        total = len(filtered)
-        max_offset = max(0, total - list_rows)
-        self.log_scroll_offset = min(self.log_scroll_offset, max_offset)
-        end_idx = total - self.log_scroll_offset
-        start_idx = max(0, end_idx - list_rows)
-        out = [header]
-        for entry in filtered[start_idx:end_idx]:
+        mod_col_w = min(
+            28, max((_display_width(str(e.get("logger") or "-")) for e in filtered), default=10)
+        )
+        visual_lines: list[str] = []
+        for entry in filtered:
             ts = str(entry.get("ts", ""))
             lvl = str(entry.get("level", "INFO"))
             mod = str(entry.get("logger", "") or "-")
             msg = str(entry.get("message", ""))
             clr = level_colors.get(lvl, "")
             lvl_tag = f"[{lvl[:5]:5s}]"
-            line = f"{_DIM}{ts:8s}{_RESET} {clr}{lvl_tag}{_RESET} {_CYAN}{mod[:13]:13s}{_RESET} {msg}"
-            out.append(_clip_line(line, width))
-        return out
+            mod_pad = mod + (" " * max(0, mod_col_w - _display_width(mod)))
+            prefix = f"{_DIM}{ts:8s}{_RESET} {clr}{lvl_tag}{_RESET} {_CYAN}{mod_pad}{_RESET} "
+            prefix_w = _ansi_len(prefix)
+
+            if not self.log_wrap:
+                msg_w = max(8, width - prefix_w)
+                if width - prefix_w < 16:
+                    visual_lines.append(_clip_line(prefix.rstrip(), width))
+                    visual_lines.append("  " + _slice_cells(msg, self.log_x_offset, max(8, width - 2)))
+                else:
+                    visual_lines.append(
+                        _clip_line(prefix + _slice_cells(msg, self.log_x_offset, msg_w), width)
+                    )
+                continue
+
+            msg_avail = width - prefix_w
+            if msg_avail >= 24:
+                wrapped = _wrap_cells(msg, msg_avail)
+                cont_indent = (" " * min(17, prefix_w)) + f"{_DIM}|{_RESET} "
+                cont_avail = max(12, width - _ansi_len(cont_indent))
+                visual_lines.append(_clip_line(prefix + wrapped[0], width))
+                if len(wrapped) > 1:
+                    rest_text = " ".join(wrapped[1:]) if "\n" not in msg else "\n".join(wrapped[1:])
+                    for cont in _wrap_cells(rest_text, cont_avail):
+                        visual_lines.append(_clip_line(cont_indent + cont, width))
+            else:
+                visual_lines.append(_clip_line(prefix.rstrip(), width))
+                cont_indent = "  "
+                for cont in _wrap_cells(msg, max(12, width - 2)):
+                    visual_lines.append(_clip_line(cont_indent + cont, width))
+
+        total = len(visual_lines)
+        max_offset = max(0, total - list_rows)
+        self.log_scroll_offset = min(self.log_scroll_offset, max_offset)
+        end_idx = total - self.log_scroll_offset
+        start_idx = max(0, end_idx - list_rows)
+        return [header, *visual_lines[start_idx:end_idx]]
 
     def _render_clients_view(
         self, width: int, body_height: int, clients: list[dict[str, Any]]
