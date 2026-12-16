@@ -10,7 +10,7 @@
 ## Built-in Security Controls
 
 1. **Per-session URL token (`secrets.compare_digest`):**
-   - Every server session generates a cryptographically random URL token unless explicitly overridden via `--token`.
+   - Every server session generates a cryptographically random URL token unless explicitly overridden via `--token`, and `--random-port` optionally binds a randomized unused high TCP port instead of default `41458`.
    - Path verification uses constant-time comparison (`secrets.compare_digest`), and raw tokens are masked as `/<token>` in logs and omitted from unauthenticated endpoints.
    - Repeated invalid token attempts from an IP are temporarily rate-limited with `HTTP 429`.
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import contextlib
+import errno
 import gzip
 import hashlib
 from http import HTTPStatus
@@ -11,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
 import queue
+import secrets
 import socket
 import ssl
 import sys
@@ -19,7 +21,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from .admin_routes import handle_admin_get, handle_admin_post
 from .backends.base import BackendError, InputBackend
-from .config import RemoteConfig
+from .config import RANDOM_PORT_MAX, RANDOM_PORT_MIN, RemoteConfig
 from .log_buffer import LogBufferHandler
 from .presentation import DeckError, PresentationState
 from .preview import PreviewCache
@@ -98,7 +100,9 @@ class SliderHTTPServer(ThreadingHTTPServer):
         self.state = state
         self.ssl_context = ssl_context
         self.is_tls = ssl_context is not None
+        self._bound = False
         super().__init__(server_address, RemoteRequestHandler)
+        self._bound = True
 
     def finish_request(
         self, request: socket.socket | tuple[bytes, socket.socket], client_address: Any
@@ -127,7 +131,8 @@ class SliderHTTPServer(ThreadingHTTPServer):
         logger.debug("Unhandled socket error from %s", client_address, exc_info=True)
 
     def server_close(self) -> None:
-        self.state.close()
+        if getattr(self, "_bound", True):
+            self.state.close()
         super().server_close()
 
 
@@ -909,6 +914,49 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         logger.debug("%s - %s", self.address_string(), msg)
 
 
+def _pick_random_port() -> int:
+    span = RANDOM_PORT_MAX - RANDOM_PORT_MIN + 1
+    return RANDOM_PORT_MIN + secrets.randbelow(span)
+
+
+def _bind_server_instance(
+    host: str,
+    port: int,
+    *,
+    random_port: bool,
+    state: ServerState,
+    ssl_context: ssl.SSLContext | None,
+) -> SliderHTTPServer:
+    if not random_port:
+        try:
+            return SliderHTTPServer((host, port), state, ssl_context=ssl_context)
+        except Exception:
+            state.close()
+            raise
+
+    retry_errnos = {errno.EADDRINUSE, errno.EACCES}
+    for attr in ("WSAEADDRINUSE", "WSAEACCES"):
+        code = getattr(errno, attr, None)
+        if isinstance(code, int):
+            retry_errnos.add(code)
+
+    for _ in range(32):
+        candidate = _pick_random_port()
+        try:
+            return SliderHTTPServer((host, candidate), state, ssl_context=ssl_context)
+        except OSError as exc:
+            if isinstance(exc, PermissionError) or exc.errno in retry_errnos:
+                continue
+            state.close()
+            raise
+
+    try:
+        return SliderHTTPServer((host, 0), state, ssl_context=ssl_context)
+    except Exception:
+        state.close()
+        raise
+
+
 def create_server(
     config: RemoteConfig,
     backend: InputBackend,
@@ -940,4 +988,10 @@ def create_server(
         tls_sha256=tls_sha256,
         log_buffer=log_buffer or LogBufferHandler(),
     )
-    return SliderHTTPServer((config.host, config.port), state, ssl_context=ssl_context)
+    return _bind_server_instance(
+        config.host,
+        config.port,
+        random_port=config.random_port,
+        state=state,
+        ssl_context=ssl_context,
+    )

@@ -188,6 +188,12 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Listen port, or 0 for an ephemeral port (default: {DEFAULT_PORT}).",
     )
     parser.add_argument(
+        "--random-port",
+        action="store_true",
+        default=None,
+        help="Bind to a randomized unused high TCP port instead of the default port.",
+    )
+    parser.add_argument(
         "-b",
         "--backend",
         choices=AVAILABLE_BACKENDS,
@@ -437,6 +443,7 @@ def _main_with_parsed_args(
             config_path=args.config,
             host=args.host,
             port=args.port,
+            random_port=True if args.random_port else None,
             token=args.token,
             lock_ip=False if args.no_ip_lock else None,
             title=args.title,
@@ -536,8 +543,9 @@ def _main_with_parsed_args(
         backend.stop()
         if deck is not None:
             deck.close()
-        logger.error("Server bind failed on %s:%s: %s", config.host, config.port, exc)
-        print(f"Failed to bind server on {config.host}:{config.port}: {exc}", file=sys.stderr)
+        port_desc = "random port" if config.random_port else config.port
+        logger.error("Server bind failed on %s:%s: %s", config.host, port_desc, exc)
+        print(f"Failed to bind server on {config.host}:{port_desc}: {exc}", file=sys.stderr)
         return 1
 
     actual_port = server.server_address[1]

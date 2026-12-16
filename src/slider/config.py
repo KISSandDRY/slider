@@ -14,6 +14,8 @@ from .network import is_local_host_ip
 
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 41458
+RANDOM_PORT_MIN = 20000
+RANDOM_PORT_MAX = 65000
 VALID_ACTION_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
 VALID_COLOR_RE = re.compile(r"^[a-zA-Z0-9#(),.% -]{1,40}$")
 VALID_SIZES = frozenset({"large", "normal", "compact"})
@@ -160,6 +162,7 @@ class RemoteConfig:
 
     host: str = DEFAULT_HOST
     port: int = DEFAULT_PORT
+    random_port: bool = False
     token: str = field(default_factory=lambda: secrets.token_urlsafe(16))
     lock_ip: bool = True
     title: str | None = None
@@ -192,6 +195,8 @@ class RemoteConfig:
     def __post_init__(self) -> None:
         if isinstance(self.port, bool) or not (0 <= self.port <= 65535):
             raise ConfigError(f"Port must be between 0 and 65535, got {self.port!r}.")
+        if not isinstance(self.random_port, bool):
+            raise ConfigError(f"random_port must be a boolean, got {self.random_port!r}.")
         if not self.token or any(c.isspace() or c in "/?#&" for c in self.token):
             raise ConfigError(
                 "Token must be a non-empty URL-safe string without '/', '?', '#', or whitespace."
@@ -363,6 +368,7 @@ def build_config(
     config_path: str | Path | None = None,
     host: str | None = None,
     port: int | None = None,
+    random_port: bool | None = None,
     token: str | None = None,
     lock_ip: bool | None = None,
     title: str | None = None,
@@ -407,6 +413,20 @@ def build_config(
         "swipe_right_action", mode_def.swipe_right_action if "actions" not in raw else None
     )
 
+    if "random_port" in raw and not isinstance(raw["random_port"], bool):
+        raise ConfigError(f"Config 'random_port' must be a boolean, got {raw['random_port']!r}.")
+    if port is not None and random_port is True:
+        raise ConfigError("Cannot combine '--port' with '--random-port'.")
+    if port is None and random_port is None and "port" in raw and raw.get("random_port") is True:
+        raise ConfigError("Cannot combine 'port' with 'random_port = true' in config file.")
+
+    if port is not None:
+        resolved_random_port = False
+    elif random_port is not None:
+        resolved_random_port = random_port
+    else:
+        resolved_random_port = bool(raw.get("random_port", False))
+
     raw_port = raw.get("port", DEFAULT_PORT)
     if port is None:
         if isinstance(raw_port, bool) or not isinstance(raw_port, int):
@@ -425,6 +445,7 @@ def build_config(
     return RemoteConfig(
         host=host if host is not None else str(raw.get("host", DEFAULT_HOST)),
         port=resolved_port,
+        random_port=resolved_random_port,
         token=token if token is not None else str(raw.get("token", secrets.token_urlsafe(16))),
         lock_ip=lock_ip if lock_ip is not None else bool(raw.get("lock_ip", True)),
         title=resolved_title,

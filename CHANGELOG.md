@@ -14,6 +14,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Automatic responsive **Tablet / Landscape Presenter Stage** (`>= 768×520`) in `presentation` mode displaying Current Slide, Next Slide thumbnail preview, and scrollable Speaker Notes side-by-side without affecting mobile layouts.
 - Optional desktop tray & QR control window via `--tray` (`pystray` + `Pillow` tray icon styled after `favicon.svg` + stdlib Tkinter QR card), keeping terminal logs, interactive TTY commands (`qr`, `open`, `admin`, `status`, `quit`), and `Ctrl+C` active, with clean headless/missing-package fallback.
 - Optional `[project.optional-dependencies]` extras `preview = ["pillow>=11.0"]` (in-process C JPEG encoding/decoding in `preview.py`) and `tray = ["pystray>=0.19", "pillow>=11.0"]`.
+- Optional `--random-port` flag (`random_port = true` in config) to bind a CSPRNG-selected unused high TCP port (`20000–65000`, with automatic busy/reserved-port retry and ephemeral `0` fallback) while updating the QR URL and temporary firewall rules seamlessly.
 - Security policy & threat-model documentation in `SECURITY.md`.
 
 ### Changed

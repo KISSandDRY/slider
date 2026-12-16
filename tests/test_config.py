@@ -148,6 +148,31 @@ size = "large"
         self.assertEqual(built.trust_store_path, "/tmp/t.json")
         self.assertFalse(built.use_trust_store)
 
+    def test_random_port_config_validation_and_overrides(self) -> None:
+        cfg_rand = build_config(random_port=True)
+        self.assertTrue(cfg_rand.random_port)
+
+        with self.assertRaises(ConfigError):
+            build_config(port=8080, random_port=True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            both_path = Path(tmp) / "both.toml"
+            both_path.write_text("port = 5050\nrandom_port = true\n", encoding="utf-8")
+            with self.assertRaises(ConfigError):
+                build_config(config_path=both_path)
+
+            rand_only = Path(tmp) / "rand.toml"
+            rand_only.write_text("random_port = true\n", encoding="utf-8")
+            cfg_file = build_config(config_path=rand_only)
+            self.assertTrue(cfg_file.random_port)
+            # Explicit CLI --port overrides random_port = true in config file cleanly
+            cfg_override = build_config(config_path=rand_only, port=7070)
+            self.assertFalse(cfg_override.random_port)
+            self.assertEqual(cfg_override.port, 7070)
+
+        with self.assertRaises(ConfigError):
+            RemoteConfig(random_port="yes")  # type: ignore[arg-type]
+
 
 if __name__ == "__main__":
     unittest.main()

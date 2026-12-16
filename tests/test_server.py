@@ -1659,6 +1659,65 @@ class ServerTests(unittest.TestCase):
             self.server.state._desktop_watcher_loop()
         self.assertGreaterEqual(bus_calls, 1)
 
+    def test_random_port_binds_unused_high_port_and_retries_busy(self) -> None:
+        import errno
+
+        from slider.config import RANDOM_PORT_MAX, RANDOM_PORT_MIN
+        from slider.server import SliderHTTPServer
+
+        cfg = RemoteConfig(host="127.0.0.1", random_port=True, token="rand-tok")
+        real_srv = create_server(cfg, MockBackend())
+        try:
+            real_port = real_srv.server_address[1]
+            self.assertGreaterEqual(real_port, RANDOM_PORT_MIN)
+            self.assertLessEqual(real_port, RANDOM_PORT_MAX)
+            self.assertFalse(real_srv.state._stop_event.is_set())
+        finally:
+            real_srv.server_close()
+
+        orig_bind = SliderHTTPServer.server_bind
+        attempts = 0
+
+        def _flaky_bind(srv_self: SliderHTTPServer) -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise OSError(errno.EADDRINUSE, "port busy")
+            if attempts == 2:
+                raise PermissionError("excluded port range")
+            # Bind ephemeral port 0 so test never collides with another host process
+            srv_self.server_address = (srv_self.server_address[0], 0)
+            orig_bind(srv_self)
+
+        with patch.object(SliderHTTPServer, "server_bind", _flaky_bind):
+            retried_srv = create_server(cfg, MockBackend())
+        try:
+            self.assertEqual(attempts, 3)
+            self.assertGreater(retried_srv.server_address[1], 0)
+            self.assertFalse(retried_srv.state._stop_event.is_set())
+        finally:
+            retried_srv.server_close()
+
+        # Exhausting all 32 candidates falls back cleanly to ephemeral port 0
+        always_busy_addrs: list[tuple[str, int]] = []
+
+        def _always_busy_non_zero(srv_self: SliderHTTPServer) -> None:
+            addr = (str(srv_self.server_address[0]), int(srv_self.server_address[1]))
+            always_busy_addrs.append(addr)
+            if addr[1] != 0:
+                raise OSError(errno.EADDRINUSE, "all candidates busy")
+            orig_bind(srv_self)
+
+        with patch.object(SliderHTTPServer, "server_bind", _always_busy_non_zero):
+            fallback_srv = create_server(cfg, MockBackend())
+        try:
+            self.assertEqual(len(always_busy_addrs), 33)
+            self.assertEqual(always_busy_addrs[-1][1], 0)
+            self.assertGreater(fallback_srv.server_address[1], 0)
+            self.assertFalse(fallback_srv.state._stop_event.is_set())
+        finally:
+            fallback_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

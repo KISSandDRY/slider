@@ -142,6 +142,14 @@ class CliTests(unittest.TestCase):
             parser.parse_args(["--profile", "remote"])
         self.assertEqual(ctx2.exception.code, 2)
 
+        parsed_rand = parser.parse_args(["--random-port"])
+        self.assertTrue(parsed_rand.random_port)
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            rc = main(["--port", "8080", "--random-port"])
+        self.assertEqual(rc, 2)
+        self.assertIn("--random-port", err_buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

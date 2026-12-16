@@ -107,8 +107,9 @@ python main.py --mode simple
 # Media remote (Play/Pause, Next, Prev, Volume)
 python main.py --mode media
 
-# Custom port and allow multiple phones to connect
+# Custom port or randomized unused high port, and allow multiple phones to connect
 python main.py --port 8080 --no-ip-lock
+python main.py --random-port
 
 # Use a custom TOML config file
 python main.py --config remote.toml
