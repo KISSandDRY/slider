@@ -7,6 +7,7 @@ import io
 from pathlib import Path
 import sys
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -289,6 +290,7 @@ class TrayTests(unittest.TestCase):
                 pil_modules=(img_mod, draw_mod),
                 tk_mod=tk_mod,
                 browser_opener=lambda _u: True,
+                stdin=io.StringIO(""),
                 out=out,
             )
             self.assertEqual(len(created_icons), 1)
@@ -385,6 +387,7 @@ class TrayTests(unittest.TestCase):
                     pystray_mod=fake_pystray,
                     pil_modules=(img_mod, draw_mod),
                     tk_mod=tk_mod,
+                    stdin=io.StringIO(""),
                     out=out,
                 )
             self.assertTrue(run_info.get("is_daemon"))
@@ -416,6 +419,8 @@ class TrayTests(unittest.TestCase):
         # Case A: No X11 systray and no system AppIndicator -> clean fallback to QR window + quit via WM_DELETE_WINDOW
         roots.clear()
         out_fallback = io.StringIO()
+        real_import = importlib.import_module
+        closed_by_protocol = threading.Event()
         try:
             with (
                 patch("phone_slider.tray._has_x11_systray", return_value=False),
@@ -423,18 +428,19 @@ class TrayTests(unittest.TestCase):
                 patch.object(
                     tray_mod.importlib,
                     "import_module",
-                    side_effect=lambda name: (
-                        fake_pystray if name == "pystray" else importlib.import_module(name)
-                    ),
+                    side_effect=lambda name: fake_pystray if name == "pystray" else real_import(name),
                 ),
             ):
 
                 def _close_win_soon() -> None:
-                    for _ in range(40):
-                        if roots and "WM_DELETE_WINDOW" in roots[0].protocols:
+                    deadline = time.monotonic() + 10.0
+                    while time.monotonic() < deadline:
+                        if roots and roots[0].updates > 0 and "WM_DELETE_WINDOW" in roots[0].protocols:
                             roots[0].protocols["WM_DELETE_WINDOW"]()
+                            closed_by_protocol.set()
                             return
-                        threading.Event().wait(0.02)
+                        threading.Event().wait(0.01)
+                    srv.shutdown()
 
                 threading.Thread(target=_close_win_soon, daemon=True).start()
                 run_server_with_tray(
@@ -443,8 +449,10 @@ class TrayTests(unittest.TestCase):
                     capability=TrayCapability(True, True, True, True),
                     pil_modules=(img_mod, draw_mod),
                     tk_mod=tk_mod,
+                    stdin=io.StringIO(""),
                     out=out_fallback,
                 )
+            self.assertTrue(closed_by_protocol.is_set())
             self.assertIn("showing QR window only", out_fallback.getvalue())
             self.assertFalse(roots[0].withdrawn)
             self.assertTrue(roots[0].destroyed)
@@ -477,9 +485,7 @@ class TrayTests(unittest.TestCase):
                 patch.object(
                     tray_mod.importlib,
                     "import_module",
-                    side_effect=lambda name: (
-                        fake_pystray if name == "pystray" else importlib.import_module(name)
-                    ),
+                    side_effect=lambda name: fake_pystray if name == "pystray" else real_import(name),
                 ),
             ):
                 run_server_with_tray(
@@ -488,6 +494,7 @@ class TrayTests(unittest.TestCase):
                     capability=TrayCapability(True, True, True, True),
                     pil_modules=(img_mod, draw_mod),
                     tk_mod=tk_mod,
+                    stdin=io.StringIO(""),
                     out=out_bridge,
                 )
             self.assertIn("System tray icon active (AppIndicator)", out_bridge.getvalue())
