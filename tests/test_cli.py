@@ -125,6 +125,7 @@ class CliTests(unittest.TestCase):
         self.assertIn("Detected firewalld", joined)
         self.assertIn("sudo firewall-cmd --zone=home --add-port=0/tcp", joined)
         self.assertIn("Server listening on http://127.0.0.1:", joined)
+        self.assertIn("/<token>/", joined)
         fw_entries = [e for e in entries if e.get("logger") == "firewall"]
         self.assertGreaterEqual(len(fw_entries), 3)
         self.assertEqual(len(pkg_logger.handlers), len(handlers_before))

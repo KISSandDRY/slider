@@ -264,6 +264,7 @@ slider/
 │   └── build_exe.py            # PyInstaller builder for standalone Windows .exe & Linux binary
 ├── src/slider/
 │   ├── _priv.py                # Shared privilege-elevation helpers
+│   ├── _security.py            # Constant-time auth, ANSI sanitization, token masking & atomic JSON
 │   ├── admin_policy.py         # Admin auth cookies, brute-force lockouts & role transfers
 │   ├── admin_routes.py         # /api/admin/* GET/POST route handlers
 │   ├── cli.py                  # Argument parsing, --doctor diagnostics, --background & --tray
@@ -275,7 +276,7 @@ slider/
 │   ├── events.py               # Thread-safe EventBus pub/sub with idle wakeup signaling
 │   ├── firewall.py             # Cross-distro Linux, Windows & macOS firewall advisor
 │   ├── hotspot.py              # Temporary Wi-Fi hotspot & AP+STA capability checks
-│   ├── log_buffer.py           # Bounded in-memory log ring buffer for Admin Console
+│   ├── log_buffer.py           # Rotating disk-spooled paged log buffer with token redaction
 │   ├── network.py              # Offline-safe LAN IP & QR helpers
 │   ├── pointer_worker.py       # Coalesced background mouse/scroll input worker
 │   ├── presence.py             # WS/SSE/HTTP presence hub & binary preview framing
@@ -289,6 +290,7 @@ slider/
 │   ├── tray.py                 # Optional pystray + Pillow tray icon, Tk QR card & TTY commands
 │   ├── trust_store.py          # Atomic XDG/AppData JSON persistence for trusted MAC addresses
 │   ├── tui.py                  # Zero-dep cross-platform Interactive Terminal UI (Info/QR, Logs, Clients)
+│   ├── tui_console.py          # ANSI cell layout, box drawing & cross-platform raw console I/O
 │   ├── window_info.py          # Cross-platform active window title/icon inspector
 │   ├── ws.py                   # Pure-Python RFC 6455 WebSocket framing helper
 │   ├── ws_handler.py           # WebSocket upgrade handshake, Origin check & message dispatch
@@ -303,9 +305,11 @@ slider/
 python -m unittest discover -s tests -v
 
 # With dev tooling installed (`pip install -e . --group dev`):
-ruff check src tests main.py
-ruff format --check src tests main.py
-mypy src
+ruff check src tests scripts main.py
+ruff format --check src tests scripts main.py
+mypy src scripts
+# Or run every local CI check (lint, typecheck, JS syntax, coverage, python -O, doctor):
+make ci
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for contributor guidelines and CI details.

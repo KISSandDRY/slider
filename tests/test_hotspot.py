@@ -132,19 +132,18 @@ class HotspotTests(unittest.TestCase):
             )
             res = session.start()
         self.assertTrue(res.started)
-        self.assertEqual(res.ap_iface, "ps-ap0")
+        self.assertEqual(res.ap_iface, "slider-ap0")
         self.assertEqual(res.ap_ip, "10.42.0.1")
         self.assertTrue(res.passthrough)
 
-        start_cmds = [c for c in calls if c[0].endswith("pkexec") and "sh" in c]
+        start_cmds = [c for c in calls if c[0].endswith("pkexec") and c[1].endswith("sh")]
         self.assertEqual(len(start_cmds), 1)
-        self.assertEqual(start_cmds[0][-2:], ["bg", "6"])
+        self.assertEqual(start_cmds[0][-4:-2], ["bg", "6"])
+        self.assertEqual(start_cmds[0][-2:], ["/usr/bin/iw", "/usr/bin/nmcli"])
 
         self.assertTrue(session.stop())
         stop_cmds = [
-            c
-            for c in calls
-            if c[0].endswith("pkexec") and any("nmcli connection down" in arg for arg in c)
+            c for c in calls if c[0].endswith("pkexec") and any("connection down" in arg for arg in c)
         ]
         self.assertEqual(len(stop_cmds), 1)
 

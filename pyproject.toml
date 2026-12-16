@@ -65,8 +65,12 @@ line-length = 105
 src = ["src", "tests"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
-ignore = ["E501", "B027"]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "PERF", "S"]
+ignore = ["E501", "B027", "S101", "S104", "S105", "S106", "S108", "S110", "S112", "S310", "S314", "S404", "S603", "S607"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S"]
+"scripts/*" = ["S"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["slider"]
@@ -75,10 +79,12 @@ force-sort-within-sections = true
 [tool.mypy]
 python_version = "3.11"
 mypy_path = "src"
+disallow_untyped_defs = true
 check_untyped_defs = true
 no_implicit_optional = true
 warn_unused_ignores = true
 warn_redundant_casts = true
+warn_return_any = true
 ignore_missing_imports = true
 
 [tool.coverage.run]

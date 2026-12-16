@@ -29,17 +29,17 @@ Run all checks locally before opening a pull request:
 
 ```bash
 # Lint & formatting
-ruff check src tests main.py
-ruff format --check src tests main.py
+ruff check src tests scripts main.py
+ruff format --check src tests scripts main.py
 
 # Static type checking
-mypy src
+mypy src scripts
 
 # Unit & integration tests (stdlib unittest or pytest)
 python -m unittest discover -s tests -v
-# or with coverage:
-coverage run -m unittest discover -s tests
-coverage report
+python -O -m unittest discover -s tests
+# or run the full local CI suite via Make:
+make ci
 
 # Environment diagnostics
 python main.py --doctor
@@ -102,4 +102,4 @@ Guidelines:
    git tag -a v1.1.0 -m "Release v1.1.0"
    git push origin main v1.1.0
    ```
-   Pushing `v*` triggers `.github/workflows/release.yml`, which verifies `tag == v<pyproject.toml version> == slider.__version__`, runs CI tests, builds the wheel & source tarball, smoke-tests the installed wheel outside the repo, and publishes the GitHub Release with SHA-256 checksums.
+   Pushing `v*` triggers `.github/workflows/release.yml`, which verifies `tag == v<pyproject.toml version> == slider.__version__`, runs CI tests, builds the wheel, source tarball, and standalone Linux/Windows PyInstaller executables, validates metadata with `twine check`, smoke-tests the installed wheel and binaries outside the repo, and publishes the GitHub Release with SHA-256 checksums.

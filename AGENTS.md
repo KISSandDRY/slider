@@ -16,6 +16,7 @@ scripts/
 └── build_exe.py                # Cross-platform PyInstaller builder (Windows .exe & Linux ELF)
 src/slider/
 ├── _priv.py                    # Shared privilege-elevation helpers (root/Admin/Polkit/pkexec/sudo)
+├── _security.py                # Constant-time UTF-8 compare, ANSI sanitization, token masking & atomic JSON
 ├── admin_policy.py             # Admin cookies, brute-force throttles, timed role transfers
 ├── admin_routes.py             # /api/admin/* HTTP GET/POST route handlers
 ├── cli.py                      # Argparse CLI, --doctor, --tui, --background & ctl routing
@@ -27,7 +28,7 @@ src/slider/
 ├── events.py                   # Thread-safe EventBus pub/sub with idle subscriber signaling
 ├── firewall.py                 # Cross-distro Linux, Windows & macOS firewall advisor
 ├── hotspot.py                  # Temporary Wi-Fi hotspot w/ internet passthrough & capability checks
-├── log_buffer.py               # Bounded thread-safe in-memory log ring buffer
+├── log_buffer.py               # Rotating disk-spooled paged log buffer with token redaction
 ├── network.py                  # Default interface/LAN IP detection (/proc/net/route + fallbacks) & QR
 ├── pointer_worker.py           # Background mouse/scroll coalescing worker for smooth low-latency motion
 ├── presence.py                 # WS/SSE/HTTP presence tracking & binary WebSocket preview frames
@@ -41,6 +42,7 @@ src/slider/
 ├── tray.py                     # Optional pystray + Pillow desktop tray icon, Tk QR card & TTY commands
 ├── trust_store.py              # Atomic XDG/AppData JSON persistence for trusted MAC addresses
 ├── tui.py                      # Zero-dep cross-platform Interactive Terminal UI (Info/QR, Logs, Clients)
+├── tui_console.py              # ANSI display-cell helpers, card drawing & raw POSIX/Win32 console I/O
 ├── window_info.py              # Active window title/app/slide inspector (Linux/Windows/macOS)
 ├── ws.py                       # Pure-Python RFC 6455 WebSocket framing codec
 ├── ws_handler.py               # WebSocket upgrade handshake, Origin check & input frame dispatch
@@ -91,8 +93,9 @@ Always run the full test suite and diagnostics check after making changes:
 
 ```bash
 .venv/bin/python -m unittest discover -s tests -v
+.venv/bin/python -O -m unittest discover -s tests
 .venv/bin/python main.py --doctor
 .venv/bin/ruff check src tests scripts main.py
 .venv/bin/ruff format --check src tests scripts main.py
-.venv/bin/mypy src
+.venv/bin/mypy src scripts
 ```

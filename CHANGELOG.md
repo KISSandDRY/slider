@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Security
+- Replaced the `sock.bind()` local-host check in `network.py` with kernel interface enumeration (`getifaddrs` / `getaddrinfo`), preventing `net.ipv4.ip_nonlocal_bind=1` from spoofing local host status.
+- Added shared `_security.py` utilities: UTF-8-safe constant-time comparison (`const_eq`), ANSI/OSC/CSI terminal escape sanitization across TUI/CLI/logs, token redaction (`/<token>`) in `cli.py`, `server.py`, `tray.py`, and `log_buffer.py`, IPv6 URL bracketing, and shared atomic `0o600` JSON writes.
+- Hardened HTTP, SSE, and WebSocket servers with concurrent connection caps (`MAX_CONCURRENT_CONNECTIONS`), TLS handshake timeouts (`10s`), `Sec-Fetch-Site` cross-site rejection, `Transfer-Encoding` rejection on JSON endpoints, `base-uri 'none'; form-action 'self'` CSP, RFC 6455 control-frame/fragmentation bounds, and WebSocket `OP_PING` liveness checks.
+- Hardened `.pptx`/`.odp` deck XML parsing against XXE/DOCTYPE expansion and streaming ZIP bombs, required pinned TLS SHA-256 fingerprints in `ctl.py`, moved detached daemon secret flags to child environment variables, opened `--log-file` and daemon `server.log` with `0o600` (`O_NOFOLLOW`), and made `_priv.py` fail fast if `pkexec`/`sudo` is missing.
+
+### Fixed
+- Fixed `LogBufferHandler` lock-free rotating spool files, $O(N)$ streaming log export, Windows temp-dir finalizer cleanup, and `Subscription.push(None)` shutdown delivery under full queues.
+- Fixed `ServerState.authorize()` first-admin/join-policy TOCTOU race, ban-time SSE disconnection and pending transfer cancellation, unmuting individually muted clients under global mute, `PointerCoalescer` click-before-move ordering, `PreviewCache` concurrent capture coalescing and matched ETag `304` responses, and `PresentationState` parsed slide preservation and close/load races.
+- Fixed Admin Console log race conditions (`AbortController` + request sequence + **Load newer** paging), in-place Clients card reconciliation, `403` revocation handling, lazy raw JSON formatting, authoritative `is_blacked` sync, `WakeLockSentinel` tracking/release, modal Back-button history sync, coarse touch targets (`>= 44px`), and iOS input auto-zoom prevention.
+- Fixed Linux `ydotoold` stderr pipe drain and GNOME/KDE Wayland non-ASCII clipboard fallback, macOS HID `NSSystemDefined` media keys and UTF-16 surrogate pair chunking, `_SystemAppIndicatorTray` startup cleanup and monotonic status refresh, Windows pre-existing hotspot preservation, POSIX split escape/UTF-8 buffering in TUI (`tui_console.py`), and runtime `assert` statements for `python -O` safety.
+
+### Changed
+- Extracted `src/slider/_security.py` and `src/slider/tui_console.py`, removed dead code (`_was_in_presentation`, `_count_pdf_pages`, `exportLogsToBlob`), tightened Ruff (`PERF`, `S`) and Mypy (`disallow_untyped_defs`, `warn_return_any`), added `Makefile` + `tests/conftest.py`, and upgraded GitHub Actions with least-privilege permissions, pip caching, `mypy src scripts`, `python -O` tests, and `twine check`.
+
 ## [1.1.0] - 2026-12-16
 
 ### Added

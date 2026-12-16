@@ -15,9 +15,12 @@ env/
 # Testing / tooling
 .pytest_cache/
 .coverage
+.coverage.*
 htmlcov/
 .mypy_cache/
 .ruff_cache/
+dist-bin/
+release-notes.md
 
 # OS / IDE
 .DS_Store
@@ -28,3 +31,4 @@ Thumbs.db
 # Local AI agent skills / hooks
 .agent/
 .agents/
+.impeccable/

@@ -9,7 +9,7 @@ web
 ## Users
 
 - **Primary users:** Presenters (speakers, lecturers, engineers) running slides, PDFs, or desktop apps on a laptop/workstation who want fast, reliable remote control from a phone on the same Wi-Fi or a temporary hotspot.
-- **Secondary users:** Co-presenters sharing a single host session (`--no-ip-lock`), desktop/couch users controlling media playback or cursor movement (`media`, `navigation`, `touchpad`), and technical users authoring custom `.toml`/`.json` key-binding remotes.
+- **Secondary users:** Co-presenters sharing a single host session (`--no-ip-lock`), desktop/couch users controlling media playback or cursor movement (`media`, `navigation`, `remote`), and technical users authoring custom `.toml`/`.json` key-binding remotes.
 
 ## Product Purpose
 
@@ -23,7 +23,7 @@ Unlike commercial phone remotes that require paired mobile apps, cloud relays, a
 
 - **Primary setting:** Lecture halls, conference stages, meeting rooms, classrooms, and dimmed presentation venues where the host runs Linux (Wayland/X11), Windows, or macOS and the presenter holds a phone in one hand.
 - **Desktop targets:** Presentation software (PowerPoint, LibreOffice Impress, OnlyOffice, Google Slides/browsers, Okular/Evince/Zathura PDF readers) as well as general media players and desktop cursor control.
-- **Startup ritual:** `python main.py` prints a session URL and terminal QR code (with `python main.py --doctor` for read-only environment verification).
+- **Startup ritual:** `slider` (or `python main.py`) opens the Interactive Terminal UI with connection URL, QR code, live logs, and client moderation, with `-d`/`--background`, `--tray`, and `--doctor` diagnostics built in.
 
 ## Capabilities and Constraints
 

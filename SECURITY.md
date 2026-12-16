@@ -9,10 +9,11 @@
 
 ## Built-in Security Controls
 
-1. **Per-session URL token (`secrets.compare_digest`):**
-   - Every server session generates a cryptographically random URL token unless explicitly overridden via `--token`, and `--random-port` optionally binds a randomized unused high TCP port instead of default `41458`.
-   - Path verification uses constant-time comparison (`secrets.compare_digest`), and raw tokens are masked as `/<token>` in logs and omitted from unauthenticated endpoints.
+1. **Per-session URL token (`const_eq` / `secrets.compare_digest`):**
+   - Every server session generates a cryptographically random URL token unless explicitly overridden via `--token` (validated to safe URL/cookie characters `[A-Za-z0-9._~-]{1,128}`), and `--random-port` optionally binds a randomized unused high TCP port instead of default `41458`.
+   - Path verification uses UTF-8-safe constant-time comparison (`const_eq`), and raw tokens are masked as `/<token>` in logs, CLI banners/buffers, and omitted from unauthenticated endpoints.
    - Repeated invalid token attempts from an IP are temporarily rate-limited with `HTTP 429`.
+   - Detached background launches pass `--token`, `--admin-password`, `--transfer-password`, and `--hotspot-password` via child environment variables rather than `argv` so secrets do not appear in process tables.
 
 2. **First-device IP Lock & Default Join Policy:**
    - By default (`lock_ip = true`), the server automatically locks to the **first non-loopback device** that opens the valid URL, rejecting other LAN devices unless `--no-ip-lock` is enabled or unlocked by the Admin Console.
@@ -26,16 +27,17 @@
    - `--admin-mode first` (default): grants Admin Console control only to loopback (`127.0.0.1`/`::1`) and the first connected device; timed role transfers include optional `--transfer-password` verification and automatic expiry/cancellation if the target leaves.
    - `--admin-mode password` (`--admin-password`): requires explicit password authentication via `HttpOnly; SameSite=Strict` cookies (plus `Secure` under TLS) backed by bounded TTL sessions and `HTTP 429` brute-force lockouts.
 
-5. **Browser & Cross-Origin Hardening:**
-   - All served pages enforce `Content-Security-Policy` (`default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'`), `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, and `Cache-Control: no-store`.
-   - `POST` requests and WebSocket upgrades validate `Origin` / `Sec-Fetch-Site` against the active `Host` and TLS scheme to block Cross-Site WebSocket Hijacking (CSWSH) and CSRF.
+5. **Browser, Transport & Cross-Origin Hardening:**
+   - All served pages enforce `Content-Security-Policy` (`default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; base-uri 'none'; form-action 'self'; object-src 'none'; frame-ancestors 'none'`), `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, and `Cache-Control: no-store`.
+   - `POST` requests and WebSocket upgrades validate `Origin` and `Sec-Fetch-Site` against the active `Host` and TLS scheme to block Cross-Site WebSocket Hijacking (CSWSH) and CSRF.
+   - Concurrent HTTP/TLS connections, SSE streams, and WebSockets enforce bounded caps, TLS handshake timeouts, RFC 6455 control/fragmentation limits, and terminal escape-sequence sanitization for client-supplied metadata.
 
 6. **Session-Scoped Firewall & Outbound Silence:**
-   - Firewall integrations only add **temporary, session-scoped rules** (never `--permanent`) and clean them up on exit.
-   - LAN IP discovery inspects `/proc/net/route` and interface addresses on Linux before making any socket probes so outbound application firewalls (such as OpenSnitch) are not triggered.
+   - `firewalld` and `iptables` integrations create **session-scoped runtime rules** (never `--permanent`) and clean them up on exit; note that `ufw` and Windows Defender Firewall rules are added and explicitly deleted on clean shutdown (if the host crashes or loses power abruptly, remove the rule manually via the printed command).
+   - LAN IP discovery inspects `/proc/net/route` and kernel interface enumeration (`getifaddrs`) on POSIX before any socket probes so outbound application firewalls (such as OpenSnitch) are not triggered and `ip_nonlocal_bind` cannot spoof local host identity.
 
 7. **Safe Document Parsing & Speaker Privacy:**
-   - `.pptx` and `.odp` archive parsers enforce uncompressed XML size caps (`16 MiB`), compression-ratio zip-bomb guards, and external-entity-safe parsing (`xml.etree.ElementTree`).
+   - `.pptx` and `.odp` archive parsers enforce per-entry and cumulative uncompressed XML size caps, streaming read limits, compression-ratio zip-bomb guards, and Expat `DOCTYPE`/entity rejection.
    - Speaker notes are served only to authorized clients and never injected onto the host display.
 
 ## Reporting a Vulnerability

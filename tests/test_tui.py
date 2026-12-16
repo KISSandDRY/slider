@@ -311,7 +311,7 @@ class ConsoleIOTests(unittest.TestCase):
         fake_msvcrt.getwch = lambda: next(seq)  # type: ignore[attr-defined]
 
         console = _ConsoleIO(out=io.StringIO(), platform="win32")
-        with patch("slider.tui.importlib.import_module", return_value=fake_msvcrt):
+        with patch("slider.tui_console.importlib.import_module", return_value=fake_msvcrt):
             self.assertEqual(console.read_key(0.05), "a")
             self.assertEqual(console.read_key(0.05), "ENTER")
             self.assertEqual(console.read_key(0.05), "BACKSPACE")
@@ -327,7 +327,7 @@ class ConsoleIOTests(unittest.TestCase):
                 console.read_key(0.05)
 
         fake_msvcrt.kbhit = lambda: False  # type: ignore[attr-defined]
-        with patch("slider.tui.importlib.import_module", return_value=fake_msvcrt):
+        with patch("slider.tui_console.importlib.import_module", return_value=fake_msvcrt):
             self.assertIsNone(console.read_key(0.01))
 
     def test_windows_vt_console_context_setup_and_restore(self) -> None:
@@ -663,12 +663,17 @@ class TuiWidgetAndLoopTests(unittest.TestCase):
         self.assertTrue(detached_attach)
         self.assertFalse(attach_src.shutdown_called)
 
-        # Snapshot error in attach mode triggers clean detach
+        # Persistent snapshot error in attach mode exits cleanly without claiming server is still running
         err_src = _FakeSource(supports_detach=True)
         err_src.fail_snapshot = True
         err_console = _FakeConsole([])
-        self.assertTrue(
-            run_tui_loop(err_src, console=err_console, silence_logging=False)  # type: ignore[arg-type]
+        self.assertFalse(
+            run_tui_loop(
+                err_src,
+                console=err_console,  # type: ignore[arg-type]
+                silence_logging=False,
+                refresh_interval_s=0.0,
+            )
         )
 
     def test_paged_log_window_handles_more_than_300_logs_with_bounded_ram(self) -> None:

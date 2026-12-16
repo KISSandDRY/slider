@@ -1,5 +1,8 @@
 name: Release
 
+permissions:
+  contents: read
+
 on:
   push:
     tags:
@@ -105,7 +108,7 @@ jobs:
         run: |
           ruff check src tests scripts main.py
           ruff format --check src tests scripts main.py
-          mypy src
+          mypy src scripts
           node --check src/slider/web/*.js
       - name: Run unit tests and doctor diagnostics
         run: |
@@ -168,7 +171,7 @@ jobs:
           path: dist-binaries
           merge-multiple: true
       - name: Build sdist and wheel
-        run: python -m pip install --upgrade pip build && python -m build
+        run: python -m pip install --upgrade pip build twine && python -m build && twine check dist/*
       - name: Smoke-test installed wheel version outside repo
         env:
           EXPECTED_VERSION: ${{ needs.verify-version.outputs.version }}

@@ -731,9 +731,14 @@ class ServerTests(unittest.TestCase):
             transfer_password="let-me-in",
             transfer_timeout=15,
         )
+        from slider.client_info import ClientResolver
         from slider.server import ServerState
 
-        state = ServerState(config=cfg, backend=MockBackend())
+        state = ServerState(
+            config=cfg,
+            backend=MockBackend(),
+            client_resolver=ClientResolver(enable_dns=False),
+        )
         try:
             state.authorize("xf-tok", "203.0.113.10", user_agent="Android")
             state.authorize("xf-tok", "203.0.113.20", user_agent="iPhone")
@@ -1403,7 +1408,13 @@ class ServerTests(unittest.TestCase):
             mode="presentation",
             lock_ip=False,
         )
-        state = ServerState(config=cfg, backend=MockBackend())
+        from slider.client_info import ClientResolver
+
+        state = ServerState(
+            config=cfg,
+            backend=MockBackend(),
+            client_resolver=ClientResolver(enable_dns=False),
+        )
         try:
             # 1. Client opens Remote UI and establishes SSE stream sub1
             self.assertTrue(state.authorize("pres-tok", "203.0.113.55", user_agent="Android"))
@@ -1489,7 +1500,13 @@ class ServerTests(unittest.TestCase):
             mode="presentation",
             lock_ip=False,
         )
-        state = ServerState(config=cfg, backend=MockBackend())
+        from slider.client_info import ClientResolver
+
+        state = ServerState(
+            config=cfg,
+            backend=MockBackend(),
+            client_resolver=ClientResolver(enable_dns=False),
+        )
         try:
             self.assertTrue(state.authorize("fast-tok", "198.51.100.12", user_agent="Android/Chrome"))
             for _ in range(40):
