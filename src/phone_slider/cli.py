@@ -36,6 +36,7 @@ from .network import detect_local_ip, render_terminal_qr
 from .presentation import DeckError, PresentationDeck, PresentationState, load_deck
 from .server import create_server
 from .tls import TlsConfig, TlsError, prepare_tls_config
+from .tray import detect_tray_capability, run_server_with_tray
 from .trust_store import TrustStore
 from .window_info import WindowInspector
 
@@ -190,6 +191,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Do not print a terminal QR code on startup.",
     )
     parser.add_argument(
+        "--tray",
+        action="store_true",
+        help="Show a desktop system-tray icon (requires phone-slider[tray]) and QR popup window while keeping terminal logs and control active.",
+    )
+    parser.add_argument(
         "--no-firewall-check",
         action="store_true",
         help="Skip automatic firewall port opening and firewall checks on startup.",
@@ -280,6 +286,11 @@ def run_doctor(*, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> int:
     has_qrcode_pkg = importlib.util.find_spec("qrcode") is not None
     has_qrencode = shutil.which("qrencode") is not None
     print(f"QR support:      built-in=True, qrcode={has_qrcode_pkg}, qrencode={has_qrencode}")
+    tray_cap = detect_tray_capability()
+    print(
+        f"Desktop tray:    display={tray_cap.has_display}, pystray={tray_cap.has_pystray}, "
+        f"pillow={tray_cap.has_pillow}, tkinter={tray_cap.has_tkinter}"
+    )
     openssl_bin = shutil.which("openssl")
     print(f"TLS support:     openssl={openssl_bin or 'not found (pass --tls-cert/--tls-key)'}")
 
@@ -555,7 +566,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(qr)
 
         print("\nWaiting for connection... Press Ctrl+C to stop.", flush=True)
-        server.serve_forever()
+        if args.tray:
+            run_server_with_tray(server, remote_url=url)
+        else:
+            server.serve_forever()
     except KeyboardInterrupt:
         print("\nShutting down Phone Slider...")
     finally:
