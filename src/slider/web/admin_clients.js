@@ -367,15 +367,16 @@ export function renderFilteredClients({
     }
   });
 
-  // Remove stale nodes not in desiredNodes, then ensure exact order without detaching retained cards.
+  // Remove stale nodes (including initial "Loading..." text nodes) not in desiredNodes,
+  // then ensure exact order without detaching retained cards.
   const desiredSet = new Set(desiredNodes);
-  Array.from(listEl.children).forEach((child) => {
+  Array.from(listEl.childNodes).forEach((child) => {
     if (!desiredSet.has(child)) {
       child.remove();
     }
   });
   desiredNodes.forEach((node, idx) => {
-    const cur = listEl.children[idx];
+    const cur = listEl.childNodes[idx];
     if (cur !== node) {
       listEl.insertBefore(node, cur || null);
     }

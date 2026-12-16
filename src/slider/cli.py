@@ -304,10 +304,11 @@ def _configure_logging(
     verbose: bool,
     log_file: str | None,
     log_buffer: LogBufferHandler | None = None,
-) -> None:
+) -> logging.FileHandler | None:
     resolved = "debug" if verbose else (level_name or "info")
     level = getattr(logging, resolved.upper(), logging.INFO)
     handlers: list[logging.Handler] = [logging.StreamHandler()]
+    file_handler: logging.FileHandler | None = None
     if log_file:
         log_path = Path(log_file).expanduser()
         log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -316,7 +317,8 @@ def _configure_logging(
             with contextlib.suppress(OSError):
                 os.fchmod(fd, 0o600)
             os.close(fd)
-        handlers.append(logging.FileHandler(log_path, encoding="utf-8"))
+        file_handler = logging.FileHandler(log_path, encoding="utf-8")
+        handlers.append(file_handler)
     logging.basicConfig(
         level=level,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -328,6 +330,7 @@ def _configure_logging(
         pkg_logger = logging.getLogger("slider")
         if log_buffer not in pkg_logger.handlers:
             pkg_logger.addHandler(log_buffer)
+    return file_handler
 
 
 def run_doctor(*, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> int:
@@ -423,7 +426,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(raw_argv)
     early_log_buffer = LogBufferHandler()
-    _configure_logging(
+    file_handler = _configure_logging(
         level_name=args.log_level,
         verbose=args.verbose,
         log_file=args.log_file,
@@ -434,6 +437,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     finally:
         logging.getLogger("slider").removeHandler(early_log_buffer)
         early_log_buffer.close()
+        if file_handler is not None:
+            logging.getLogger().removeHandler(file_handler)
+            file_handler.close()
 
 
 def _main_with_parsed_args(

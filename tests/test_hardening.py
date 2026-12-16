@@ -704,6 +704,116 @@ assert.equal(feed.children[0].dataset.seq, "8");
         finally:
             state.close()
 
+    def test_admin_clients_reconciler_removes_initial_loading_text_node(self) -> None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node is not installed")
+        js = r"""
+import assert from "node:assert/strict";
+import { renderFilteredClients } from "./src/slider/web/admin_clients.js";
+
+function makeText(text) {
+  const node = {
+    nodeType: 3,
+    textContent: text,
+    parent: null,
+    remove() {
+      if (!this.parent) return;
+      const i = this.parent.childNodes.indexOf(this);
+      if (i >= 0) this.parent.childNodes.splice(i, 1);
+      this.parent = null;
+    },
+  };
+  return node;
+}
+
+function makeEl(tag) {
+  const el = {
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    className: "",
+    dataset: {},
+    textContent: "",
+    title: "",
+    disabled: false,
+    parent: null,
+    childNodes: [],
+    get children() {
+      return this.childNodes.filter((n) => n.nodeType === 1);
+    },
+    get classList() {
+      return {
+        contains: (c) => el.className.split(/\s+/).includes(c),
+      };
+    },
+    addEventListener() {},
+    querySelector(sel) {
+      if (sel === ".device-meta") {
+        return this.children.find((c) => c.className.includes("device-meta")) || null;
+      }
+      return null;
+    },
+    appendChild(child) {
+      child.remove?.();
+      child.parent = el;
+      el.childNodes.push(child);
+      return child;
+    },
+    insertBefore(child, ref) {
+      child.remove?.();
+      child.parent = el;
+      const idx = ref ? el.childNodes.indexOf(ref) : -1;
+      if (idx >= 0) el.childNodes.splice(idx, 0, child);
+      else el.childNodes.push(child);
+      return child;
+    },
+    remove() {
+      if (!el.parent) return;
+      const i = el.parent.childNodes.indexOf(el);
+      if (i >= 0) el.parent.childNodes.splice(i, 1);
+      el.parent = null;
+    },
+    replaceChildren(...nodes) {
+      el.childNodes.forEach((c) => { c.parent = null; });
+      el.childNodes = [];
+      nodes.forEach((n) => el.appendChild(n));
+    },
+  };
+  return el;
+}
+
+globalThis.document = { createElement: makeEl };
+
+const listEl = makeEl("div");
+listEl.appendChild(makeText("Loading..."));
+assert.equal(listEl.childNodes.length, 1);
+
+renderFilteredClients({
+  listEl,
+  searchEl: { value: "" },
+  clients: [
+    { ip: "192.168.1.20", role: "admin", online: true, ws: true, requests: 3, last_seen_ago_s: 0 },
+  ],
+  activeFilters: new Set(),
+  pendingTransferState: null,
+  adminMode: "first",
+  trustStoreEnabled: true,
+  postAdmin: () => {},
+});
+
+assert.equal(listEl.childNodes.length, 1);
+assert.equal(listEl.childNodes[0].nodeType, 1);
+assert.equal(listEl.childNodes[0].dataset.clientIp, "192.168.1.20");
+"""
+        proc = subprocess.run(
+            [node_bin, "--input-type=module", "-e", js],
+            cwd=str(Path(__file__).resolve().parents[1]),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -45,14 +45,29 @@ class TrustStoreTests(unittest.TestCase):
     def test_default_path_respects_env_and_xdg(self) -> None:
         with patch.dict(os.environ, {"SLIDER_TRUST_STORE": "/tmp/custom-trust.json"}):
             self.assertEqual(default_trust_store_path(), Path("/tmp/custom-trust.json"))
-        with patch.dict(
-            os.environ,
-            {"SLIDER_TRUST_STORE": "", "XDG_CONFIG_HOME": "/tmp/xdg-cfg"},
-            clear=False,
+        with (
+            patch("slider.trust_store.sys.platform", "linux"),
+            patch.dict(
+                os.environ,
+                {"SLIDER_TRUST_STORE": "", "XDG_CONFIG_HOME": "/tmp/xdg-cfg"},
+                clear=False,
+            ),
         ):
             self.assertEqual(
                 default_trust_store_path(),
                 Path("/tmp/xdg-cfg/slider/trusted_devices.json"),
+            )
+        with (
+            patch("slider.trust_store.sys.platform", "win32"),
+            patch.dict(
+                os.environ,
+                {"SLIDER_TRUST_STORE": "", "APPDATA": "/tmp/win-appdata"},
+                clear=False,
+            ),
+        ):
+            self.assertEqual(
+                default_trust_store_path(),
+                Path("/tmp/win-appdata/slider/trusted_devices.json"),
             )
 
 

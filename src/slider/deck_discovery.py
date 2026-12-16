@@ -103,6 +103,8 @@ def _collect_proc_deck_candidates(proc_dir: Path) -> list[Path]:
                     target = os.readlink(fd_entry)
                 except OSError:
                     continue
+                if target.startswith(("\\\\?\\", "//?/")):
+                    target = target[4:]
                 target_path = Path(target)
                 name = target_path.name
                 if name.startswith(".~lock.") and name.endswith("#"):
