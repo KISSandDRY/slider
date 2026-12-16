@@ -27,35 +27,110 @@ if TYPE_CHECKING:
     from .server import PhoneSliderHTTPServer
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_SGR_TOKEN_RE = re.compile(r"(\x1b\[[0-9;]*m)")
 _LOG_LEVEL_CYCLE = ("ALL", "INFO", "WARNING", "ERROR", "DEBUG")
+_TAB_ORDER = ("info", "logs", "clients")
 
 _CSI = "\x1b["
 _RESET = "\x1b[0m"
 _BOLD = "\x1b[1m"
 _DIM = "\x1b[2m"
-_CYAN = "\x1b[36m"
-_BLUE = "\x1b[34m"
+_RED = "\x1b[31m"
 _GREEN = "\x1b[32m"
 _YELLOW = "\x1b[33m"
-_RED = "\x1b[31m"
+_BLUE = "\x1b[34m"
+_MAGENTA = "\x1b[35m"
+_CYAN = "\x1b[36m"
+_BRIGHT_GREEN = "\x1b[92m"
+_BRIGHT_CYAN = "\x1b[96m"
 _BG_ACCENT = "\x1b[44;97m"
-_BG_TAB = "\x1b[48;5;237;97m"
+_BG_TAB = "\x1b[100;97m"
+_BG_BADGE_GREEN = "\x1b[42;30m"
+_BG_BADGE_YELLOW = "\x1b[43;30m"
+_BG_BADGE_RED = "\x1b[41;97m"
+_BG_ROW_SEL = "\x1b[48;5;24;97m"
 
 
 def _strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text)
 
 
+def _ansi_len(text: str) -> int:
+    return len(_strip_ansi(text))
+
+
 def _clip_line(text: str, max_width: int) -> str:
-    """Clip *text* preserving whole characters to fit terminal width safely."""
+    """Clip *text* to *max_width* visible columns while preserving open ANSI styles."""
     if max_width <= 0:
         return ""
-    plain = _strip_ansi(text)
-    if len(plain) <= max_width:
+    if _ansi_len(text) <= max_width:
         return text
-    if plain == text:
-        return text[: max(0, max_width - 1)] + ("…" if max_width > 1 else "")
-    return plain[: max(0, max_width - 1)] + ("…" if max_width > 1 else "")
+    if max_width == 1:
+        return _strip_ansi(text)[:1]
+
+    budget = max_width - 1
+    parts: list[str] = []
+    used = 0
+    saw_ansi = False
+    for chunk in _SGR_TOKEN_RE.split(text):
+        if not chunk:
+            continue
+        if _SGR_TOKEN_RE.fullmatch(chunk):
+            parts.append(chunk)
+            saw_ansi = True
+            continue
+        # Strip non-SGR escapes safely inside visible segments
+        visible = _ANSI_RE.sub("", chunk)
+        rem = budget - used
+        if rem <= 0:
+            break
+        if len(visible) <= rem:
+            parts.append(visible)
+            used += len(visible)
+        else:
+            parts.append(visible[:rem])
+            used += rem
+            break
+    suffix = f"…{_RESET}" if saw_ansi else "…"
+    return "".join(parts) + suffix
+
+
+def _pad_ansi(text: str, target_width: int) -> str:
+    """Clip or right-pad *text* with spaces to exact visible column width."""
+    clipped = _clip_line(text, target_width)
+    pad = max(0, target_width - _ansi_len(clipped))
+    return clipped + (" " * pad)
+
+
+def _box_card(
+    title: str,
+    inner_lines: list[str],
+    outer_width: int,
+    *,
+    unicode_box: bool,
+    border_color: str = _DIM,
+    title_color: str = _CYAN,
+) -> list[str]:
+    """Render a framed rounded/ASCII card with a titled top border."""
+    w = max(12, outer_width)
+    tl, h, tr, v, bl, br = (
+        ("╭", "─", "╮", "│", "╰", "╯") if unicode_box else ("+", "-", "+", "|", "+", "+")
+    )
+    inner_w = w - 4
+    title_text = f" {title} " if title else ""
+    max_title = max(0, w - 4)
+    if len(title_text) > max_title:
+        title_text = title_text[:max_title]
+    top_fill = max(0, w - 3 - len(title_text))
+    top_line = (
+        f"{border_color}{tl}{h}{_RESET}{_BOLD}{title_color}{title_text}{_RESET}"
+        f"{border_color}{h * top_fill}{tr}{_RESET}"
+    )
+    out = [top_line]
+    for line in inner_lines:
+        out.append(f"{border_color}{v}{_RESET} {_pad_ansi(line, inner_w)} {border_color}{v}{_RESET}")
+    out.append(f"{border_color}{bl}{h * (w - 2)}{br}{_RESET}")
+    return out
 
 
 class TuiDataSource(Protocol):
@@ -327,11 +402,22 @@ class _ConsoleIO:
                     return {
                         "H": "UP",
                         "P": "DOWN",
+                        "K": "LEFT",
+                        "M": "RIGHT",
                         "I": "PGUP",
                         "Q": "PGDN",
                         "G": "HOME",
                         "O": "END",
                     }.get(ext)
+                ctrl_map = {
+                    "\t": "TAB",
+                    "\x15": "CTRL_U",
+                    "\x04": "CTRL_D",
+                    "\x02": "CTRL_B",
+                    "\x06": "CTRL_F",
+                }
+                if ch in ctrl_map:
+                    return ctrl_map[ch]
                 if ch in ("\r", "\n"):
                     return "ENTER"
                 if ch in ("\x08", "\x7f"):
@@ -345,7 +431,7 @@ class _ConsoleIO:
 
     @staticmethod
     def parse_posix_keys(raw: bytes) -> list[str]:
-        """Parse a chunk of POSIX terminal bytes (pasted text + ANSI arrow/page sequences)."""
+        """Parse a chunk of POSIX terminal bytes (pasted text + ANSI/SS3/Ctrl sequences)."""
         keys: list[str] = []
         i = 0
         n = len(raw)
@@ -353,14 +439,19 @@ class _ConsoleIO:
             b = raw[i]
             if b == 0x1B:
                 if i + 1 < n and raw[i + 1] == ord("["):
-                    tail = raw[i + 2 : i + 6].decode("ascii", errors="ignore")
+                    tail = raw[i + 2 : i + 8].decode("ascii", errors="ignore")
                     matched = None
                     step = 0
                     for seq, name in (
                         ("A", "UP"),
                         ("B", "DOWN"),
+                        ("C", "RIGHT"),
+                        ("D", "LEFT"),
+                        ("Z", "SHIFT_TAB"),
                         ("5~", "PGUP"),
                         ("6~", "PGDN"),
+                        ("1~", "HOME"),
+                        ("4~", "END"),
                         ("H", "HOME"),
                         ("F", "END"),
                     ):
@@ -372,9 +463,39 @@ class _ConsoleIO:
                         keys.append(matched)
                         i += step
                         continue
+                    # Advance safely past unknown CSI sequence to its final byte (0x40..0x7E)
+                    j = i + 2
+                    while j < n and not (0x40 <= raw[j] <= 0x7E):
+                        j += 1
+                    i = min(n, j + 1)
+                    continue
+                if i + 1 < n and raw[i + 1] == ord("O"):
+                    ss3_map = {
+                        ord("A"): "UP",
+                        ord("B"): "DOWN",
+                        ord("C"): "RIGHT",
+                        ord("D"): "LEFT",
+                        ord("H"): "HOME",
+                        ord("F"): "END",
+                    }
+                    if i + 2 < n and raw[i + 2] in ss3_map:
+                        keys.append(ss3_map[raw[i + 2]])
+                        i += 3
+                        continue
                     i += 2
                     continue
                 keys.append("ESC")
+                i += 1
+                continue
+            ctrl_bytes = {
+                9: "TAB",
+                21: "CTRL_U",
+                4: "CTRL_D",
+                2: "CTRL_B",
+                6: "CTRL_F",
+            }
+            if b in ctrl_bytes:
+                keys.append(ctrl_bytes[b])
                 i += 1
                 continue
             if b in (13, 10):
@@ -461,11 +582,13 @@ class PhoneSliderTUI:
         unicode_blocks: bool | None = None,
     ) -> None:
         self.source = source
-        self.view = initial_view if initial_view in ("info", "logs", "clients") else "info"
+        self.view = initial_view if initial_view in _TAB_ORDER else "info"
         self.log_level = "ALL"
+        self.log_query = ""
         self.log_scroll_offset = 0
         self.selected_client_idx = 0
         self.command_active = False
+        self.search_active = False
         self.command_buf = ""
         self.status_message = ""
         self.status_expires_at = 0.0
@@ -474,8 +597,6 @@ class PhoneSliderTUI:
         self._unicode = _supports_unicode_blocks() if unicode_blocks is None else unicode_blocks
         self._cached_qr_url = ""
         self._cached_qr_lines: list[str] = []
-        self._cached_hotspot_qr_payload = ""
-        self._cached_hotspot_qr_lines: list[str] = []
         self._last_client_count = -1
         self._last_locked_ip = ""
         self._should_exit = False
@@ -488,6 +609,27 @@ class PhoneSliderTUI:
     def set_toast(self, msg: str, *, ttl_s: float = 5.0) -> None:
         self.status_message = msg
         self.status_expires_at = time.monotonic() + ttl_s
+
+    def _step_tab(self, delta: int) -> bool:
+        idx = _TAB_ORDER.index(self.view) if self.view in _TAB_ORDER else 0
+        self.view = _TAB_ORDER[(idx + delta) % len(_TAB_ORDER)]
+        if self.view == "logs":
+            self.log_scroll_offset = 0
+        return True
+
+    def _filter_logs(self, logs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        query = self.log_query.strip().lower()
+        if not query:
+            return logs
+        out: list[dict[str, Any]] = []
+        for entry in logs:
+            haystack = (
+                f"{entry.get('ts', '')} {entry.get('level', '')} "
+                f"{entry.get('logger', '')} {entry.get('message', '')}"
+            ).lower()
+            if query in haystack:
+                out.append(entry)
+        return out
 
     def _get_qr_lines(self, url: str) -> list[str]:
         if not url or self.source.no_qr:
@@ -514,7 +656,10 @@ class PhoneSliderTUI:
 
         try:
             if cmd in ("help", "h", "?"):
-                return "Commands: info|qr, logs [lvl], clients, profile <p>, mute/unmute <ip|all>, ban/unban <ip>, policy <p>, unlock, open, admin, copy, clear, quit"
+                return (
+                    "Commands: info|qr, logs [lvl], filter <txt>, clients, profile <p>, "
+                    "mute/unmute <ip|all>, ban/unban <ip>, policy <p>, unlock, open, admin, copy, clear, quit"
+                )
             if cmd in ("info", "qr"):
                 self.view = "info"
                 return "Switched to Info & QR view."
@@ -528,6 +673,13 @@ class PhoneSliderTUI:
                     else:
                         return f"Unknown log level {args[0]!r}."
                 return f"Showing Logs view ({self.log_level})."
+            if cmd in ("filter", "search"):
+                self.log_query = " ".join(args).strip()
+                self.view = "logs"
+                self.log_scroll_offset = 0
+                if not self.log_query:
+                    return "Cleared log search filter."
+                return f"Filtering logs for {self.log_query!r}."
             if cmd in ("clients", "devices"):
                 self.view = "clients"
                 return "Showing Clients view."
@@ -536,9 +688,10 @@ class PhoneSliderTUI:
                 clients = [
                     c for c in snap.get("clients", []) if c.get("online") and c.get("role") != "host"
                 ]
+                lock_status = snap.get("authorized_ip") or ("Waiting" if snap.get("lock_ip") else "Off")
                 return (
                     f"Profile: {snap.get('profile')} | Online: {len(clients)} "
-                    f"(WS {snap.get('ws_clients', 0)}) | Lock: {snap.get('authorized_ip') or ('Waiting' if snap.get('lock_ip') else 'Off')}"
+                    f"(WS {snap.get('ws_clients', 0)}) | Lock: {lock_status}"
                 )
             if cmd == "profile":
                 if not args:
@@ -595,15 +748,28 @@ class PhoneSliderTUI:
         self, key: str, *, clients_count: int = 0, selected_client: dict[str, Any] | None = None
     ) -> bool:
         """Process a single keystroke; return True when an immediate redraw is needed."""
-        if self.command_active:
+        if self.command_active or self.search_active:
             if key == "ESC":
                 self.command_active = False
+                self.search_active = False
                 self.command_buf = ""
                 return True
             if key == "ENTER":
                 raw = self.command_buf
+                was_search = self.search_active
                 self.command_active = False
+                self.search_active = False
                 self.command_buf = ""
+                if was_search:
+                    self.log_query = raw.strip()
+                    self.view = "logs"
+                    self.log_scroll_offset = 0
+                    self.set_toast(
+                        f"Log filter: {self.log_query!r}"
+                        if self.log_query
+                        else "Cleared log search filter."
+                    )
+                    return True
                 msg = self.execute_command(raw)
                 if msg:
                     self.set_toast(msg)
@@ -616,22 +782,43 @@ class PhoneSliderTUI:
                 return True
             return False
 
-        if key in (":", "/"):
+        if key == ":":
             self.command_active = True
+            self.search_active = False
             self.command_buf = ""
             return True
+        if key == "/":
+            self.search_active = True
+            self.command_active = False
+            self.command_buf = self.log_query
+            return True
+        if key == "ESC" and self.view == "logs" and self.log_query:
+            self.log_query = ""
+            self.log_scroll_offset = 0
+            self.set_toast("Cleared log search filter.")
+            return True
+
+        # Tab navigation via Arrows, Tab/Shift-Tab, Vim h/l, or number/letter direct keys
+        if key in ("LEFT", "SHIFT_TAB", "h", "H"):
+            return self._step_tab(-1)
+        if key in ("RIGHT", "TAB", "l", "L"):
+            return self._step_tab(1)
         if key in ("1", "i", "I"):
             self.view = "info"
             return True
-        if key in ("2", "l", "L"):
+        if key == "2":
             self.view = "logs"
             self.log_scroll_offset = 0
             return True
         if key in ("3", "c", "C"):
             self.view = "clients"
             return True
+
         if key in ("o", "O"):
             self.set_toast(self.execute_command("open"))
+            return True
+        if key in ("a", "A"):
+            self.set_toast(self.execute_command("admin"))
             return True
         if key in ("u", "U"):
             self.set_toast(self.execute_command("copy"))
@@ -659,38 +846,55 @@ class PhoneSliderTUI:
             if key in ("x", "X"):
                 self.set_toast(self.execute_command("clear"))
                 return True
-            if key == "UP":
+            if key in ("UP", "k"):
                 self.log_scroll_offset += 1
                 return True
-            if key == "DOWN":
+            if key in ("DOWN", "j"):
                 self.log_scroll_offset = max(0, self.log_scroll_offset - 1)
                 return True
-            if key == "PGUP":
+            if key in ("PGUP", "K", "CTRL_U"):
                 self.log_scroll_offset += 10
                 return True
-            if key == "PGDN":
+            if key in ("PGDN", "J", "CTRL_D"):
                 self.log_scroll_offset = max(0, self.log_scroll_offset - 10)
                 return True
-            if key == "END":
+            if key == "CTRL_B":
+                self.log_scroll_offset += 20
+                return True
+            if key == "CTRL_F":
+                self.log_scroll_offset = max(0, self.log_scroll_offset - 20)
+                return True
+            if key in ("HOME", "g"):
+                self.log_scroll_offset = 10**9
+                return True
+            if key in ("END", "G"):
                 self.log_scroll_offset = 0
                 return True
 
         if self.view == "clients":
-            if key == "UP" and clients_count > 0:
+            if key in ("UP", "k") and clients_count > 0:
                 self.selected_client_idx = max(0, self.selected_client_idx - 1)
                 return True
-            if key == "DOWN" and clients_count > 0:
+            if key in ("DOWN", "j") and clients_count > 0:
                 self.selected_client_idx = min(clients_count - 1, self.selected_client_idx + 1)
+                return True
+            if key in ("HOME", "g") and clients_count > 0:
+                self.selected_client_idx = 0
+                return True
+            if key in ("END", "G") and clients_count > 0:
+                self.selected_client_idx = clients_count - 1
                 return True
             if key in ("m", "M") and selected_client and selected_client.get("ip"):
                 ip = str(selected_client["ip"])
                 target_muted = not bool(selected_client.get("muted"))
-                self.set_toast(self.execute_command(f"{'mute' if target_muted else 'unmute'} {ip}"))
+                cmd_name = "mute" if target_muted else "unmute"
+                self.set_toast(self.execute_command(f"{cmd_name} {ip}"))
                 return True
             if key in ("x", "X") and selected_client and selected_client.get("ip"):
                 ip = str(selected_client["ip"])
                 target_banned = not bool(selected_client.get("banned"))
-                self.set_toast(self.execute_command(f"{'ban' if target_banned else 'unban'} {ip}"))
+                cmd_name = "ban" if target_banned else "unban"
+                self.set_toast(self.execute_command(f"{cmd_name} {ip}"))
                 return True
 
         return False
@@ -705,12 +909,14 @@ class PhoneSliderTUI:
     ) -> str:
         """Render one complete ANSI screen frame sized to *width* x *height*."""
         h = "─" if self._unicode else "-"
+        dot_on = "●" if self._unicode else "*"
+        dot_off = "○" if self._unicode else "o"
         clients = [c for c in snap.get("clients", []) if isinstance(c, dict)]
         online_remote = sum(1 for c in clients if c.get("online") and c.get("role") != "host")
         ws_count = int(snap.get("ws_clients", 0))
         locked_ip = str(snap.get("authorized_ip") or "")
 
-        # Surface automatic connect notices without stealing the QR screen
+        # Surface automatic connect notices without stealing the Info/QR screen
         if self._last_locked_ip != locked_ip and locked_ip:
             self.set_toast(f"Device connected & locked: {locked_ip}", ttl_s=6.0)
         elif self._last_client_count >= 0 and online_remote > self._last_client_count:
@@ -719,28 +925,47 @@ class PhoneSliderTUI:
         self._last_client_count = online_remote
 
         lines: list[str] = []
+        profile_name = str(snap.get("profile", "?")).upper()
+        backend_name = str(snap.get("backend", "?"))
+        if online_remote:
+            conn_badge = (
+                f"{_BG_BADGE_GREEN}{_BOLD} {dot_on} {online_remote} ONLINE (WS {ws_count}) {_RESET}"
+            )
+        else:
+            conn_badge = f"{_DIM}{dot_off} Waiting (0 online){_RESET}"
+
         top_title = (
-            f"{_BG_ACCENT} Phone Slider v{__version__} {_RESET} "
-            f"{_BOLD}{snap.get('profile', '?')}{_RESET} | backend:{snap.get('backend', '?')} | "
-            f"{_GREEN if online_remote else _DIM}{online_remote} online (WS {ws_count}){_RESET}"
+            f"{_BG_ACCENT}{_BOLD} Phone Slider v{__version__} {_RESET} "
+            f"{_CYAN}{_BOLD}[{profile_name}]{_RESET} "
+            f"{_DIM}·{_RESET} {backend_name}  "
+            f"{conn_badge}"
         )
         lines.append(_clip_line(top_title, width))
 
         def _tab(tab_id: str, label: str) -> str:
             if self.view == tab_id:
-                return f"{_BG_ACCENT} {label} {_RESET}"
+                return f"{_BG_ACCENT}{_BOLD} {label} {_RESET}"
             return f"{_BG_TAB} {label} {_RESET}"
 
         log_count = snap.get("log_count", len(logs))
-        tabs_line = (
+        log_tab_suffix = f" ({log_count})" if not self.log_query else f" ({log_count}·/)"
+        tabs_left = (
             f"{_tab('info', '1 Info/QR')}  "
-            f"{_tab('logs', f'2 Logs ({log_count})')}  "
+            f"{_tab('logs', f'2 Logs{log_tab_suffix}')}  "
             f"{_tab('clients', f'3 Clients ({len(clients)})')}"
         )
-        lines.append(tabs_line)
+        tab_cue = (
+            f"{_DIM}◀ h/←  Tabs  l/→ ▶{_RESET}"
+            if self._unicode
+            else f"{_DIM}< h/Left Tabs l/Right >{_RESET}"
+        )
+        gap = width - _ansi_len(tabs_left) - _ansi_len(tab_cue)
+        if gap >= 2:
+            lines.append(tabs_left + (" " * gap) + tab_cue)
+        else:
+            lines.append(_clip_line(tabs_left, width))
         lines.append(_DIM + (h * width) + _RESET)
 
-        # Reserve header (3) + footer bar (2 or 3 if toast)
         now = time.monotonic()
         active_toast = (
             self.status_message if (self.status_message and now < self.status_expires_at) else ""
@@ -761,58 +986,73 @@ class PhoneSliderTUI:
 
         lines.append(_DIM + (h * width) + _RESET)
         if active_toast:
-            lines.append(_clip_line(f"{_YELLOW}> {active_toast}{_RESET}", width))
+            lines.append(_clip_line(f"{_YELLOW}{_BOLD}{dot_on} {active_toast}{_RESET}", width))
 
         if self.command_active:
-            prompt_txt = _clip_line(f"{_BOLD}{_CYAN}:{_RESET} {self.command_buf}_", width)
-            lines.append(prompt_txt)
+            left_p = f"{_BOLD}{_CYAN}:{_RESET} {self.command_buf}█"
+            right_p = f"{_DIM}Enter Run · Esc Cancel · :help{_RESET}"
+            p_gap = width - _ansi_len(left_p) - _ansi_len(right_p)
+            lines.append(left_p + (" " * p_gap) + right_p if p_gap >= 2 else _clip_line(left_p, width))
+        elif self.search_active:
+            left_p = f"{_BOLD}{_YELLOW}/{_RESET} {self.command_buf}█"
+            right_p = f"{_DIM}Enter Filter Logs · Esc Cancel{_RESET}"
+            p_gap = width - _ansi_len(left_p) - _ansi_len(right_p)
+            lines.append(left_p + (" " * p_gap) + right_p if p_gap >= 2 else _clip_line(left_p, width))
         else:
-            detach_hint = "  [d] Detach  [q] Detach" if self.source.supports_detach else "  [q] Quit"
+            detach_hint = " · [d/q] Detach" if self.source.supports_detach else " · [q] Quit"
             if self.view == "logs":
-                hints = f"[1] Info/QR  [3] Clients  [f] Filter:{self.log_level}  [Up/Dn] Scroll  [x] Clear  [:] Cmd{detach_hint}"
+                hints = (
+                    f"[←/→ h/l] Tabs · [j/k] Scroll · [g/G] Top/Live · [^u/^d] Page · "
+                    f"[f] Lvl:{self.log_level} · [/] Search · [x] Clear{detach_hint}"
+                )
             elif self.view == "clients":
-                hints = f"[1] Info/QR  [2] Logs  [Up/Dn] Select  [m] Mute  [x] Ban  [:] Cmd{detach_hint}"
+                hints = (
+                    f"[←/→ h/l] Tabs · [j/k] Select · [g/G] Top/End · [m] Mute · [x] Ban · "
+                    f"[:] Cmd{detach_hint}"
+                )
             else:
-                hints = f"[2/l] Logs  [3/c] Clients  [o] Open  [u] Copy URL  [:] Cmd{detach_hint}"
+                hints = (
+                    f"[←/→ h/l] Tabs · [1-3] Jump · [o] Open · [a] Admin · [u] Copy URL · "
+                    f"[:] Cmd · [/] Logs{detach_hint}"
+                )
             lines.append(_clip_line(f"{_DIM}{hints}{_RESET}", width))
 
-        rendered = "\x1b[H" + "\n".join(f"{line}\x1b[K" for line in lines[:height]) + "\x1b[J"
-        return rendered
+        return "\x1b[H" + "\n".join(f"{line}\x1b[K" for line in lines[:height]) + "\x1b[J"
 
-    def _render_info_view(self, width: int, body_height: int, snap: dict[str, Any]) -> list[str]:
+    def _build_session_info_lines(self, snap: dict[str, Any]) -> list[str]:
         remote_url = str(snap.get("invite_url") or self.source.remote_url)
         admin_url = f"{remote_url.rstrip('/')}/admin"
         lock_enabled = bool(snap.get("lock_ip", True))
         locked_ip = str(snap.get("authorized_ip") or "")
-        lock_str = (
-            f"IP Lock ({locked_ip or 'waiting for 1st phone'})"
-            if lock_enabled
-            else "Multi-device (--no-ip-lock)"
-        )
-        tls_fp = str(snap.get("tls_sha256") or "")
+        dot_on = "●" if self._unicode else "*"
+        dot_wait = "◐" if self._unicode else "~"
+        if lock_enabled and locked_ip:
+            lock_str = f"{_GREEN}{dot_on} Locked to {locked_ip}{_RESET}"
+        elif lock_enabled:
+            lock_str = f"{_YELLOW}{dot_wait} Waiting for 1st phone{_RESET}"
+        else:
+            lock_str = f"{_CYAN}{dot_on} Multi-device (--no-ip-lock){_RESET}"
 
+        tls_fp = str(snap.get("tls_sha256") or "")
+        join_policy = snap.get("join_policy", "allow")
+        admin_mode = snap.get("admin_mode", "first")
         out: list[str] = [
-            _clip_line(f"{_BOLD}Remote URL:{_RESET}  {_CYAN}{remote_url}{_RESET}", width),
-            _clip_line(f"{_BOLD}Admin URL:{_RESET}   {_BLUE}{admin_url}{_RESET}", width),
-            _clip_line(
-                f"{_BOLD}Security:{_RESET}    {lock_str} | Join: {snap.get('join_policy', 'allow')} | Admin: {snap.get('admin_mode', 'first')}",
-                width,
-            ),
+            f"{_BOLD}Remote URL:{_RESET}  {_BRIGHT_CYAN}{remote_url}{_RESET}",
+            f"{_BOLD}Admin URL:{_RESET}   {_BLUE}{admin_url}{_RESET}",
+            f"{_BOLD}IP Lock:{_RESET}     {lock_str}",
+            f"{_BOLD}Access:{_RESET}      Join={join_policy}  ·  Admin={admin_mode}",
         ]
         if tls_fp:
-            out.append(_clip_line(f"{_BOLD}TLS SHA-256:{_RESET} {tls_fp}", width))
+            out.append(f"{_BOLD}TLS SHA-256:{_RESET} {_DIM}{tls_fp}{_RESET}")
         hs = snap.get("hotspot") or (
             {"ssid": self.source.hotspot_ssid, "password": self.source.hotspot_password}
             if self.source.hotspot_ssid
             else None
         )
         if isinstance(hs, dict) and hs.get("ssid"):
-            out.append(
-                _clip_line(
-                    f"{_BOLD}Hotspot:{_RESET}     SSID={hs.get('ssid')} | AP={hs.get('ap_ip', '')}",
-                    width,
-                )
-            )
+            hs_ssid = hs.get("ssid")
+            hs_ap = hs.get("ap_ip", "")
+            out.append(f"{_BOLD}Hotspot:{_RESET}     SSID={hs_ssid}  ·  AP={hs_ap}")
 
         pres = snap.get("presentation")
         win = snap.get("window") or {}
@@ -821,35 +1061,120 @@ class PhoneSliderTUI:
             s_cur = pres.get("current_slide", 1)
             slide_info = f"Slide {s_cur}/{s_tot}" if s_tot else f"Slide {s_cur}"
             win_title = str(win.get("title") or pres.get("deck") or "").strip()
-            out.append(
-                _clip_line(
-                    f"{_BOLD}Deck/Focus:{_RESET}  {slide_info}"
-                    + (f" — {win_title}" if win_title else ""),
-                    width,
-                )
-            )
+            dash = "—" if self._unicode else "-"
+            focus_txt = f"{slide_info} {dash} {win_title}" if win_title else slide_info
+            out.append(f"{_BOLD}Deck/Focus:{_RESET}  {focus_txt}")
+        return out
 
-        out.append("")
+    def _render_info_view(self, width: int, body_height: int, snap: dict[str, Any]) -> list[str]:
+        remote_url = str(snap.get("invite_url") or self.source.remote_url)
+        info_lines = self._build_session_info_lines(snap)
         qr_lines = self._get_qr_lines(remote_url)
-        avail_qr_rows = max(0, body_height - len(out))
+
         if self.source.no_qr:
-            out.append(_clip_line(f"{_DIM}QR display disabled (--no-qr).{_RESET}", width))
-        elif not qr_lines:
-            out.append(
-                _clip_line(f"{_YELLOW}QR unavailable (URL exceeds encoder capacity).{_RESET}", width)
+            card = _box_card(
+                "Connection & Session",
+                [*info_lines, "", f"{_DIM}QR display disabled (--no-qr).{_RESET}"],
+                width,
+                unicode_box=self._unicode,
             )
-        elif avail_qr_rows < len(qr_lines):
-            out.append(
-                _clip_line(
-                    f"{_YELLOW}Terminal height too small for full QR ({len(qr_lines)} rows needed, {avail_qr_rows} free). Enlarge window or press [o].{_RESET}",
-                    width,
+            return card
+
+        if not qr_lines:
+            card = _box_card(
+                "Connection & Session",
+                [
+                    *info_lines,
+                    "",
+                    f"{_YELLOW}QR unavailable (URL exceeds encoder capacity).{_RESET}",
+                ],
+                width,
+                unicode_box=self._unicode,
+            )
+            return card
+
+        qr_inner_w = max(len(line) for line in qr_lines)
+        qr_card_w = qr_inner_w + 4
+        # Side-by-side cards only when left card can show the full Remote URL cleanly without clipping
+        min_left_w = max(56, len(remote_url) + 18)
+        if width >= qr_card_w + min_left_w + 2 and body_height >= len(qr_lines) + 2:
+            left_w = width - qr_card_w - 2
+            left_card = _box_card(
+                "Connection & Session",
+                info_lines,
+                left_w,
+                unicode_box=self._unicode,
+            )
+            right_card = _box_card(
+                "Scan on Phone",
+                qr_lines,
+                qr_card_w,
+                unicode_box=self._unicode,
+                title_color=_GREEN,
+            )
+            action_rows = [
+                f"{_BOLD}[←/→ h/l]{_RESET} Switch Tabs   {_BOLD}[1..3]{_RESET} Jump Tab",
+                f"{_BOLD}[o]{_RESET} Open Remote         {_BOLD}[a]{_RESET} Open Admin",
+                f"{_BOLD}[u]{_RESET} Copy URL            {_BOLD}[/]{_RESET} Search Logs",
+                f"{_BOLD}[:]{_RESET} Run Command         {_BOLD}[{'d/q' if self.source.supports_detach else 'q'}]{_RESET} {'Detach' if self.source.supports_detach else 'Quit'}",
+            ]
+            if len(right_card) >= len(left_card) + len(action_rows) + 3:
+                left_card.append("")
+                left_card.extend(
+                    _box_card(
+                        "Quick Actions",
+                        action_rows,
+                        left_w,
+                        unicode_box=self._unicode,
+                        title_color=_YELLOW,
+                    )
                 )
+            rows = max(len(left_card), len(right_card))
+            combined: list[str] = []
+            blank_left = " " * left_w
+            for r in range(rows):
+                l_part = _pad_ansi(left_card[r], left_w) if r < len(left_card) else blank_left
+                r_part = right_card[r] if r < len(right_card) else ""
+                combined.append(f"{l_part}  {r_part}".rstrip())
+            return combined
+
+        avail_qr_rows = max(0, body_height - (len(info_lines) + 4))
+        if avail_qr_rows < len(qr_lines):
+            hint = (
+                f"Terminal height too small for full QR ({len(qr_lines)} rows needed) — press [o] Open"
             )
-        else:
-            qr_width = max(len(line) for line in qr_lines)
-            left_pad = " " * max(0, (width - qr_width) // 2)
-            for qline in qr_lines:
-                out.append(_clip_line(f"{left_pad}{qline}", width))
+            card_title = (
+                f"Connection & Session · {hint}"
+                if len(info_lines) + 2 >= body_height
+                else "Connection & Session"
+            )
+            out = _box_card(
+                card_title,
+                info_lines,
+                width,
+                unicode_box=self._unicode,
+            )
+            if len(out) < body_height:
+                out.append(_clip_line(f"{_YELLOW}{hint}{_RESET}", width))
+            return out
+
+        out = _box_card(
+            "Connection & Session",
+            info_lines,
+            width,
+            unicode_box=self._unicode,
+        )
+
+        qr_box = _box_card(
+            "Scan QR Code",
+            qr_lines,
+            min(width, qr_card_w),
+            unicode_box=self._unicode,
+            title_color=_GREEN,
+        )
+        left_pad = " " * max(0, (width - min(width, qr_card_w)) // 2)
+        for qline in qr_box:
+            out.append(_clip_line(f"{left_pad}{qline}", width))
         return out
 
     def _render_logs_view(self, width: int, body_height: int, logs: list[dict[str, Any]]) -> list[str]:
@@ -860,51 +1185,86 @@ class PhoneSliderTUI:
             "ERROR": _RED,
             "CRITICAL": _RED,
         }
-        header = _clip_line(
-            f"{_BOLD}Server Logs{_RESET} (filter: {_CYAN}{self.log_level}{_RESET}, entries: {len(logs)}, "
-            + ("auto-scroll" if self.log_scroll_offset == 0 else f"paused +{self.log_scroll_offset}")
-            + ")",
-            width,
+        filtered = self._filter_logs(logs)
+        pills = []
+        for lvl in _LOG_LEVEL_CYCLE:
+            short = {"ALL": "ALL", "INFO": "INF", "WARNING": "WRN", "ERROR": "ERR", "DEBUG": "DBG"}[lvl]
+            if lvl == self.log_level:
+                pills.append(f"{_BG_ACCENT}{_BOLD} {short} {_RESET}")
+            else:
+                pills.append(f"{_DIM}[{short}]{_RESET}")
+        lvl_bar = " ".join(pills)
+        query_chip = f"  {_BG_BADGE_YELLOW} /{self.log_query} {_RESET}" if self.log_query else ""
+        tail_badge = (
+            f"{_BRIGHT_GREEN}● LIVE{_RESET}"
+            if self.log_scroll_offset == 0
+            else f"{_YELLOW}⏸ +{self.log_scroll_offset}{_RESET}"
         )
-        list_rows = max(1, body_height - 1)
-        if not logs:
-            return [header, f"{_DIM}No log entries matching '{self.log_level}' yet.{_RESET}"]
+        left_hdr = f"{_BOLD}Server Logs{_RESET}  {lvl_bar}{query_chip}  {_DIM}({len(filtered)}){_RESET}"
+        hdr_gap = width - _ansi_len(left_hdr) - _ansi_len(tail_badge)
+        header = (
+            left_hdr + (" " * hdr_gap) + tail_badge
+            if hdr_gap >= 2
+            else _clip_line(f"{left_hdr} {tail_badge}", width)
+        )
 
-        total = len(logs)
+        list_rows = max(1, body_height - 1)
+        if not filtered:
+            if self.log_query:
+                empty_msg = f"No log entries matching level={self.log_level!r} and /{self.log_query}. Press [Esc] to clear search."
+            else:
+                empty_msg = f"No log entries matching '{self.log_level}' yet."
+            return [header, f"{_DIM}{empty_msg}{_RESET}"]
+
+        total = len(filtered)
         max_offset = max(0, total - list_rows)
         self.log_scroll_offset = min(self.log_scroll_offset, max_offset)
         end_idx = total - self.log_scroll_offset
         start_idx = max(0, end_idx - list_rows)
         out = [header]
-        for entry in logs[start_idx:end_idx]:
-            ts = entry.get("ts", "")
+        for entry in filtered[start_idx:end_idx]:
+            ts = str(entry.get("ts", ""))
             lvl = str(entry.get("level", "INFO"))
-            mod = entry.get("logger", "")
-            msg = entry.get("message", "")
+            mod = str(entry.get("logger", "") or "-")
+            msg = str(entry.get("message", ""))
             clr = level_colors.get(lvl, "")
-            line = f"{_DIM}{ts}{_RESET} {clr}[{lvl}]{_RESET} {mod}: {msg}"
+            lvl_tag = f"[{lvl[:5]:5s}]"
+            line = f"{_DIM}{ts:8s}{_RESET} {clr}{lvl_tag}{_RESET} {_CYAN}{mod[:13]:13s}{_RESET} {msg}"
             out.append(_clip_line(line, width))
         return out
 
     def _render_clients_view(
         self, width: int, body_height: int, clients: list[dict[str, Any]]
     ) -> list[str]:
+        muted_n = sum(1 for c in clients if c.get("muted"))
+        banned_n = sum(1 for c in clients if c.get("banned"))
         header = _clip_line(
-            f"{_BOLD}Clients ({len(clients)}){_RESET} — Use Up/Down + [m] Mute + [x] Ban", width
+            f"{_BOLD}Clients ({len(clients)}){_RESET}  "
+            f"{_YELLOW}muted:{muted_n}{_RESET}  {_RED}banned:{banned_n}{_RESET}  "
+            f"{_DIM}— j/k/Up/Down Select · m Mute · x Ban{_RESET}",
+            width,
         )
         if not clients:
             return [header, f"{_DIM}No connected or observed clients yet.{_RESET}"]
 
+        h_line = "─" if self._unicode else "-"
+        col_hdr = _clip_line(
+            f"{_DIM}  {'IP Address':15s} {'Hostname':14s} {'MAC Address':17s} "
+            f"{'Link':5s} {'Role':6s} {'Flags':11s} {'Last Action'}{_RESET}",
+            width,
+        )
+        list_rows = max(1, body_height - 3)
         self.selected_client_idx = max(0, min(self.selected_client_idx, len(clients) - 1))
-        list_rows = max(1, body_height - 1)
         start_idx = max(0, self.selected_client_idx - list_rows + 1)
         end_idx = min(len(clients), start_idx + list_rows)
-        out = [header]
+        out = [header, col_hdr, _DIM + (h_line * min(width, 90)) + _RESET]
+        arrow = "▶" if self._unicode else ">"
         for idx in range(start_idx, end_idx):
             c = clients[idx]
-            prefix = ">" if idx == self.selected_client_idx else " "
+            is_sel = idx == self.selected_client_idx
+            prefix = arrow if is_sel else " "
             ip = str(c.get("ip", "?"))
-            host = str(c.get("hostname") or "")
+            host = str(c.get("hostname") or "-")
             mac = str(c.get("mac") or "-")
             role = str(c.get("role", "client"))
             online = bool(c.get("online"))
@@ -918,11 +1278,17 @@ class PhoneSliderTUI:
                 flags.append("TRUSTED")
             flag_str = ",".join(flags) if flags else "OK"
             last_act = str(c.get("last_action") or "-")
-            row = f"{prefix} {ip:15s} {host[:14]:14s} {mac:17s} {tx:4s} {role:6s} {flag_str:10s} {last_act}"
-            if idx == self.selected_client_idx:
-                out.append(_clip_line(f"{_BOLD}{_CYAN}{row}{_RESET}", width))
+            row = f"{prefix} {ip:15s} {host[:14]:14s} {mac:17s} {tx:5s} {role:6s} {flag_str:11s} {last_act}"
+            if is_sel:
+                out.append(_clip_line(f"{_BG_ROW_SEL}{_BOLD}{row}{_RESET}", width))
+            elif c.get("banned"):
+                out.append(_clip_line(f"{_RED}{row}{_RESET}", width))
+            elif c.get("muted"):
+                out.append(_clip_line(f"{_YELLOW}{row}{_RESET}", width))
+            elif online:
+                out.append(_clip_line(f"{_GREEN}{row}{_RESET}", width))
             else:
-                out.append(_clip_line(row, width))
+                out.append(_clip_line(f"{_DIM}{row}{_RESET}", width))
         return out
 
 

@@ -137,7 +137,7 @@ python main.py --log-level debug --log-file phone-slider.log
 # Show a desktop tray icon + clickable QR window (terminal TUI/logs & commands remain active)
 python main.py --tray
 
-# Interactive TUI options (auto-enabled on interactive terminals)
+# Interactive TUI options (auto-enabled on interactive terminals; navigate with ←/→ Arrows, Tab, or Vim h/j/k/l/g/G + '/' log filter)
 python main.py --view logs                # Start directly on Logs tab (or --plain / --no-tui for classic stream)
 
 # Detached background daemon + second-terminal CLI control (Linux & Windows)

@@ -248,18 +248,63 @@ class DirectStateSourceTests(unittest.TestCase):
 
 class ConsoleIOTests(unittest.TestCase):
     def test_parse_posix_keys_sequences_utf8_and_pasted_commands(self) -> None:
-        raw = b":profile remote\r\x1b[A\x1b[B\x1b[5~\x1b[6~\x1b[H\x1b[F\x1b\x7f" + "ж".encode()
+        raw = (
+            b":profile remote\r"
+            b"\x1b[A\x1b[B\x1b[C\x1b[D\x1b[Z\x1b[5~\x1b[6~\x1b[H\x1b[F\x1b[1~\x1b[4~"
+            b"\x1bOC\x1bOD\x1b[1;5D\x1b\t\x15\x04\x02\x06\x7f" + "ж".encode()
+        )
         keys = _ConsoleIO.parse_posix_keys(raw)
         self.assertEqual(keys[:15], list(":profile remote"))
         self.assertEqual(keys[15], "ENTER")
         self.assertEqual(
             keys[16:],
-            ["UP", "DOWN", "PGUP", "PGDN", "HOME", "END", "ESC", "BACKSPACE", "ж"],
+            [
+                "UP",
+                "DOWN",
+                "RIGHT",
+                "LEFT",
+                "SHIFT_TAB",
+                "PGUP",
+                "PGDN",
+                "HOME",
+                "END",
+                "HOME",
+                "END",
+                "RIGHT",
+                "LEFT",
+                "ESC",
+                "TAB",
+                "CTRL_U",
+                "CTRL_D",
+                "CTRL_B",
+                "CTRL_F",
+                "BACKSPACE",
+                "ж",
+            ],
         )
 
     def test_read_key_windows_mocked_msvcrt(self) -> None:
         fake_msvcrt = types.ModuleType("msvcrt")
-        seq = iter(["a", "\r", "\x08", "\x1b", "\xe0", "H", "\x00", "Q", "\x03"])
+        seq = iter(
+            [
+                "a",
+                "\r",
+                "\x08",
+                "\x1b",
+                "\t",
+                "\x15",
+                "\x04",
+                "\xe0",
+                "H",
+                "\xe0",
+                "K",
+                "\xe0",
+                "M",
+                "\x00",
+                "Q",
+                "\x03",
+            ]
+        )
         fake_msvcrt.kbhit = lambda: True  # type: ignore[attr-defined]
         fake_msvcrt.getwch = lambda: next(seq)  # type: ignore[attr-defined]
 
@@ -269,7 +314,12 @@ class ConsoleIOTests(unittest.TestCase):
             self.assertEqual(console.read_key(0.05), "ENTER")
             self.assertEqual(console.read_key(0.05), "BACKSPACE")
             self.assertEqual(console.read_key(0.05), "ESC")
+            self.assertEqual(console.read_key(0.05), "TAB")
+            self.assertEqual(console.read_key(0.05), "CTRL_U")
+            self.assertEqual(console.read_key(0.05), "CTRL_D")
             self.assertEqual(console.read_key(0.05), "UP")
+            self.assertEqual(console.read_key(0.05), "LEFT")
+            self.assertEqual(console.read_key(0.05), "RIGHT")
             self.assertEqual(console.read_key(0.05), "PGDN")
             with self.assertRaises(KeyboardInterrupt):
                 console.read_key(0.05)
@@ -300,13 +350,18 @@ class TuiWidgetAndLoopTests(unittest.TestCase):
         src = _FakeSource()
         tui = PhoneSliderTUI(src, unicode_blocks=True)
 
-        # Tall terminal fits full QR and hotspot details
-        frame = _strip_ansi(tui.render_frame(width=100, height=45, snap=src.snap, logs=src.logs))
+        # Tall wide terminal fits side-by-side cards (Session + Scan on Phone QR)
+        frame = _strip_ansi(tui.render_frame(width=130, height=45, snap=src.snap, logs=src.logs))
         self.assertIn("https://192.168.1.5:41458/tok", frame)
         self.assertIn("TLS SHA-256: AA:BB:CC", frame)
         self.assertIn("Hotspot:     SSID=SliderAP", frame)
         self.assertIn("Slide 2/10 — Demo Presentation", frame)
+        self.assertIn("Scan on Phone", frame)
         self.assertIn("█", frame)
+
+        # Narrow stacked layout also fits full QR without clipping URL
+        narrow = _strip_ansi(tui.render_frame(width=82, height=45, snap=src.snap, logs=src.logs))
+        self.assertIn("Scan QR Code", narrow)
 
         # Short terminal triggers fallback instead of truncating QR modules
         small = _strip_ansi(tui.render_frame(width=90, height=14, snap=src.snap, logs=src.logs))
@@ -373,6 +428,68 @@ class TuiWidgetAndLoopTests(unittest.TestCase):
         tui.execute_command("info")
         no_qr_frame = _strip_ansi(tui.render_frame(width=80, height=24, snap=src.snap, logs=src.logs))
         self.assertIn("QR display disabled", no_qr_frame)
+
+    def test_vim_keys_arrow_tabs_and_log_search_filter(self) -> None:
+        src = _FakeSource()
+        opened: list[str] = []
+        tui = PhoneSliderTUI(src, browser_opener=opened.append, unicode_blocks=True)
+
+        # Arrow, Tab, and Vim h/l cycle cleanly across tabs
+        self.assertEqual(tui.view, "info")
+        self.assertTrue(tui.handle_key("RIGHT"))
+        self.assertEqual(tui.view, "logs")
+        self.assertTrue(tui.handle_key("TAB"))
+        self.assertEqual(tui.view, "clients")
+        self.assertTrue(tui.handle_key("l"))
+        self.assertEqual(tui.view, "info")
+        self.assertTrue(tui.handle_key("LEFT"))
+        self.assertEqual(tui.view, "clients")
+        self.assertTrue(tui.handle_key("SHIFT_TAB"))
+        self.assertEqual(tui.view, "logs")
+        self.assertTrue(tui.handle_key("h"))
+        self.assertEqual(tui.view, "info")
+
+        # Hotkey 'a' opens admin console URL
+        self.assertTrue(tui.handle_key("a"))
+        self.assertEqual(opened, [src.admin_url])
+
+        # Vim scrolling in Logs view (k/j/CTRL_U/CTRL_D/g/G) + /search prompt
+        tui.handle_key("2")
+        tui.handle_key("k")
+        self.assertEqual(tui.log_scroll_offset, 1)
+        tui.handle_key("CTRL_U")
+        self.assertEqual(tui.log_scroll_offset, 11)
+        tui.handle_key("CTRL_D")
+        self.assertEqual(tui.log_scroll_offset, 1)
+        tui.handle_key("j")
+        self.assertEqual(tui.log_scroll_offset, 0)
+        tui.handle_key("g")
+        self.assertGreater(tui.log_scroll_offset, 0)
+        tui.handle_key("G")
+        self.assertEqual(tui.log_scroll_offset, 0)
+
+        for key in [*"/Warn", "ENTER"]:
+            tui.handle_key(key)
+        self.assertEqual(tui.log_query, "Warn")
+        filtered = _strip_ansi(tui.render_frame(width=100, height=24, snap=src.snap, logs=src.logs))
+        self.assertIn("Warn line", filtered)
+        self.assertNotIn("Err line", filtered)
+
+        # ESC clears active search filter inside logs view
+        self.assertTrue(tui.handle_key("ESC"))
+        self.assertEqual(tui.log_query, "")
+
+        # Vim navigation inside Clients view (j/k/g/G)
+        tui.handle_key("RIGHT")
+        self.assertEqual(tui.view, "clients")
+        self.assertTrue(tui.handle_key("j", clients_count=2))
+        self.assertEqual(tui.selected_client_idx, 1)
+        self.assertTrue(tui.handle_key("k", clients_count=2))
+        self.assertEqual(tui.selected_client_idx, 0)
+        self.assertTrue(tui.handle_key("G", clients_count=2))
+        self.assertEqual(tui.selected_client_idx, 1)
+        self.assertTrue(tui.handle_key("g", clients_count=2))
+        self.assertEqual(tui.selected_client_idx, 0)
 
     def test_silenced_stream_handlers_preserves_file_handler(self) -> None:
         lg = logging.getLogger("phone_slider.test_silence")
