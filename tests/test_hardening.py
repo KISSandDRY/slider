@@ -814,6 +814,119 @@ assert.equal(listEl.childNodes[0].dataset.clientIp, "192.168.1.20");
         )
         self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
 
+    def test_ip_lock_and_first_admin_roam_across_ip_change_via_cookie_and_mac(self) -> None:
+        resolver = ClientResolver(enable_dns=False)
+        state = ServerState(
+            RemoteConfig(
+                port=0, token="roam-tok", lock_ip=True, admin_mode="first", join_policy="reject"
+            ),
+            MockBackend(),
+            client_resolver=resolver,
+        )
+        try:
+            # 1. Phone joins from IP A -> claims IP lock, first-join Admin, and receives bound cookie
+            self.assertTrue(state.authorize("roam-tok", "198.51.100.10", user_agent="Android/Chrome"))
+            self.assertEqual(state.authorized_ip, "198.51.100.10")
+            self.assertEqual(state.get_admin_ip(), "198.51.100.10")
+            cookie_a = state.get_client_cookie_for_ip("198.51.100.10")
+            self.assertTrue(len(cookie_a) >= 20)
+
+            # 2. Unauthorized other phone from IP B without cookie is rejected
+            self.assertFalse(state.authorize("roam-tok", "198.51.100.99", user_agent="iPhone/Safari"))
+            self.assertEqual(state.authorized_ip, "198.51.100.10")
+
+            # 3. Same phone roams Wi-Fi to IP C (even with randomized/missing MAC) presenting its cookie
+            self.assertTrue(
+                state.authorize(
+                    "roam-tok",
+                    "198.51.100.25",
+                    user_agent="Android/Chrome",
+                    cookie_header=f"slider_client={cookie_a}",
+                )
+            )
+            self.assertEqual(state.authorized_ip, "198.51.100.25")
+            self.assertEqual(state.get_admin_ip(), "198.51.100.25")
+            self.assertTrue(state.is_admin_request("198.51.100.25"))
+            self.assertFalse(state.is_admin_request("198.51.100.10"))
+            self.assertEqual(state.get_client_cookie_for_ip("198.51.100.25"), cookie_a)
+
+            # 4. MAC fallback: even without cookie, matching valid ARP MAC migrates IP lock & admin
+            with patch.object(resolver, "resolve_mac_quick", return_value="aa:bb:cc:dd:ee:42"):
+                self.assertTrue(
+                    state.authorize(
+                        "roam-tok",
+                        "198.51.100.25",
+                        cookie_header=f"slider_client={cookie_a}",
+                    )
+                )
+                self.assertTrue(state.authorize("roam-tok", "198.51.100.30"))
+            self.assertEqual(state.authorized_ip, "198.51.100.30")
+            self.assertEqual(state.get_admin_ip(), "198.51.100.30")
+
+            # 5. Releasing IP lock clears bound cookie so a new phone can claim lock cleanly
+            state.release_ip_lock()
+            self.assertIsNone(state.authorized_ip)
+            self.assertIsNone(state._authorized_client_cookie)
+        finally:
+            state.close()
+
+    def test_banned_client_cannot_bypass_ban_by_roaming_ip_with_cookie(self) -> None:
+        resolver = ClientResolver(enable_dns=False)
+        state = ServerState(
+            RemoteConfig(port=0, token="ban-roam-tok", lock_ip=False, admin_mode="first"),
+            MockBackend(),
+            client_resolver=resolver,
+        )
+        try:
+            self.assertTrue(state.authorize("ban-roam-tok", "198.51.100.1"))  # admin
+            self.assertTrue(state.authorize("ban-roam-tok", "198.51.100.2"))  # regular client
+            cookie_c2 = state.get_client_cookie_for_ip("198.51.100.2")
+            self.assertTrue(cookie_c2)
+
+            state.set_client_banned("198.51.100.2", True)
+            # Roaming to a brand new IP while presenting the banned client's cookie must fail
+            self.assertFalse(
+                state.authorize(
+                    "ban-roam-tok",
+                    "198.51.100.77",
+                    cookie_header=f"slider_client={cookie_c2}",
+                )
+            )
+        finally:
+            state.close()
+
+    def test_server_sets_slider_client_cookie_for_remote_clients(self) -> None:
+        cfg = RemoteConfig(
+            host="127.0.0.1",
+            port=0,
+            token="ck-tok",
+            mode="presentation",
+            lock_ip=True,
+            enable_preview=False,
+        )
+        srv = create_server(cfg, MockBackend())
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            port = srv.server_address[1]
+            # Treat loopback as a remote LAN IP to verify Set-Cookie emission on HTTP response
+            with patch("slider.state.is_local_host_ip", return_value=False):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                conn.request("GET", "/ck-tok/api/health")
+                resp = conn.getresponse()
+                resp.read()
+                set_cookie = resp.getheader("Set-Cookie") or ""
+                conn.close()
+            self.assertEqual(resp.status, 200)
+            self.assertIn("slider_client=", set_cookie)
+            self.assertIn("HttpOnly", set_cookie)
+            self.assertIn("Path=/ck-tok", set_cookie)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            srv.state.close()
+            t.join(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

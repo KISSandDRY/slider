@@ -18,7 +18,7 @@ import time
 from typing import Any
 
 from . import __commit__, __version__, format_version
-from ._security import TokenRedactingFilter, const_eq
+from ._security import TokenRedactingFilter, const_eq, extract_cookie_value
 from .admin_policy import (
     ADMIN_SESSION_TTL_S,
     MAX_ADMIN_FAILURES,
@@ -169,6 +169,13 @@ class ServerState:
     _assets: dict[str, bytes] = field(init=False)
     _assets_gz: dict[str, bytes] = field(init=False)
     _admitted_ips: OrderedDict[str, None] = field(default_factory=OrderedDict)
+    _client_cookies: OrderedDict[str, str] = field(default_factory=OrderedDict)
+    _ip_to_cookie: dict[str, str] = field(default_factory=dict)
+    _banned_client_cookies: set[str] = field(default_factory=set)
+    _authorized_client_cookie: str | None = None
+    _authorized_mac: str = ""
+    _admin_client_cookie: str | None = None
+    _admin_mac: str = ""
     _banned_ips: set[str] = field(default_factory=set)
     _muted_ips: set[str] = field(default_factory=set)
     _unmuted_ips: set[str] = field(default_factory=set)
@@ -780,6 +787,59 @@ class ServerState:
         mac = self.client_resolver.resolve_mac_quick(client_ip)
         return self.trust_store.is_trusted(mac)
 
+    @staticmethod
+    def _normalize_roam_mac(raw_mac: str | None) -> str:
+        if not raw_mac:
+            return ""
+        try:
+            return normalize_mac(raw_mac)
+        except ValueError:
+            return ""
+
+    def _find_cookie_locked(self, candidate: str) -> str | None:
+        if not candidate:
+            return None
+        matched: str | None = None
+        for tok in self._client_cookies:
+            if const_eq(candidate, tok):
+                matched = tok
+        return matched
+
+    def _is_cookie_banned_locked(self, candidate: str) -> bool:
+        if not candidate:
+            return False
+        banned = False
+        for tok in self._banned_client_cookies:
+            if const_eq(candidate, tok):
+                banned = True
+        return banned
+
+    def _bind_client_cookie_locked(self, client_ip: str, existing_cookie: str | None = None) -> str:
+        tok = existing_cookie or self._ip_to_cookie.get(client_ip)
+        if not tok:
+            tok = secrets.token_urlsafe(24)
+        self._client_cookies[tok] = client_ip
+        self._client_cookies.move_to_end(tok)
+        self._ip_to_cookie[client_ip] = tok
+        while len(self._client_cookies) > MAX_ADMITTED_IPS:
+            evicted_tok, evicted_ip = next(iter(self._client_cookies.items()))
+            if evicted_tok in (self._authorized_client_cookie, self._admin_client_cookie):
+                self._client_cookies.move_to_end(evicted_tok)
+                if len(self._client_cookies) <= 2:
+                    break
+                continue
+            self._client_cookies.pop(evicted_tok, None)
+            if self._ip_to_cookie.get(evicted_ip) == evicted_tok:
+                self._ip_to_cookie.pop(evicted_ip, None)
+        return tok
+
+    def get_client_cookie_for_ip(self, client_ip: str) -> str:
+        """Return the bound ``slider_client`` cookie token for *client_ip*, if any."""
+        if not client_ip or is_local_host_ip(client_ip):
+            return ""
+        with self._ip_lock:
+            return self._ip_to_cookie.get(client_ip, "")
+
     def authorize(
         self,
         token_segment: str,
@@ -787,8 +847,15 @@ class ServerState:
         *,
         user_agent: str = "",
         ctl_header: str = "",
+        cookie_header: str = "",
     ) -> bool:
-        """Verify URL token, ban list, join policy, IP lock, and first-admin role."""
+        """Verify URL token, ban list, join policy, IP lock, and first-admin role.
+
+        Recognizes roaming devices (Wi-Fi handoff / DHCP IP change) via their bound
+        ``HttpOnly`` ``slider_client`` session cookie (or matching non-placeholder MAC),
+        migrating ``authorized_ip`` and first-join ``admin_ip`` seamlessly without
+        allowing unauthorized devices or banned clients through.
+        """
         if not token_segment or not const_eq(token_segment, self.config.token):
             return False
 
@@ -802,11 +869,18 @@ class ServerState:
             return True
 
         is_host_client = is_local_host_ip(client_ip)
+        incoming_cookie = "" if is_host_client else extract_cookie_value(cookie_header, "slider_client")
         with self._ip_lock:
             if client_ip in self._banned_ips:
                 return False
             already_admitted = client_ip in self._admitted_ips
             policy = self.join_policy
+
+        candidate_mac = ""
+        if not is_host_client and (
+            not already_admitted or not self._authorized_mac or not self._admin_mac
+        ):
+            candidate_mac = self._normalize_roam_mac(self.client_resolver.resolve_mac_quick(client_ip))
 
         trusted = False
         if not already_admitted and not is_host_client and policy != "allow":
@@ -816,10 +890,89 @@ class ServerState:
         muted_by_policy = False
         newly_locked = False
         assigned_admin = False
+        roamed_from_ip: str | None = None
+        roam_reason = ""
+        migrated_lock = False
+        migrated_admin = False
         with self._ip_lock, self._admin_lock:
             if client_ip in self._banned_ips:
                 return False
+            if incoming_cookie and self._is_cookie_banned_locked(incoming_cookie):
+                return False
+
+            matched_cookie = self._find_cookie_locked(incoming_cookie) if incoming_cookie else None
             already_admitted = client_ip in self._admitted_ips
+
+            if not is_host_client:
+                prev_ip_from_cookie = (
+                    self._client_cookies.get(matched_cookie) if matched_cookie is not None else None
+                )
+                matches_auth_cookie = bool(
+                    matched_cookie is not None
+                    and self._authorized_client_cookie is not None
+                    and matched_cookie == self._authorized_client_cookie
+                )
+                matches_admin_cookie = bool(
+                    matched_cookie is not None
+                    and self._admin_client_cookie is not None
+                    and matched_cookie == self._admin_client_cookie
+                )
+                matches_auth_mac = bool(
+                    matched_cookie is None
+                    and candidate_mac
+                    and self._authorized_mac
+                    and candidate_mac == self._authorized_mac
+                    and self.authorized_ip
+                    and self.authorized_ip != client_ip
+                )
+                matches_admin_mac = bool(
+                    matched_cookie is None
+                    and candidate_mac
+                    and self._admin_mac
+                    and candidate_mac == self._admin_mac
+                    and self.admin_ip
+                    and self.admin_ip != client_ip
+                )
+
+                if prev_ip_from_cookie and prev_ip_from_cookie != client_ip:
+                    roamed_from_ip = prev_ip_from_cookie
+                    roam_reason = "session cookie"
+                elif matches_auth_mac and self.authorized_ip:
+                    roamed_from_ip = self.authorized_ip
+                    roam_reason = "MAC address"
+                elif matches_admin_mac and self.admin_ip:
+                    roamed_from_ip = self.admin_ip
+                    roam_reason = "MAC address"
+
+                if roamed_from_ip is not None:
+                    if roamed_from_ip in self._banned_ips:
+                        return False
+                    already_admitted = True
+                    if roamed_from_ip in self._muted_ips:
+                        self._muted_ips.add(client_ip)
+                    if roamed_from_ip in self._unmuted_ips:
+                        self._unmuted_ips.add(client_ip)
+                    if matches_auth_cookie or matches_auth_mac or self.authorized_ip == roamed_from_ip:
+                        self.authorized_ip = client_ip
+                        if candidate_mac:
+                            self._authorized_mac = candidate_mac
+                        migrated_lock = True
+                    if self.config.admin_mode == "first" and (
+                        matches_admin_cookie or matches_admin_mac or self.admin_ip == roamed_from_ip
+                    ):
+                        self.admin_ip = client_ip
+                        self._muted_ips.discard(client_ip)
+                        if candidate_mac:
+                            self._admin_mac = candidate_mac
+                        migrated_admin = True
+                    if matched_cookie is not None:
+                        if self._ip_to_cookie.get(roamed_from_ip) == matched_cookie:
+                            self._ip_to_cookie.pop(roamed_from_ip, None)
+                    else:
+                        carried_cookie = self._ip_to_cookie.pop(roamed_from_ip, None)
+                        if carried_cookie is not None:
+                            matched_cookie = carried_cookie
+
             can_claim_first_admin = (
                 self.config.admin_mode == "first" and not is_host_client and self.admin_ip is None
             )
@@ -855,7 +1008,24 @@ class ServerState:
                 self._muted_ips.discard(client_ip)
                 assigned_admin = True
 
-        needs_identity = bool(muted_by_policy or newly_locked or assigned_admin)
+            if not is_host_client:
+                bound_tok = self._bind_client_cookie_locked(client_ip, existing_cookie=matched_cookie)
+                if self.authorized_ip == client_ip:
+                    self._authorized_client_cookie = bound_tok
+                    if candidate_mac:
+                        self._authorized_mac = candidate_mac
+                if self.config.admin_mode == "first" and self.admin_ip == client_ip:
+                    self._admin_client_cookie = bound_tok
+                    if candidate_mac:
+                        self._admin_mac = candidate_mac
+
+        if roamed_from_ip is not None:
+            self.presence.drop_ws_for_ip(roamed_from_ip)
+            self.presence.drop_sse_for_ip(roamed_from_ip)
+
+        needs_identity = bool(
+            muted_by_policy or newly_locked or assigned_admin or roamed_from_ip is not None
+        )
         if (
             already_admitted
             and not needs_identity
@@ -866,7 +1036,30 @@ class ServerState:
             return True
 
         identity = self.client_resolver.observe(client_ip, user_agent=user_agent)
+        observed_mac = self._normalize_roam_mac(identity.mac)
+        if observed_mac and not is_host_client:
+            with self._ip_lock, self._admin_lock:
+                if self.authorized_ip == client_ip:
+                    self._authorized_mac = observed_mac
+                if self.config.admin_mode == "first" and self.admin_ip == client_ip:
+                    self._admin_mac = observed_mac
         self.record_client_activity(client_ip)
+        if roamed_from_ip is not None:
+            migrated_parts = []
+            if migrated_lock:
+                migrated_parts.append("ip_lock")
+            if migrated_admin:
+                migrated_parts.append("admin")
+            suffix = f" ({', '.join(migrated_parts)})" if migrated_parts else ""
+            logger.info(
+                "Client IP roamed %s -> %s via %s%s: %s",
+                roamed_from_ip,
+                client_ip,
+                roam_reason,
+                suffix,
+                identity.format_log_tag(),
+            )
+            self.notify_state_changed(invalidate_preview=False)
         if muted_by_policy:
             logger.info("Client %s joined muted by default join policy", identity.format_log_tag())
         if newly_locked:
@@ -1044,8 +1237,14 @@ class ServerState:
             if banned:
                 self._banned_ips.add(ip)
                 self._admitted_ips.pop(ip, None)
+                revoked_cookie = self._ip_to_cookie.pop(ip, None)
+                if revoked_cookie:
+                    self._client_cookies.pop(revoked_cookie, None)
+                    self._banned_client_cookies.add(revoked_cookie)
                 if self.authorized_ip == ip:
                     self.authorized_ip = None
+                    self._authorized_client_cookie = None
+                    self._authorized_mac = ""
             else:
                 self._banned_ips.discard(ip)
         if banned:
@@ -1173,6 +1372,8 @@ class ServerState:
             self.config.lock_ip = bool(locked)
             if not locked:
                 self.authorized_ip = None
+                self._authorized_client_cookie = None
+                self._authorized_mac = ""
         logger.info("IP lock %s by admin", "enabled" if locked else "disabled (multi-device)")
         self.notify_state_changed(invalidate_preview=False)
         return bool(locked)
@@ -1246,6 +1447,8 @@ class ServerState:
         with self._ip_lock:
             prev = self.authorized_ip
             self.authorized_ip = None
+            self._authorized_client_cookie = None
+            self._authorized_mac = ""
         if prev:
             logger.info("Released IP lock (was %s)", prev)
             self.notify_state_changed(invalidate_preview=False)
@@ -1268,12 +1471,14 @@ class ServerState:
     def transfer_admin(self, target_ip: str) -> None:
         """Transfer automatic Admin role to another connected non-banned LAN client IP."""
         ip = self._validate_admin_transfer_target(target_ip)
-        with self._ip_lock:
+        target_mac = self._normalize_roam_mac(self.client_resolver.resolve_mac_quick(ip))
+        with self._ip_lock, self._admin_lock:
             self._muted_ips.discard(ip)
             self._unmuted_ips.discard(ip)
-        with self._admin_lock:
             prev = self.admin_ip
             self.admin_ip = ip
+            self._admin_client_cookie = self._ip_to_cookie.get(ip)
+            self._admin_mac = target_mac
         logger.info("Admin role transferred from %s to %s", prev or "none", ip)
         self.notify_state_changed(invalidate_preview=False)
 

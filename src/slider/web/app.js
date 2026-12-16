@@ -677,29 +677,37 @@ document.querySelectorAll("[data-close]").forEach((el) => {
   });
 });
 
+function reconnectAfterNetworkOrResume() {
+  refreshHealth();
+  if (isAdminRoute) {
+    adminCtrl.refreshIfOpen();
+    return;
+  }
+  requestWakeLock();
+  wsRetryMs = 800;
+  if (isWsOpen()) {
+    sendWs({ t: "ping" });
+  } else {
+    connectControlSocket();
+  }
+  if (!presenterCtrl.hasEventSource()) {
+    presenterCtrl.connectEvents();
+  }
+  presenterCtrl.fetchState();
+}
+
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden") {
     releaseWakeLock();
     return;
   }
   if (document.visibilityState === "visible") {
-    refreshHealth();
-    if (isAdminRoute) {
-      adminCtrl.refreshIfOpen();
-      return;
-    }
-    requestWakeLock();
-    wsRetryMs = 800;
-    if (isWsOpen()) {
-      sendWs({ t: "ping" });
-    } else {
-      connectControlSocket();
-    }
-    if (!presenterCtrl.hasEventSource()) {
-      presenterCtrl.connectEvents();
-    }
-    presenterCtrl.fetchState();
+    reconnectAfterNetworkOrResume();
   }
+});
+
+window.addEventListener("online", () => {
+  reconnectAfterNetworkOrResume();
 });
 
 let allowTouchMovePrevent = false;

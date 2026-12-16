@@ -4,16 +4,14 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable
-import contextlib
 from http import HTTPStatus
-from http.cookies import SimpleCookie
 import logging
 import secrets
 import threading
 import time
 from typing import Any
 
-from ._security import const_eq
+from ._security import const_eq, extract_cookie_value
 from .config import RemoteConfig
 from .network import is_local_host_ip
 
@@ -128,13 +126,7 @@ class AdminAuthPolicy:
 
     @staticmethod
     def extract_admin_cookie(cookie_header: str) -> str:
-        if not cookie_header:
-            return ""
-        jar: SimpleCookie = SimpleCookie()
-        with contextlib.suppress(Exception):
-            jar.load(cookie_header)
-        morsel = jar.get("slider_admin") or jar.get("ps_admin")
-        return morsel.value if morsel is not None else ""
+        return extract_cookie_value(cookie_header, "slider_admin", "ps_admin")
 
     def has_valid_admin_cookie(self, cookie_header: str) -> bool:
         tok = self.extract_admin_cookie(cookie_header)

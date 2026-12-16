@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+- Fixed Wi-Fi IP roaming lockouts in IP-lock and first-join Admin modes: remote browsers now receive a session-scoped `HttpOnly` `slider_client` cookie (with same-MAC fallback) so if a phone switches Wi-Fi/DHCP IP mid-presentation, `authorized_ip` and first-join `admin_ip` migrate automatically while keeping unauthorized devices blocked and preventing banned clients from evading bans by changing IP.
+- Added automatic `EventSource` backoff reconnection on `EventSource.CLOSED` and `window` `online` recovery in the Web UI (`presenter.js` / `app.js`) so the connection status dot recovers automatically after temporary Wi-Fi drops.
+
 ## [1.2.1] - 2026-12-16
 
 ### Fixed

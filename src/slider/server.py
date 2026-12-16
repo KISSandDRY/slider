@@ -23,6 +23,8 @@ from ._security import (
     MAX_MOUSE_DELTA,
     MAX_SCROLL_DELTA,
     MAX_TYPE_TEXT_LEN,
+    const_eq,
+    extract_cookie_value,
     mask_token_in_text,
     sanitize_terminal_text,
 )
@@ -258,11 +260,14 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             logger.warning("Rejected unauthorized %s %s from %s", self.command, safe_path, client_ip)
             self._send_forbidden(send_body=send_body)
             return None
+        self._pending_client_cookie = ""
+        cookie_hdr = self.headers.get("Cookie", "")
         if not self.server.state.authorize(
             segments[0],
             client_ip,
             user_agent=user_agent,
             ctl_header=self.headers.get("X-Slider-Ctl", ""),
+            cookie_header=cookie_hdr,
         ):
             if not self.server.state.has_valid_token(segments[0]):
                 self.server.state.record_token_failure(client_ip)
@@ -272,6 +277,11 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             logger.warning("Rejected unauthorized %s %s from %s", self.command, safe_path, client_ip)
             self._send_forbidden(send_body=send_body)
             return None
+        bound_cookie = self.server.state.get_client_cookie_for_ip(client_ip)
+        if bound_cookie:
+            incoming_cookie = extract_cookie_value(cookie_hdr, "slider_client")
+            if not incoming_cookie or not const_eq(incoming_cookie, bound_cookie):
+                self._pending_client_cookie = bound_cookie
         return segments[1:]
 
     def _read_json_body(self) -> dict[str, Any] | None:
@@ -296,10 +306,21 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             return None
         return data if isinstance(data, dict) else None
 
+    def _client_cookie_header(self, cookie_value: str) -> str:
+        token = self.server.state.config.token
+        parts = [f"slider_client={cookie_value}", "HttpOnly", "SameSite=Strict", f"Path=/{token}"]
+        if self.server.is_tls:
+            parts.append("Secure")
+        return "; ".join(parts)
+
     def _send_security_headers(self) -> None:
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy", _CSP_HEADER)
+        pending_cookie = getattr(self, "_pending_client_cookie", "")
+        if pending_cookie:
+            self._pending_client_cookie = ""
+            self.send_header("Set-Cookie", self._client_cookie_header(pending_cookie))
 
     def _send_bytes(
         self,

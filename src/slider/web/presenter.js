@@ -70,6 +70,8 @@ export function createPresenterController({
   let previewImg = null;
   let eventSource = null;
   let fallbackPollTimer = null;
+  let sseReconnectTimer = null;
+  let sseReconnectDelayMs = 1000;
   let currentMode = "";
   let presentationHud = false;
   let pointerMode = false;
@@ -697,6 +699,8 @@ export function createPresenterController({
   }
 
   function connectEvents() {
+    clearTimeout(sseReconnectTimer);
+    sseReconnectTimer = null;
     if (eventSource) {
       eventSource.close();
       eventSource = null;
@@ -706,6 +710,10 @@ export function createPresenterController({
     if (typeof EventSource === "function") {
       const es = new EventSource(`${basePath}/api/events`);
       eventSource = es;
+      es.onopen = () => {
+        sseReconnectDelayMs = 1000;
+        setStatus("connected");
+      };
       es.addEventListener("config", (evt) => {
         try {
           const data = JSON.parse(evt.data);
@@ -819,6 +827,21 @@ export function createPresenterController({
       });
       es.onerror = () => {
         setStatus("error");
+        if (es.readyState === EventSource.CLOSED) {
+          if (eventSource === es) {
+            eventSource = null;
+          }
+          clearTimeout(sseReconnectTimer);
+          const delay = sseReconnectDelayMs;
+          sseReconnectDelayMs = Math.min(8000, Math.round(sseReconnectDelayMs * 1.6));
+          sseReconnectTimer = setTimeout(() => {
+            sseReconnectTimer = null;
+            if (!eventSource && document.visibilityState !== "hidden") {
+              connectEvents();
+              fetchState();
+            }
+          }, delay);
+        }
       };
       return;
     }
@@ -836,6 +859,8 @@ export function createPresenterController({
   }
 
   function disconnectEvents() {
+    clearTimeout(sseReconnectTimer);
+    sseReconnectTimer = null;
     if (eventSource) {
       try {
         eventSource.close();

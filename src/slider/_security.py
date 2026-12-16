@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+from http.cookies import SimpleCookie
 import json
 import logging
 import os
@@ -34,6 +35,20 @@ MAX_KEY_COMBO_LEN = 6
 def const_eq(left: str, right: str) -> bool:
     """Constant-time string comparison safe for arbitrary UTF-8 (non-ASCII) inputs."""
     return secrets.compare_digest(left.encode("utf-8"), right.encode("utf-8"))
+
+
+def extract_cookie_value(cookie_header: str, *names: str) -> str:
+    """Return the first matching cookie value from *cookie_header* for *names*."""
+    if not cookie_header or not names:
+        return ""
+    jar: SimpleCookie = SimpleCookie()
+    with contextlib.suppress(Exception):
+        jar.load(cookie_header)
+    for name in names:
+        morsel = jar.get(name)
+        if morsel is not None and morsel.value:
+            return morsel.value
+    return ""
 
 
 def sanitize_terminal_text(text: str) -> str:
