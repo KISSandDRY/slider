@@ -11,7 +11,9 @@ CHANGELOG.md                    # Keep a Changelog history synced with v* releas
 CONTRIBUTING.md                 # Developer setup, lint/type/test & release guide
 SECURITY.md                     # LAN threat model, token/TLS/Admin defenses & vulnerability policy
 .github/workflows/ci.yml        # Cross-platform Linux/Windows CI matrix
-.github/workflows/release.yml   # Tag-triggered v* verification, wheel/sdist build & GH Release
+.github/workflows/release.yml   # Tag-triggered v* wheel/sdist + standalone exe Release pipeline
+scripts/
+└── build_exe.py                # Cross-platform PyInstaller builder (Windows .exe & Linux ELF)
 src/phone_slider/
 ├── _priv.py                    # Shared privilege-elevation helpers (root/Admin/Polkit/pkexec/sudo)
 ├── admin_policy.py             # Admin cookies, brute-force throttles, timed role transfers
@@ -87,7 +89,7 @@ Always run the full test suite and diagnostics check after making changes:
 ```bash
 .venv/bin/python -m unittest discover -s tests -v
 .venv/bin/python main.py --doctor
-.venv/bin/ruff check src tests main.py
-.venv/bin/ruff format --check src tests main.py
+.venv/bin/ruff check src tests scripts main.py
+.venv/bin/ruff format --check src tests scripts main.py
 .venv/bin/mypy src
 ```

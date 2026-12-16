@@ -43,32 +43,50 @@ A lightweight, secure, cross-platform Wi-Fi remote control that turns your phone
 
 ## Quick Start & Dependency Management
 
-This project uses modern `pyproject.toml` packaging (PEP 621 + PEP 735 `[dependency-groups]`) and relies on the Python 3.11+ standard library at runtime, avoiding unnecessary dependencies.
+### 1. Standalone Executables (No Python Required)
 
-Run directly from the repository (Python 3.11+):
+Download the pre-built single-file binaries from **GitHub Releases** (`phone-slider-v*-windows-x86_64.exe` for Windows, `phone-slider-v*-linux-x86_64` for Linux — bundled with `[qr,preview,tray]`), or build one locally on your OS with [build_exe.py](scripts/build_exe.py):
 
 ```bash
-python main.py
+# Install package + optional QR/Pillow/tray extras + PyInstaller build group
+pip install -e ".[qr,preview,tray]" --group build
+
+# Build a single-file executable into dist/
+python scripts/build_exe.py
 ```
 
-Or install as a package / CLI command (with `pip` or `uv`):
+### 2. Running with Python 3.11+ (`pip` & `pyproject.toml`)
+
+This project uses modern `pyproject.toml` packaging (PEP 621 + PEP 735 `[dependency-groups]`). Core runtime `dependencies = []` stays empty so `python main.py` runs out of the box with zero mandatory third-party packages.
 
 ```bash
-# Editable install (core, zero external runtime deps)
+# Direct checkout run (zero extra installs)
+python main.py
+
+# Recommended isolated virtual environment for installing extras or developing:
+python -m venv .venv
+source .venv/bin/activate   # Windows PowerShell: .venv\Scripts\Activate.ps1
+
+# Editable install (core CLI `phone-slider` only)
 pip install -e .
 
-# Optional: include third-party `qrcode` library (useful for very long URLs > 230 chars)
-pip install -e ".[qr]"
+# Optional user feature extras:
+pip install -e ".[preview]"          # Pillow C-speed JPEG encode/decode in preview.py
+pip install -e ".[tray]"             # pystray + Pillow desktop system-tray icon (--tray)
+pip install -e ".[qr,preview,tray]"  # All optional features
 
-# Optional: C-speed Pillow image scaling/encoding for live previews (`[preview]`)
-# or pystray + Pillow system-tray icon (`[tray]`)
-pip install -e ".[preview,tray]"
-
-# Optional: install dev tools (pytest, ruff, mypy, coverage) via PEP 735 dependency-groups (pip >= 25.1 or uv)
-pip install -e . --group dev
-# or with uv:
-uv sync --extra qr --extra preview --extra tray
+# Developer & build dependency groups (PEP 735; requires pip >= 25.1 or uv):
+pip install -e . --group dev                       # ruff, mypy, pytest, coverage
+pip install -e ".[qr,preview,tray]" --group build  # pyinstaller standalone exe builder
+# Or with uv:
+uv sync --extra qr --extra preview --extra tray --group dev
 ```
+
+#### How `pillow`, `pystray`, and `pyproject.toml` Work Together
+
+- **`preview` (`pillow`):** In [preview.py](src/phone_slider/preview.py), `_load_pil_image()` checks for `PIL.Image` lazily. When present, slide visual matching decodes & resizes JPEGs in-process at C speed instead of spawning `djpeg`/`ffmpeg` subprocesses per frame, and Windows `StretchBlt` captures compress directly to JPEG instead of raw BMP.
+- **`tray` (`pystray` + `pillow`):** In [tray.py](src/phone_slider/tray.py), `--tray` uses Pillow's `ImageDraw` to render the split blue/green chevron tray badge matching `favicon.svg`, `pystray` to register the OS tray icon/menu (`Win32` on Windows; `AppIndicator`/`GTK`/`Xorg` on Linux), and Python's stdlib `tkinter` for the clickable QR popup window — while leaving terminal logs, interactive TTY commands (`qr`, `open`, `admin`, `status`, `quit`), and `Ctrl+C` active.
+- **`[dependency-groups]` (`dev`, `build`):** Unlike `[project].dependencies` or `[project.optional-dependencies]`, `dev` (`ruff`, `mypy`, `pytest`, `coverage`) and `build` (`pyinstaller`) are strictly development/packaging tools and are never installed on normal end-user `pip install phone-slider` runs.
 
 ## Usage Examples
 
@@ -230,6 +248,8 @@ phone_slider/
 ├── main.py                     # Direct launcher wrapper
 ├── pyproject.toml              # Package metadata, optional extras & CLI script entry
 ├── SECURITY.md                 # LAN threat model, TLS/token/Admin security controls
+├── scripts/
+│   └── build_exe.py            # PyInstaller builder for standalone Windows .exe & Linux binary
 ├── src/phone_slider/
 │   ├── _priv.py                # Shared privilege-elevation helpers
 │   ├── admin_policy.py         # Admin auth cookies, brute-force lockouts & role transfers
