@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable
 import contextlib
 import socket
 import threading
 import time
-from typing import Any
 
+from .events import Subscription
 from .preview import PreviewFrame
 from .ws import OP_BINARY
 
 HTTP_PRESENCE_TTL_S = 8.0
 MAX_HTTP_PRESENCE_IPS = 512
+MAX_WS_CONNECTIONS = 32
+MAX_SSE_CONNECTIONS = 64
 
 _BINARY_PREVIEW_MAGIC = b"PSF1"
 _MIME_TO_BINARY_CODE: dict[str, int] = {
@@ -43,10 +46,29 @@ class PresenceHub:
         self._ws_sockets: dict[socket.socket, str] = {}
         self._ws_frame_senders: dict[socket.socket, Callable[[int, bytes], None]] = {}
         self._sse_clients: dict[int, str] = {}
+        self._sse_entries: dict[int, tuple[Subscription, socket.socket | None]] = {}
         self._stream_started_seq: dict[int, int] = {}
-        self._http_last_seen: dict[str, tuple[float, int]] = {}
+        self._http_last_seen: OrderedDict[str, tuple[float, int]] = OrderedDict()
         self._presence_seq = 0
-        self._left_ips: set[str] = set()
+        self._left_ips: OrderedDict[str, None] = OrderedDict()
+
+    def _mark_left_locked(self, ip: str) -> None:
+        if not ip:
+            return
+        if ip in self._left_ips:
+            self._left_ips.move_to_end(ip)
+            return
+        while len(self._left_ips) >= MAX_HTTP_PRESENCE_IPS:
+            self._left_ips.popitem(last=False)
+        self._left_ips[ip] = None
+
+    def can_accept_ws(self) -> bool:
+        with self._ws_lock:
+            return len(self._ws_sockets) < MAX_WS_CONNECTIONS
+
+    def can_accept_sse(self) -> bool:
+        with self._ws_lock:
+            return len(self._sse_clients) < MAX_SSE_CONNECTIONS
 
     def has_listeners(self) -> bool:
         with self._ws_lock:
@@ -67,7 +89,7 @@ class PresenceHub:
         for ip in expired:
             self._http_last_seen.pop(ip, None)
             if ip not in socket_live:
-                self._left_ips.add(ip)
+                self._mark_left_locked(ip)
         return socket_live | http_live
 
     def is_ip_left_or_unknown(self, ip: str) -> tuple[bool, bool]:
@@ -81,7 +103,7 @@ class PresenceHub:
             ws_count = len(self._ws_sockets)
             ws_ips = {ip for ip in self._ws_sockets.values() if ip}
             live_ips = self.live_ips_locked(now)
-            left_snapshot = set(self._left_ips)
+            left_snapshot = set(self._left_ips.keys())
         return ws_count, ws_ips, live_ips, left_snapshot
 
     def record_client_activity(self, client_ip: str) -> None:
@@ -91,14 +113,12 @@ class PresenceHub:
         with self._ws_lock:
             was_left = client_ip in self._left_ips
             self._presence_seq += 1
-            if (
-                client_ip not in self._http_last_seen
-                and len(self._http_last_seen) >= MAX_HTTP_PRESENCE_IPS
-            ):
-                oldest = next(iter(self._http_last_seen))
-                self._http_last_seen.pop(oldest, None)
+            if client_ip in self._http_last_seen:
+                self._http_last_seen.move_to_end(client_ip)
+            elif len(self._http_last_seen) >= MAX_HTTP_PRESENCE_IPS:
+                self._http_last_seen.popitem(last=False)
             self._http_last_seen[client_ip] = (now, self._presence_seq)
-            self._left_ips.discard(client_ip)
+            self._left_ips.pop(client_ip, None)
         if was_left:
             self._on_notify()
 
@@ -114,7 +134,7 @@ class PresenceHub:
             if last_seq > started_seq and (now - last_ts) < HTTP_PRESENCE_TTL_S:
                 return ""
             self._http_last_seen.pop(c_ip, None)
-        self._left_ips.add(c_ip)
+        self._mark_left_locked(c_ip)
         return c_ip
 
     def register_ws(
@@ -130,7 +150,7 @@ class PresenceHub:
             if send_frame is not None:
                 self._ws_frame_senders[sock] = send_frame
             if client_ip:
-                self._left_ips.discard(client_ip)
+                self._left_ips.pop(client_ip, None)
         self._on_notify()
 
     def broadcast_ws_preview(self, frame: PreviewFrame) -> int:
@@ -144,7 +164,7 @@ class PresenceHub:
             try:
                 sender(OP_BINARY, packet)
                 delivered += 1
-            except OSError:
+            except (OSError, ValueError):
                 continue
         return delivered
 
@@ -159,20 +179,26 @@ class PresenceHub:
         elif c_ip:
             self._on_notify()
 
-    def register_sse(self, sub: Any, client_ip: str) -> None:
+    def register_sse(
+        self, sub: Subscription, client_ip: str, *, sock: socket.socket | None = None
+    ) -> None:
+        key = id(sub)
         with self._ws_lock:
-            self._sse_clients[id(sub)] = client_ip
+            self._sse_clients[key] = client_ip
+            self._sse_entries[key] = (sub, sock)
             self._presence_seq += 1
-            self._stream_started_seq[id(sub)] = self._presence_seq
+            self._stream_started_seq[key] = self._presence_seq
             if client_ip:
-                self._left_ips.discard(client_ip)
+                self._left_ips.pop(client_ip, None)
         self._on_notify()
 
-    def unregister_sse(self, sub: Any) -> None:
+    def unregister_sse(self, sub: Subscription) -> None:
         now = time.monotonic()
+        key = id(sub)
         with self._ws_lock:
-            c_ip = self._sse_clients.pop(id(sub), "")
-            became_offline_ip = self._mark_stream_disconnected_locked(id(sub), c_ip, now)
+            c_ip = self._sse_clients.pop(key, "")
+            self._sse_entries.pop(key, None)
+            became_offline_ip = self._mark_stream_disconnected_locked(key, c_ip, now)
         if became_offline_ip:
             self._on_client_offline(became_offline_ip)
         elif c_ip:
@@ -188,14 +214,40 @@ class PresenceHub:
                 sock.close()
         return len(victims)
 
+    def drop_sse_for_ip(self, target_ip: str) -> int:
+        with self._ws_lock:
+            victims = [
+                self._sse_entries[key]
+                for key, s_ip in self._sse_clients.items()
+                if s_ip == target_ip and key in self._sse_entries
+            ]
+        for sub, sock in victims:
+            sub.push(None)
+            if sock is not None:
+                with contextlib.suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+                with contextlib.suppress(OSError):
+                    sock.close()
+        return len(victims)
+
     def close(self) -> None:
         with self._ws_lock:
             sockets = list(self._ws_sockets.keys())
+            sse_entries = list(self._sse_entries.values())
             self._ws_sockets.clear()
             self._ws_frame_senders.clear()
             self._sse_clients.clear()
+            self._sse_entries.clear()
             self._stream_started_seq.clear()
             self._http_last_seen.clear()
+            self._left_ips.clear()
+        for sub, sock in sse_entries:
+            sub.push(None)
+            if sock is not None:
+                with contextlib.suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+                with contextlib.suppress(OSError):
+                    sock.close()
         for sock in sockets:
             with contextlib.suppress(OSError):
                 sock.shutdown(socket.SHUT_RDWR)

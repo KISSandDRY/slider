@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import contextlib
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -187,7 +188,11 @@ def _collect_proc_tree_candidates(pid: int, proc_root: Path) -> list[Path]:
         task_dir = proc_dir / "task"
         if task_dir.is_dir():
             try:
-                for tid_dir in task_dir.iterdir():
+                tid_dirs = list(task_dir.iterdir())
+            except OSError:
+                tid_dirs = []
+            for tid_dir in tid_dirs:
+                try:
                     ch_file = tid_dir / "children"
                     if ch_file.is_file():
                         queue.extend(
@@ -195,8 +200,8 @@ def _collect_proc_tree_candidates(pid: int, proc_root: Path) -> list[Path]:
                             for raw_child in ch_file.read_text(encoding="utf-8", errors="ignore").split()
                             if raw_child.isdigit()
                         )
-            except OSError:
-                continue
+                except OSError:
+                    continue
     return candidates
 
 
@@ -252,7 +257,11 @@ def find_open_deck_for_browser(
             recent_pool.append(p)
 
     folder_files: list[tuple[int, Path]] = []
+    seen_folders: set[Path] = set()
     for folder in extra_folders:
+        if folder in seen_folders:
+            continue
+        seen_folders.add(folder)
         if not folder.is_dir():
             continue
         try:
@@ -326,8 +335,11 @@ def find_open_deck_in_linux_proc(
                     continue
                 checked.add(folder)
                 probe_path = folder / named_file
-                if probe_path.is_file():
-                    return probe_path
+                try:
+                    if probe_path.is_file():
+                        return probe_path
+                except OSError:
+                    continue
             return None
 
     return candidates[0] if candidates else None
@@ -367,11 +379,12 @@ def probe_windows_powerpoint(
     cur = int(parsed["CUR"]) if parsed.get("CUR", "").isdigit() else None
     tot = int(parsed["TOTAL"]) if parsed.get("TOTAL", "").isdigit() else None
     raw_path = parsed.get("PATH", "")
-    deck_path = (
-        Path(raw_path)
-        if raw_path and not raw_path.startswith(("http://", "https://")) and Path(raw_path).is_file()
-        else None
-    )
+    deck_path: Path | None = None
+    if raw_path and not raw_path.startswith(("http://", "https://")):
+        candidate = Path(raw_path)
+        with contextlib.suppress(OSError):
+            if candidate.is_file():
+                deck_path = candidate
     if cur is None and tot is None and deck_path is None:
         return None
     return AppSlideProbe(current_slide=cur, total_slides=tot, deck_path=deck_path)

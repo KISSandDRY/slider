@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable
 import contextlib
 from http import HTTPStatus
@@ -12,6 +13,7 @@ import threading
 import time
 from typing import Any
 
+from ._security import const_eq
 from .config import RemoteConfig
 from .network import is_local_host_ip
 
@@ -59,7 +61,12 @@ def _prune_window_failures(
     """Return True if *client_ip* is currently over *limit* within ``FAILURE_WINDOW_S``."""
     recent = [t for t in store.get(client_ip, []) if now - t < FAILURE_WINDOW_S]
     if recent:
-        store[client_ip] = recent
+        if isinstance(store, OrderedDict):
+            store[client_ip] = recent
+            store.move_to_end(client_ip)
+        else:
+            store.pop(client_ip, None)
+            store[client_ip] = recent
     else:
         store.pop(client_ip, None)
     return len(recent) >= limit
@@ -69,9 +76,16 @@ def _record_window_failure(store: dict[str, list[float]], client_ip: str, now: f
     recent = [t for t in store.get(client_ip, []) if now - t < FAILURE_WINDOW_S]
     recent.append(now)
     if client_ip not in store and len(store) >= MAX_FAILURE_IPS:
-        oldest = next(iter(store))
-        store.pop(oldest, None)
-    store[client_ip] = recent
+        if isinstance(store, OrderedDict):
+            store.popitem(last=False)
+        else:
+            store.pop(next(iter(store)), None)
+    if isinstance(store, OrderedDict):
+        store[client_ip] = recent
+        store.move_to_end(client_ip)
+    else:
+        store.pop(client_ip, None)
+        store[client_ip] = recent
 
 
 class AdminAuthPolicy:
@@ -90,13 +104,13 @@ class AdminAuthPolicy:
         self._admin_lock = threading.Lock()
         self._timer_lock = threading.Lock()
         self.admin_ip: str | None = None
-        self._admin_sessions: dict[str, float] = {}
+        self._admin_sessions: OrderedDict[str, float] = OrderedDict()
         self._pending_transfer: PendingAdminTransfer | None = None
         self._transfer_timer: threading.Timer | None = None
         self._transfer_outcome: tuple[float, str, str] | None = None
-        self._admin_failures: dict[str, list[float]] = {}
-        self._transfer_failures: dict[str, list[float]] = {}
-        self._token_failures: dict[str, list[float]] = {}
+        self._admin_failures: OrderedDict[str, list[float]] = OrderedDict()
+        self._transfer_failures: OrderedDict[str, list[float]] = OrderedDict()
+        self._token_failures: OrderedDict[str, list[float]] = OrderedDict()
 
     def get_admin_ip(self) -> str | None:
         with self._admin_lock:
@@ -134,7 +148,7 @@ class AdminAuthPolicy:
             sessions = list(self._admin_sessions.keys())
         matched = False
         for session in sessions:
-            if secrets.compare_digest(tok, session):
+            if const_eq(tok, session):
                 matched = True
         return matched
 
@@ -159,14 +173,13 @@ class AdminAuthPolicy:
                     "Too many failed attempts. Wait 30 seconds before retrying.",
                 )
 
-            if secrets.compare_digest(password, expected):
+            if const_eq(password, expected):
                 self._admin_failures.pop(client_ip, None)
                 expired = [k for k, exp in self._admin_sessions.items() if exp <= now]
                 for k in expired:
                     self._admin_sessions.pop(k, None)
                 while len(self._admin_sessions) >= MAX_ADMIN_SESSIONS:
-                    oldest_tok = next(iter(self._admin_sessions))
-                    self._admin_sessions.pop(oldest_tok, None)
+                    self._admin_sessions.popitem(last=False)
                 session_tok = secrets.token_urlsafe(32)
                 self._admin_sessions[session_tok] = now + ADMIN_SESSION_TTL_S
                 ok = True
@@ -187,7 +200,7 @@ class AdminAuthPolicy:
             return
         with self._admin_lock:
             for existing in list(self._admin_sessions):
-                if secrets.compare_digest(tok, existing):
+                if const_eq(tok, existing):
                     self._admin_sessions.pop(existing, None)
 
     def _cancel_transfer_timer_locked(self) -> None:
@@ -249,13 +262,20 @@ class AdminAuthPolicy:
             )
         return current_admin_ip, admin_sessions, recent_outcome
 
-    def cancel_on_client_offline(self, client_ip: str) -> None:
+    def cancel_transfer_for_ip(self, client_ip: str, *, reason: str = "left") -> bool:
+        cancelled = False
         with self._admin_lock:
             if self._pending_transfer and self._pending_transfer.target_ip == client_ip:
                 self._pending_transfer = None
-                self._transfer_outcome = (time.monotonic(), "left", client_ip)
+                self._transfer_outcome = (time.monotonic(), reason, client_ip)
                 self._cancel_transfer_timer_locked()
-                logger.info("Cancelled pending admin transfer because %s left", client_ip)
+                cancelled = True
+        if cancelled:
+            logger.info("Cancelled pending admin transfer for %s (%s)", client_ip, reason)
+        return cancelled
+
+    def cancel_on_client_offline(self, client_ip: str) -> None:
+        self.cancel_transfer_for_ip(client_ip, reason="left")
 
     def request_transfer(self, ip: str, *, from_ip: str) -> dict[str, Any]:
         now = time.monotonic()
@@ -336,7 +356,7 @@ class AdminAuthPolicy:
                     raise TransferRateLimitError(
                         "Too many wrong transfer password attempts. Wait 30 seconds before retrying."
                     )
-                if not secrets.compare_digest(password, expected):
+                if not const_eq(password, expected):
                     _record_window_failure(self._transfer_failures, client_ip, now)
                     logger.warning("Wrong admin transfer password from %s", client_ip)
                     raise PermissionError("Incorrect transfer password.")

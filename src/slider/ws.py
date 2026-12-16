@@ -14,6 +14,9 @@ class _ReadableStream(Protocol):
 
 WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
+MAX_WS_CONTROL_PAYLOAD = 125
+MAX_WS_FRAGMENTS = 32
+
 OP_CONT = 0x0
 OP_TEXT = 0x1
 OP_BINARY = 0x2
@@ -28,7 +31,10 @@ class WebSocketError(Exception):
 
 def compute_accept_key(sec_websocket_key: str) -> str:
     """Compute the RFC 6455 ``Sec-WebSocket-Accept`` header value."""
-    digest = hashlib.sha1((sec_websocket_key.strip() + WS_MAGIC).encode("ascii")).digest()
+    digest = hashlib.sha1(
+        (sec_websocket_key.strip() + WS_MAGIC).encode("ascii"),
+        usedforsecurity=False,
+    ).digest()
     return base64.b64encode(digest).decode("ascii")
 
 
@@ -82,6 +88,8 @@ def _read_raw_frame(rfile: _ReadableStream, *, max_payload: int) -> tuple[bool, 
             return None
         (length,) = struct.unpack("!Q", ext)
 
+    if opcode >= 0x8 and length > MAX_WS_CONTROL_PAYLOAD:
+        raise WebSocketError(f"WebSocket control frame too large ({length} > {MAX_WS_CONTROL_PAYLOAD}).")
     if length > max_payload:
         raise WebSocketError(f"WebSocket payload too large ({length} > {max_payload}).")
 
@@ -109,6 +117,7 @@ def read_ws_frame(
         return opcode, payload
 
     fragments = bytearray(payload)
+    frag_count = 1
     while True:
         nxt = _read_raw_frame(rfile, max_payload=max_payload)
         if nxt is None:
@@ -121,6 +130,9 @@ def read_ws_frame(
             continue
         if n_opcode != OP_CONT:
             raise WebSocketError("Expected WebSocket continuation frame.")
+        frag_count += 1
+        if frag_count > MAX_WS_FRAGMENTS:
+            raise WebSocketError("Too many WebSocket continuation fragments.")
         if len(fragments) + len(n_payload) > max_payload:
             raise WebSocketError("Fragmented WebSocket message exceeds max_payload.")
         fragments.extend(n_payload)

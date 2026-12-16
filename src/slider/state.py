@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 import gzip
@@ -17,6 +18,7 @@ import time
 from typing import Any
 
 from . import __version__
+from ._security import const_eq
 from .admin_policy import (
     ADMIN_SESSION_TTL_S,
     MAX_ADMIN_FAILURES,
@@ -36,7 +38,7 @@ from .config import (
     RemoteConfig,
     get_mode,
 )
-from .events import EventBus
+from .events import EventBus, Subscription
 from .log_buffer import LogBufferHandler
 from .network import is_local_host_ip, is_loopback_host
 from .pointer_worker import PointerCoalescer
@@ -62,6 +64,7 @@ logger = logging.getLogger(__name__)
 
 POINTER_BOOST_WINDOW_S = 2.2
 POINTER_STREAM_INTERVAL_S = 0.11
+MAX_ADMITTED_IPS = 512
 
 WEB_ASSET_FILES: tuple[str, ...] = (
     "index.html",
@@ -116,10 +119,12 @@ class ServerState:
     hotspot_info: dict[str, Any] | None = None
     authorized_ip: str | None = None
     started_at: float = field(default_factory=time.time)
+    _started_monotonic: float = field(default_factory=time.monotonic)
     log_buffer: LogBufferHandler = field(default_factory=LogBufferHandler)
     _ip_lock: threading.Lock = field(default_factory=threading.Lock)
     _input_lock: threading.Lock = field(default_factory=threading.Lock)
     _timer_lock: threading.Lock = field(default_factory=threading.Lock)
+    _watcher_lock: threading.Lock = field(default_factory=threading.Lock)
     _preview_timer: threading.Timer | None = None
     _stop_event: threading.Event = field(default_factory=threading.Event)
     _mode_wake_event: threading.Event = field(default_factory=threading.Event)
@@ -128,13 +133,12 @@ class ServerState:
     _pointer_activity_event: threading.Event = field(default_factory=threading.Event)
     _last_pointer_activity: float = 0.0
     _last_sse_stream_push: float = 0.0
-    _was_in_presentation: bool = False
     _last_win_fp: tuple[str, str, int | None, int | None] | None = None
     _last_watcher_grid: tuple[float, ...] | None = None
     _actions_by_id: dict[str, ActionConfig] = field(init=False)
     _assets: dict[str, bytes] = field(init=False)
     _assets_gz: dict[str, bytes] = field(init=False)
-    _admitted_ips: set[str] = field(default_factory=set)
+    _admitted_ips: OrderedDict[str, None] = field(default_factory=OrderedDict)
     _banned_ips: set[str] = field(default_factory=set)
     _muted_ips: set[str] = field(default_factory=set)
     _unmuted_ips: set[str] = field(default_factory=set)
@@ -182,8 +186,35 @@ class ServerState:
             on_delayed_preview=self._notify_pointer_preview,
         )
         pkg_logger = logging.getLogger("slider")
+        self.log_buffer.set_redacted_token(self.config.token)
         if self.log_buffer not in pkg_logger.handlers:
             pkg_logger.addHandler(self.log_buffer)
+
+    @property
+    def stop_event(self) -> threading.Event:
+        return self._stop_event
+
+    def is_stopping(self) -> bool:
+        return self._stop_event.is_set()
+
+    def can_accept_ws(self) -> bool:
+        return self.presence.can_accept_ws()
+
+    def can_accept_sse(self) -> bool:
+        return self.presence.can_accept_sse()
+
+    def get_web_asset(self, filename: str) -> tuple[bytes, bytes]:
+        return self._assets[filename], self._assets_gz[filename]
+
+    def can_visual_sync(self, win: WindowInfo) -> bool:
+        """Return True when *win* supports visual NCC slide matching against the active deck."""
+        return bool(
+            self.config.presentation_hud
+            and self.presentation is not None
+            and win.parsed_slide is None
+            and not self._is_powerpoint_com_window(win)
+            and self.presentation.matches_active_window(win)
+        )
 
     # Compatibility properties preserving internal accessors used by tests and subcomponents.
     @property
@@ -199,7 +230,7 @@ class ServerState:
         return self.presence._http_last_seen
 
     @property
-    def _left_ips(self) -> set[str]:
+    def _left_ips(self) -> OrderedDict[str, None]:
         return self.presence._left_ips
 
     @property
@@ -289,38 +320,47 @@ class ServerState:
 
     def _pointer_stream_loop(self) -> None:
         """Push binary WS / adaptive preview frames during active remote gestures."""
-        while not self._stop_event.is_set():
-            if not self._pointer_activity_event.wait(timeout=1.0):
-                continue
-            self._pointer_activity_event.clear()
+        try:
             while not self._stop_event.is_set():
-                now = time.monotonic()
-                if (now - self._last_pointer_activity) >= POINTER_BOOST_WINDOW_S:
-                    break
-                if (
-                    not self.presence.has_listeners()
-                    or not self.config.pointer_mode
-                    or self.preview_cache is None
-                    or not self.preview_cache.enabled
-                ):
-                    break
-                win = self.window_inspector.get_active_window()
-                t0 = time.monotonic()
-                frame, changed, new_grid = self.preview_cache.store_if_changed(
-                    win, prev_grid=self._last_watcher_grid
-                )
-                if new_grid is not None:
-                    self._last_watcher_grid = new_grid
-                if changed and frame is not None:
-                    self.broadcast_ws_preview(frame)
-                    now_push = time.monotonic()
-                    if (now_push - self._last_sse_stream_push) >= 0.28:
-                        self._last_sse_stream_push = now_push
-                        self.event_bus.publish("preview", {"preview_version": frame.version})
-                elapsed = time.monotonic() - t0
-                sleep_s = max(0.05, POINTER_STREAM_INTERVAL_S - elapsed)
-                if self._stop_event.wait(sleep_s):
-                    return
+                if not self._pointer_activity_event.wait(timeout=1.0):
+                    continue
+                self._pointer_activity_event.clear()
+                while not self._stop_event.is_set():
+                    now = time.monotonic()
+                    if (now - self._last_pointer_activity) >= POINTER_BOOST_WINDOW_S:
+                        break
+                    if (
+                        not self.presence.has_listeners()
+                        or not self.config.pointer_mode
+                        or self.preview_cache is None
+                        or not self.preview_cache.enabled
+                    ):
+                        break
+                    win = self.window_inspector.get_active_window()
+                    t0 = time.monotonic()
+                    with self._watcher_lock:
+                        prev_grid = self._last_watcher_grid
+                    frame, changed, new_grid = self.preview_cache.store_if_changed(
+                        win, prev_grid=prev_grid
+                    )
+                    if new_grid is not None:
+                        with self._watcher_lock:
+                            self._last_watcher_grid = new_grid
+                    if changed and frame is not None:
+                        self.broadcast_ws_preview(frame)
+                        now_push = time.monotonic()
+                        if (now_push - self._last_sse_stream_push) >= 0.28:
+                            self._last_sse_stream_push = now_push
+                            self.event_bus.publish("preview", {"preview_version": frame.version})
+                    elapsed = time.monotonic() - t0
+                    sleep_s = max(0.05, POINTER_STREAM_INTERVAL_S - elapsed)
+                    if self._stop_event.wait(sleep_s):
+                        return
+        except Exception:
+            logger.exception("Pointer preview stream loop crashed unexpectedly")
+        finally:
+            with self._timer_lock:
+                self._stream_started = False
 
     @staticmethod
     def _is_powerpoint_com_window(win: WindowInfo) -> bool:
@@ -360,7 +400,8 @@ class ServerState:
             return False
         frame, _changed, new_grid = self.preview_cache.store_if_changed(win, prev_grid=None)
         if new_grid is not None:
-            self._last_watcher_grid = new_grid
+            with self._watcher_lock:
+                self._last_watcher_grid = new_grid
         if frame is None:
             return False
         return self.presentation.identify_slide_from_image(frame.data, frame.content_type) is not None
@@ -368,11 +409,12 @@ class ServerState:
     def _poll_host_visual_update(self, win: WindowInfo, *, now_presenting: bool) -> None:
         if self.preview_cache is None or not self.preview_cache.enabled:
             return
-        frame, changed, new_grid = self.preview_cache.store_if_changed(
-            win, prev_grid=self._last_watcher_grid
-        )
+        with self._watcher_lock:
+            prev_grid = self._last_watcher_grid
+        frame, changed, new_grid = self.preview_cache.store_if_changed(win, prev_grid=prev_grid)
         if new_grid is not None:
-            self._last_watcher_grid = new_grid
+            with self._watcher_lock:
+                self._last_watcher_grid = new_grid
         if frame is None:
             return
 
@@ -427,13 +469,15 @@ class ServerState:
 
             win = self.window_inspector.get_active_window(force_refresh=True)
             fp = _window_fingerprint(win)
-            if fp == self._last_win_fp:
+            with self._watcher_lock:
+                fp_unchanged = fp == self._last_win_fp
+                if not fp_unchanged:
+                    self._last_win_fp = fp
+                    self._last_watcher_grid = None
+            if fp_unchanged:
                 now_presenting = False
                 if self.presentation is not None and self.config.presentation_hud:
                     now_presenting = self.presentation.is_active_presentation(win)
-                    self._was_in_presentation = (
-                        now_presenting and self.presentation.matches_active_window(win)
-                    )
                     if now_presenting:
                         self.presentation.sync_from_window(win)
                 wants_visual_poll = bool(
@@ -457,8 +501,6 @@ class ServerState:
                 if wants_visual_poll:
                     self._poll_host_visual_update(win, now_presenting=now_presenting)
                 continue
-            self._last_win_fp = fp
-            self._last_watcher_grid = None
             now_presenting = False
             now_matched = False
             if self.presentation is not None and self.config.presentation_hud:
@@ -476,7 +518,6 @@ class ServerState:
                         self._resync_slide_from_capture(win)
                 else:
                     self.presentation.is_blacked = False
-                self._was_in_presentation = now_matched
             self.notify_state_changed(
                 invalidate_preview=self._should_invalidate_preview(win, use_deck_thumb=now_matched),
                 delay_preview_s=0.0,
@@ -488,7 +529,6 @@ class ServerState:
         matched = bool(
             is_presenting and self.presentation and self.presentation.matches_active_window(win)
         )
-        self._was_in_presentation = matched
         if matched and win.parsed_slide is None and not self._is_powerpoint_com_window(win):
             self._resync_slide_from_capture(win)
         self.notify_state_changed(
@@ -561,15 +601,21 @@ class ServerState:
                 return
             latest_win = self.window_inspector.get_active_window(force_refresh=True)
             fp = _window_fingerprint(latest_win)
-            if fp != self._last_win_fp:
-                self._last_win_fp = fp
-                self._last_watcher_grid = None
-                if self.presentation is not None and self.config.presentation_hud:
-                    self.presentation.sync_from_window(latest_win)
+            with self._watcher_lock:
+                fp_changed = fp != self._last_win_fp
+                if fp_changed:
+                    self._last_win_fp = fp
+                    self._last_watcher_grid = None
+            if fp_changed and self.presentation is not None and self.config.presentation_hud:
+                self.presentation.sync_from_window(latest_win)
             is_presenting = bool(
                 self.presentation is not None and self.presentation.is_active_presentation(latest_win)
             )
             if not self.config.pointer_mode and self.presentation is not None and not is_presenting:
+                if self.presentation.is_blacked or fp_changed:
+                    self.presentation.is_blacked = False
+                    ver = self.preview_cache.version
+                    self.event_bus.publish("state", self._state_event_payload(latest_win, ver))
                 return
 
             if (
@@ -586,7 +632,8 @@ class ServerState:
                     latest_win, prev_grid=None
                 )
                 if new_grid is not None:
-                    self._last_watcher_grid = new_grid
+                    with self._watcher_lock:
+                        self._last_watcher_grid = new_grid
                 slide_changed = False
                 if frame is not None:
                     prev_slide = self.presentation.current_slide
@@ -611,6 +658,8 @@ class ServerState:
                 self.event_bus.publish("preview", {"preview_version": new_ver})
 
         with self._timer_lock:
+            if self._stop_event.is_set():
+                return
             if self._preview_timer is not None:
                 self._preview_timer.cancel()
             timer = threading.Timer(delay_preview_s, _invalidate)
@@ -655,10 +704,12 @@ class ServerState:
     def unregister_ws(self, sock: socket.socket) -> None:
         self.presence.unregister_ws(sock)
 
-    def register_sse(self, sub: Any, client_ip: str) -> None:
-        self.presence.register_sse(sub, client_ip)
+    def register_sse(
+        self, sub: Subscription, client_ip: str, *, sock: socket.socket | None = None
+    ) -> None:
+        self.presence.register_sse(sub, client_ip, sock=sock)
 
-    def unregister_sse(self, sub: Any) -> None:
+    def unregister_sse(self, sub: Subscription) -> None:
         self.presence.unregister_sse(sub)
 
     def _handle_client_went_offline(self, client_ip: str) -> None:
@@ -671,7 +722,7 @@ class ServerState:
         self.pointer.ensure_worker()
 
     def has_valid_token(self, candidate: str) -> bool:
-        return bool(candidate and secrets.compare_digest(candidate, self.config.token))
+        return bool(candidate and const_eq(candidate, self.config.token))
 
     def get_admin_ip(self) -> str | None:
         return self.admin_policy.get_admin_ip()
@@ -702,7 +753,7 @@ class ServerState:
         ctl_header: str = "",
     ) -> bool:
         """Verify URL token, ban list, join policy, IP lock, and first-admin role."""
-        if not token_segment or not secrets.compare_digest(token_segment, self.config.token):
+        if not token_segment or not const_eq(token_segment, self.config.token):
             return False
 
         is_loopback = is_loopback_host(client_ip)
@@ -710,7 +761,7 @@ class ServerState:
             is_loopback
             and ctl_header
             and self.ctl_secret
-            and secrets.compare_digest(ctl_header.strip(), self.ctl_secret)
+            and const_eq(ctl_header.strip(), self.ctl_secret)
         ):
             return True
 
@@ -725,23 +776,18 @@ class ServerState:
         if not already_admitted and not is_host_client and policy != "allow":
             trusted = self.is_ip_trusted(client_ip)
 
-        with self._admin_lock:
-            will_claim_first_admin = (
-                self.config.admin_mode == "first" and not is_host_client and self.admin_ip is None
-            )
-
         rejected_by_policy = False
         muted_by_policy = False
-        with self._ip_lock:
+        newly_locked = False
+        assigned_admin = False
+        with self._ip_lock, self._admin_lock:
             if client_ip in self._banned_ips:
                 return False
             already_admitted = client_ip in self._admitted_ips
-            if (
-                not already_admitted
-                and not is_host_client
-                and not will_claim_first_admin
-                and not trusted
-            ):
+            can_claim_first_admin = (
+                self.config.admin_mode == "first" and not is_host_client and self.admin_ip is None
+            )
+            if not already_admitted and not is_host_client and not can_claim_first_admin and not trusted:
                 if self.join_policy == "reject":
                     rejected_by_policy = True
                 elif self.join_policy == "muted":
@@ -753,22 +799,27 @@ class ServerState:
                 return False
 
             if self.config.lock_ip and not is_host_client:
-                newly_locked = False
                 if self.authorized_ip is None:
                     self.authorized_ip = client_ip
                     newly_locked = True
                 allowed = client_ip == self.authorized_ip
             else:
-                newly_locked = False
                 allowed = True
 
-            if allowed:
-                self._admitted_ips.add(client_ip)
+            if not allowed:
+                return False
 
-        if not allowed:
-            return False
+            self._admitted_ips[client_ip] = None
+            self._admitted_ips.move_to_end(client_ip)
+            while len(self._admitted_ips) > MAX_ADMITTED_IPS:
+                self._admitted_ips.popitem(last=False)
 
-        needs_identity = bool(muted_by_policy or newly_locked or will_claim_first_admin)
+            if can_claim_first_admin:
+                self.admin_ip = client_ip
+                self._muted_ips.discard(client_ip)
+                assigned_admin = True
+
+        needs_identity = bool(muted_by_policy or newly_locked or assigned_admin)
         if (
             already_admitted
             and not needs_identity
@@ -786,20 +837,11 @@ class ServerState:
             logger.info("Remote locked to device: %s", identity.format_log_tag())
             if self.on_client_locked is not None:
                 self.on_client_locked(identity.format_log_tag())
-
-        if self.config.admin_mode == "first" and not is_host_client:
-            assigned_admin = False
-            with self._admin_lock:
-                if self.admin_ip is None:
-                    self.admin_ip = client_ip
-                    assigned_admin = True
-            if assigned_admin:
-                with self._ip_lock:
-                    self._muted_ips.discard(client_ip)
-                logger.info(
-                    "Admin role assigned to first connected device: %s",
-                    identity.format_log_tag(),
-                )
+        if assigned_admin:
+            logger.info(
+                "Admin role assigned to first connected device: %s",
+                identity.format_log_tag(),
+            )
         return True
 
     def is_client_muted(self, client_ip: str, cookie_header: str = "") -> bool:
@@ -835,7 +877,7 @@ class ServerState:
         )
         slide_tag = ""
         if self.config.presentation_hud and self.presentation is not None:
-            win = self.window_inspector.get_active_window(force_refresh=True)
+            win = self.window_inspector.get_active_window()
             is_presenting = self.presentation.is_active_presentation(win)
             if is_presenting and self.presentation.should_track_action(win):
                 cur = self.presentation.apply_action(action.id)
@@ -846,7 +888,6 @@ class ServerState:
                     self.presentation.apply_action(action.id)
                 slide_tag = " [outside presentation]"
             use_deck_thumb = is_presenting and self.presentation.matches_active_window(win)
-            self._was_in_presentation = use_deck_thumb
             should_inv = not self.presentation.is_blacked and self._should_invalidate_preview(
                 win, use_deck_thumb=use_deck_thumb
             )
@@ -902,7 +943,7 @@ class ServerState:
             identity.format_log_tag(),
             elapsed_ms,
         )
-        win = self.window_inspector.get_active_window(force_refresh=True)
+        win = self.window_inspector.get_active_window()
         is_presenting = self.presentation.is_active_presentation(win)
         use_deck_thumb = is_presenting and self.presentation.matches_active_window(win)
         should_verify = (
@@ -932,7 +973,7 @@ class ServerState:
             ctl_header
             and self.ctl_secret
             and is_loopback_host(client_ip)
-            and secrets.compare_digest(ctl_header.strip(), self.ctl_secret)
+            and const_eq(ctl_header.strip(), self.ctl_secret)
         ):
             return True
         return self.admin_policy.is_admin_request(client_ip, cookie_header)
@@ -973,13 +1014,15 @@ class ServerState:
         with self._ip_lock:
             if banned:
                 self._banned_ips.add(ip)
-                self._admitted_ips.discard(ip)
+                self._admitted_ips.pop(ip, None)
                 if self.authorized_ip == ip:
                     self.authorized_ip = None
             else:
                 self._banned_ips.discard(ip)
         if banned:
             self.presence.drop_ws_for_ip(ip)
+            self.presence.drop_sse_for_ip(ip)
+            self.admin_policy.cancel_transfer_for_ip(ip, reason="banned")
         logger.warning("Client %s %s by admin", ip, "banned" if banned else "unbanned")
         self.notify_state_changed(invalidate_preview=False)
 
@@ -992,11 +1035,14 @@ class ServerState:
             if self.clients_muted:
                 if muted:
                     self._unmuted_ips.discard(ip)
+                    self._muted_ips.add(ip)
                 else:
+                    self._muted_ips.discard(ip)
                     self._unmuted_ips.add(ip)
             else:
                 if muted:
                     self._muted_ips.add(ip)
+                    self._unmuted_ips.discard(ip)
                 else:
                     self._muted_ips.discard(ip)
         logger.info("Client %s %s by admin", ip, "muted" if muted else "unmuted")
@@ -1038,6 +1084,7 @@ class ServerState:
             self.config.presentation_hud = canonical == "presentation"
             self.config.pointer_mode = canonical == "remote"
             self._actions_by_id = self.config.action_map()
+        with self._watcher_lock:
             self._last_win_fp = None
             self._last_watcher_grid = None
 
@@ -1234,7 +1281,6 @@ class ServerState:
         self, *, force_window_refresh: bool = False, client_ip: str = ""
     ) -> dict[str, Any]:
         window = self.window_inspector.get_active_window(force_refresh=force_window_refresh)
-        self._last_win_fp = _window_fingerprint(window)
         if self.config.presentation_hud and self.presentation is not None:
             self.presentation.sync_from_window(window)
             payload = self.presentation.to_public_dict(
@@ -1297,9 +1343,7 @@ class ServerState:
             else:
                 entry["role"] = "client"
             if entry["role"] == "client":
-                entry["muted"] = (
-                    (c_ip not in unmuted_snapshot) if all_muted else (c_ip in muted_snapshot)
-                )
+                entry["muted"] = (c_ip in muted_snapshot) or (all_muted and c_ip not in unmuted_snapshot)
             else:
                 entry["muted"] = False
 
@@ -1333,7 +1377,7 @@ class ServerState:
             "trusted_devices": trusted_devices,
             "trusted_count": len(trusted_devices),
             "invite_available": True,
-            "uptime_s": round(max(0.0, time.time() - self.started_at), 1),
+            "uptime_s": round(max(0.0, time.monotonic() - self._started_monotonic), 1),
             "sse_subscribers": self.event_bus.subscriber_count,
             "ws_clients": ws_count,
             "banned_count": len(banned_snapshot),
@@ -1346,14 +1390,9 @@ class ServerState:
             "clients": clients,
         }
         if self.config.presentation_hud and self.presentation is not None:
-            payload["presentation"] = {
-                "current_slide": self.presentation.current_slide,
-                "total_slides": self.presentation.total_slides,
-                "jump_mode": self.presentation.jump_mode,
-                "deck": self.presentation.deck.source_path.name if self.presentation.deck else None,
-                "thumbs_ready": self.presentation.deck.thumbs_ready if self.presentation.deck else False,
-                "preview_version": self.preview_cache.version if self.preview_cache else 0,
-            }
+            payload["presentation"] = self.presentation.admin_summary(
+                preview_version=self.preview_cache.version if self.preview_cache else 0,
+            )
         if self.config.pointer_mode:
             payload["pointer"] = {"scroll_mode": self.config.scroll_mode}
         if self.hotspot_info:

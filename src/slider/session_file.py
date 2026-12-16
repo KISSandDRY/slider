@@ -10,8 +10,9 @@ import os
 from pathlib import Path
 import signal
 import sys
-import tempfile
 from typing import Any
+
+from ._security import atomic_write_private_json
 
 logger = logging.getLogger(__name__)
 
@@ -91,29 +92,7 @@ class LocalSessionInfo:
 def write_session_file(info: LocalSessionInfo, *, path: Path | None = None) -> Path:
     """Persist *info* atomically with ``0o600`` owner-only permissions on POSIX."""
     target = path or default_session_path()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if sys.platform != "win32":
-        with contextlib.suppress(OSError):
-            os.chmod(target.parent, 0o700)
-
-    payload = json.dumps(info.to_dict(), indent=2) + "\n"
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=".session-",
-        suffix=".tmp",
-        dir=str(target.parent),
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        if sys.platform != "win32":
-            with contextlib.suppress(OSError):
-                os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fp:
-            fp.write(payload)
-        os.replace(tmp_path, target)
-    except Exception:
-        with contextlib.suppress(OSError):
-            tmp_path.unlink()
-        raise
+    atomic_write_private_json(target, info.to_dict())
     return target
 
 

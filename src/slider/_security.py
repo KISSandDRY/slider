@@ -1,0 +1,84 @@
+"""Shared security, sanitization, constant-time auth, and private-file helpers."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import sys
+import tempfile
+from typing import Any
+
+# Matches ANSI/VT100 CSI, OSC, DCS, APC, PM, SOS, and 2-byte ESC sequences (7-bit & 8-bit C1).
+_TERM_ESCAPE_RE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"  # OSC ... BEL or ST
+    r"|\x1b[PX^_][^\x1b]*\x1b\\"  # DCS / SOS / PM / APC ... ST
+    r"|\x1b\[[0-?]*[ -/]*[@-~]"  # CSI (including private ?/> params)
+    r"|\x1b[@-Z\\-_]"  # 2-byte ESC sequences
+    r"|\x9b[0-?]*[ -/]*[@-~]"  # 8-bit C1 CSI
+    r"|\x9d[^\x07\x9c]*(?:\x07|\x9c)"  # 8-bit C1 OSC
+)
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+
+# Shared input-validation bounds across HTTP and WebSocket handlers.
+MAX_MOUSE_DELTA = 500
+MAX_SCROLL_DELTA = 20
+MAX_TYPE_TEXT_LEN = 1000
+MAX_KEY_COMBO_LEN = 6
+
+
+def const_eq(left: str, right: str) -> bool:
+    """Constant-time string comparison safe for arbitrary UTF-8 (non-ASCII) inputs."""
+    return secrets.compare_digest(left.encode("utf-8"), right.encode("utf-8"))
+
+
+def sanitize_terminal_text(text: str) -> str:
+    """Strip ANSI/OSC/CSI escape sequences and replace C0/C1 control chars with spaces."""
+    if not text:
+        return ""
+    cleaned = _TERM_ESCAPE_RE.sub("", text)
+    cleaned = _CTRL_CHARS_RE.sub(" ", cleaned)
+    return cleaned
+
+
+def mask_token_in_text(text: str, token: str) -> str:
+    """Replace any occurrences of ``/<token>`` in *text* with ``/<token>`` placeholder."""
+    if not text or not token:
+        return text
+    return text.replace(f"/{token}", "/<token>")
+
+
+def format_host_for_url(host: str) -> str:
+    """Bracket IPv6 literals cleanly for HTTP/HTTPS URLs."""
+    cleaned = host.strip()
+    if ":" in cleaned and not (cleaned.startswith("[") and cleaned.endswith("]")):
+        return f"[{cleaned}]"
+    return cleaned
+
+
+def atomic_write_private_json(path: Path, payload: dict[str, Any]) -> None:
+    """Atomically write *payload* as JSON to *path* with owner-only (0o600) permissions."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform != "win32":
+        with contextlib.suppress(OSError):
+            os.chmod(path.parent, 0o700)
+    raw = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        if sys.platform != "win32":
+            with contextlib.suppress(OSError):
+                os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            fp.write(raw)
+        os.replace(tmp_path, path)
+        if sys.platform != "win32":
+            with contextlib.suppress(OSError):
+                os.chmod(path, 0o600)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise

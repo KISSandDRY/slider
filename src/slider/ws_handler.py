@@ -7,11 +7,13 @@ import contextlib
 from http import HTTPStatus
 import json
 import logging
+import socket
 import ssl
 import threading
 import time
 from typing import TYPE_CHECKING, Any, TypeGuard
 
+from ._security import MAX_TYPE_TEXT_LEN, sanitize_terminal_text
 from .backends.base import BackendError
 from .ws import (
     OP_CLOSE,
@@ -73,10 +75,10 @@ def dispatch_ws_message(
             return
         if kind == "kt":
             raw_text = msg.get("text")
-            if isinstance(raw_text, str) and 1 <= len(raw_text) <= 1000:
+            if isinstance(raw_text, str) and 1 <= len(raw_text) <= MAX_TYPE_TEXT_LEN:
                 state.type_text(raw_text, client_ip=client_ip, user_agent=user_agent)
             else:
-                send_json({"t": "err", "error": "'text' must be 1..1000 characters"})
+                send_json({"t": "err", "error": f"'text' must be 1..{MAX_TYPE_TEXT_LEN} characters"})
             return
         if kind == "kk":
             keys = validate_keyboard_keys(msg.get("keys"))
@@ -109,24 +111,32 @@ def handle_websocket(handler: RemoteRequestHandler) -> None:
         )
         return
 
-    if not handler._is_same_origin():
+    if not handler.is_same_origin():
         logger.warning(
             "Rejected WebSocket from %s due to Origin/Host mismatch (origin=%r, host=%r)",
             handler.client_address[0],
-            handler.headers.get("Origin", ""),
-            handler.headers.get("Host", ""),
+            sanitize_terminal_text(handler.headers.get("Origin", "")),
+            sanitize_terminal_text(handler.headers.get("Host", "")),
         )
-        handler._send_json(
+        handler.send_json(
             HTTPStatus.FORBIDDEN, {"ok": False, "error": "Cross-origin WebSocket rejected"}
+        )
+        return
+
+    client_ip = handler.client_address[0]
+    user_agent = handler.headers.get("User-Agent", "")
+    state = handler.server.state
+    if not state.can_accept_ws():
+        handler.send_json(
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            {"ok": False, "error": "Too many active WebSocket connections"},
         )
         return
 
     handler.close_connection = True
     with contextlib.suppress(OSError):
-        handler.connection.settimeout(None)
-    client_ip = handler.client_address[0]
-    user_agent = handler.headers.get("User-Agent", "")
-    state = handler.server.state
+        handler.connection.settimeout(45.0)
+        handler.connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
 
     try:
         handler.send_response(HTTPStatus.SWITCHING_PROTOCOLS)
@@ -154,19 +164,34 @@ def handle_websocket(handler: RemoteRequestHandler) -> None:
     state.register_ws(handler.connection, client_ip, send_frame=send_frame)
     if state.config.pointer_mode:
         state.ensure_desktop_watcher()
-    logger.info("WebSocket connected from %s (%s)", client_ip, user_agent or "browser")
+    logger.info(
+        "WebSocket connected from %s (%s)",
+        client_ip,
+        sanitize_terminal_text(user_agent) or "browser",
+    )
+    missed_pings = 0
     try:
-        while not state._stop_event.is_set():
-            msg_frame = read_ws_frame(handler.rfile)
+        while not state.is_stopping():
+            try:
+                msg_frame = read_ws_frame(handler.rfile)
+            except TimeoutError:
+                missed_pings += 1
+                if missed_pings >= 2:
+                    break
+                send_frame(OP_PING, b"hb")
+                continue
+            missed_pings = 0
             if msg_frame is None:
                 break
             opcode, payload = msg_frame
             if opcode == OP_CLOSE:
-                with contextlib.suppress(OSError):
+                with contextlib.suppress(OSError, ValueError):
                     send_frame(OP_CLOSE)
                 break
             if opcode == OP_PING:
                 send_frame(OP_PONG, payload)
+                continue
+            if opcode == OP_PONG:
                 continue
             if opcode != OP_TEXT:
                 continue
@@ -185,7 +210,15 @@ def handle_websocket(handler: RemoteRequestHandler) -> None:
                     send_json({"t": "err", "error": "Input muted by admin"})
                 continue
             dispatch_ws_message(state, msg, client_ip, user_agent, send_json)
-    except (WebSocketError, BrokenPipeError, ConnectionResetError, ssl.SSLError, OSError):
+    except (
+        WebSocketError,
+        BrokenPipeError,
+        ConnectionResetError,
+        TimeoutError,
+        ssl.SSLError,
+        OSError,
+        ValueError,
+    ):
         logger.debug("WebSocket disconnected (%s)", client_ip)
     finally:
         state.unregister_ws(handler.connection)

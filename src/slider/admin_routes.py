@@ -74,27 +74,18 @@ def handle_admin_get(
         stamp = datetime.now().strftime("%Y-%m-%d-%H%M")
 
         def _stream_log_chunks() -> Iterator[bytes]:
-            cursor = 0
-            while True:
-                page = state.log_buffer.snapshot_page(
-                    since=cursor,
-                    from_start=True,
-                    min_level=level,
-                    query=query_text,
-                    limit=400,
+            batch: list[str] = []
+            for entry in state.log_buffer.iter_entries(min_level=level, query=query_text):
+                mod = entry.get("logger")
+                batch.append(
+                    f"{entry.get('ts', '')} [{entry.get('level', 'INFO')}] "
+                    f"{f'{mod}: ' if mod else ''}{entry.get('message', '')}\n"
                 )
-                entries = page["entries"]
-                if not entries:
-                    break
-                lines = [
-                    f"{e.get('ts', '')} [{e.get('level', 'INFO')}] "
-                    f"{f'{mod}: ' if (mod := e.get('logger')) else ''}{e.get('message', '')}\n"
-                    for e in entries
-                ]
-                yield "".join(lines).encode("utf-8")
-                cursor = int(entries[-1]["seq"])
-                if not page["has_newer"]:
-                    break
+                if len(batch) >= 400:
+                    yield "".join(batch).encode("utf-8")
+                    batch.clear()
+            if batch:
+                yield "".join(batch).encode("utf-8")
 
         handler._send_chunked_text_stream(
             _stream_log_chunks(),

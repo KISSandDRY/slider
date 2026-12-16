@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+import hashlib
 import logging
 from pathlib import Path
 import sys
@@ -27,12 +28,11 @@ from .deck_parsers import (
     DeckError,
     PresentationDeck,
     SlideInfo,
-    _count_pdf_pages,
     _deck_mtime_ns,
     _find_soffice,
     load_deck,
 )
-from .preview import compute_capture_signatures, ncc_similarity
+from .preview import CaptureSignatures, compute_capture_signatures, ncc_similarity
 from .window_info import WindowInfo
 
 __all__ = [
@@ -41,7 +41,6 @@ __all__ = [
     "PresentationDeck",
     "PresentationState",
     "SlideInfo",
-    "_count_pdf_pages",
     "_find_soffice",
     "find_open_deck_for_browser",
     "find_open_deck_in_linux_proc",
@@ -76,6 +75,7 @@ class PresentationState:
     _pending_probe_plat: str = ""
     _unmatched_win_key: tuple[str, str] | None = None
     _probing: bool = False
+    _closed: bool = False
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
     def __post_init__(self) -> None:
@@ -168,12 +168,11 @@ class PresentationState:
                     unmatched_key = (window.title, window.app_id)
                     if unmatched_key != self._unmatched_win_key:
                         self._unmatched_win_key = unmatched_key
-                        self.current_slide = 1
+                        if window.parsed_slide is None:
+                            self.current_slide = 1
                         if not self._locked_total:
                             self.total_slides = window.parsed_total
                         self._needs_visual_sync = False
-                elif deck_matches:
-                    self._unmatched_win_key = None
 
             is_win_ppt = plat == "win32" and window.icon_key == "powerpoint"
             if not self.auto_discover or (
@@ -261,10 +260,12 @@ class PresentationState:
 
     def _apply_probe(self, probe: AppSlideProbe) -> None:
         new_deck: PresentationDeck | None = None
-        evicted_deck: PresentationDeck | None = None
+        evicted_decks: list[PresentationDeck] = []
         swapped_from_cache = False
 
         with self._lock:
+            if self._closed:
+                return
             prev_state = (self.current_slide, self.total_slides, self._auto_deck_path)
             deck_changed = probe.deck_path is not None and probe.deck_path != self._auto_deck_path
             need_deck = (
@@ -279,15 +280,14 @@ class PresentationState:
             if probe.current_slide is not None and probe.current_slide >= 1:
                 self.current_slide = probe.current_slide
                 self._needs_visual_sync = False
-            elif need_deck:
-                self.current_slide = 1
-                self._needs_visual_sync = True
 
         if need_deck and probe.deck_path is not None:
             mtime = _deck_mtime_ns(probe.deck_path)
             with self._lock:
+                if self._closed:
+                    return
                 cached = self._deck_cache.get(probe.deck_path)
-                if cached is not None and cached[0] == mtime and not cached[1]._closed.is_set():
+                if cached is not None and cached[0] == mtime and not cached[1].is_closed():
                     new_deck = cached[1]
                     swapped_from_cache = True
             if new_deck is None:
@@ -299,10 +299,10 @@ class PresentationState:
         if new_deck is not None and probe.deck_path is not None:
             mtime = _deck_mtime_ns(probe.deck_path)
             with self._lock:
-                if self.deck is None or self._auto_deck_path is not None:
+                if not self._closed and (self.deck is None or self._auto_deck_path is not None):
                     old_entry = self._deck_cache.get(probe.deck_path)
                     if old_entry is not None and old_entry[1] is not new_deck:
-                        evicted_deck = old_entry[1]
+                        evicted_decks.append(old_entry[1])
                     self._deck_cache.pop(probe.deck_path, None)
                     self._deck_cache[probe.deck_path] = (mtime, new_deck)
                     while len(self._deck_cache) > 4:
@@ -310,7 +310,7 @@ class PresentationState:
                         if oldest_deck is self.deck or oldest_deck is new_deck:
                             break
                         self._deck_cache.pop(oldest_path)
-                        evicted_deck = evicted_deck or oldest_deck
+                        evicted_decks.append(oldest_deck)
                     new_deck.on_thumbs_ready = self._notify_thumbs_ready
                     self.deck = new_deck
                     self._auto_deck_path = probe.deck_path
@@ -323,13 +323,17 @@ class PresentationState:
                         self._needs_visual_sync = True
                     self._unmatched_win_key = None
                     new_deck = None
-            if evicted_deck is not None and evicted_deck is not self.deck:
-                evicted_deck.close()
+            for evicted in evicted_decks:
+                if evicted is not self.deck:
+                    evicted.close()
         if new_deck is not None and not swapped_from_cache:
             new_deck.close()
 
         with self._lock:
-            changed = (self.current_slide, self.total_slides, self._auto_deck_path) != prev_state
+            changed = (
+                not self._closed
+                and (self.current_slide, self.total_slides, self._auto_deck_path) != prev_state
+            )
         if changed and self.on_change is not None:
             self.on_change()
 
@@ -388,6 +392,8 @@ class PresentationState:
 
     def close(self) -> None:
         with self._lock:
+            self._closed = True
+            self._pending_probe_window = None
             deck = self.deck
             self.deck = None
             cached_decks = [d for _mt, d in self._deck_cache.values()]
@@ -499,7 +505,7 @@ class PresentationState:
 
     @staticmethod
     def _score_slide_pair(
-        cap: Any,
+        cap: CaptureSignatures,
         slide_pair: tuple[tuple[float, ...], tuple[float, ...]],
     ) -> float:
         slide_full, slide_center = slide_pair
@@ -557,6 +563,8 @@ class PresentationState:
             return None
 
         with self._lock:
+            if self.deck is not deck:
+                return None
             self.current_slide = best_slide
             self._needs_visual_sync = False
         logger.info(
@@ -662,3 +670,40 @@ class PresentationState:
             if 1 <= self.current_slide <= len(self.deck.slides):
                 return self.deck.slides[self.current_slide - 1].notes
             return ""
+
+    def admin_summary(self, *, preview_version: int = 0) -> dict[str, Any]:
+        """Return a thread-safe presentation summary for the Admin Console."""
+        with self._lock:
+            deck = self.deck
+            return {
+                "current_slide": self.current_slide,
+                "total_slides": self.total_slides,
+                "jump_mode": self.jump_mode,
+                "deck": deck.source_path.name if deck is not None else None,
+                "thumbs_ready": deck.thumbs_ready if deck is not None else False,
+                "preview_version": preview_version,
+            }
+
+    def get_thumbnail_for_window(
+        self,
+        slide_num: int,
+        *,
+        requested_deck_id: int | None = None,
+        window: WindowInfo | None = None,
+    ) -> tuple[bytes, str] | None:
+        """Return ``(jpeg_bytes, etag)`` for *slide_num* if it matches the active deck & window."""
+        with self._lock:
+            deck = self.deck
+            auto_path = self._auto_deck_path
+        if deck is None:
+            return None
+        if requested_deck_id is not None and requested_deck_id > 0 and requested_deck_id != deck.deck_id:
+            return None
+        if auto_path is not None and not self._window_matches_deck_context(deck, auto_path, window):
+            return None
+        thumb = deck.get_thumbnail_bytes(slide_num)
+        if thumb is None:
+            return None
+        deck_tag = hashlib.sha256(str(deck.source_path).encode("utf-8")).hexdigest()[:12]
+        etag = f'"{deck_tag}-{deck.deck_id}-{slide_num}"'
+        return thumb, etag

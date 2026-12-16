@@ -6,7 +6,6 @@ from collections.abc import Callable, Iterable
 import contextlib
 import errno
 import gzip
-import hashlib
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -16,9 +15,17 @@ import secrets
 import socket
 import ssl
 import sys
+import threading
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+from ._security import (
+    MAX_MOUSE_DELTA,
+    MAX_SCROLL_DELTA,
+    MAX_TYPE_TEXT_LEN,
+    mask_token_in_text,
+    sanitize_terminal_text,
+)
 from .admin_routes import handle_admin_get, handle_admin_post
 from .backends.base import BackendError, InputBackend
 from .config import RANDOM_PORT_MAX, RANDOM_PORT_MIN, RemoteConfig
@@ -67,8 +74,10 @@ _GZIP_MIME_PREFIXES = (
 _CSP_HEADER = (
     "default-src 'self'; style-src 'self'; script-src 'self'; "
     "img-src 'self' data: blob:; connect-src 'self' ws: wss:; "
-    "object-src 'none'; frame-ancestors 'none'"
+    "object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 )
+MAX_CONCURRENT_CONNECTIONS = 96
+TLS_HANDSHAKE_TIMEOUT_S = 10.0
 
 
 def _accepts_gzip(accept_encoding: str) -> bool:
@@ -100,17 +109,42 @@ class SliderHTTPServer(ThreadingHTTPServer):
         self.state = state
         self.ssl_context = ssl_context
         self.is_tls = ssl_context is not None
+        self._conn_sem = threading.BoundedSemaphore(MAX_CONCURRENT_CONNECTIONS)
         self._bound = False
         super().__init__(server_address, RemoteRequestHandler)
         self._bound = True
+
+    def process_request(
+        self, request: socket.socket | tuple[bytes, socket.socket], client_address: Any
+    ) -> None:
+        if not self._conn_sem.acquire(blocking=False):
+            logger.warning(
+                "Rejected connection from %s: max concurrent connections reached", client_address
+            )
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._conn_sem.release()
+            raise
+
+    def process_request_thread(
+        self, request: socket.socket | tuple[bytes, socket.socket], client_address: Any
+    ) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
 
     def finish_request(
         self, request: socket.socket | tuple[bytes, socket.socket], client_address: Any
     ) -> None:
         if self.ssl_context is not None and isinstance(request, socket.socket):
             try:
+                request.settimeout(TLS_HANDSHAKE_TIMEOUT_S)
                 wrapped = self.ssl_context.wrap_socket(request, server_side=True)
-            except (ssl.SSLError, OSError, EOFError) as exc:
+            except (ssl.SSLError, OSError, EOFError, TimeoutError) as exc:
                 logger.debug("TLS handshake failed/aborted from %s: %s", client_address, exc)
                 with contextlib.suppress(OSError):
                     request.close()
@@ -184,7 +218,8 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             return None
         if not segments:
             self.server.state.record_token_failure(client_ip)
-            logger.warning("Rejected unauthorized %s %s from %s", self.command, raw_path, client_ip)
+            safe_path = sanitize_terminal_text(raw_path)
+            logger.warning("Rejected unauthorized %s %s from %s", self.command, safe_path, client_ip)
             self._send_forbidden(send_body=send_body)
             return None
         if not self.server.state.authorize(
@@ -195,20 +230,28 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         ):
             if not self.server.state.has_valid_token(segments[0]):
                 self.server.state.record_token_failure(client_ip)
-            logger.warning("Rejected unauthorized %s %s from %s", self.command, raw_path, client_ip)
+            safe_path = sanitize_terminal_text(
+                mask_token_in_text(raw_path, self.server.state.config.token)
+            )
+            logger.warning("Rejected unauthorized %s %s from %s", self.command, safe_path, client_ip)
             self._send_forbidden(send_body=send_body)
             return None
         return segments[1:]
 
     def _read_json_body(self) -> dict[str, Any] | None:
+        if self.headers.get("Transfer-Encoding"):
+            self.close_connection = True
+            return None
         raw_len = self.headers.get("Content-Length", "0")
         try:
             length = int(raw_len)
         except ValueError:
+            self.close_connection = True
             return None
         if length == 0:
             return {}
         if length < 0 or length > MAX_JSON_BODY_BYTES:
+            self.close_connection = True
             return None
         raw = self.rfile.read(length)
         try:
@@ -266,6 +309,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             if send_body and out_body:
                 self.wfile.write(out_body)
         except (BrokenPipeError, ConnectionResetError, ssl.SSLError, OSError):
+            self.close_connection = True
             logger.debug("Client disconnected before response completed (%s)", self.client_address[0])
 
     def _send_chunked_text_stream(
@@ -302,9 +346,9 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             logger.debug("Client disconnected during log export (%s)", self.client_address[0])
 
-    def _is_same_origin(self) -> bool:
+    def is_same_origin(self) -> bool:
         sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-        if sec_fetch == "cross-site":
+        if sec_fetch and sec_fetch not in ("same-origin", "none"):
             return False
         origin = (self.headers.get("Origin") or "").strip()
         if not origin:
@@ -318,8 +362,20 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             and parsed_origin.netloc.lower() == host_hdr.lower()
         )
 
+    _is_same_origin = is_same_origin
+
+    def _send_no_content(self) -> None:
+        try:
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self._send_security_headers()
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError, ssl.SSLError, OSError):
+            self.close_connection = True
+
     def _send_not_modified(self, etag: str, *, cache_control: str = "no-store") -> None:
-        with contextlib.suppress(BrokenPipeError, ConnectionResetError, ssl.SSLError, OSError):
+        try:
             self.send_response(HTTPStatus.NOT_MODIFIED)
             self.send_header("ETag", etag)
             self.send_header("Content-Length", "0")
@@ -327,8 +383,10 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
+        except (BrokenPipeError, ConnectionResetError, ssl.SSLError, OSError):
+            self.close_connection = True
 
-    def _send_json(
+    def send_json(
         self,
         status: HTTPStatus | int,
         payload: dict[str, Any],
@@ -344,6 +402,8 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             send_body=send_body,
             extra_headers=extra_headers,
         )
+
+    _send_json = send_json
 
     def _send_forbidden(self, *, send_body: bool = True) -> None:
         self._send_bytes(
@@ -380,19 +440,24 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
     def _handle_sse_events(self) -> None:
         self.close_connection = True
         client_ip = self.client_address[0]
+        if not self.server.state.can_accept_sse():
+            self._send_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"ok": False, "error": "Too many active event streams"},
+            )
+            return
         with contextlib.suppress(OSError):
-            self.connection.settimeout(None)
+            self.connection.settimeout(10.0)
             self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
         self.server.state.ensure_desktop_watcher()
         sub = self.server.state.event_bus.subscribe()
-        self.server.state.register_sse(sub, client_ip)
+        self.server.state.register_sse(sub, client_ip, sock=self.connection)
         try:
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Connection", "close")
-            self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header("X-Content-Type-Options", "nosniff")
+            self._send_security_headers()
             self.end_headers()
 
             initial = self.server.state.get_presentation_snapshot(client_ip=client_ip)
@@ -411,7 +476,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 payload = json.dumps(msg.data)
                 self.wfile.write(f"event: {msg.event}\ndata: {payload}\n\n".encode())
                 self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError, ssl.SSLError, OSError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, ssl.SSLError, OSError):
             logger.debug("SSE client disconnected (%s)", client_ip)
         finally:
             self.server.state.unregister_sse(sub)
@@ -476,13 +541,13 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                     send_body=send_body,
                 )
                 return
-            frame, not_modified = cache.get_preview(
+            frame, not_modified, matched_etag = cache.get_preview_with_etag(
                 window,
                 force=force,
                 if_none_match=self.headers.get("If-None-Match"),
             )
             if not_modified:
-                self._send_not_modified(f'"{cache.version}"')
+                self._send_not_modified(matched_etag)
                 return
             if frame is None:
                 self._send_json(
@@ -493,10 +558,8 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 return
             if (
                 force
-                and self.server.state.config.presentation_hud
+                and self.server.state.can_visual_sync(window)
                 and self.server.state.presentation is not None
-                and window.parsed_slide is None
-                and self.server.state.presentation.matches_active_window(window)
                 and self.server.state.presentation.identify_slide_from_image(
                     frame.data, frame.content_type
                 )
@@ -530,37 +593,26 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
             pres = self.server.state.presentation
-            deck = pres.deck if pres else None
             qs_deck = parse_qs(query).get("d", [""])[0]
-            if (
-                pres is None
-                or deck is None
-                or (qs_deck.isdigit() and int(qs_deck) > 0 and int(qs_deck) != deck.deck_id)
-            ):
-                self._send_json(
-                    HTTPStatus.NOT_FOUND,
-                    {"ok": False, "error": "Thumbnail not available"},
-                    send_body=send_body,
-                )
-                return
+            req_deck_id = int(qs_deck) if qs_deck.isdigit() else None
             window = self.server.state.window_inspector.get_active_window()
-            if pres._auto_deck_path is not None and not pres.window_matches_loaded_deck(window):
+            thumb_res = (
+                pres.get_thumbnail_for_window(
+                    slide_num,
+                    requested_deck_id=req_deck_id,
+                    window=window,
+                )
+                if pres is not None
+                else None
+            )
+            if thumb_res is None:
                 self._send_json(
                     HTTPStatus.NOT_FOUND,
                     {"ok": False, "error": "Thumbnail not available"},
                     send_body=send_body,
                 )
                 return
-            thumb = deck.get_thumbnail_bytes(slide_num)
-            if thumb is None:
-                self._send_json(
-                    HTTPStatus.NOT_FOUND,
-                    {"ok": False, "error": "Thumbnail not available"},
-                    send_body=send_body,
-                )
-                return
-            deck_tag = hashlib.sha256(str(deck.source_path).encode("utf-8")).hexdigest()[:12]
-            etag = f'"{deck_tag}-{deck.deck_id}-{slide_num}"'
+            thumb, etag = thumb_res
             if etag in (self.headers.get("If-None-Match") or ""):
                 self._send_not_modified(etag, cache_control="private, max-age=300")
                 return
@@ -580,11 +632,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         parsed = urlsplit(self.path)
         raw_path = parsed.path
         if raw_path == "/favicon.ico":
-            self.send_response(HTTPStatus.NO_CONTENT)
-            self.send_header("Content-Length", "0")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.end_headers()
+            self._send_no_content()
             return
 
         subpath = self._authorize_request(send_body=send_body)
@@ -605,44 +653,48 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.end_headers()
                 return
+            raw_html, gz_html = self.server.state.get_web_asset("index.html")
             self._send_bytes(
                 HTTPStatus.OK,
-                self.server.state._assets["index.html"],
+                raw_html,
                 "text/html; charset=utf-8",
                 send_body=send_body,
-                gzip_body=self.server.state._assets_gz["index.html"],
+                gzip_body=gz_html,
             )
             return
 
         if subpath == ["admin"]:
+            raw_html, gz_html = self.server.state.get_web_asset("index.html")
             self._send_bytes(
                 HTTPStatus.OK,
-                self.server.state._assets["index.html"],
+                raw_html,
                 "text/html; charset=utf-8",
                 send_body=send_body,
-                gzip_body=self.server.state._assets_gz["index.html"],
+                gzip_body=gz_html,
             )
             return
 
         if len(subpath) == 2 and subpath[0] == "admin" and subpath[1] in STATIC_MIME_TYPES:
             filename = subpath[1]
+            raw_asset, gz_asset = self.server.state.get_web_asset(filename)
             self._send_bytes(
                 HTTPStatus.OK,
-                self.server.state._assets[filename],
+                raw_asset,
                 STATIC_MIME_TYPES[filename],
                 send_body=send_body,
-                gzip_body=self.server.state._assets_gz[filename],
+                gzip_body=gz_asset,
             )
             return
 
         if len(subpath) == 1 and subpath[0] in STATIC_MIME_TYPES:
             filename = subpath[0]
+            raw_asset, gz_asset = self.server.state.get_web_asset(filename)
             self._send_bytes(
                 HTTPStatus.OK,
-                self.server.state._assets[filename],
+                raw_asset,
                 STATIC_MIME_TYPES[filename],
                 send_body=send_body,
-                gzip_body=self.server.state._assets_gz[filename],
+                gzip_body=gz_asset,
             )
             return
 
@@ -674,8 +726,8 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                         HTTPStatus.BAD_REQUEST, {"ok": False, "error": "'dx' and 'dy' must be integers"}
                     )
                     return
-                dx = max(-500, min(500, raw_dx))
-                dy = max(-500, min(500, raw_dy))
+                dx = max(-MAX_MOUSE_DELTA, min(MAX_MOUSE_DELTA, raw_dx))
+                dy = max(-MAX_MOUSE_DELTA, min(MAX_MOUSE_DELTA, raw_dy))
                 if body.get("q") is True:
                     self.server.state.queue_mouse_move(
                         dx,
@@ -684,10 +736,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                         user_agent=user_agent,
                     )
                     if body.get("fast") is True:
-                        self.send_response(HTTPStatus.NO_CONTENT)
-                        self.send_header("Content-Length", "0")
-                        self.send_header("Cache-Control", "no-store")
-                        self.end_headers()
+                        self._send_no_content()
                         return
                 else:
                     self.server.state.move_mouse(
@@ -712,7 +761,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                         HTTPStatus.BAD_REQUEST, {"ok": False, "error": "'dy' must be an integer"}
                     )
                     return
-                dy = max(-20, min(20, raw_dy))
+                dy = max(-MAX_SCROLL_DELTA, min(MAX_SCROLL_DELTA, raw_dy))
                 if body.get("q") is True:
                     self.server.state.queue_mouse_scroll(
                         dy,
@@ -720,10 +769,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                         user_agent=user_agent,
                     )
                     if body.get("fast") is True:
-                        self.send_response(HTTPStatus.NO_CONTENT)
-                        self.send_header("Content-Length", "0")
-                        self.send_header("Cache-Control", "no-store")
-                        self.end_headers()
+                        self._send_no_content()
                         return
                 else:
                     self.server.state.scroll_mouse(
@@ -759,10 +805,10 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                         {"ok": False, "error": "'text' must be a non-empty string"},
                     )
                     return
-                if len(raw_text) > 1000:
+                if len(raw_text) > MAX_TYPE_TEXT_LEN:
                     self._send_json(
                         HTTPStatus.BAD_REQUEST,
-                        {"ok": False, "error": "'text' exceeds 1000 character limit"},
+                        {"ok": False, "error": f"'text' exceeds {MAX_TYPE_TEXT_LEN} character limit"},
                     )
                     return
                 self.server.state.type_text(raw_text, client_ip=client_ip, user_agent=user_agent)
@@ -931,23 +977,21 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             return
 
         if legacy:
-            self.send_response(HTTPStatus.NO_CONTENT)
-            self.send_header("Content-Length", "0")
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
+            self._send_no_content()
             return
 
         response_payload: dict[str, Any] = {"ok": True, "action": action_id}
         if self.server.state.config.presentation_hud and self.server.state.presentation is not None:
             response_payload["current_slide"] = self.server.state.presentation.current_slide
             response_payload["total_slides"] = self.server.state.presentation.total_slides
+            response_payload["is_blacked"] = self.server.state.presentation.is_blacked
         self._send_json(HTTPStatus.OK, response_payload)
 
     def log_message(self, format: str, *args: object) -> None:
-        msg = format % args
+        msg = sanitize_terminal_text(format % args)
         token = self.server.state.config.token
         if token:
-            msg = msg.replace(f"/{token}", "/<token>")
+            msg = mask_token_in_text(msg, token)
         logger.debug("%s - %s", self.address_string(), msg)
 
 

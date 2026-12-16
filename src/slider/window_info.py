@@ -67,27 +67,22 @@ def parse_slide_numbers_from_title(title: str) -> tuple[int | None, int | None]:
 
 def infer_icon_key(app_id: str, title: str = "") -> str:
     """Map a desktop app identifier or window title to a UI mini-icon key."""
-    haystack = f"{app_id} {title}".lower()
-    if any(k in haystack for k in ("powerpnt", "powerpoint")):
+    app_l = (app_id or "").lower()
+    title_l = (title or "").lower()
+    haystack = f"{app_l} {title_l}"
+    if any(k in app_l for k in ("powerpnt", "powerpoint")) or "powerpoint" in title_l:
         return "powerpoint"
-    if any(k in haystack for k in ("impress", "libreoffice", "soffice")):
+    if (
+        any(k in app_l for k in ("impress", "libreoffice", "soffice"))
+        or "libreoffice impress" in title_l
+    ):
         return "impress"
-    if any(k in haystack for k in ("onlyoffice", "desktopeditors")):
+    if any(k in app_l for k in ("onlyoffice", "desktopeditors")) or "onlyoffice" in title_l:
         return "onlyoffice"
-    if "keynote" in haystack:
+    if "keynote" in app_l or "keynote" in title_l:
         return "keynote"
-    if any(
-        k in haystack
-        for k in ("google slides", "slides -", "presentation", "canva", "pitch", "reveal.js")
-    ):
-        return "slides"
-    if any(
-        k in haystack
-        for k in ("okular", "evince", "zathura", "mupdf", "acrobat", "foxit", "sumatra", ".pdf")
-    ):
-        return "pdf"
-    if any(
-        k in haystack
+    is_browser_app = any(
+        k in app_l
         for k in (
             "firefox",
             "librewolf",
@@ -101,10 +96,22 @@ def infer_icon_key(app_id: str, title: str = "") -> str:
             "msedge",
             "edge",
         )
+    )
+    if any(k in haystack for k in ("google slides", "slides -", "reveal.js")) or (
+        is_browser_app and any(k in title_l for k in ("canva", "pitch", "presentation"))
+    ):
+        return "slides"
+    if (
+        any(k in app_l for k in ("okular", "evince", "zathura", "mupdf", "acrobat", "foxit", "sumatra"))
+        or ".pdf" in title_l
+    ):
+        return "pdf"
+    if is_browser_app or any(
+        k in title_l for k in ("mozilla firefox", "google chrome", "chromium", "microsoft edge")
     ):
         return "browser"
     if any(
-        k in haystack
+        k in app_l
         for k in (
             "foot",
             "kitty",
@@ -119,7 +126,7 @@ def infer_icon_key(app_id: str, title: str = "") -> str:
         )
     ):
         return "terminal"
-    if any(k in haystack for k in ("code", "vscode", "neovim", "nvim", "vim", "emacs", "pycharm")):
+    if any(k in app_l for k in ("code", "vscode", "neovim", "nvim", "vim", "emacs", "pycharm")):
         return "editor"
     return "window"
 
@@ -355,29 +362,52 @@ class WindowInspector:
         self._platform = platform if platform is not None else sys.platform
         self._which = which
         self._run = run
+        self._which_cache: dict[str, str | None] = {}
         self._lock = threading.Lock()
         self._cached: WindowInfo = WindowInfo()
         self._cached_at: float = 0.0
+
+    def _find_tool(self, name: str) -> str | None:
+        if self._which is not shutil.which:
+            return self._which(name)
+        if name not in self._which_cache:
+            self._which_cache[name] = self._which(name)
+        return self._which_cache[name]
+
+    def _resolve_linux_strategy(self) -> tuple[str, str | None]:
+        """Return ``(strategy_id, binary_path)`` consistently for doctor and probing."""
+        desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+        swaymsg = self._find_tool("swaymsg")
+        if swaymsg and (os.environ.get("SWAYSOCK") or desktop.startswith("sway")):
+            return "sway", swaymsg
+        hyprctl = self._find_tool("hyprctl")
+        if hyprctl and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+            return "hyprland", hyprctl
+        kdotool = self._find_tool("kdotool")
+        if kdotool and ("kde" in desktop or "plasma" in desktop or not os.environ.get("DISPLAY")):
+            return "kde", kdotool
+        xdotool = self._find_tool("xdotool")
+        if xdotool and os.environ.get("DISPLAY"):
+            return "x11", xdotool
+        if kdotool:
+            return "kde", kdotool
+        return "unavailable", None
 
     def detect_source_name(self) -> str:
         """Return the name of the active window inspection strategy for ``--doctor``."""
         if self._platform == "win32":
             return "win32 (GetForegroundWindow)"
         if self._platform == "darwin":
-            return "osascript (System Events)" if self._which("osascript") else "unavailable"
+            return "osascript (System Events)" if self._find_tool("osascript") else "unavailable"
         if self._platform.startswith("linux"):
-            if os.environ.get("SWAYSOCK") and self._which("swaymsg"):
-                return "sway (swaymsg)"
-            if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and self._which("hyprctl"):
-                return "hyprland (hyprctl)"
-            if self._which("swaymsg"):
-                return "sway (swaymsg)"
-            if self._which("hyprctl"):
-                return "hyprland (hyprctl)"
-            if os.environ.get("DISPLAY") and self._which("xdotool"):
-                return "x11 (xdotool)"
-            if self._which("kdotool"):
-                return "kde (kdotool)"
+            strategy, _bin = self._resolve_linux_strategy()
+            labels = {
+                "sway": "sway (swaymsg)",
+                "hyprland": "hyprland (hyprctl)",
+                "kde": "kde (kdotool)",
+                "x11": "x11 (xdotool)",
+            }
+            return labels.get(strategy, "unavailable")
         return "unavailable"
 
     def get_active_window(self, *, force_refresh: bool = False) -> WindowInfo:
@@ -442,35 +472,30 @@ class WindowInspector:
         return None
 
     def _probe_linux(self) -> WindowInfo | None:
-        swaymsg = self._which("swaymsg")
-        if swaymsg and (
-            os.environ.get("SWAYSOCK")
-            or os.environ.get("XDG_CURRENT_DESKTOP", "").lower().startswith("sway")
-        ):
-            out = self._run_quiet([swaymsg, "-t", "get_tree"])
+        strategy, binary = self._resolve_linux_strategy()
+        if strategy == "sway" and binary:
+            out = self._run_quiet([binary, "-t", "get_tree"])
             if out:
                 parsed = parse_sway_tree_focused(out)
                 if parsed is not None:
                     return parsed
 
-        hyprctl = self._which("hyprctl")
-        if hyprctl and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
-            out = self._run_quiet([hyprctl, "activewindow", "-j"])
+        if strategy == "hyprland" and binary:
+            out = self._run_quiet([binary, "activewindow", "-j"])
             if out:
                 parsed = parse_hyprctl_activewindow(out)
                 if parsed is not None:
                     return parsed
 
-        kdotool = self._which("kdotool")
-        if kdotool:
-            wid = self._run_quiet([kdotool, "getactivewindow"])
+        if strategy == "kde" and binary:
+            wid = self._run_quiet([binary, "getactivewindow"])
             wid_s = wid.strip() if wid else ""
             if wid_s and not wid_s.startswith("-") and not any(ch.isspace() for ch in wid_s):
-                title = self._run_quiet([kdotool, "getwindowname", wid_s]) or ""
-                app_id = self._run_quiet([kdotool, "getwindowclassname", wid_s]) or ""
+                title = self._run_quiet([binary, "getwindowname", wid_s]) or ""
+                app_id = self._run_quiet([binary, "getwindowclassname", wid_s]) or ""
                 return _make_window_info(title, app_id, "kde")
 
-        xdotool = self._which("xdotool")
+        xdotool = binary if strategy == "x11" else self._find_tool("xdotool")
         if xdotool and os.environ.get("DISPLAY"):
             wid = self._run_quiet([xdotool, "getactivewindow"])
             wid_s = wid.strip() if wid else ""
@@ -480,7 +505,7 @@ class WindowInspector:
                 pid_raw = self._run_quiet([xdotool, "getwindowpid", wid_s]) or ""
                 pid_int = int(pid_raw.strip()) if pid_raw.strip().isdigit() else None
                 app_id = ""
-                xprop = self._which("xprop")
+                xprop = self._find_tool("xprop")
                 if xprop:
                     raw_prop = self._run_quiet([xprop, "-id", wid_s, "WM_CLASS"]) or ""
                     app_id = parse_xprop_wm_class(raw_prop)

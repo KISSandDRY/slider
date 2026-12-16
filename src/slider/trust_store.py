@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import json
@@ -11,9 +10,10 @@ import os
 from pathlib import Path
 import re
 import sys
-import tempfile
 import threading
 from typing import Any
+
+from ._security import atomic_write_private_json
 
 logger = logging.getLogger(__name__)
 
@@ -113,20 +113,7 @@ class TrustStore:
             ],
         }
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(prefix=".trust_", suffix=".tmp", dir=str(self.path.parent))
-            tmp_path = Path(tmp_name)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    json.dump(payload, handle, indent=2)
-                    handle.write("\n")
-                with contextlib.suppress(OSError):
-                    os.chmod(tmp_path, 0o600)
-                os.replace(tmp_path, self.path)
-            except Exception:
-                with contextlib.suppress(OSError):
-                    tmp_path.unlink()
-                raise
+            atomic_write_private_json(self.path, payload)
         except OSError as exc:
             logger.warning("Could not save trust store %s: %s", self.path, exc)
 

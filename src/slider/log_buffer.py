@@ -1,4 +1,4 @@
-"""Thread-safe bounded ring buffer + rotating disk spool for Slider logs."""
+"""Thread-safe bounded ring buffer + lock-free-read rotating disk spool for Slider logs."""
 
 from __future__ import annotations
 
@@ -13,8 +13,10 @@ import shutil
 import tempfile
 import threading
 import time
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, TypedDict
 import weakref
+
+from ._security import mask_token_in_text, sanitize_terminal_text
 
 LOG_LEVEL_VALUES: dict[str, int] = {
     "ALL": logging.NOTSET,
@@ -37,9 +39,40 @@ DEFAULT_SPOOL_MAX_BYTES = 8 * 1024 * 1024  # 8 MiB max total across two 4 MiB se
 _REVERSE_CHUNK_BYTES = 65536
 
 
-def _cleanup_temp_dir(temp_dir: tempfile.TemporaryDirectory[str] | None) -> None:
-    if temp_dir is not None:
+class LogEntry(TypedDict):
+    seq: int
+    ts: str
+    level: str
+    levelno: int
+    logger: str
+    message: str
+
+
+class LogPage(TypedDict):
+    entries: list[dict[str, Any]]
+    latest_seq: int
+    oldest_seq: int
+    newest_seq: int
+    total_count: int
+    hot_count: int
+    spooled_count: int
+    spool_bytes: int
+    has_older: bool
+    has_newer: bool
+    generation: int
+
+
+def _cleanup_spool_resources(
+    fp_box: list[BinaryIO | None], temp_dir: tempfile.TemporaryDirectory[str] | None
+) -> None:
+    """Close any open spool handle before removing the temp directory (Windows-safe)."""
+    fp = fp_box[0] if fp_box else None
+    if fp is not None:
+        fp_box[0] = None
         with contextlib.suppress(OSError):
+            fp.close()
+    if temp_dir is not None:
+        with contextlib.suppress(OSError, PermissionError):
             temp_dir.cleanup()
 
 
@@ -67,41 +100,59 @@ def _parse_json_line(raw_line: bytes) -> dict[str, Any] | None:
 
 
 def _iter_jsonl_reverse(
-    path: Path, *, chunk_size: int = _REVERSE_CHUNK_BYTES
+    path: Path,
+    *,
+    max_bytes: int | None = None,
+    chunk_size: int = _REVERSE_CHUNK_BYTES,
 ) -> Iterator[dict[str, Any]]:
-    """Yield JSONL log objects from *path* in descending (newest-first) order using O(chunk) RAM."""
-    if not path.is_file():
+    """Yield JSONL log objects from *path* newest-first up to *max_bytes* using O(chunk) RAM."""
+    try:
+        fp = path.open("rb")
+    except OSError:
         return
-    with path.open("rb") as fp:
-        fp.seek(0, os.SEEK_END)
-        pos = fp.tell()
-        carry = b""
-        while pos > 0:
-            read_sz = min(chunk_size, pos)
-            pos -= read_sz
-            fp.seek(pos, os.SEEK_SET)
-            buf = fp.read(read_sz) + carry
-            lines = buf.split(b"\n")
-            carry = lines[0]
-            for raw_line in reversed(lines[1:]):
+    try:
+        with fp:
+            fp.seek(0, os.SEEK_END)
+            file_len = fp.tell()
+            pos = min(file_len, max_bytes) if max_bytes is not None else file_len
+            carry = b""
+            while pos > 0:
+                read_sz = min(chunk_size, pos)
+                pos -= read_sz
+                fp.seek(pos, os.SEEK_SET)
+                buf = fp.read(read_sz) + carry
+                lines = buf.split(b"\n")
+                carry = lines[0]
+                for raw_line in reversed(lines[1:]):
+                    parsed = _parse_json_line(raw_line)
+                    if parsed is not None:
+                        yield parsed
+            if carry:
+                parsed = _parse_json_line(carry)
+                if parsed is not None:
+                    yield parsed
+    except OSError:
+        return
+
+
+def _iter_jsonl_forward(path: Path, *, max_bytes: int | None = None) -> Iterator[dict[str, Any]]:
+    """Yield JSONL log objects from *path* oldest-first up to *max_bytes*."""
+    try:
+        fp = path.open("rb")
+    except OSError:
+        return
+    try:
+        with fp:
+            read_so_far = 0
+            for raw_line in fp:
+                if max_bytes is not None and read_so_far + len(raw_line) > max_bytes:
+                    break
+                read_so_far += len(raw_line)
                 parsed = _parse_json_line(raw_line)
                 if parsed is not None:
                     yield parsed
-        if carry:
-            parsed = _parse_json_line(carry)
-            if parsed is not None:
-                yield parsed
-
-
-def _iter_jsonl_forward(path: Path) -> Iterator[dict[str, Any]]:
-    """Yield JSONL log objects from *path* in ascending (oldest-first) order."""
-    if not path.is_file():
+    except OSError:
         return
-    with path.open("rb") as fp:
-        for raw_line in fp:
-            parsed = _parse_json_line(raw_line)
-            if parsed is not None:
-                yield parsed
 
 
 class LogBufferHandler(logging.Handler):
@@ -120,21 +171,50 @@ class LogBufferHandler(logging.Handler):
         self._entries: deque[dict[str, Any]] = deque(maxlen=self._hot_maxlen)
         self._seq = 0
         self._generation = 0
+        self._redacted_token = ""
 
         self._enable_spool = bool(enable_spool) and spool_max_bytes >= 2048
         self._spool_segment_bytes = max(1024, spool_max_bytes // 2)
         self._temp_dir: tempfile.TemporaryDirectory[str] | None = None
-        self._prev_path: Path | None = None
-        self._curr_path: Path | None = None
-        self._curr_fp: BinaryIO | None = None
-        self._curr_bytes = 0
-        self._curr_count = 0
-        self._prev_count = 0
-        self._prev_bytes = 0
+        self._fp_box: list[BinaryIO | None] = [None]
+        self._next_seg_id = 0
+        # List of (segment_path, byte_size, entry_count), oldest first, at most 2 active segments
+        self._segments: list[tuple[Path, int, int]] = []
+        self._active_readers = 0
+        self._deferred_unlinks: list[Path] = []
         self._closed = False
         self._finalizer: weakref.finalize[..., Any] | None = None
 
-    def _ensure_spool_open_locked(self) -> BinaryIO | None:
+    def set_redacted_token(self, token: str) -> None:
+        """Configure a secret URL token to redact automatically in captured log messages."""
+        with self._lock:
+            self._redacted_token = token.strip()
+
+    def _close_spool_fp_locked(self) -> None:
+        fp = self._fp_box[0]
+        if fp is not None:
+            self._fp_box[0] = None
+            try:
+                with contextlib.suppress(OSError):
+                    fp.flush()
+            finally:
+                with contextlib.suppress(OSError):
+                    fp.close()
+
+    def _flush_spool_locked(self) -> None:
+        fp = self._fp_box[0]
+        if fp is not None:
+            with contextlib.suppress(OSError):
+                fp.flush()
+
+    def _retire_path_locked(self, path: Path) -> None:
+        if self._active_readers > 0:
+            self._deferred_unlinks.append(path)
+        else:
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
+
+    def _open_new_segment_locked(self) -> BinaryIO | None:
         if not self._enable_spool or self._closed:
             return None
         if self._temp_dir is None:
@@ -143,53 +223,45 @@ class LogBufferHandler(logging.Handler):
             except OSError:
                 self._enable_spool = False
                 return None
-            base = Path(self._temp_dir.name)
-            self._prev_path = base / "logs-prev.jsonl"
-            self._curr_path = base / "logs-curr.jsonl"
-            self._finalizer = weakref.finalize(self, _cleanup_temp_dir, self._temp_dir)
-        if self._curr_fp is None and self._curr_path is not None:
-            try:
-                self._curr_fp = self._curr_path.open("ab")
-            except OSError:
-                return None
-        return self._curr_fp
-
-    def _close_spool_fp_locked(self) -> None:
-        if self._curr_fp is not None:
-            with contextlib.suppress(OSError):
-                self._curr_fp.flush()
-                self._curr_fp.close()
-            self._curr_fp = None
-
-    def _flush_spool_locked(self) -> None:
-        if self._curr_fp is not None:
-            with contextlib.suppress(OSError):
-                self._curr_fp.flush()
+            self._finalizer = weakref.finalize(
+                self, _cleanup_spool_resources, self._fp_box, self._temp_dir
+            )
+        self._close_spool_fp_locked()
+        self._next_seg_id += 1
+        seg_path = Path(self._temp_dir.name) / f"logs-{self._next_seg_id:06d}.jsonl"
+        try:
+            fp = seg_path.open("ab")
+        except OSError:
+            self._enable_spool = False
+            return None
+        self._fp_box[0] = fp
+        self._segments.append((seg_path, 0, 0))
+        while len(self._segments) > 2:
+            old_path, _old_bytes, _old_cnt = self._segments.pop(0)
+            self._retire_path_locked(old_path)
+        return fp
 
     def _spill_entry_locked(self, entry: dict[str, Any]) -> None:
         if not self._enable_spool or self._closed:
             return
-        fp = self._ensure_spool_open_locked()
-        if fp is None or self._curr_path is None or self._prev_path is None:
-            return
         raw = (json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-        if self._curr_bytes > 0 and (self._curr_bytes + len(raw)) > self._spool_segment_bytes:
-            self._close_spool_fp_locked()
-            with contextlib.suppress(OSError):
-                os.replace(self._curr_path, self._prev_path)
-                self._prev_bytes = self._curr_bytes
-                self._prev_count = self._curr_count
-                self._curr_bytes = 0
-                self._curr_count = 0
-            fp = self._ensure_spool_open_locked()
-            if fp is None:
-                return
+        fp = self._fp_box[0]
+        if fp is None or not self._segments:
+            fp = self._open_new_segment_locked()
+        else:
+            _cur_path, cur_bytes, _cur_cnt = self._segments[-1]
+            if cur_bytes > 0 and (cur_bytes + len(raw)) > self._spool_segment_bytes:
+                fp = self._open_new_segment_locked()
+        if fp is None or not self._segments:
+            return
         try:
             fp.write(raw)
         except OSError:
+            self._close_spool_fp_locked()
+            self._enable_spool = False
             return
-        self._curr_bytes += len(raw)
-        self._curr_count += 1
+        cur_path, cur_bytes, cur_cnt = self._segments[-1]
+        self._segments[-1] = (cur_path, cur_bytes + len(raw), cur_cnt + 1)
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
@@ -198,17 +270,20 @@ class LogBufferHandler(logging.Handler):
             self.handleError(record)
             return
         ts = time.strftime("%H:%M:%S", time.localtime(record.created))
-        short_name = record.name.removeprefix("slider.")
-        entry_base = {
-            "ts": ts,
-            "level": record.levelname,
-            "levelno": record.levelno,
-            "logger": short_name,
-            "message": msg,
-        }
+        short_name = sanitize_terminal_text(record.name.removeprefix("slider."))
+        clean_msg = sanitize_terminal_text(msg)
         with self._lock:
+            if self._redacted_token:
+                clean_msg = mask_token_in_text(clean_msg, self._redacted_token)
             self._seq += 1
-            entry = {"seq": self._seq, **entry_base}
+            entry: dict[str, Any] = {
+                "seq": self._seq,
+                "ts": ts,
+                "level": record.levelname,
+                "levelno": record.levelno,
+                "logger": short_name,
+                "message": clean_msg,
+            }
             if len(self._entries) >= self._hot_maxlen:
                 evicted = self._entries[0]
                 self._spill_entry_locked(evicted)
@@ -217,28 +292,75 @@ class LogBufferHandler(logging.Handler):
     @property
     def count(self) -> int:
         with self._lock:
-            return len(self._entries) + self._curr_count + self._prev_count
+            return len(self._entries) + sum(cnt for _p, _b, cnt in self._segments)
 
     @property
     def spool_bytes(self) -> int:
         with self._lock:
-            return self._curr_bytes + self._prev_bytes
+            return sum(b for _p, b, _c in self._segments)
 
-    def _iter_all_reverse_locked(self) -> Iterator[dict[str, Any]]:
-        yield from reversed(self._entries)
-        self._flush_spool_locked()
-        if self._curr_path is not None and self._curr_count > 0:
-            yield from _iter_jsonl_reverse(self._curr_path)
-        if self._prev_path is not None and self._prev_count > 0:
-            yield from _iter_jsonl_reverse(self._prev_path)
+    def _begin_read_snapshot(
+        self,
+    ) -> tuple[list[dict[str, Any]], list[tuple[Path, int]], int, int, int, int, int]:
+        """Acquire a consistent read snapshot under lock; caller must call ``_end_read()``."""
+        with self._lock:
+            self._flush_spool_locked()
+            self._active_readers += 1
+            hot = list(self._entries)
+            segs = [(p, b) for p, b, cnt in self._segments if cnt > 0]
+            latest = self._seq
+            spooled_count = sum(cnt for _p, _b, cnt in self._segments)
+            total_spool_bytes = sum(b for _p, b, _c in self._segments)
+            generation = self._generation
+        return hot, segs, latest, len(hot), spooled_count, total_spool_bytes, generation
 
-    def _iter_all_forward_locked(self) -> Iterator[dict[str, Any]]:
-        self._flush_spool_locked()
-        if self._prev_path is not None and self._prev_count > 0:
-            yield from _iter_jsonl_forward(self._prev_path)
-        if self._curr_path is not None and self._curr_count > 0:
-            yield from _iter_jsonl_forward(self._curr_path)
-        yield from self._entries
+    def _end_read(self) -> None:
+        to_remove: list[Path] = []
+        with self._lock:
+            self._active_readers = max(0, self._active_readers - 1)
+            if self._active_readers == 0 and self._deferred_unlinks:
+                to_remove = list(self._deferred_unlinks)
+                self._deferred_unlinks.clear()
+        for path in to_remove:
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
+
+    @staticmethod
+    def _iter_snapshot_reverse(
+        hot: list[dict[str, Any]], segs: list[tuple[Path, int]]
+    ) -> Iterator[dict[str, Any]]:
+        yield from reversed(hot)
+        for path, byte_limit in reversed(segs):
+            yield from _iter_jsonl_reverse(path, max_bytes=byte_limit)
+
+    @staticmethod
+    def _iter_snapshot_forward(
+        hot: list[dict[str, Any]], segs: list[tuple[Path, int]]
+    ) -> Iterator[dict[str, Any]]:
+        for path, byte_limit in segs:
+            yield from _iter_jsonl_forward(path, max_bytes=byte_limit)
+        yield from hot
+
+    def iter_entries(
+        self,
+        *,
+        min_level: str = "ALL",
+        query: str = "",
+        max_seq: int | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """Stream all matching hot and spooled entries oldest-first in a single O(N) pass."""
+        threshold = LOG_LEVEL_VALUES.get(min_level.upper(), logging.NOTSET)
+        query_cf = query.strip().lower()
+        hot, segs, latest, _hc, _sc, _sb, _gen = self._begin_read_snapshot()
+        seq_cap = latest if max_seq is None else min(latest, max_seq)
+        try:
+            for entry in self._iter_snapshot_forward(hot, segs):
+                if int(entry.get("seq", 0)) > seq_cap:
+                    break
+                if _entry_matches(entry, threshold, query_cf):
+                    yield entry
+        finally:
+            self._end_read()
 
     def snapshot_page(
         self,
@@ -249,31 +371,29 @@ class LogBufferHandler(logging.Handler):
         min_level: str = "ALL",
         query: str = "",
         limit: int = 250,
-    ) -> dict[str, Any]:
+    ) -> LogPage:
         """Return a paginated, level/query-filtered slice of recent or historical logs."""
         threshold = LOG_LEVEL_VALUES.get(min_level.upper(), logging.NOTSET)
         query_cf = query.strip().lower()
         capped = max(1, min(1000, limit))
         need = capped + 1
 
-        with self._lock:
-            latest = self._seq
-            hot_count = len(self._entries)
-            spooled_count = self._curr_count + self._prev_count
-            total_count = hot_count + spooled_count
-            total_spool_bytes = self._curr_bytes + self._prev_bytes
-            generation = self._generation
-            min_hot_seq = self._entries[0]["seq"] if self._entries else (latest + 1)
+        hot, segs, latest, hot_count, spooled_count, total_spool_bytes, generation = (
+            self._begin_read_snapshot()
+        )
+        total_count = hot_count + spooled_count
+        min_hot_seq = int(hot[0]["seq"]) if hot else (latest + 1)
+        has_older = False
+        has_newer = False
+        items: list[dict[str, Any]] = []
 
-            has_older = False
-            has_newer = False
-
+        try:
             if from_start:
                 collected: list[dict[str, Any]] = []
-                for entry in self._iter_all_forward_locked():
+                for entry in self._iter_snapshot_forward(hot, segs):
                     if not _entry_matches(entry, threshold, query_cf):
                         continue
-                    if since > 0 and entry["seq"] <= since:
+                    if since > 0 and int(entry.get("seq", 0)) <= since:
                         has_older = True
                         continue
                     collected.append(entry)
@@ -284,7 +404,7 @@ class LogBufferHandler(logging.Handler):
             elif before > 0:
                 collected_rev: list[dict[str, Any]] = []
                 newer_seen = False
-                for entry in self._iter_all_reverse_locked():
+                for entry in self._iter_snapshot_reverse(hot, segs):
                     seq_val = int(entry.get("seq", 0))
                     if seq_val >= before:
                         if not newer_seen and _entry_matches(entry, threshold, query_cf):
@@ -301,36 +421,44 @@ class LogBufferHandler(logging.Handler):
             elif since > 0 and since >= min_hot_seq - 1:
                 matched_hot = [
                     entry
-                    for entry in self._entries
-                    if entry["seq"] > since and _entry_matches(entry, threshold, query_cf)
+                    for entry in hot
+                    if int(entry["seq"]) > since and _entry_matches(entry, threshold, query_cf)
                 ]
                 if len(matched_hot) > capped:
                     items = matched_hot[-capped:]
                     has_older = True
                 else:
                     items = matched_hot
-                    has_older = False
+                    # Reflect store-wide older availability consistently when older entries exist.
+                    has_older = any(
+                        int(e["seq"]) <= since and _entry_matches(e, threshold, query_cf) for e in hot
+                    ) or (spooled_count > 0)
                 has_newer = False
             else:
                 collected_rev = []
-                for entry in self._iter_all_reverse_locked():
+                for entry in self._iter_snapshot_reverse(hot, segs):
                     seq_val = int(entry.get("seq", 0))
                     if since > 0 and seq_val <= since:
-                        break
+                        if _entry_matches(entry, threshold, query_cf):
+                            has_older = True
+                            break
+                        continue
                     if _entry_matches(entry, threshold, query_cf):
                         collected_rev.append(entry)
                         if len(collected_rev) >= need:
+                            has_older = True
                             break
-                has_older = len(collected_rev) > capped
                 items = collected_rev[:capped]
                 items.reverse()
                 has_newer = False
+        finally:
+            self._end_read()
 
         return {
             "entries": items,
             "latest_seq": latest,
-            "oldest_seq": items[0]["seq"] if items else 0,
-            "newest_seq": items[-1]["seq"] if items else 0,
+            "oldest_seq": int(items[0]["seq"]) if items else 0,
+            "newest_seq": int(items[-1]["seq"]) if items else 0,
             "total_count": total_count,
             "hot_count": hot_count,
             "spooled_count": spooled_count,
@@ -354,17 +482,12 @@ class LogBufferHandler(logging.Handler):
     def clear(self) -> int:
         """Remove all hot and spooled log entries and return how many were cleared."""
         with self._lock:
-            cleared = len(self._entries) + self._curr_count + self._prev_count
+            cleared = len(self._entries) + sum(cnt for _p, _b, cnt in self._segments)
             self._entries.clear()
             self._close_spool_fp_locked()
-            for path in (self._prev_path, self._curr_path):
-                if path is not None and path.exists():
-                    with contextlib.suppress(OSError):
-                        path.unlink()
-            self._curr_bytes = 0
-            self._curr_count = 0
-            self._prev_bytes = 0
-            self._prev_count = 0
+            for seg_path, _b, _c in self._segments:
+                self._retire_path_locked(seg_path)
+            self._segments.clear()
             self._generation += 1
             return cleared
 
@@ -373,10 +496,10 @@ class LogBufferHandler(logging.Handler):
         with self._lock:
             self._closed = True
             self._close_spool_fp_locked()
+            self._segments.clear()
+            self._deferred_unlinks.clear()
             temp_dir = self._temp_dir
             self._temp_dir = None
-            self._prev_path = None
-            self._curr_path = None
             finalizer = self._finalizer
             self._finalizer = None
         if finalizer is not None:

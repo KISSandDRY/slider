@@ -197,10 +197,8 @@ class RemoteConfig:
             raise ConfigError(f"Port must be between 0 and 65535, got {self.port!r}.")
         if not isinstance(self.random_port, bool):
             raise ConfigError(f"random_port must be a boolean, got {self.random_port!r}.")
-        if not self.token or any(c.isspace() or c in "/?#&" for c in self.token):
-            raise ConfigError(
-                "Token must be a non-empty URL-safe string without '/', '?', '#', or whitespace."
-            )
+        if not self.token or not re.fullmatch(r"[A-Za-z0-9._~-]{1,128}", self.token):
+            raise ConfigError("Token must be 1-128 URL-safe ASCII characters ([A-Za-z0-9._~-]).")
         if self.total_slides is not None and (
             isinstance(self.total_slides, bool) or not (1 <= self.total_slides <= 9999)
         ):

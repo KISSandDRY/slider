@@ -36,6 +36,10 @@ _PDFINFO_TITLE_RE = re.compile(r"^Title:\s*(.+)$", re.MULTILINE)
 _DECK_EXTENSIONS = (".pptx", ".odp", ".pdf")
 
 _MAX_XML_MEMBER_BYTES = 16 * 1024 * 1024
+_MAX_ARCHIVE_XML_BYTES = 32 * 1024 * 1024
+_MAX_ZIP_COMPRESSION_RATIO = 150.0
+_MAX_DECK_SLIDES = 2000
+_MAX_PDF_FALLBACK_BYTES = 32 * 1024 * 1024
 _MAX_NOTES_CHARS = 4000
 _IGNORED_NOTE_PH_TYPES = frozenset({"sldNum", "ftr", "hdr", "dt"})
 _IGNORED_ODP_NOTE_CLASSES = frozenset({"page-number", "footer", "header", "date-time"})
@@ -121,6 +125,22 @@ class PresentationDeck:
     _signatures: list[tuple[tuple[float, ...], tuple[float, ...]] | None] = field(default_factory=list)
     _closed: threading.Event = field(default_factory=threading.Event)
     _sig_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _thumb_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+
+    def is_closed(self) -> bool:
+        return self._closed.is_set()
+
+    def get_thumb_dir_path(self) -> Path | None:
+        with self._thumb_lock:
+            return Path(self._thumb_dir.name) if self._thumb_dir is not None else None
+
+    def release_thumb_dir(self) -> None:
+        with self._thumb_lock:
+            td = self._thumb_dir
+            self._thumb_dir = None
+        if td is not None:
+            with contextlib.suppress(OSError, PermissionError):
+                td.cleanup()
 
     @property
     def total_slides(self) -> int:
@@ -169,9 +189,7 @@ class PresentationDeck:
 
     def close(self) -> None:
         self._closed.set()
-        if self._thumb_dir is not None:
-            self._thumb_dir.cleanup()
-            self._thumb_dir = None
+        self.release_thumb_dir()
 
 
 def _deserialize_signatures(
@@ -255,9 +273,12 @@ def _prune_deck_cache(
         return
     entries: list[tuple[float, int, Path]] = []
     for child in cache_root.iterdir():
-        if not child.is_dir():
+        try:
+            if not child.is_dir():
+                continue
+            last_used = child.stat().st_mtime
+        except OSError:
             continue
-        last_used = child.stat().st_mtime
         manifest_path = child / "manifest.json"
         if manifest_path.is_file():
             with contextlib.suppress(OSError, json.JSONDecodeError, TypeError, ValueError):
@@ -297,18 +318,19 @@ def _save_cached_deck_artifacts(
     if not deck.thumbs_ready or not deck.slides or deck._closed.is_set():
         return False
     entry_dir = cache_root / cache_key
+    stage_dir = cache_root / f".{cache_key}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
         cache_root.mkdir(parents=True, exist_ok=True)
-        entry_dir.mkdir(parents=True, exist_ok=True)
-        copied_paths: list[Path] = []
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        stage_dir.mkdir(parents=True, exist_ok=True)
         total_bytes = 0
         for slide in deck.slides:
             src = slide.thumbnail_path
             if src is None or not src.is_file():
+                shutil.rmtree(stage_dir, ignore_errors=True)
                 return False
-            dst = entry_dir / f"slide-{slide.number}.jpg"
+            dst = stage_dir / f"slide-{slide.number}.jpg"
             shutil.copy2(src, dst)
-            copied_paths.append(dst)
             total_bytes += dst.stat().st_size
 
         with deck._sig_lock:
@@ -317,11 +339,11 @@ def _save_cached_deck_artifacts(
             serializable_sigs = [
                 [list(pair[0]), list(pair[1])] if pair is not None else None for pair in sigs_snapshot
             ]
-            sig_file = entry_dir / "signatures.json"
+            sig_file = stage_dir / "signatures.json"
             sig_file.write_text(json.dumps(serializable_sigs), encoding="utf-8")
             total_bytes += sig_file.stat().st_size
 
-        manifest_file = entry_dir / "manifest.json"
+        manifest_file = stage_dir / "manifest.json"
         manifest_file.write_text(
             json.dumps(
                 {
@@ -333,26 +355,74 @@ def _save_cached_deck_artifacts(
             ),
             encoding="utf-8",
         )
-        for slide, dst in zip(deck.slides, copied_paths, strict=False):
-            slide.thumbnail_path = dst
+        if entry_dir.exists():
+            shutil.rmtree(entry_dir, ignore_errors=True)
+        os.replace(stage_dir, entry_dir)
+        for slide in deck.slides:
+            slide.thumbnail_path = entry_dir / f"slide-{slide.number}.jpg"
+    except OSError as exc:
+        logger.debug("Could not persist deck cache entry %s: %s", entry_dir, exc)
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        return False
+
+    with contextlib.suppress(OSError):
         _prune_deck_cache(
             cache_root,
             keep_dir=entry_dir,
             max_entries=max_entries,
             max_bytes=max_bytes,
         )
-        return True
-    except OSError as exc:
-        logger.debug("Could not persist deck cache entry %s: %s", entry_dir, exc)
-        shutil.rmtree(entry_dir, ignore_errors=True)
-        return False
+    return True
 
 
-def _read_zip_xml_limited(zf: zipfile.ZipFile, member: str, path: Path) -> bytes:
+def _parse_xml_safe(xml_bytes: bytes) -> ET.Element:
+    """Parse XML while rejecting DOCTYPE/ENTITY declarations (mitigates XML entity expansion)."""
+    head_upper = xml_bytes[:4096].upper()
+    if b"<!DOCTYPE" in head_upper or b"<!ENTITY" in head_upper:
+        raise DeckError("Deck XML contains disallowed DOCTYPE/ENTITY declarations.")
+    parser = ET.XMLParser()
+    expat_parser = getattr(parser, "parser", None)
+    if expat_parser is not None:
+
+        def _reject_dtd(*_args: object) -> None:
+            raise DeckError("Deck XML contains disallowed DTD/entity declarations.")
+
+        expat_parser.StartDoctypeDeclHandler = _reject_dtd
+        expat_parser.EntityDeclHandler = _reject_dtd
+    return ET.fromstring(xml_bytes, parser=parser)
+
+
+def _read_zip_xml_limited(
+    zf: zipfile.ZipFile,
+    member: str,
+    path: Path,
+    *,
+    budget: list[int] | None = None,
+) -> bytes:
     info = zf.getinfo(member)
     if info.file_size > _MAX_XML_MEMBER_BYTES:
         raise DeckError(f"Deck XML entry {member!r} in {path} exceeds size limit.")
-    return zf.read(member)
+    if (
+        info.file_size > 65536
+        and info.compress_size > 0
+        and (info.file_size / info.compress_size) > _MAX_ZIP_COMPRESSION_RATIO
+    ):
+        raise DeckError(f"Deck XML entry {member!r} in {path} has suspicious compression ratio.")
+    with zf.open(info, "r") as zfp:
+        data = zfp.read(_MAX_XML_MEMBER_BYTES + 1)
+    if len(data) > _MAX_XML_MEMBER_BYTES:
+        raise DeckError(f"Deck XML entry {member!r} in {path} exceeds decompressed size limit.")
+    if (
+        len(data) > 65536
+        and info.compress_size > 0
+        and (len(data) / info.compress_size) > _MAX_ZIP_COMPRESSION_RATIO
+    ):
+        raise DeckError(f"Deck XML entry {member!r} in {path} exceeds compression ratio limit.")
+    if budget is not None:
+        budget[0] += len(data)
+        if budget[0] > _MAX_ARCHIVE_XML_BYTES:
+            raise DeckError(f"Deck archive {path} exceeds total XML decompression budget.")
+    return data
 
 
 def _trim_notes(lines: list[str]) -> str:
@@ -364,8 +434,8 @@ def _trim_notes(lines: list[str]) -> str:
 
 def _extract_pptx_notes_text(xml_bytes: bytes) -> str:
     try:
-        root = ET.fromstring(xml_bytes)
-    except ET.ParseError:
+        root = _parse_xml_safe(xml_bytes)
+    except (DeckError, ET.ParseError):
         return ""
     lines: list[str] = []
     shapes = [el for el in root.iter() if el.tag.endswith("}sp") or el.tag == "sp"]
@@ -394,12 +464,14 @@ def _extract_pptx_slide_notes(
     slide_member: str,
     path: Path,
     available: set[str],
+    *,
+    budget: list[int] | None = None,
 ) -> str:
     rels_member = f"{posixpath.dirname(slide_member)}/_rels/{posixpath.basename(slide_member)}.rels"
     if rels_member not in available:
         return ""
     try:
-        rels_root = ET.fromstring(_read_zip_xml_limited(zf, rels_member, path))
+        rels_root = _parse_xml_safe(_read_zip_xml_limited(zf, rels_member, path, budget=budget))
     except (DeckError, ET.ParseError):
         return ""
     for rel in rels_root.iter():
@@ -493,13 +565,16 @@ def _extract_pptx_slides(path: Path) -> list[SlideInfo]:
             numbered.sort(key=lambda item: item[0])
             if not numbered:
                 raise DeckError(f"No slides found inside PPTX archive: {path}")
+            if len(numbered) > _MAX_DECK_SLIDES:
+                raise DeckError(f"PPTX archive exceeds slide limit ({_MAX_DECK_SLIDES}): {path}")
 
+            budget = [0]
             slides: list[SlideInfo] = []
             for idx, (_, member) in enumerate(numbered, start=1):
                 title = ""
                 try:
-                    xml_bytes = _read_zip_xml_limited(zf, member, path)
-                    root = ET.fromstring(xml_bytes)
+                    xml_bytes = _read_zip_xml_limited(zf, member, path, budget=budget)
+                    root = _parse_xml_safe(xml_bytes)
                     texts = [
                         elem.text.strip()
                         for elem in root.iter()
@@ -509,10 +584,10 @@ def _extract_pptx_slides(path: Path) -> list[SlideInfo]:
                         title = " ".join(texts[:2])[:80]
                 except ET.ParseError:
                     pass
-                notes = _extract_pptx_slide_notes(zf, member, path, available)
+                notes = _extract_pptx_slide_notes(zf, member, path, available, budget=budget)
                 slides.append(SlideInfo(number=idx, title=title, notes=notes))
             return slides
-    except zipfile.BadZipFile as exc:
+    except (zipfile.BadZipFile, OSError) as exc:
         raise DeckError(f"Invalid PPTX file {path}: {exc}") from exc
 
 
@@ -521,13 +596,16 @@ def _extract_odp_slides(path: Path) -> list[SlideInfo]:
         with zipfile.ZipFile(path, "r") as zf:
             if "content.xml" not in zf.namelist():
                 raise DeckError(f"Missing content.xml in ODP archive: {path}")
-            root = ET.fromstring(_read_zip_xml_limited(zf, "content.xml", path))
-    except (zipfile.BadZipFile, ET.ParseError) as exc:
+            budget = [0]
+            root = _parse_xml_safe(_read_zip_xml_limited(zf, "content.xml", path, budget=budget))
+    except (zipfile.BadZipFile, ET.ParseError, OSError) as exc:
         raise DeckError(f"Invalid ODP file {path}: {exc}") from exc
 
     pages = [elem for elem in root.iter() if elem.tag.endswith("}page")]
     if not pages:
         raise DeckError(f"No <draw:page> slides found in ODP file: {path}")
+    if len(pages) > _MAX_DECK_SLIDES:
+        raise DeckError(f"ODP archive exceeds slide limit ({_MAX_DECK_SLIDES}): {path}")
 
     slides: list[SlideInfo] = []
     for idx, page in enumerate(pages, start=1):
@@ -595,12 +673,13 @@ def _read_pdf_metadata_and_pages(
     which: Callable[[str], str | None] = shutil.which,
     run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> tuple[int, str]:
+    resolved_pdf = path.resolve()
     pdf_title = ""
     pdfinfo = which("pdfinfo")
     if pdfinfo:
         try:
             res = run(
-                [pdfinfo, str(path)],
+                [pdfinfo, "--", str(resolved_pdf)],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
@@ -615,12 +694,18 @@ def _read_pdf_metadata_and_pages(
                 match = _PDFINFO_PAGES_RE.search(res.stdout)
                 if match:
                     if not pdf_title:
-                        pdf_title = _extract_pdf_title_fast(path)
-                    return max(1, int(match.group(1))), pdf_title
+                        pdf_title = _extract_pdf_title_fast(resolved_pdf)
+                    return max(1, min(_MAX_DECK_SLIDES, int(match.group(1)))), pdf_title
         except (OSError, subprocess.SubprocessError):
             pass
 
-    raw = path.read_bytes()
+    try:
+        pdf_size = resolved_pdf.stat().st_size
+        if pdf_size > _MAX_PDF_FALLBACK_BYTES:
+            raise DeckError(f"PDF exceeds fallback scan limit ({_MAX_PDF_FALLBACK_BYTES} bytes): {path}")
+        raw = resolved_pdf.read_bytes()
+    except OSError as exc:
+        raise DeckError(f"Could not read PDF {path}: {exc}") from exc
     count = len(_PDF_PAGE_RE.findall(raw))
     if count <= 0:
         raise DeckError(f"Could not determine page count for PDF: {path}")
@@ -628,17 +713,7 @@ def _read_pdf_metadata_and_pages(
         pdf_title = _extract_pdf_title_from_bytes(raw[:32768]) or _extract_pdf_title_from_bytes(
             raw[-32768:]
         )
-    return count, pdf_title
-
-
-def _count_pdf_pages(
-    path: Path,
-    *,
-    which: Callable[[str], str | None] = shutil.which,
-    run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
-) -> int:
-    count, _ = _read_pdf_metadata_and_pages(path, which=which, run=run)
-    return count
+    return min(_MAX_DECK_SLIDES, count), pdf_title
 
 
 def _render_pdf_thumbnails(
@@ -649,12 +724,14 @@ def _render_pdf_thumbnails(
     run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> None:
     pdftoppm = which("pdftoppm")
-    if not pdftoppm or deck._thumb_dir is None:
+    thumb_root = deck.get_thumb_dir_path()
+    if not pdftoppm or thumb_root is None:
         return
-    prefix = Path(deck._thumb_dir.name) / "slide"
+    resolved_pdf = pdf_path.resolve()
+    prefix = thumb_root / "slide"
     try:
         res = run(
-            [pdftoppm, "-jpeg", "-scale-to", "320", str(pdf_path), str(prefix)],
+            [pdftoppm, "-jpeg", "-scale-to", "320", "--", str(resolved_pdf), str(prefix)],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -672,11 +749,13 @@ def _render_pdf_thumbnails(
         suffix_num = path.stem.rsplit("-", 1)[-1]
         return (int(suffix_num) if suffix_num.isdigit() else 0, path.name)
 
-    generated = sorted(Path(deck._thumb_dir.name).glob("slide-*.jpg"), key=_thumb_sort_key)
+    if deck.is_closed():
+        return
+    generated = sorted(thumb_root.glob("slide-*.jpg"), key=_thumb_sort_key)
     for slide, jpg in zip(deck.slides, generated, strict=False):
         slide.thumbnail_path = jpg
     deck.thumbs_ready = bool(generated)
-    logger.debug("Generated %d slide thumbnails from %s", len(generated), pdf_path.name)
+    logger.debug("Generated %d slide thumbnails from %s", len(generated), resolved_pdf.name)
 
 
 def _find_soffice(
@@ -766,7 +845,8 @@ def load_deck(
                 pdf_for_thumbs: Path | None = deck_path if suffix == ".pdf" else None
                 if pdf_for_thumbs is None:
                     soffice = _find_soffice(which)
-                    if soffice and deck._thumb_dir is not None:
+                    thumb_root = deck.get_thumb_dir_path()
+                    if soffice and thumb_root is not None:
                         try:
                             res = run(
                                 [
@@ -775,8 +855,8 @@ def load_deck(
                                     "--convert-to",
                                     "pdf",
                                     "--outdir",
-                                    deck._thumb_dir.name,
-                                    str(deck_path),
+                                    str(thumb_root),
+                                    str(deck_path.resolve()),
                                 ],
                                 stdin=subprocess.DEVNULL,
                                 capture_output=True,
@@ -785,29 +865,27 @@ def load_deck(
                                 timeout=45,
                                 check=False,
                             )
-                            if res.returncode == 0 and not deck._closed.is_set():
-                                converted = Path(deck._thumb_dir.name) / f"{deck_path.stem}.pdf"
+                            if res.returncode == 0 and not deck.is_closed():
+                                converted = thumb_root / f"{deck_path.stem}.pdf"
                                 if converted.is_file():
                                     pdf_for_thumbs = converted
                                 else:
-                                    pdf_for_thumbs = next(Path(deck._thumb_dir.name).glob("*.pdf"), None)
+                                    pdf_for_thumbs = next(thumb_root.glob("*.pdf"), None)
                         except (OSError, subprocess.SubprocessError):
                             pdf_for_thumbs = None
-                if pdf_for_thumbs is not None and not deck._closed.is_set():
+                if pdf_for_thumbs is not None and not deck.is_closed():
                     _render_pdf_thumbnails(pdf_for_thumbs, deck, which=which, run=run)
-                    if deck.thumbs_ready and not deck._closed.is_set():
+                    if deck.thumbs_ready and not deck.is_closed():
                         deck.get_signatures()
                         if (
                             disk_cache_active
                             and key is not None
                             and _save_cached_deck_artifacts(resolved_cache_root, key, deck)
-                            and deck._thumb_dir is not None
                         ):
-                            deck._thumb_dir.cleanup()
-                            deck._thumb_dir = None
+                            deck.release_thumb_dir()
             finally:
                 deck.thumbs_loading = False
-                if deck.on_thumbs_ready is not None and not deck._closed.is_set():
+                if deck.on_thumbs_ready is not None and not deck.is_closed():
                     deck.on_thumbs_ready()
 
         if async_thumbnails:

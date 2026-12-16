@@ -632,6 +632,7 @@ class PreviewCache:
         self.enabled = enabled
         self._capturer = capturer or capture_window_preview
         self._lock = threading.Lock()
+        self._capture_lock = threading.Lock()
         self._version = 1
         self._dirty = True
         self._latest: PreviewFrame | None = None
@@ -654,6 +655,60 @@ class PreviewCache:
             self._latest = None
             self._dirty = True
 
+    def get_preview_with_etag(
+        self,
+        window: WindowInfo,
+        *,
+        force: bool = False,
+        if_none_match: str | None = None,
+    ) -> tuple[PreviewFrame | None, bool, str]:
+        """Return ``(frame, not_modified, etag)`` coalescing concurrent captures."""
+        if not self.enabled:
+            return None, False, ""
+
+        now = time.monotonic()
+        with self._lock:
+            cached = self._latest
+            dirty = self._dirty
+            recently_captured = cached is not None and (now - cached.captured_at) < self._min_interval
+            if not force and cached is not None and (not dirty or recently_captured):
+                if if_none_match and cached.etag in if_none_match:
+                    return None, True, cached.etag
+                return cached, False, cached.etag
+
+        with self._capture_lock:
+            now = time.monotonic()
+            with self._lock:
+                cached = self._latest
+                dirty = self._dirty
+                target_version = self._version
+                recently_captured = (
+                    cached is not None and (now - cached.captured_at) < self._min_interval
+                )
+                if not force and cached is not None and (not dirty or recently_captured):
+                    if if_none_match and cached.etag in if_none_match:
+                        return None, True, cached.etag
+                    return cached, False, cached.etag
+
+            captured = self._capturer(window)
+            if captured is None:
+                return None, False, ""
+
+            frame = PreviewFrame(
+                data=captured[0],
+                content_type=captured[1],
+                captured_at=time.monotonic(),
+                version=target_version,
+            )
+            with self._lock:
+                if self._version == target_version:
+                    self._dirty = False
+                if self._latest is None or frame.version >= self._latest.version:
+                    self._latest = frame
+                else:
+                    frame = self._latest
+            return frame, False, frame.etag
+
     def get_preview(
         self,
         window: WindowInfo,
@@ -662,37 +717,10 @@ class PreviewCache:
         if_none_match: str | None = None,
     ) -> tuple[PreviewFrame | None, bool]:
         """Return ``(frame, not_modified)`` without re-capturing when state is unchanged."""
-        if not self.enabled:
-            return None, False
-
-        now = time.monotonic()
-        with self._lock:
-            cached = self._latest
-            dirty = self._dirty
-            target_version = self._version
-            recently_captured = cached is not None and (now - cached.captured_at) < self._min_interval
-
-            if not force and cached is not None and (not dirty or recently_captured):
-                if if_none_match and cached.etag in if_none_match:
-                    return None, True
-                return cached, False
-
-        captured = self._capturer(window)
-        if captured is None:
-            return None, False
-
-        frame = PreviewFrame(
-            data=captured[0],
-            content_type=captured[1],
-            captured_at=time.monotonic(),
-            version=target_version,
+        frame, not_modified, _etag = self.get_preview_with_etag(
+            window, force=force, if_none_match=if_none_match
         )
-        with self._lock:
-            # Only clear dirty if no newer invalidation happened mid-capture.
-            if self._version == target_version:
-                self._dirty = False
-            self._latest = frame
-        return frame, False
+        return frame, not_modified
 
     def store_if_changed(
         self,

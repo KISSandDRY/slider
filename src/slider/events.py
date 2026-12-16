@@ -39,7 +39,7 @@ class Subscription:
                     try:
                         self._queue.get_nowait()
                     except queue.Empty:
-                        return
+                        continue
         try:
             self._queue.put_nowait(msg)
         except queue.Full:
@@ -99,7 +99,7 @@ class EventBus:
                 self._sub_event.clear()
 
     def publish(self, event: str, data: dict[str, Any] | None = None) -> EventMessage:
-        """Increment version and fan out an event to all active subscribers."""
+        """Increment version and fan out an event in monotonic order to all active subscribers."""
         with self._lock:
             self._version += 1
             msg = EventMessage(
@@ -107,9 +107,8 @@ class EventBus:
                 data={"version": self._version, **(data or {})},
                 version=self._version,
             )
-            targets = list(self._subscribers)
-        for sub in targets:
-            sub.push(msg)
+            for sub in list(self._subscribers):
+                sub.push(msg)
         return msg
 
     def close(self) -> None:

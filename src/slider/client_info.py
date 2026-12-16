@@ -15,6 +15,8 @@ import threading
 import time
 from typing import Any
 
+from ._security import sanitize_terminal_text
+
 _MAC_RE = re.compile(r"\b([0-9a-fA-F]{2}(?:[:-][0-9a-fA-F]{2}){5})\b")
 _ZERO_MAC = "00:00:00:00:00:00"
 
@@ -27,8 +29,8 @@ class ClientIdentity:
     hostname: str | None = None
     mac: str | None = None
     device_hint: str = ""
-    first_seen: float = field(default_factory=time.time)
-    last_seen: float = field(default_factory=time.time)
+    first_seen: float = field(default_factory=time.monotonic)
+    last_seen: float = field(default_factory=time.monotonic)
     request_count: int = 0
     last_action: str | None = None
     _resolved_at: float = 0.0
@@ -39,11 +41,11 @@ class ClientIdentity:
         """Format a concise log identifier such as ``10.0.0.5 (host=..., mac=..., device=...)``."""
         extras: list[str] = []
         if self.hostname:
-            extras.append(f"host={self.hostname}")
+            extras.append(f"host={sanitize_terminal_text(self.hostname)}")
         if self.mac:
             extras.append(f"mac={self.mac}")
         if self.device_hint:
-            extras.append(f"device={self.device_hint}")
+            extras.append(f"device={sanitize_terminal_text(self.device_hint)}")
         if not extras:
             return self.ip
         return f"{self.ip} ({', '.join(extras)})"
@@ -57,7 +59,7 @@ class ClientIdentity:
             "device": self.device_hint,
             "requests": self.request_count,
             "last_action": self.last_action,
-            "last_seen_ago_s": round(max(0.0, time.time() - self.last_seen), 1),
+            "last_seen_ago_s": round(max(0.0, time.monotonic() - self.last_seen), 1),
         }
 
 
@@ -210,6 +212,7 @@ class ClientResolver:
         self._dns_lookup = dns_lookup or self._default_dns_lookup
         self._lock = threading.Lock()
         self._clients: OrderedDict[str, ClientIdentity] = OrderedDict()
+        self._mac_miss_at: OrderedDict[str, float] = OrderedDict()
 
     def has_client(self, ip: str) -> bool:
         """Return True if *ip* has been observed in the client cache."""
@@ -218,7 +221,7 @@ class ClientResolver:
 
     def is_enriched(self, ip: str, *, user_agent: str = "", now: float | None = None) -> bool:
         """Return True when *ip* completed enrichment within TTL and has a device hint if sent."""
-        cur = time.time() if now is None else now
+        cur = time.monotonic() if now is None else now
         with self._lock:
             entry = self._clients.get(ip)
             if entry is None or entry._resolved_at <= 0.0:
@@ -233,7 +236,7 @@ class ClientResolver:
             return "localhost"
         try:
             host, _, _ = socket.gethostbyaddr(ip)
-            return host or None
+            return sanitize_terminal_text(host) or None
         except OSError:
             return None
 
@@ -245,9 +248,10 @@ class ClientResolver:
         action_id: str | None = None,
     ) -> ClientIdentity:
         """Record a request from *ip* and return its current cached ``ClientIdentity``."""
-        now = time.time()
+        now = time.monotonic()
         device_hint = parse_user_agent(user_agent)
         needs_refresh = False
+        needs_local_probe = False
 
         with self._lock:
             entry = self._clients.get(ip)
@@ -265,14 +269,13 @@ class ClientResolver:
             if action_id is not None:
                 entry.last_action = action_id
 
-            if self._platform.startswith("linux") and (now - entry._local_probed_at) >= self._ttl:
+            if self._platform.startswith("linux") and (
+                entry._local_probed_at <= 0.0 or (now - entry._local_probed_at) >= self._ttl
+            ):
                 entry._local_probed_at = now
-                if entry.mac is None:
-                    entry.mac = self._mac_lookup(ip)
-                if entry.hostname is None:
-                    entry.hostname = self._lease_lookup(ip)
+                needs_local_probe = True
 
-            stale = (now - entry._resolved_at) >= self._ttl
+            stale = entry._resolved_at <= 0.0 or (now - entry._resolved_at) >= self._ttl
             if stale and not entry._resolving:
                 entry._resolving = True
                 needs_refresh = True
@@ -288,6 +291,28 @@ class ClientResolver:
                 last_action=entry.last_action,
             )
 
+        if needs_local_probe:
+            # Perform local /proc/net/arp + DHCP lease reads outside self._lock.
+            probed_mac = self._mac_lookup(ip)
+            probed_host = self._lease_lookup(ip)
+            with self._lock:
+                cur_entry = self._clients.get(ip)
+                if cur_entry is not None:
+                    if probed_mac:
+                        cur_entry.mac = probed_mac
+                    if probed_host:
+                        cur_entry.hostname = sanitize_terminal_text(probed_host)
+                    snapshot = ClientIdentity(
+                        ip=cur_entry.ip,
+                        hostname=cur_entry.hostname,
+                        mac=cur_entry.mac,
+                        device_hint=cur_entry.device_hint,
+                        first_seen=cur_entry.first_seen,
+                        last_seen=cur_entry.last_seen,
+                        request_count=cur_entry.request_count,
+                        last_action=cur_entry.last_action,
+                    )
+
         if needs_refresh:
             threading.Thread(
                 target=self._enrich_async,
@@ -298,31 +323,41 @@ class ClientResolver:
         return snapshot
 
     def _enrich_async(self, ip: str) -> None:
-        now = time.time()
-        with self._lock:
-            entry = self._clients.get(ip)
-            already_probed = entry is not None and (now - entry._local_probed_at) < self._ttl
-            cur_mac = entry.mac if entry is not None else None
-            cur_host = entry.hostname if entry is not None else None
-        mac = cur_mac if (already_probed or cur_mac is not None) else self._mac_lookup(ip)
-        hostname = cur_host if (already_probed or cur_host is not None) else self._lease_lookup(ip)
-        if not hostname and self._enable_dns:
-            hostname = self._dns_lookup(ip)
-        now = time.time()
-        with self._lock:
-            entry = self._clients.get(ip)
-            if entry is not None:
-                entry._local_probed_at = max(entry._local_probed_at, now)
-                if mac:
-                    entry.mac = mac
-                if hostname:
-                    entry.hostname = hostname
-                entry._resolved_at = now
-                entry._resolving = False
+        mac: str | None = None
+        hostname: str | None = None
+        try:
+            now = time.monotonic()
+            with self._lock:
+                entry = self._clients.get(ip)
+                already_probed = (
+                    entry is not None
+                    and entry._local_probed_at > 0.0
+                    and (now - entry._local_probed_at) < self._ttl
+                )
+                cur_mac = entry.mac if entry is not None else None
+                cur_host = entry.hostname if entry is not None else None
+            mac = cur_mac if already_probed else (self._mac_lookup(ip) or cur_mac)
+            hostname = cur_host if already_probed else (self._lease_lookup(ip) or cur_host)
+            if not hostname and self._enable_dns:
+                hostname = self._dns_lookup(ip)
+        except Exception:
+            pass
+        finally:
+            now = time.monotonic()
+            with self._lock:
+                entry = self._clients.get(ip)
+                if entry is not None:
+                    entry._local_probed_at = max(entry._local_probed_at, now)
+                    if mac:
+                        entry.mac = mac
+                    if hostname:
+                        entry.hostname = sanitize_terminal_text(hostname)
+                    entry._resolved_at = now
+                    entry._resolving = False
 
     def touch_fast(self, ip: str, *, action_id: str | None = None) -> None:
         """Update timestamps/counters for an already-cached IP with zero parsing/copy overhead."""
-        now = time.time()
+        now = time.monotonic()
         with self._lock:
             entry = self._clients.get(ip)
             if entry is not None:
@@ -335,17 +370,35 @@ class ClientResolver:
         self.observe(ip, action_id=action_id)
 
     def resolve_mac_quick(self, ip: str) -> str | None:
-        """Return cached MAC for *ip*, or perform a fast local ARP lookup if absent."""
+        """Return cached MAC for *ip* (refreshing on TTL expiry), or run a throttled ARP lookup."""
+        now = time.monotonic()
         with self._lock:
             entry = self._clients.get(ip)
-            if entry is not None and entry.mac is not None:
+            if (
+                entry is not None
+                and entry.mac is not None
+                and entry._local_probed_at > 0.0
+                and (now - entry._local_probed_at) < self._ttl
+            ):
                 return entry.mac
+            miss_at = self._mac_miss_at.get(ip)
+            if miss_at is not None and (now - miss_at) < 10.0:
+                return None
+
         mac = self._mac_lookup(ip)
-        if mac:
-            with self._lock:
-                entry = self._clients.get(ip)
-                if entry is not None and entry.mac is None:
+        with self._lock:
+            entry = self._clients.get(ip)
+            if mac:
+                self._mac_miss_at.pop(ip, None)
+                if entry is not None:
                     entry.mac = mac
+                    entry._local_probed_at = now
+            else:
+                if ip in self._mac_miss_at:
+                    self._mac_miss_at.move_to_end(ip)
+                elif len(self._mac_miss_at) >= self._max_clients:
+                    self._mac_miss_at.popitem(last=False)
+                self._mac_miss_at[ip] = now
         return mac
 
     def snapshot_all(self) -> list[dict[str, Any]]:

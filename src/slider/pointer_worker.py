@@ -6,6 +6,7 @@ from collections.abc import Callable
 import logging
 import threading
 
+from ._security import MAX_MOUSE_DELTA, MAX_SCROLL_DELTA
 from .backends.base import BackendError, InputBackend
 from .client_info import ClientResolver
 from .window_info import WindowInspector
@@ -53,31 +54,29 @@ class PointerCoalescer:
             ).start()
 
     def _worker_loop(self) -> None:
-        while not self._stop_event.is_set():
+        try:
+            while not self._stop_event.is_set():
+                with self._mouse_cond:
+                    while (
+                        self._pending_dx == 0
+                        and self._pending_dy == 0
+                        and self._pending_scroll == 0
+                        and not self._stop_event.is_set()
+                    ):
+                        self._mouse_cond.wait(timeout=0.5)
+                    if self._stop_event.is_set():
+                        return
+                try:
+                    # Acquire _input_lock before draining pending deltas so click() cannot overtake a popped move.
+                    with self._input_lock:
+                        self._flush_pending_locked()
+                except BackendError as exc:
+                    logger.warning("Coalesced mouse/scroll error: %s", exc)
+                except Exception:
+                    logger.exception("Unexpected error in pointer worker loop")
+        finally:
             with self._mouse_cond:
-                while (
-                    self._pending_dx == 0
-                    and self._pending_dy == 0
-                    and self._pending_scroll == 0
-                    and not self._stop_event.is_set()
-                ):
-                    self._mouse_cond.wait(timeout=0.5)
-                if self._stop_event.is_set():
-                    return
-                dx = self._pending_dx
-                dy = self._pending_dy
-                scroll = self._pending_scroll
-                self._pending_dx = 0
-                self._pending_dy = 0
-                self._pending_scroll = 0
-            try:
-                with self._input_lock:
-                    if dx or dy:
-                        self._backend.move_mouse(dx, dy)
-                    if scroll:
-                        self._backend.scroll_mouse(scroll)
-            except BackendError as exc:
-                logger.warning("Coalesced mouse/scroll error: %s", exc)
+                self._mouse_worker_started = False
 
     def _flush_pending_locked(self) -> None:
         with self._mouse_cond:
@@ -93,8 +92,8 @@ class PointerCoalescer:
             self._backend.scroll_mouse(scroll)
 
     def queue_move(self, dx: int, dy: int, *, client_ip: str = "unknown") -> None:
-        dx = max(-500, min(500, dx))
-        dy = max(-500, min(500, dy))
+        dx = max(-MAX_MOUSE_DELTA, min(MAX_MOUSE_DELTA, dx))
+        dy = max(-MAX_MOUSE_DELTA, min(MAX_MOUSE_DELTA, dy))
         if dx or dy:
             self.ensure_worker()
             with self._mouse_cond:
@@ -105,7 +104,7 @@ class PointerCoalescer:
         self._client_resolver.touch_fast(client_ip, action_id="mouse:move")
 
     def queue_scroll(self, dy: int, *, client_ip: str = "unknown") -> None:
-        dy = max(-20, min(20, dy))
+        dy = max(-MAX_SCROLL_DELTA, min(MAX_SCROLL_DELTA, dy))
         if dy:
             self.ensure_worker()
             with self._mouse_cond:
