@@ -728,32 +728,13 @@ def run_server_with_tray(
     pil_modules: tuple[Any, Any] | None = None,
     tk_mod: Any = None,
     browser_opener: Callable[[str], Any] = webbrowser.open,
+    main_loop: Callable[[threading.Event, Callable[[], None], Callable[[], None]], Any] | None = None,
     out: IO[str] | None = None,
 ) -> None:
-    """Serve HTTP/WS on a worker thread while running desktop tray, Tk QR popup, and TTY control."""
+    """Serve HTTP/WS on a worker thread while running desktop tray, Tk QR popup, and TUI/TTY control."""
     cap = capability or detect_tray_capability()
     stream = out if out is not None else sys.stdout
     admin_url = f"{remote_url.rstrip('/')}/admin"
-
-    if not cap.has_display:
-        print(
-            "[TRAY] No desktop display session detected (DISPLAY/WAYLAND_DISPLAY unset); "
-            "continuing in headless terminal mode.",
-            file=stream,
-            flush=True,
-        )
-        server.serve_forever()
-        return
-
-    if not cap.tray_ready and not cap.window_ready:
-        print(
-            '[TRAY] Optional tray packages are not installed. Install with: pip install "phone-slider[tray]"',
-            file=stream,
-            flush=True,
-        )
-        print("[TRAY] Continuing in terminal mode.", file=stream, flush=True)
-        server.serve_forever()
-        return
 
     stop_event = threading.Event()
     ui_queue: queue.SimpleQueue[str] = queue.SimpleQueue()
@@ -767,6 +748,44 @@ def run_server_with_tray(
                 name="phone-slider-shutdown",
                 daemon=True,
             ).start()
+
+    server.state.on_shutdown_requested = request_quit
+
+    def _run_terminal_fallback() -> None:
+        if main_loop is None:
+            server.serve_forever()
+            return
+        srv_thread = threading.Thread(
+            target=server.serve_forever,
+            name="phone-slider-http",
+            daemon=True,
+        )
+        srv_thread.start()
+        try:
+            main_loop(stop_event, lambda: None, request_quit)
+        finally:
+            request_quit()
+            srv_thread.join(timeout=2.0)
+
+    if not cap.has_display:
+        print(
+            "[TRAY] No desktop display session detected (DISPLAY/WAYLAND_DISPLAY unset); "
+            "continuing in headless terminal mode.",
+            file=stream,
+            flush=True,
+        )
+        _run_terminal_fallback()
+        return
+
+    if not cap.tray_ready and not cap.window_ready:
+        print(
+            '[TRAY] Optional tray packages are not installed. Install with: pip install "phone-slider[tray]"',
+            file=stream,
+            flush=True,
+        )
+        print("[TRAY] Continuing in terminal mode.", file=stream, flush=True)
+        _run_terminal_fallback()
+        return
 
     def open_url(target_url: str) -> None:
         try:
@@ -906,7 +925,7 @@ def run_server_with_tray(
             file=stream,
             flush=True,
         )
-        server.serve_forever()
+        _run_terminal_fallback()
         return
 
     server_thread = threading.Thread(
@@ -916,46 +935,55 @@ def run_server_with_tray(
     )
     server_thread.start()
 
-    _start_tty_command_listener(
-        stop_event=stop_event,
-        server=server,
-        remote_url=remote_url,
-        admin_url=admin_url,
-        on_show_qr=lambda: ui_queue.put("show"),
-        on_open_url=open_url,
-        on_quit=request_quit,
-        out=stream,
-    )
+    if main_loop is None:
+        _start_tty_command_listener(
+            stop_event=stop_event,
+            server=server,
+            remote_url=remote_url,
+            admin_url=admin_url,
+            on_show_qr=lambda: ui_queue.put("show"),
+            on_open_url=open_url,
+            on_quit=request_quit,
+            out=stream,
+        )
 
     refresh_accum = 0.0
     last_tray_status = status_line()
-    try:
-        while not stop_event.is_set() and server_thread.is_alive():
-            while not ui_queue.empty():
-                action = ui_queue.get_nowait()
-                if action == "quit":
-                    stop_event.set()
-                    break
-                if action == "show" and qr_window is not None:
-                    qr_window.show()
-                elif action == "copy" and qr_window is not None:
-                    qr_window.copy_url()
+
+    def _tick_tray() -> None:
+        nonlocal refresh_accum, last_tray_status
+        while not ui_queue.empty():
+            action = ui_queue.get_nowait()
+            if action == "quit":
+                stop_event.set()
+                break
+            if action == "show" and qr_window is not None:
+                qr_window.show()
+            elif action == "copy" and qr_window is not None:
+                qr_window.copy_url()
+        if qr_window is not None:
+            qr_window.pump_once()
+        refresh_accum += 0.08
+        if refresh_accum >= 1.0:
+            refresh_accum = 0.0
             if qr_window is not None:
-                qr_window.pump_once()
-            stop_event.wait(0.08)
-            refresh_accum += 0.08
-            if refresh_accum >= 1.0:
-                refresh_accum = 0.0
-                if qr_window is not None:
-                    qr_window.refresh_status()
-                cur_status = status_line()
-                if cur_status != last_tray_status:
-                    last_tray_status = cur_status
-                    if appindicator_bridge is not None:
-                        appindicator_bridge.set_status(cur_status)
-                    elif tray_icon is not None:
-                        with contextlib.suppress(Exception):
-                            tray_icon.update_menu()
+                qr_window.refresh_status()
+            cur_status = status_line()
+            if cur_status != last_tray_status:
+                last_tray_status = cur_status
+                if appindicator_bridge is not None:
+                    appindicator_bridge.set_status(cur_status)
+                elif tray_icon is not None:
+                    with contextlib.suppress(Exception):
+                        tray_icon.update_menu()
+
+    try:
+        if main_loop is not None:
+            main_loop(stop_event, _tick_tray, request_quit)
+        else:
+            while not stop_event.is_set() and server_thread.is_alive():
+                _tick_tray()
+                stop_event.wait(0.08)
     except KeyboardInterrupt:
         stop_event.set()
         raise

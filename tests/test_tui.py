@@ -1,0 +1,441 @@
+"""Unit tests for the cross-platform Interactive Terminal UI (TUI)."""
+
+from __future__ import annotations
+
+import io
+import logging
+from pathlib import Path
+import sys
+import tempfile
+import types
+import unittest
+from unittest.mock import MagicMock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from phone_slider.backends.mock import MockBackend
+from phone_slider.config import RemoteConfig
+from phone_slider.server import PhoneSliderHTTPServer
+from phone_slider.state import ServerState
+from phone_slider.tui import (
+    DirectStateSource,
+    PhoneSliderTUI,
+    _ConsoleIO,
+    _SilencedStreamHandlers,
+    _strip_ansi,
+    run_tui_loop,
+)
+
+
+class _FakeSource:
+    """In-memory TuiDataSource for unit-testing PhoneSliderTUI and run_tui_loop."""
+
+    def __init__(self, *, supports_detach: bool = False, no_qr: bool = False) -> None:
+        self._supports_detach = supports_detach
+        self._no_qr = no_qr
+        self.profile = "presentation"
+        self.policy = "allow"
+        self.muted_calls: list[tuple[str, bool]] = []
+        self.banned_calls: list[tuple[str, bool]] = []
+        self.unlocked = False
+        self.shutdown_called = False
+        self.fail_snapshot = False
+        self.logs: list[dict[str, object]] = [
+            {"id": 1, "ts": "12:00:00", "level": "INFO", "logger": "server", "message": "Started"},
+            {"id": 2, "ts": "12:00:01", "level": "WARNING", "logger": "auth", "message": "Warn line"},
+            {"id": 3, "ts": "12:00:02", "level": "ERROR", "logger": "ws", "message": "Err line"},
+        ]
+        self.snap: dict[str, object] = {
+            "profile": "presentation",
+            "backend": "mock",
+            "ws_clients": 1,
+            "lock_ip": True,
+            "authorized_ip": "",
+            "join_policy": "allow",
+            "admin_mode": "first",
+            "tls_sha256": "AA:BB:CC",
+            "invite_url": "https://192.168.1.5:41458/tok",
+            "hotspot": {"ssid": "SliderAP", "ap_ip": "10.42.0.1"},
+            "presentation": {"current_slide": 2, "total_slides": 10, "deck": "demo.pptx"},
+            "window": {"title": "Demo Presentation"},
+            "clients": [
+                {
+                    "ip": "192.168.1.20",
+                    "hostname": "phone-a",
+                    "mac": "aa:bb:cc:dd:ee:01",
+                    "role": "admin",
+                    "online": True,
+                    "ws": True,
+                    "muted": False,
+                    "banned": False,
+                    "trusted": True,
+                    "last_action": "next",
+                },
+                {
+                    "ip": "192.168.1.21",
+                    "hostname": "phone-b",
+                    "mac": "aa:bb:cc:dd:ee:02",
+                    "role": "client",
+                    "online": False,
+                    "ws": False,
+                    "muted": True,
+                    "banned": False,
+                    "trusted": False,
+                    "last_action": "",
+                },
+            ],
+            "log_count": 3,
+        }
+
+    @property
+    def supports_detach(self) -> bool:
+        return self._supports_detach
+
+    @property
+    def remote_url(self) -> str:
+        return "https://192.168.1.5:41458/tok"
+
+    @property
+    def admin_url(self) -> str:
+        return "https://192.168.1.5:41458/tok/admin"
+
+    @property
+    def no_qr(self) -> bool:
+        return self._no_qr
+
+    @property
+    def hotspot_ssid(self) -> str:
+        return "SliderAP"
+
+    @property
+    def hotspot_password(self) -> str:
+        return "secret123"
+
+    def get_snapshot(self) -> dict[str, object]:
+        if self.fail_snapshot:
+            raise OSError("daemon lost")
+        return dict(self.snap)
+
+    def get_logs(
+        self, *, since: int = 0, min_level: str = "ALL", limit: int = 300
+    ) -> tuple[list[dict[str, object]], int]:
+        rows = list(self.logs)
+        if min_level != "ALL":
+            rows = [r for r in rows if r["level"] == min_level]
+        rows = [r for r in rows if int(r["id"]) > since]  # type: ignore[call-overload]
+        return rows[-limit:], len(self.logs)
+
+    def clear_logs(self) -> int:
+        count = len(self.logs)
+        self.logs.clear()
+        return count
+
+    def set_profile(self, profile: str) -> str:
+        if profile not in ("presentation", "remote", "media", "navigation", "simple"):
+            raise ValueError(f"Unknown profile {profile}")
+        self.profile = profile
+        self.snap["profile"] = profile
+        return profile
+
+    def set_join_policy(self, policy: str) -> str:
+        if policy not in ("allow", "muted", "reject"):
+            raise ValueError(f"Invalid policy {policy}")
+        self.policy = policy
+        self.snap["join_policy"] = policy
+        return policy
+
+    def set_client_muted(self, target: str, muted: bool) -> str:
+        self.muted_calls.append((target, muted))
+        return f"{target} {'muted' if muted else 'unmuted'}"
+
+    def set_client_banned(self, ip: str, banned: bool) -> str:
+        self.banned_calls.append((ip, banned))
+        return f"{ip} {'banned' if banned else 'unbanned'}"
+
+    def release_ip_lock(self) -> str | None:
+        self.unlocked = True
+        prev = str(self.snap.get("authorized_ip") or "") or None
+        self.snap["authorized_ip"] = ""
+        return prev
+
+    def request_shutdown(self) -> None:
+        self.shutdown_called = True
+
+
+class _FakeConsole:
+    """In-memory console test double for run_tui_loop."""
+
+    def __init__(self, keys: list[str], *, size: tuple[int, int] = (100, 38)) -> None:
+        self.out = io.StringIO()
+        self._keys = list(keys)
+        self._size = size
+        self.resized = False
+        self.entered = False
+        self.exited = False
+
+    def __enter__(self) -> _FakeConsole:
+        self.entered = True
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        self.exited = True
+
+    def consume_resize(self) -> bool:
+        was = self.resized
+        self.resized = False
+        return was
+
+    def terminal_size(self) -> tuple[int, int]:
+        return self._size
+
+    def read_key(self, timeout: float = 0.08) -> str | None:
+        if self._keys:
+            return self._keys.pop(0)
+        return None
+
+
+class DirectStateSourceTests(unittest.TestCase):
+    def test_direct_source_wraps_server_state(self) -> None:
+        cfg = RemoteConfig(
+            profile="presentation",
+            host="127.0.0.1",
+            port=0,
+            lock_ip=True,
+            token="secret123456",
+        )
+        state = ServerState(cfg, MockBackend())
+        server = PhoneSliderHTTPServer(("127.0.0.1", 0), state)
+        quit_called = False
+
+        def _on_quit() -> None:
+            nonlocal quit_called
+            quit_called = True
+
+        try:
+            source = DirectStateSource(
+                server,
+                remote_url=f"http://127.0.0.1:{server.server_address[1]}/secret123456",
+                tls_fingerprint="DE:AD:BE:EF",
+                hotspot_ssid="TestAP",
+                hotspot_password="pw",
+                on_quit=_on_quit,
+            )
+            self.assertFalse(source.supports_detach)
+            self.assertTrue(source.admin_url.endswith("/admin"))
+            self.assertEqual(source.hotspot_ssid, "TestAP")
+            self.assertEqual(source.hotspot_password, "pw")
+
+            snap = source.get_snapshot()
+            self.assertEqual(snap["tls_sha256"], "DE:AD:BE:EF")
+            self.assertEqual(source.set_profile("touchpad"), "remote")
+            self.assertEqual(source.set_join_policy("muted"), "muted")
+            self.assertIn("muted", source.set_client_muted("10.0.0.2", True))
+            self.assertIn("unmuted", source.set_client_muted("all", False))
+            self.assertIn("banned", source.set_client_banned("10.0.0.3", True))
+            self.assertIsNone(source.release_ip_lock())
+
+            logs, latest_id = source.get_logs()
+            self.assertGreaterEqual(latest_id, len(logs))
+            source.clear_logs()
+
+            source.request_shutdown()
+            self.assertTrue(quit_called)
+            self.assertTrue(state._stop_event.is_set())
+        finally:
+            server.server_close()
+            state.close()
+
+
+class ConsoleIOTests(unittest.TestCase):
+    def test_parse_posix_keys_sequences_utf8_and_pasted_commands(self) -> None:
+        raw = b":profile remote\r\x1b[A\x1b[B\x1b[5~\x1b[6~\x1b[H\x1b[F\x1b\x7f" + "ж".encode()
+        keys = _ConsoleIO.parse_posix_keys(raw)
+        self.assertEqual(keys[:15], list(":profile remote"))
+        self.assertEqual(keys[15], "ENTER")
+        self.assertEqual(
+            keys[16:],
+            ["UP", "DOWN", "PGUP", "PGDN", "HOME", "END", "ESC", "BACKSPACE", "ж"],
+        )
+
+    def test_read_key_windows_mocked_msvcrt(self) -> None:
+        fake_msvcrt = types.ModuleType("msvcrt")
+        seq = iter(["a", "\r", "\x08", "\x1b", "\xe0", "H", "\x00", "Q", "\x03"])
+        fake_msvcrt.kbhit = lambda: True  # type: ignore[attr-defined]
+        fake_msvcrt.getwch = lambda: next(seq)  # type: ignore[attr-defined]
+
+        console = _ConsoleIO(out=io.StringIO(), platform="win32")
+        with patch("phone_slider.tui.importlib.import_module", return_value=fake_msvcrt):
+            self.assertEqual(console.read_key(0.05), "a")
+            self.assertEqual(console.read_key(0.05), "ENTER")
+            self.assertEqual(console.read_key(0.05), "BACKSPACE")
+            self.assertEqual(console.read_key(0.05), "ESC")
+            self.assertEqual(console.read_key(0.05), "UP")
+            self.assertEqual(console.read_key(0.05), "PGDN")
+            with self.assertRaises(KeyboardInterrupt):
+                console.read_key(0.05)
+
+        fake_msvcrt.kbhit = lambda: False  # type: ignore[attr-defined]
+        with patch("phone_slider.tui.importlib.import_module", return_value=fake_msvcrt):
+            self.assertIsNone(console.read_key(0.01))
+
+    def test_windows_vt_console_context_setup_and_restore(self) -> None:
+        out = io.StringIO()
+        fake_kernel32 = MagicMock()
+        fake_kernel32.GetStdHandle.return_value = 7
+        fake_kernel32.GetConsoleMode.return_value = 1
+
+        console = _ConsoleIO(out=out, platform="win32")
+        import ctypes
+
+        with patch.object(ctypes, "WinDLL", create=True, return_value=fake_kernel32), console:
+            pass
+        written = out.getvalue()
+        self.assertIn("\x1b[?1049h", written)
+        self.assertIn("\x1b[?1049l", written)
+        self.assertTrue(fake_kernel32.SetConsoleMode.called)
+
+
+class TuiWidgetAndLoopTests(unittest.TestCase):
+    def test_render_info_logs_clients_and_small_qr_fallback(self) -> None:
+        src = _FakeSource()
+        tui = PhoneSliderTUI(src, unicode_blocks=True)
+
+        # Tall terminal fits full QR and hotspot details
+        frame = _strip_ansi(tui.render_frame(width=100, height=45, snap=src.snap, logs=src.logs))
+        self.assertIn("https://192.168.1.5:41458/tok", frame)
+        self.assertIn("TLS SHA-256: AA:BB:CC", frame)
+        self.assertIn("Hotspot:     SSID=SliderAP", frame)
+        self.assertIn("Slide 2/10 — Demo Presentation", frame)
+        self.assertIn("█", frame)
+
+        # Short terminal triggers fallback instead of truncating QR modules
+        small = _strip_ansi(tui.render_frame(width=90, height=14, snap=src.snap, logs=src.logs))
+        self.assertIn("Terminal height too small for full QR", small)
+
+        # Connect & lock toast triggers when IP transitions to locked
+        src.snap["authorized_ip"] = "192.168.1.20"
+        toast_frame = _strip_ansi(tui.render_frame(width=100, height=45, snap=src.snap, logs=src.logs))
+        self.assertIn("Device connected & locked: 192.168.1.20", toast_frame)
+
+        # Logs view rendering + scrollback + filter
+        tui.view = "logs"
+        tui.handle_key("PGUP")
+        logs_frame = _strip_ansi(tui.render_frame(width=100, height=24, snap=src.snap, logs=src.logs))
+        self.assertIn("Server Logs", logs_frame)
+        self.assertIn("Err line", logs_frame)
+
+        # Clients view rendering + selection + mute/ban toggles
+        tui.view = "clients"
+        clients = list(src.snap["clients"])  # type: ignore[arg-type]
+        self.assertTrue(tui.handle_key("DOWN", clients_count=len(clients), selected_client=clients[0]))
+        self.assertEqual(tui.selected_client_idx, 1)
+        self.assertTrue(tui.handle_key("m", clients_count=len(clients), selected_client=clients[1]))
+        self.assertEqual(src.muted_calls[-1], ("192.168.1.21", False))
+        self.assertTrue(tui.handle_key("x", clients_count=len(clients), selected_client=clients[1]))
+        self.assertEqual(src.banned_calls[-1], ("192.168.1.21", True))
+        clients_frame = _strip_ansi(tui.render_frame(width=100, height=24, snap=src.snap, logs=src.logs))
+        self.assertIn("192.168.1.20", clients_frame)
+        self.assertIn("TRUSTED", clients_frame)
+        self.assertIn("MUTED", clients_frame)
+
+    def test_execute_commands_and_key_navigation(self) -> None:
+        src = _FakeSource(supports_detach=False, no_qr=True)
+        opened: list[str] = []
+        copied: list[str] = []
+        tui = PhoneSliderTUI(
+            src,
+            browser_opener=opened.append,
+            clipboard_fn=lambda text: copied.append(text) or True,
+            unicode_blocks=False,
+        )
+
+        self.assertIn("Commands:", tui.execute_command("help"))
+        self.assertIn("Info & QR", tui.execute_command("info"))
+        self.assertIn("DEBUG", tui.execute_command("logs DEBUG"))
+        self.assertIn("Unknown log level", tui.execute_command("logs TRACE"))
+        self.assertIn("Clients view", tui.execute_command("clients"))
+        self.assertIn("Profile: presentation", tui.execute_command("status"))
+        self.assertIn("Profile switched", tui.execute_command("profile media"))
+        self.assertIn("Join policy", tui.execute_command("policy reject"))
+        self.assertIn("muted", tui.execute_command("mute 192.168.1.20"))
+        self.assertIn("banned", tui.execute_command("ban 192.168.1.20"))
+        self.assertIn("Released IP lock", tui.execute_command("unlock"))
+        self.assertIn("Opened", tui.execute_command("open"))
+        self.assertIn("Opened", tui.execute_command("admin"))
+        self.assertEqual(len(opened), 2)
+        self.assertIn("Copied", tui.execute_command("copy"))
+        self.assertEqual(copied, [src.remote_url])
+        self.assertIn("Cleared 3", tui.execute_command("clear"))
+        self.assertIn("only applies", tui.execute_command("detach"))
+        self.assertIn("Unknown command", tui.execute_command("foobar"))
+        self.assertIn("Parse error", tui.execute_command('"unterminated'))
+
+        tui.execute_command("info")
+        no_qr_frame = _strip_ansi(tui.render_frame(width=80, height=24, snap=src.snap, logs=src.logs))
+        self.assertIn("QR display disabled", no_qr_frame)
+
+    def test_silenced_stream_handlers_preserves_file_handler(self) -> None:
+        lg = logging.getLogger("phone_slider.test_silence")
+        parent = logging.getLogger("phone_slider")
+        stream_h = logging.StreamHandler(sys.stdout)
+        with tempfile.TemporaryDirectory() as tmp:
+            file_h = logging.FileHandler(Path(tmp) / "t.log", encoding="utf-8")
+            parent.addHandler(stream_h)
+            parent.addHandler(file_h)
+            try:
+                with _SilencedStreamHandlers([]):
+                    self.assertNotIn(stream_h, parent.handlers)
+                    self.assertIn(file_h, parent.handlers)
+                self.assertIn(stream_h, parent.handlers)
+                self.assertIsNotNone(lg)
+            finally:
+                parent.removeHandler(stream_h)
+                parent.removeHandler(file_h)
+                file_h.close()
+
+    def test_run_tui_loop_interactive_command_and_detach(self) -> None:
+        src = _FakeSource()
+        keys = [*":profile remote", "ENTER", "2", "f", "x", "q"]
+        console = _FakeConsole(keys)
+        ticks = 0
+
+        def _tick() -> None:
+            nonlocal ticks
+            ticks += 1
+
+        detached = run_tui_loop(
+            src,
+            console=console,  # type: ignore[arg-type]
+            tick_fn=_tick,
+            silence_logging=False,
+            refresh_interval_s=10.0,
+        )
+        self.assertFalse(detached)
+        self.assertEqual(src.profile, "remote")
+        self.assertTrue(src.shutdown_called)
+        self.assertGreaterEqual(ticks, 1)
+        self.assertTrue(console.entered)
+        self.assertTrue(console.exited)
+
+        # Detach mode exits cleanly without stopping daemon
+        attach_src = _FakeSource(supports_detach=True)
+        attach_console = _FakeConsole(["d"])
+        detached_attach = run_tui_loop(
+            attach_src,
+            console=attach_console,  # type: ignore[arg-type]
+            silence_logging=False,
+        )
+        self.assertTrue(detached_attach)
+        self.assertFalse(attach_src.shutdown_called)
+
+        # Snapshot error in attach mode triggers clean detach
+        err_src = _FakeSource(supports_detach=True)
+        err_src.fail_snapshot = True
+        err_console = _FakeConsole([])
+        self.assertTrue(
+            run_tui_loop(err_src, console=err_console, silence_logging=False)  # type: ignore[arg-type]
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
