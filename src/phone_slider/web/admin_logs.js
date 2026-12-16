@@ -31,10 +31,17 @@ export function renderFilteredLogs({ feedEl, searchEl, logs }) {
     const lvlEl = document.createElement("span");
     lvlEl.className = `log-lvl log-lvl-${entry.level || "INFO"}`;
     lvlEl.textContent = `[${entry.level || "INFO"}]`;
-    const msgEl = document.createElement("span");
-    msgEl.textContent = `${entry.logger ? `${entry.logger}: ` : ""}${entry.message || ""}`;
     line.appendChild(tsEl);
     line.appendChild(lvlEl);
+    if (entry.logger) {
+      const modEl = document.createElement("span");
+      modEl.className = "log-mod";
+      modEl.textContent = entry.logger;
+      line.appendChild(modEl);
+    }
+    const msgEl = document.createElement("span");
+    msgEl.className = "log-msg";
+    msgEl.textContent = entry.message || "";
     line.appendChild(msgEl);
     frag.appendChild(line);
   });

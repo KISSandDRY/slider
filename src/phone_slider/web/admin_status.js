@@ -26,13 +26,16 @@ export function makeKvGrid(pairs) {
   grid.className = "admin-kv-grid";
   pairs.forEach(([key, val]) => {
     const box = document.createElement("div");
-    box.className = "admin-kv";
+    const isWide = key === "Title" || key === "Deck";
+    box.className = isWide ? "admin-kv admin-kv-wide" : "admin-kv";
     const kEl = document.createElement("div");
     kEl.className = "admin-k";
     kEl.textContent = key;
     const vEl = document.createElement("div");
     vEl.className = "admin-v";
-    vEl.textContent = formatKvValue(val);
+    const textVal = formatKvValue(val);
+    vEl.textContent = textVal;
+    vEl.title = textVal;
     box.appendChild(kEl);
     box.appendChild(vEl);
     grid.appendChild(box);
@@ -53,6 +56,7 @@ export function updateStatusCardsInPlace(containerEl, sections, lastLayoutKey) {
           const nextText = formatKvValue(v);
           if (valEls[pIdx].textContent !== nextText) {
             valEls[pIdx].textContent = nextText;
+            valEls[pIdx].title = nextText;
           }
         }
       });

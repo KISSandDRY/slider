@@ -22,6 +22,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Split frontend UI into `web/tokens.css`, `web/presenter.css`, `web/admin_status.js`, `web/admin_clients.js`, and `web/admin_logs.js` (removing duplicate CSS rules).
 
 ### Fixed
+- Fixed TUI log rendering silently clipping long module names (`backends.linux_ydotool`) and long messages by adding display-cell word wrapping (on by default, toggled with `w` / `:wrap`) and horizontal panning (`[` / `]`).
+- Redesigned `/<token>/admin` responsive desktop/laptop CSS layout (`>= 768px` / `>= 1024px` centered `1200px` workspace, compact segmented tabs, 2-column overview & Clients+Trusted workbench, crisp aligned log columns) while keeping the phone layout untouched.
 - Fixed host-local connections (`127.0.0.1` or the host machine's own LAN/AP interface IP) claiming `authorized_ip` or `admin_ip` when opened before scanning the phone QR code, which previously caused phones to receive `403 Forbidden`.
 - Fixed 2-column TUI right-edge overflow and Unicode East Asian / wide-character border shifts (`.help`, top tab arrows, and right card borders) across terminal emulators.
 
