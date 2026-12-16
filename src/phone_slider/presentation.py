@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import concurrent.futures
 from dataclasses import dataclass, field
 import itertools
 import logging
@@ -132,26 +133,41 @@ class PresentationDeck:
     deck_id: int = field(default_factory=_next_deck_id)
     _signatures: list[tuple[tuple[float, ...], tuple[float, ...]] | None] = field(default_factory=list)
     _closed: threading.Event = field(default_factory=threading.Event)
+    _sig_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     @property
     def total_slides(self) -> int:
         return len(self.slides)
 
+    def _compute_slide_sig(self, slide_num: int) -> tuple[tuple[float, ...], tuple[float, ...]] | None:
+        if self._closed.is_set():
+            return None
+        raw = self.get_thumbnail_bytes(slide_num)
+        if raw is None:
+            return None
+        ctype = "image/bmp" if raw.startswith(b"BM") else "image/jpeg"
+        return compute_signatures_from_image(raw, ctype)
+
     def get_signatures(self) -> list[tuple[tuple[float, ...], tuple[float, ...]] | None]:
         """Return cached normalized ``(full, center)`` visual signatures aligned with ``slides``."""
         if self._closed.is_set():
             return []
-        if len(self._signatures) != len(self.slides):
-            sigs: list[tuple[tuple[float, ...], tuple[float, ...]] | None] = []
-            for idx in range(1, len(self.slides) + 1):
-                raw = self.get_thumbnail_bytes(idx)
-                if raw is None:
-                    sigs.append(None)
-                    continue
-                ctype = "image/bmp" if raw.startswith(b"BM") else "image/jpeg"
-                sigs.append(compute_signatures_from_image(raw, ctype))
+        with self._sig_lock:
+            if self._closed.is_set():
+                return []
+            if len(self._signatures) == len(self.slides):
+                return self._signatures
+            indices = range(1, len(self.slides) + 1)
+            if len(self.slides) >= 4:
+                workers = min(4, max(1, os.cpu_count() or 2), len(self.slides))
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                    sigs = list(pool.map(self._compute_slide_sig, indices))
+            else:
+                sigs = [self._compute_slide_sig(idx) for idx in indices]
+            if self._closed.is_set():
+                return []
             self._signatures = sigs
-        return self._signatures
+            return self._signatures
 
     def get_thumbnail_bytes(self, slide_number: int) -> bytes | None:
         if self._closed.is_set() or not (1 <= slide_number <= len(self.slides)):

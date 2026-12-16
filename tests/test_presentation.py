@@ -612,6 +612,31 @@ class PresentationTests(unittest.TestCase):
             self.assertEqual(state.total_slides, 3)
             deck.close()
 
+    def test_deck_get_signatures_is_thread_safe_and_handles_multiple_slides(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            slides: list[SlideInfo] = []
+            for idx in range(1, 6):
+                thumb = Path(tmp) / f"slide-{idx}.bmp"
+                row = bytes([(idx * 40) & 0xFF] * 3) * 16
+                thumb.write_bytes(encode_rgb24_bmp(16, 9, row * 9))
+                slides.append(SlideInfo(number=idx, title=f"Slide {idx}", thumbnail_path=thumb))
+            deck = PresentationDeck(source_path=Path(tmp) / "deck.pdf", deck_type="pdf", slides=slides)
+            results: list[int] = []
+            lock = threading.Lock()
+
+            def _worker() -> None:
+                sigs = deck.get_signatures()
+                with lock:
+                    results.append(len(sigs))
+
+            threads = [threading.Thread(target=_worker) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=3.0)
+            self.assertEqual(results, [5, 5, 5, 5])
+            deck.close()
+
 
 if __name__ == "__main__":
     unittest.main()

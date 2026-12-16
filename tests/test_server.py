@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import http.client
 import json
 from pathlib import Path
@@ -1414,6 +1415,44 @@ class ServerTests(unittest.TestCase):
             self.assertFalse(entry_back["left"])
         finally:
             state.close()
+
+    def test_http_gzip_negotiation_for_assets_and_images(self) -> None:
+        status, headers, raw_js = self._request("GET", f"/{self.token}/app.js")
+        self.assertEqual(status, 200)
+        self.assertNotIn("content-encoding", headers)
+        self.assertEqual(headers.get("vary"), "Accept-Encoding")
+
+        # Client accepting gzip gets smaller pre-compressed payload
+        status, gz_headers, gz_js = self._request(
+            "GET",
+            f"/{self.token}/app.js",
+            headers={"Accept-Encoding": "deflate, gzip, br"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(gz_headers.get("content-encoding"), "gzip")
+        self.assertEqual(gz_headers.get("vary"), "Accept-Encoding")
+        self.assertLess(len(gz_js), len(raw_js))
+        self.assertEqual(gzip.decompress(gz_js), raw_js)
+
+        # Explicitly rejecting gzip with q=0 serves uncompressed bytes
+        status, q0_headers, q0_js = self._request(
+            "GET",
+            f"/{self.token}/app.js",
+            headers={"Accept-Encoding": "gzip;q=0"},
+        )
+        self.assertEqual(status, 200)
+        self.assertNotIn("content-encoding", q0_headers)
+        self.assertEqual(q0_js, raw_js)
+
+        # JPEG preview images are already compressed and must not be re-gzipped
+        status, img_headers, img_body = self._request(
+            "GET",
+            f"/{self.token}/api/preview",
+            headers={"Accept-Encoding": "gzip"},
+        )
+        self.assertEqual(status, 200)
+        self.assertNotIn("content-encoding", img_headers)
+        self.assertEqual(img_body, b"JPGDATA")
 
 
 if __name__ == "__main__":

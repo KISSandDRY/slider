@@ -85,3 +85,16 @@ Guidelines:
 1. Keep the subject line imperative, lowercase after the colon, under **72 characters**, with no trailing period (for example, `feat(ui): add natural/regular scroll toggle`).
 2. Keep commits focused on one logical change and run `ruff check`, `ruff format --check`, `mypy src`, and `unittest` before committing.
 3. Never commit secrets, temporary session tokens, or untracked local artifacts.
+
+## Cutting a Release
+
+`pyproject.toml` (`[project].version`) is the single source of truth for `phone_slider.__version__` and CLI output (`--version`, `--doctor`, Admin Console). To publish a synchronized release:
+
+1. Update `[project].version` in `pyproject.toml` and add a matching `## [<version>]` section in `CHANGELOG.md`.
+2. Run all quality checks (`ruff`, `mypy`, `unittest`, `--doctor`) and commit cleanly (e.g. `chore(release): prepare v1.1.0`).
+3. Create an annotated Git tag matching the exact version and push both `main` and the tag:
+   ```bash
+   git tag -a v1.1.0 -m "Release v1.1.0"
+   git push origin main v1.1.0
+   ```
+   Pushing `v*` triggers `.github/workflows/release.yml`, which verifies `tag == v<pyproject.toml version> == phone_slider.__version__`, runs CI tests, builds the wheel & source tarball, smoke-tests the installed wheel outside the repo, and publishes the GitHub Release with SHA-256 checksums.

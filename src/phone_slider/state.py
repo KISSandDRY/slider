@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 import contextlib
 from dataclasses import dataclass, field
+import gzip
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from importlib import resources
@@ -157,6 +158,7 @@ class ServerState:
     _last_watcher_grid: tuple[float, ...] | None = None
     _actions_by_id: dict[str, ActionConfig] = field(init=False)
     _assets: dict[str, bytes] = field(init=False)
+    _assets_gz: dict[str, bytes] = field(init=False)
     _ws_lock: threading.Lock = field(default_factory=threading.Lock)
     _ws_sockets: dict[socket.socket, str] = field(default_factory=dict)
     _ws_frame_senders: dict[socket.socket, Callable[[int, bytes], None]] = field(default_factory=dict)
@@ -201,6 +203,9 @@ class ServerState:
         if self.preview_cache is None:
             self.preview_cache = PreviewCache(enabled=self.config.enable_preview)
         self._assets = {name: _load_web_asset(name) for name in WEB_ASSET_FILES}
+        self._assets_gz = {
+            name: gzip.compress(raw, compresslevel=6) for name, raw in self._assets.items()
+        }
         logging.getLogger("phone_slider").addHandler(self.log_buffer)
 
     def ensure_desktop_watcher(self) -> None:

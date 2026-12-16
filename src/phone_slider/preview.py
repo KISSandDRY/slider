@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+import functools
 import logging
 import math
 import os
@@ -334,7 +335,10 @@ def _parse_pnm_gray(raw: bytes) -> tuple[int, int, bytes] | None:
     if len(raw) - idx < pixel_count * 3:
         return None
     rgb = raw[idx : idx + pixel_count * 3]
-    gray = bytes((rgb[i] * 77 + rgb[i + 1] * 150 + rgb[i + 2] * 29) >> 8 for i in range(0, len(rgb), 3))
+    gray = bytes(
+        (r * 77 + g * 150 + b * 29) >> 8
+        for r, g, b in zip(rgb[0::3], rgb[1::3], rgb[2::3], strict=False)
+    )
     return w, h, gray
 
 
@@ -360,16 +364,28 @@ def _parse_bmp_gray(raw: bytes) -> tuple[int, int, bytes] | None:
     row_stride = ((width * bytes_per_px + 3) // 4) * 4
     if len(raw) < data_offset + row_stride * height:
         return None
-    gray = bytearray(width * height)
+    row_bytes = width * bytes_per_px
+    gray = bytearray()
     for row_idx in range(height):
         src_row = (height - 1 - row_idx) if bottom_up else row_idx
         row_start = data_offset + src_row * row_stride
-        dst_start = row_idx * width
-        for col in range(width):
-            px = row_start + col * bytes_per_px
-            b, g, r = raw[px], raw[px + 1], raw[px + 2]
-            gray[dst_start + col] = (r * 77 + g * 150 + b * 29) >> 8
+        row = raw[row_start : row_start + row_bytes]
+        gray.extend(
+            (r * 77 + g * 150 + b * 29) >> 8
+            for b, g, r in zip(
+                row[0::bytes_per_px], row[1::bytes_per_px], row[2::bytes_per_px], strict=False
+            )
+        )
     return width, height, bytes(gray)
+
+
+@functools.lru_cache(maxsize=1)
+def _resolve_default_gray_decoders() -> tuple[str | None, str | None, str | None]:
+    """Cache external image decoder paths once to avoid per-frame PATH scans."""
+    djpeg = shutil.which("djpeg")
+    im_tool = shutil.which("magick") or shutil.which("convert")
+    ffmpeg = shutil.which("ffmpeg")
+    return djpeg, im_tool, ffmpeg
 
 
 def decode_grayscale_grid(
@@ -387,17 +403,18 @@ def decode_grayscale_grid(
     if data.startswith((b"P5", b"P6")):
         return _parse_pnm_gray(data)
 
+    if which is shutil.which:
+        djpeg, im_tool, ffmpeg = _resolve_default_gray_decoders()
+    else:
+        djpeg = which("djpeg") if data.startswith(b"\xff\xd8") else None
+        im_tool = which("magick") or which("convert")
+        ffmpeg = which("ffmpeg")
+
     candidates: list[list[str]] = []
-    if data.startswith(b"\xff\xd8"):
-        djpeg = which("djpeg")
-        if djpeg:
-            candidates.append([djpeg, "-grayscale", "-scale", "1/4"])
-    for tool_name in ("magick", "convert"):
-        tool = which(tool_name)
-        if tool:
-            candidates.append([tool, "-", "-colorspace", "Gray", "-resize", "48x36!", "pgm:-"])
-            break
-    ffmpeg = which("ffmpeg")
+    if data.startswith(b"\xff\xd8") and djpeg:
+        candidates.append([djpeg, "-grayscale", "-scale", "1/4"])
+    if im_tool:
+        candidates.append([im_tool, "-", "-colorspace", "Gray", "-resize", "48x36!", "pgm:-"])
     if ffmpeg:
         candidates.append(
             [
@@ -449,16 +466,14 @@ def _compute_cell_means(
     for r in range(rows):
         sy0 = y0 + (r * ch) // rows
         sy1 = max(sy0 + 1, y0 + ((r + 1) * ch) // rows)
+        row_span = sy1 - sy0
         for c in range(cols):
             sx0 = x0 + (c * cw) // cols
             sx1 = max(sx0 + 1, x0 + ((c + 1) * cw) // cols)
+            count = row_span * (sx1 - sx0)
             total = 0
-            count = 0
-            for yy in range(sy0, sy1):
-                base = yy * width
-                for xx in range(sx0, sx1):
-                    total += gray[base + xx]
-                    count += 1
+            for base in range(sy0 * width, sy1 * width, width):
+                total += sum(gray[base + sx0 : base + sx1])
             cells.append(total / max(1, count))
     return tuple(cells)
 

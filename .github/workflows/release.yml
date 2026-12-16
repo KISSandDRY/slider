@@ -1,0 +1,155 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      expected_version:
+        description: "Optional version to validate against pyproject.toml (dry run)"
+        required: false
+        default: ""
+
+jobs:
+  verify-version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - id: meta
+        name: Validate pyproject.toml, package version, tag, and changelog
+        env:
+          INPUT_EXPECTED: ${{ inputs.expected_version }}
+        run: |
+          python - <<'PY'
+          import os, pathlib, re, sys, tomllib
+
+          sys.path.insert(0, "src")
+          import phone_slider
+
+          with open("pyproject.toml", "rb") as fp:
+              data = tomllib.load(fp)
+          toml_ver = str(data["project"]["version"]).strip()
+          pkg_ver = phone_slider.__version__
+
+          pep440_re = re.compile(r"^\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?(?:\.post\d+)?(?:\.dev\d+)?$")
+          if not pep440_re.match(toml_ver):
+              raise SystemExit(f"Invalid release version in pyproject.toml: {toml_ver!r}")
+          if pkg_ver != toml_ver:
+              raise SystemExit(f"Version mismatch: __version__={pkg_ver!r} != pyproject.toml={toml_ver!r}")
+
+          ref_type = os.environ.get("GITHUB_REF_TYPE", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          if ref_type == "tag":
+              tag_ver = ref_name[1:] if ref_name.startswith("v") else ref_name
+              if tag_ver != toml_ver:
+                  raise SystemExit(f"Git tag {ref_name!r} does not match pyproject.toml version {toml_ver!r}")
+
+          expected = os.environ.get("INPUT_EXPECTED", "").strip().lstrip("v")
+          if expected and expected != toml_ver:
+              raise SystemExit(f"Input version {expected!r} does not match pyproject.toml version {toml_ver!r}")
+
+          prerelease = "true" if re.search(r"(?:a|b|rc|dev)\d*$", toml_ver) else "false"
+
+          notes_lines: list[str] = []
+          changelog = pathlib.Path("CHANGELOG.md")
+          if changelog.is_file():
+              heading = f"## [{toml_ver}]"
+              capturing = False
+              for line in changelog.read_text(encoding="utf-8").splitlines():
+                  if line.startswith(heading):
+                      capturing = True
+                      continue
+                  if capturing:
+                      if line.startswith("## ["):
+                          break
+                      notes_lines.append(line)
+          notes_text = "\n".join(notes_lines).strip()
+          if not notes_text:
+              notes_text = f"Release `v{toml_ver}` of **Phone Slider**."
+          pathlib.Path("release-notes.md").write_text(notes_text + "\n", encoding="utf-8")
+
+          out_path = os.environ["GITHUB_OUTPUT"]
+          with open(out_path, "a", encoding="utf-8") as out:
+              out.write(f"version={toml_ver}\n")
+              out.write(f"prerelease={prerelease}\n")
+          print(f"Verified version {toml_ver} (prerelease={prerelease})")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: release-notes.md
+
+  verify-release-tests:
+    needs: verify-version
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install package and dev tools
+        run: python -m pip install --upgrade pip && pip install . --group dev
+      - if: matrix.os == 'ubuntu-latest'
+        name: Lint, format, typecheck, and JS syntax check
+        run: |
+          ruff check src tests main.py
+          ruff format --check src tests main.py
+          mypy src
+          node --check src/phone_slider/web/*.js
+      - name: Run unit tests and doctor diagnostics
+        run: |
+          coverage run -m unittest discover -s tests -v
+          coverage report --skip-covered --fail-under=70
+          phone-slider --doctor
+
+  build-and-publish:
+    needs: [verify-version, verify-release-tests]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+      - name: Build sdist and wheel
+        run: python -m pip install --upgrade pip build && python -m build
+      - name: Smoke-test installed wheel version outside repo
+        env:
+          EXPECTED_VERSION: ${{ needs.verify-version.outputs.version }}
+        run: |
+          python -m venv /tmp/wheel-test
+          /tmp/wheel-test/bin/pip install --no-deps dist/*.whl
+          (
+            cd /tmp
+            VER_OUT=$(/tmp/wheel-test/bin/phone-slider --version)
+            echo "Installed CLI reported: $VER_OUT"
+            [ "$VER_OUT" = "phone-slider ${EXPECTED_VERSION}" ]
+            /tmp/wheel-test/bin/phone-slider --doctor
+          )
+      - name: Generate SHA256 checksums
+        run: (cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS.txt && cat SHA256SUMS.txt)
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: v${{ needs.verify-version.outputs.version }}
+          body_path: release-notes.md
+          generate_release_notes: true
+          prerelease: ${{ needs.verify-version.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.verify-version.outputs.prerelease != 'true' }}
+          files: dist/*

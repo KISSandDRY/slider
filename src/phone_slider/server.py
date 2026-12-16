@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import contextlib
+import gzip
 import hashlib
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -59,11 +60,31 @@ STATIC_MIME_TYPES: dict[str, str] = {
 }
 
 MAX_JSON_BODY_BYTES = 4096
+_MIN_GZIP_BYTES = 512
+_GZIP_MIME_PREFIXES = (
+    "text/",
+    "application/javascript",
+    "application/json",
+    "image/svg+xml",
+    "image/bmp",
+)
 _CSP_HEADER = (
     "default-src 'self'; style-src 'self'; script-src 'self'; "
     "img-src 'self' data: blob:; connect-src 'self' ws: wss:; "
     "object-src 'none'; frame-ancestors 'none'"
 )
+
+
+def _accepts_gzip(accept_encoding: str) -> bool:
+    """Return True when HTTP ``Accept-Encoding`` allows ``gzip`` coding."""
+    for item in accept_encoding.split(","):
+        parts = [part.strip().lower() for part in item.split(";")]
+        if parts[0] != "gzip":
+            continue
+        return not any(
+            param.startswith("q=") and param[2:] in ("0", "0.0", "0.00", "0.000") for param in parts[1:]
+        )
+    return False
 
 
 def _is_strict_int(value: object) -> TypeGuard[int]:
@@ -217,12 +238,30 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         cache_control: str = "no-store",
         etag: str | None = None,
         extra_headers: dict[str, str] | None = None,
+        gzip_body: bytes | None = None,
+        allow_gzip: bool = True,
     ) -> None:
+        compressible = allow_gzip and content_type.startswith(_GZIP_MIME_PREFIXES)
+        out_body = body
+        encoded_gzip = False
+        if compressible and _accepts_gzip(self.headers.get("Accept-Encoding") or ""):
+            candidate = (
+                gzip_body
+                if gzip_body is not None
+                else (gzip.compress(body, compresslevel=5) if len(body) >= _MIN_GZIP_BYTES else None)
+            )
+            if candidate is not None and len(candidate) < len(body):
+                out_body = candidate
+                encoded_gzip = True
         try:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Length", str(len(out_body)))
             self.send_header("Cache-Control", cache_control)
+            if compressible:
+                self.send_header("Vary", "Accept-Encoding")
+            if encoded_gzip:
+                self.send_header("Content-Encoding", "gzip")
             if etag is not None:
                 self.send_header("ETag", etag)
             if extra_headers:
@@ -232,8 +271,8 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Security-Policy", _CSP_HEADER)
             self.end_headers()
-            if send_body and body:
-                self.wfile.write(body)
+            if send_body and out_body:
+                self.wfile.write(out_body)
         except (BrokenPipeError, ConnectionResetError, ssl.SSLError, OSError):
             logger.debug("Client disconnected before response completed (%s)", self.client_address[0])
 
@@ -594,6 +633,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 self.server.state._assets["index.html"],
                 "text/html; charset=utf-8",
                 send_body=send_body,
+                gzip_body=self.server.state._assets_gz["index.html"],
             )
             return
 
@@ -603,6 +643,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 self.server.state._assets["index.html"],
                 "text/html; charset=utf-8",
                 send_body=send_body,
+                gzip_body=self.server.state._assets_gz["index.html"],
             )
             return
 
@@ -613,6 +654,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 self.server.state._assets[filename],
                 STATIC_MIME_TYPES[filename],
                 send_body=send_body,
+                gzip_body=self.server.state._assets_gz[filename],
             )
             return
 
@@ -623,6 +665,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 self.server.state._assets[filename],
                 STATIC_MIME_TYPES[filename],
                 send_body=send_body,
+                gzip_body=self.server.state._assets_gz[filename],
             )
             return
 
