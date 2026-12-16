@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from phone_slider import preview as preview_mod
 from phone_slider.preview import (
     PreviewCache,
     capture_window_preview,
@@ -253,6 +254,50 @@ class PreviewTests(unittest.TestCase):
         assert f3 is not None
         self.assertEqual(f3.data, b"f-2")
         self.assertEqual(calls, 2)
+
+    def test_pillow_fast_path_decodes_jpeg_and_encodes_dib_with_bmp_fallback(self) -> None:
+        class _FakeImg:
+            def __enter__(self) -> _FakeImg:
+                return self
+
+            def __exit__(self, *_args: object) -> bool:
+                return False
+
+            def convert(self, mode: str) -> _FakeImg:
+                assert mode == "L"
+                return self
+
+            def resize(self, size: tuple[int, int], _resample: object) -> _FakeImg:
+                assert size == (48, 36)
+                return self
+
+            def tobytes(self) -> bytes:
+                return b"\x55" * (48 * 36)
+
+            def save(self, buf: object, format: str = "JPEG", quality: int = 68) -> None:
+                assert format == "JPEG"
+                assert quality > 0
+                buf.write(b"\xff\xd8\xffFAKEJPG")  # type: ignore[attr-defined]
+
+        fake_pil = SimpleNamespace(
+            Resampling=SimpleNamespace(BILINEAR=2),
+            open=lambda _bio: _FakeImg(),
+            frombytes=lambda *_args: _FakeImg(),
+        )
+        with patch.object(preview_mod, "_load_pil_image", return_value=fake_pil):
+            decoded = decode_grayscale_grid(b"\xff\xd8\xffJPEG", "image/jpeg")
+            self.assertEqual(decoded, (48, 36, b"\x55" * (48 * 36)))
+
+            raw_bgr = b"\x10\x20\x30\x10\x20\x30\x00\x00" * 2
+            encoded, mime = preview_mod._encode_windows_dib_preview(2, 2, raw_bgr)
+            self.assertEqual(mime, "image/jpeg")
+            self.assertTrue(encoded.startswith(b"\xff\xd8\xff"))
+
+        with patch.object(preview_mod, "_load_pil_image", return_value=None):
+            raw_bgr = b"\x10\x20\x30\x10\x20\x30\x00\x00" * 2
+            bmp_bytes, bmp_mime = preview_mod._encode_windows_dib_preview(2, 2, raw_bgr)
+            self.assertEqual(bmp_mime, "image/bmp")
+            self.assertTrue(bmp_bytes.startswith(b"BM"))
 
 
 if __name__ == "__main__":

@@ -6,7 +6,9 @@
   <meta name="theme-color" content="#0f1115">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <title>Phone Slider</title>
+  <link rel="stylesheet" href="tokens.css">
   <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="presenter.css">
   <link rel="stylesheet" href="admin.css">
 </head>
 <body>
@@ -42,11 +44,33 @@
     </button>
   </section>
 
-  <section id="preview-card" class="preview-card" hidden>
-    <div id="preview-empty" class="preview-empty" hidden>Preview unavailable for current window</div>
-    <div id="preview-black" class="preview-black" hidden>Screen blacked</div>
-    <span id="preview-spinner" class="spinner preview-spinner" aria-hidden="true" hidden></span>
-    <button id="preview-refresh-btn" class="preview-refresh-btn" type="button" title="Refresh preview" aria-label="Refresh preview">↻</button>
+  <section id="presenter-stage" class="presenter-stage" hidden>
+    <section id="preview-card" class="preview-card" hidden>
+      <div id="preview-empty" class="preview-empty" hidden>Preview unavailable for current window</div>
+      <div id="preview-black" class="preview-black" hidden>Screen blacked</div>
+      <span id="preview-spinner" class="spinner preview-spinner" aria-hidden="true" hidden></span>
+      <button id="preview-refresh-btn" class="preview-refresh-btn" type="button" title="Refresh preview" aria-label="Refresh preview">↻</button>
+    </section>
+
+    <section id="next-preview-card" class="next-preview-card" hidden>
+      <div class="stage-pane-header">
+        <span>Next Slide</span>
+        <span id="next-slide-badge" class="notes-slide-badge">Slide 2</span>
+      </div>
+      <div class="next-preview-frame">
+        <img id="next-preview-img" class="next-preview-img" alt="Next slide preview" hidden>
+        <div id="next-preview-empty" class="preview-empty" hidden>No next slide thumbnail</div>
+      </div>
+      <div id="next-slide-title" class="next-slide-title"></div>
+    </section>
+
+    <section id="stage-notes-card" class="stage-notes-card" hidden>
+      <div class="stage-pane-header">
+        <span>Speaker Notes</span>
+        <span id="stage-notes-badge" class="notes-slide-badge">Slide 1</span>
+      </div>
+      <div id="stage-notes-body" class="speaker-notes-body is-empty">No speaker notes on this slide.</div>
+    </section>
   </section>
 
   <section id="pointer-panel" class="pointer-panel" hidden>

@@ -28,6 +28,8 @@ dependencies = []
 
 [project.optional-dependencies]
 qr = ["qrcode>=8.0"]
+preview = ["pillow>=11.0"]
+tray = ["pystray>=0.19", "pillow>=11.0"]
 
 [dependency-groups]
 dev = [

@@ -1,0 +1,191 @@
+"""WebSocket upgrade handshake and input message dispatch for Phone Slider."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+import contextlib
+from http import HTTPStatus
+import json
+import logging
+import ssl
+import threading
+import time
+from typing import TYPE_CHECKING, Any, TypeGuard
+
+from .backends.base import BackendError
+from .ws import (
+    OP_CLOSE,
+    OP_PING,
+    OP_PONG,
+    OP_TEXT,
+    WebSocketError,
+    compute_accept_key,
+    encode_ws_frame,
+    read_ws_frame,
+)
+
+if TYPE_CHECKING:
+    from .server import RemoteRequestHandler
+    from .state import ServerState
+
+logger = logging.getLogger(__name__)
+
+
+def is_strict_int(value: object) -> TypeGuard[int]:
+    """Return True if *value* is an ``int`` and not a ``bool``."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def validate_keyboard_keys(raw_keys: object) -> list[str] | None:
+    """Validate and strip a 1..4 non-empty key-name list from JSON input."""
+    if (
+        not isinstance(raw_keys, list)
+        or not raw_keys
+        or len(raw_keys) > 4
+        or not all(isinstance(k, str) and k.strip() for k in raw_keys)
+    ):
+        return None
+    return [k.strip() for k in raw_keys]
+
+
+def dispatch_ws_message(
+    state: ServerState,
+    msg: dict[str, Any],
+    client_ip: str,
+    user_agent: str,
+    send_json: Callable[[dict[str, Any]], None],
+) -> None:
+    """Dispatch a single decoded WebSocket JSON message to ``ServerState``."""
+    kind = msg.get("t")
+    try:
+        if kind == "m":
+            dx, dy = msg.get("dx", 0), msg.get("dy", 0)
+            if is_strict_int(dx) and is_strict_int(dy):
+                state.queue_mouse_move(dx, dy, client_ip=client_ip, user_agent=user_agent)
+            return
+        if kind == "s":
+            dy = msg.get("dy", 0)
+            if is_strict_int(dy):
+                state.queue_mouse_scroll(dy, client_ip=client_ip, user_agent=user_agent)
+            return
+        if kind == "c":
+            state.click_mouse(str(msg.get("button", "left")), client_ip=client_ip, user_agent=user_agent)
+            return
+        if kind == "kt":
+            raw_text = msg.get("text")
+            if isinstance(raw_text, str) and 1 <= len(raw_text) <= 1000:
+                state.type_text(raw_text, client_ip=client_ip, user_agent=user_agent)
+            else:
+                send_json({"t": "err", "error": "'text' must be 1..1000 characters"})
+            return
+        if kind == "kk":
+            keys = validate_keyboard_keys(msg.get("keys"))
+            if keys is not None:
+                state.press_keyboard_combo(keys, client_ip=client_ip, user_agent=user_agent)
+            else:
+                send_json({"t": "err", "error": "'keys' must be 1..4 non-empty strings"})
+            return
+        if kind == "ping":
+            send_json({"t": "pong"})
+            return
+    except BackendError as exc:
+        send_json({"t": "err", "error": str(exc)})
+
+
+def handle_websocket(handler: RemoteRequestHandler) -> None:
+    """Upgrade an HTTP/1.1 connection to RFC 6455 WebSocket and process frames."""
+    upgrade = (handler.headers.get("Upgrade") or "").strip().lower()
+    conn_hdr = (handler.headers.get("Connection") or "").lower()
+    ws_key = (handler.headers.get("Sec-WebSocket-Key") or "").strip()
+    if upgrade != "websocket" or "upgrade" not in conn_hdr or not ws_key:
+        logger.warning(
+            "Rejected invalid WebSocket headers from %s (upgrade=%r, conn=%r)",
+            handler.client_address[0],
+            upgrade,
+            conn_hdr,
+        )
+        handler._send_json(
+            HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Expected WebSocket upgrade request"}
+        )
+        return
+
+    if not handler._is_same_origin():
+        logger.warning(
+            "Rejected WebSocket from %s due to Origin/Host mismatch (origin=%r, host=%r)",
+            handler.client_address[0],
+            handler.headers.get("Origin", ""),
+            handler.headers.get("Host", ""),
+        )
+        handler._send_json(
+            HTTPStatus.FORBIDDEN, {"ok": False, "error": "Cross-origin WebSocket rejected"}
+        )
+        return
+
+    handler.close_connection = True
+    with contextlib.suppress(OSError):
+        handler.connection.settimeout(None)
+    client_ip = handler.client_address[0]
+    user_agent = handler.headers.get("User-Agent", "")
+    state = handler.server.state
+
+    try:
+        handler.send_response(HTTPStatus.SWITCHING_PROTOCOLS)
+        handler.send_header("Upgrade", "websocket")
+        handler.send_header("Connection", "Upgrade")
+        handler.send_header("Sec-WebSocket-Accept", compute_accept_key(ws_key))
+        handler.end_headers()
+        handler.wfile.flush()
+    except OSError:
+        return
+
+    send_lock = threading.Lock()
+    last_mute_warn = 0.0
+    cookie_header = handler.headers.get("Cookie", "")
+
+    def send_frame(opcode: int, payload: bytes = b"") -> None:
+        frame = encode_ws_frame(opcode, payload)
+        with send_lock:
+            handler.wfile.write(frame)
+            handler.wfile.flush()
+
+    def send_json(data: dict[str, Any]) -> None:
+        send_frame(OP_TEXT, json.dumps(data).encode("utf-8"))
+
+    state.register_ws(handler.connection, client_ip, send_frame=send_frame)
+    if state.config.pointer_mode:
+        state.ensure_desktop_watcher()
+    logger.info("WebSocket connected from %s (%s)", client_ip, user_agent or "browser")
+    try:
+        while not state._stop_event.is_set():
+            msg_frame = read_ws_frame(handler.rfile)
+            if msg_frame is None:
+                break
+            opcode, payload = msg_frame
+            if opcode == OP_CLOSE:
+                with contextlib.suppress(OSError):
+                    send_frame(OP_CLOSE)
+                break
+            if opcode == OP_PING:
+                send_frame(OP_PONG, payload)
+                continue
+            if opcode != OP_TEXT:
+                continue
+            try:
+                msg = json.loads(payload.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                send_json({"t": "err", "error": "Invalid JSON message"})
+                continue
+            if not isinstance(msg, dict):
+                continue
+            kind = msg.get("t")
+            if kind in ("m", "s", "c", "kt", "kk") and state.is_client_muted(client_ip, cookie_header):
+                now = time.monotonic()
+                if now - last_mute_warn > 2.0 or kind in ("c", "kt", "kk"):
+                    last_mute_warn = now
+                    send_json({"t": "err", "error": "Input muted by admin"})
+                continue
+            dispatch_ws_message(state, msg, client_ip, user_agent, send_json)
+    except (WebSocketError, BrokenPipeError, ConnectionResetError, ssl.SSLError, OSError):
+        logger.debug("WebSocket disconnected (%s)", client_ip)
+    finally:
+        state.unregister_ws(handler.connection)

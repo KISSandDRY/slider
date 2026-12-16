@@ -1,13 +1,10 @@
-"""Thread-safe shared server state, auth/admin enforcement, and coalesced input dispatch."""
+"""Thread-safe shared server coordinator delegating auth, presence, and pointer subsystems."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
-import contextlib
 from dataclasses import dataclass, field
 import gzip
-from http import HTTPStatus
-from http.cookies import SimpleCookie
 from importlib import resources
 import ipaddress
 import logging
@@ -19,7 +16,15 @@ import time
 from typing import Any
 
 from . import __version__
-from .backends.base import BackendError, InputBackend
+from .admin_policy import (
+    ADMIN_SESSION_TTL_S,
+    MAX_ADMIN_FAILURES,
+    AdminAuthPolicy,
+    PendingAdminTransfer,
+    TransferRateLimitError,
+    _record_window_failure,
+)
+from .backends.base import InputBackend
 from .client_info import ClientResolver
 from .config import (
     PROFILE_ALIASES,
@@ -33,46 +38,43 @@ from .config import (
 from .events import EventBus
 from .log_buffer import LogBufferHandler
 from .network import is_loopback_host
+from .pointer_worker import PointerCoalescer
+from .presence import HTTP_PRESENCE_TTL_S, PresenceHub, encode_binary_preview_packet
 from .presentation import PresentationState
 from .preview import PreviewCache, PreviewFrame
 from .trust_store import TrustStore
 from .window_info import WindowInfo, WindowInspector
-from .ws import OP_BINARY
+
+__all__ = [
+    "ADMIN_SESSION_TTL_S",
+    "HTTP_PRESENCE_TTL_S",
+    "MAX_ADMIN_FAILURES",
+    "WEB_ASSET_FILES",
+    "PendingAdminTransfer",
+    "ServerState",
+    "TransferRateLimitError",
+    "_record_window_failure",
+    "encode_binary_preview_packet",
+]
 
 logger = logging.getLogger(__name__)
 
-ADMIN_SESSION_TTL_S = 12 * 3600.0
-MAX_ADMIN_SESSIONS = 64
-FAILURE_WINDOW_S = 30.0
-MAX_ADMIN_FAILURES = 5
-MAX_TOKEN_FAILURES = 20
-MAX_FAILURE_IPS = 256
 POINTER_BOOST_WINDOW_S = 2.2
 POINTER_STREAM_INTERVAL_S = 0.11
-HTTP_PRESENCE_TTL_S = 8.0
-MAX_HTTP_PRESENCE_IPS = 512
-
-_BINARY_PREVIEW_MAGIC = b"PSF1"
-_MIME_TO_BINARY_CODE: dict[str, int] = {
-    "image/jpeg": 1,
-    "image/bmp": 2,
-}
-
-
-def encode_binary_preview_packet(frame: PreviewFrame) -> bytes:
-    """Encode a ``PreviewFrame`` into a compact binary WebSocket payload."""
-    code = _MIME_TO_BINARY_CODE.get(frame.content_type, 0)
-    return _BINARY_PREVIEW_MAGIC + bytes([code]) + int(frame.version).to_bytes(4, "big") + frame.data
-
 
 WEB_ASSET_FILES: tuple[str, ...] = (
     "index.html",
+    "tokens.css",
     "style.css",
+    "presenter.css",
     "admin.css",
     "app.js",
     "remote_pad.js",
     "presenter.js",
     "admin.js",
+    "admin_status.js",
+    "admin_clients.js",
+    "admin_logs.js",
     "favicon.svg",
 )
 
@@ -85,58 +87,9 @@ def _window_fingerprint(win: WindowInfo) -> tuple[str, str, int | None, int | No
     return (win.app_id, win.title, win.parsed_slide, win.parsed_total)
 
 
-def _prune_window_failures(
-    store: dict[str, list[float]],
-    client_ip: str,
-    now: float,
-    limit: int,
-) -> bool:
-    """Return True if *client_ip* is currently over *limit* within ``FAILURE_WINDOW_S``."""
-    recent = [t for t in store.get(client_ip, []) if now - t < FAILURE_WINDOW_S]
-    if recent:
-        store[client_ip] = recent
-    else:
-        store.pop(client_ip, None)
-    return len(recent) >= limit
-
-
-def _record_window_failure(store: dict[str, list[float]], client_ip: str, now: float) -> None:
-    recent = [t for t in store.get(client_ip, []) if now - t < FAILURE_WINDOW_S]
-    recent.append(now)
-    if client_ip not in store and len(store) >= MAX_FAILURE_IPS:
-        oldest = next(iter(store))
-        store.pop(oldest, None)
-    store[client_ip] = recent
-
-
-class TransferRateLimitError(PermissionError):
-    """Raised when too many invalid admin transfer password guesses occur."""
-
-
-class PendingAdminTransfer:
-    """In-flight admin role transfer waiting for target client confirmation."""
-
-    __slots__ = ("created_at", "expires_at", "from_ip", "target_ip", "transfer_id")
-
-    def __init__(
-        self,
-        *,
-        transfer_id: str,
-        target_ip: str,
-        from_ip: str,
-        created_at: float,
-        expires_at: float,
-    ) -> None:
-        self.transfer_id = transfer_id
-        self.target_ip = target_ip
-        self.from_ip = from_ip
-        self.created_at = created_at
-        self.expires_at = expires_at
-
-
 @dataclass
 class ServerState:
-    """Thread-safe shared state, event bus, and caches across HTTP handler threads."""
+    """Thread-safe shared coordinator across HTTP/SSE/WebSocket handler threads."""
 
     config: RemoteConfig
     backend: InputBackend
@@ -151,11 +104,13 @@ class ServerState:
     hotspot_info: dict[str, Any] | None = None
     authorized_ip: str | None = None
     started_at: float = field(default_factory=time.time)
+    log_buffer: LogBufferHandler = field(default_factory=LogBufferHandler)
     _ip_lock: threading.Lock = field(default_factory=threading.Lock)
     _input_lock: threading.Lock = field(default_factory=threading.Lock)
     _timer_lock: threading.Lock = field(default_factory=threading.Lock)
     _preview_timer: threading.Timer | None = None
     _stop_event: threading.Event = field(default_factory=threading.Event)
+    _profile_wake_event: threading.Event = field(default_factory=threading.Event)
     _watcher_started: bool = False
     _stream_started: bool = False
     _pointer_activity_event: threading.Event = field(default_factory=threading.Event)
@@ -167,35 +122,15 @@ class ServerState:
     _actions_by_id: dict[str, ActionConfig] = field(init=False)
     _assets: dict[str, bytes] = field(init=False)
     _assets_gz: dict[str, bytes] = field(init=False)
-    _ws_lock: threading.Lock = field(default_factory=threading.Lock)
-    _ws_sockets: dict[socket.socket, str] = field(default_factory=dict)
-    _ws_frame_senders: dict[socket.socket, Callable[[int, bytes], None]] = field(default_factory=dict)
-    _sse_clients: dict[int, str] = field(default_factory=dict)
-    _stream_started_seq: dict[int, int] = field(default_factory=dict)
-    _http_last_seen: dict[str, tuple[float, int]] = field(default_factory=dict)
-    _presence_seq: int = 0
-    _left_ips: set[str] = field(default_factory=set)
     _admitted_ips: set[str] = field(default_factory=set)
-    _admin_lock: threading.Lock = field(default_factory=threading.Lock)
-    admin_ip: str | None = None
-    _admin_sessions: dict[str, float] = field(default_factory=dict)
-    _pending_transfer: PendingAdminTransfer | None = None
-    _transfer_timer: threading.Timer | None = None
-    _transfer_outcome: tuple[float, str, str] | None = None
-    _admin_failures: dict[str, list[float]] = field(default_factory=dict)
-    _transfer_failures: dict[str, list[float]] = field(default_factory=dict)
-    _token_failures: dict[str, list[float]] = field(default_factory=dict)
     _banned_ips: set[str] = field(default_factory=set)
     _muted_ips: set[str] = field(default_factory=set)
     _unmuted_ips: set[str] = field(default_factory=set)
     clients_muted: bool = False
     join_policy: str = field(init=False)
-    log_buffer: LogBufferHandler = field(default_factory=LogBufferHandler)
-    _mouse_cond: threading.Condition = field(default_factory=threading.Condition)
-    _pending_dx: int = 0
-    _pending_dy: int = 0
-    _pending_scroll: int = 0
-    _mouse_worker_started: bool = False
+    admin_policy: AdminAuthPolicy = field(init=False)
+    presence: PresenceHub = field(init=False)
+    pointer: PointerCoalescer = field(init=False)
 
     def __post_init__(self) -> None:
         self._actions_by_id = self.config.action_map()
@@ -214,14 +149,87 @@ class ServerState:
         self._assets_gz = {
             name: gzip.compress(raw, compresslevel=6) for name, raw in self._assets.items()
         }
+        self.admin_policy = AdminAuthPolicy(
+            config=self.config,
+            stop_event=self._stop_event,
+            notify_change=lambda: self.notify_state_changed(invalidate_preview=False),
+        )
+        self.presence = PresenceHub(
+            on_notify=lambda: self.notify_state_changed(invalidate_preview=False),
+            on_client_offline=self._handle_client_went_offline,
+        )
+        self.pointer = PointerCoalescer(
+            backend=self.backend,
+            client_resolver=self.client_resolver,
+            window_inspector=self.window_inspector,
+            input_lock=self._input_lock,
+            stop_event=self._stop_event,
+            on_activity=self.record_pointer_activity,
+            on_delayed_preview=self._notify_pointer_preview,
+        )
         logging.getLogger("phone_slider").addHandler(self.log_buffer)
+
+    # Compatibility properties preserving internal accessors used by tests and subcomponents.
+    @property
+    def _ws_lock(self) -> threading.Lock:
+        return self.presence._ws_lock
+
+    @property
+    def _ws_sockets(self) -> dict[socket.socket, str]:
+        return self.presence._ws_sockets
+
+    @property
+    def _http_last_seen(self) -> dict[str, tuple[float, int]]:
+        return self.presence._http_last_seen
+
+    @property
+    def _left_ips(self) -> set[str]:
+        return self.presence._left_ips
+
+    @property
+    def _admin_lock(self) -> threading.Lock:
+        return self.admin_policy._admin_lock
+
+    @property
+    def admin_ip(self) -> str | None:
+        return self.admin_policy.admin_ip
+
+    @admin_ip.setter
+    def admin_ip(self, value: str | None) -> None:
+        self.admin_policy.admin_ip = value
+
+    @property
+    def _pending_transfer(self) -> PendingAdminTransfer | None:
+        return self.admin_policy._pending_transfer
+
+    @_pending_transfer.setter
+    def _pending_transfer(self, value: PendingAdminTransfer | None) -> None:
+        self.admin_policy._pending_transfer = value
+
+    @property
+    def _admin_failures(self) -> dict[str, list[float]]:
+        return self.admin_policy._admin_failures
+
+    @property
+    def _token_failures(self) -> dict[str, list[float]]:
+        return self.admin_policy._token_failures
+
+    @property
+    def _admin_sessions(self) -> dict[str, float]:
+        return self.admin_policy._admin_sessions
+
+    def _wants_desktop_watcher(self) -> bool:
+        return bool(
+            self.config.presentation_hud or (self.config.pointer_mode and self.config.enable_preview)
+        )
+
+    def _notify_pointer_preview(self) -> None:
+        if self.config.pointer_mode and self.preview_cache and self.preview_cache.enabled:
+            self.notify_state_changed(invalidate_preview=True, delay_preview_s=0.20)
 
     def ensure_desktop_watcher(self) -> None:
         """Start the lightweight desktop metadata watcher (and adaptive remote stream) when needed."""
-        wants_watcher = self.config.presentation_hud or (
-            self.config.pointer_mode and self.config.enable_preview
-        )
-        if not wants_watcher or self._stop_event.is_set():
+        if not self._wants_desktop_watcher() or self._stop_event.is_set():
             return
         start_watcher = False
         start_stream = False
@@ -237,6 +245,7 @@ class ServerState:
             ):
                 self._stream_started = True
                 start_stream = True
+        self._profile_wake_event.set()
         if start_watcher:
             threading.Thread(
                 target=self._desktop_watcher_loop,
@@ -272,10 +281,8 @@ class ServerState:
                 now = time.monotonic()
                 if (now - self._last_pointer_activity) >= POINTER_BOOST_WINDOW_S:
                     break
-                with self._ws_lock:
-                    has_listeners = bool(self._ws_sockets or self._sse_clients)
                 if (
-                    not has_listeners
+                    not self.presence.has_listeners()
                     or not self.config.pointer_mode
                     or self.preview_cache is None
                     or not self.preview_cache.enabled
@@ -385,12 +392,23 @@ class ServerState:
             self.event_bus.publish("preview", {"preview_version": frame.version})
 
     def _desktop_watcher_loop(self) -> None:
-        """Poll window metadata at 1.0s intervals only while SSE subscribers exist."""
-        while not self._stop_event.wait(1.0):
-            if self.event_bus.subscriber_count == 0 or not (
-                self.config.presentation_hud or (self.config.pointer_mode and self.config.enable_preview)
-            ):
+        """Sleep with zero wakeups while idle; poll at 1.0s only when active UI clients watch."""
+        while not self._stop_event.is_set():
+            if not self._wants_desktop_watcher():
+                self._profile_wake_event.clear()
+                if self._stop_event.is_set():
+                    return
+                if not self._wants_desktop_watcher():
+                    self._profile_wake_event.wait()
                 continue
+            if self.event_bus.subscriber_count == 0:
+                self.event_bus.wait_for_subscribers()
+                continue
+            if self._stop_event.wait(1.0):
+                return
+            if not self._wants_desktop_watcher() or self.event_bus.subscriber_count == 0:
+                continue
+
             win = self.window_inspector.get_active_window(force_refresh=True)
             fp = _window_fingerprint(win)
             if fp == self._last_win_fp:
@@ -478,8 +496,7 @@ class ServerState:
             )
             else "live"
         )
-        with self._admin_lock:
-            current_admin_ip = self.admin_ip
+        current_admin_ip = self.admin_policy.get_admin_ip()
         return {
             "profile": self.config.profile,
             "is_presenting": is_presenting,
@@ -588,86 +605,24 @@ class ServerState:
     def close(self) -> None:
         """Stop background watcher/timers, wake SSE subscribers, and free caches."""
         self._stop_event.set()
+        self._profile_wake_event.set()
         self._pointer_activity_event.set()
         logging.getLogger("phone_slider").removeHandler(self.log_buffer)
-        with self._mouse_cond:
-            self._mouse_cond.notify_all()
-        with self._ws_lock:
-            sockets = list(self._ws_sockets.keys())
-            self._ws_sockets.clear()
-            self._ws_frame_senders.clear()
-            self._sse_clients.clear()
-            self._stream_started_seq.clear()
-            self._http_last_seen.clear()
-        for sock in sockets:
-            with contextlib.suppress(OSError):
-                sock.shutdown(socket.SHUT_RDWR)
-            with contextlib.suppress(OSError):
-                sock.close()
+        self.pointer.wake_all()
+        self.presence.close()
+        self.admin_policy.close()
         with self._timer_lock:
             if self._preview_timer is not None:
                 self._preview_timer.cancel()
                 self._preview_timer = None
-            if self._transfer_timer is not None:
-                self._transfer_timer.cancel()
-                self._transfer_timer = None
         self.event_bus.close()
         if self.preview_cache is not None:
             self.preview_cache.clear()
         if self.presentation is not None:
             self.presentation.close()
 
-    def _live_ips_locked(self, now: float | None = None) -> set[str]:
-        cur = time.monotonic() if now is None else now
-        socket_live = {ip for ip in self._ws_sockets.values() if ip} | {
-            ip for ip in self._sse_clients.values() if ip
-        }
-        http_live: set[str] = set()
-        expired: list[str] = []
-        for ip, (ts, _seq) in self._http_last_seen.items():
-            if (cur - ts) < HTTP_PRESENCE_TTL_S:
-                http_live.add(ip)
-            else:
-                expired.append(ip)
-        for ip in expired:
-            self._http_last_seen.pop(ip, None)
-            if ip not in socket_live:
-                self._left_ips.add(ip)
-        return socket_live | http_live
-
     def record_client_activity(self, client_ip: str) -> None:
-        """Mark *client_ip* as actively connected based on recent authorized requests."""
-        if not client_ip:
-            return
-        now = time.monotonic()
-        with self._ws_lock:
-            was_left = client_ip in self._left_ips
-            self._presence_seq += 1
-            if (
-                client_ip not in self._http_last_seen
-                and len(self._http_last_seen) >= MAX_HTTP_PRESENCE_IPS
-            ):
-                oldest = next(iter(self._http_last_seen))
-                self._http_last_seen.pop(oldest, None)
-            self._http_last_seen[client_ip] = (now, self._presence_seq)
-            self._left_ips.discard(client_ip)
-        if was_left:
-            self.notify_state_changed(invalidate_preview=False)
-
-    def _mark_stream_disconnected_locked(self, key: int, c_ip: str, now: float) -> str:
-        started_seq = self._stream_started_seq.pop(key, 0)
-        if not c_ip:
-            return ""
-        if c_ip in self._ws_sockets.values() or c_ip in self._sse_clients.values():
-            return ""
-        entry = self._http_last_seen.get(c_ip)
-        if entry is not None:
-            last_ts, last_seq = entry
-            if last_seq > started_seq and (now - last_ts) < HTTP_PRESENCE_TTL_S:
-                return ""
-            self._http_last_seen.pop(c_ip, None)
-        self._left_ips.add(c_ip)
-        return c_ip
+        self.presence.record_client_activity(client_ip)
 
     def register_ws(
         self,
@@ -675,139 +630,40 @@ class ServerState:
         client_ip: str = "",
         send_frame: Callable[[int, bytes], None] | None = None,
     ) -> None:
-        with self._ws_lock:
-            self._ws_sockets[sock] = client_ip
-            self._presence_seq += 1
-            self._stream_started_seq[id(sock)] = self._presence_seq
-            if send_frame is not None:
-                self._ws_frame_senders[sock] = send_frame
-            if client_ip:
-                self._left_ips.discard(client_ip)
-        self.notify_state_changed(invalidate_preview=False)
+        self.presence.register_ws(sock, client_ip, send_frame=send_frame)
 
     def broadcast_ws_preview(self, frame: PreviewFrame) -> int:
-        """Push a binary scaled preview frame directly over open WebSockets."""
-        with self._ws_lock:
-            targets = list(self._ws_frame_senders.items())
-        if not targets:
-            return 0
-        packet = encode_binary_preview_packet(frame)
-        delivered = 0
-        for _sock, sender in targets:
-            try:
-                sender(OP_BINARY, packet)
-                delivered += 1
-            except OSError:
-                continue
-        return delivered
+        return self.presence.broadcast_ws_preview(frame)
 
     def unregister_ws(self, sock: socket.socket) -> None:
-        now = time.monotonic()
-        with self._ws_lock:
-            c_ip = self._ws_sockets.pop(sock, "")
-            self._ws_frame_senders.pop(sock, None)
-            became_offline_ip = self._mark_stream_disconnected_locked(id(sock), c_ip, now)
-        if became_offline_ip:
-            self._handle_client_went_offline(became_offline_ip)
-        elif c_ip:
-            self.notify_state_changed(invalidate_preview=False)
+        self.presence.unregister_ws(sock)
 
     def register_sse(self, sub: Any, client_ip: str) -> None:
-        with self._ws_lock:
-            self._sse_clients[id(sub)] = client_ip
-            self._presence_seq += 1
-            self._stream_started_seq[id(sub)] = self._presence_seq
-            if client_ip:
-                self._left_ips.discard(client_ip)
-        self.notify_state_changed(invalidate_preview=False)
+        self.presence.register_sse(sub, client_ip)
 
     def unregister_sse(self, sub: Any) -> None:
-        now = time.monotonic()
-        with self._ws_lock:
-            c_ip = self._sse_clients.pop(id(sub), "")
-            became_offline_ip = self._mark_stream_disconnected_locked(id(sub), c_ip, now)
-        if became_offline_ip:
-            self._handle_client_went_offline(became_offline_ip)
-        elif c_ip:
-            self.notify_state_changed(invalidate_preview=False)
+        self.presence.unregister_sse(sub)
 
     def _handle_client_went_offline(self, client_ip: str) -> None:
         if self._stop_event.is_set():
             return
-        with self._admin_lock:
-            if self._pending_transfer and self._pending_transfer.target_ip == client_ip:
-                self._pending_transfer = None
-                self._transfer_outcome = (time.monotonic(), "left", client_ip)
-                self._cancel_transfer_timer_locked()
-                logger.info("Cancelled pending admin transfer because %s left", client_ip)
+        self.admin_policy.cancel_on_client_offline(client_ip)
         self.notify_state_changed(invalidate_preview=False)
 
-    def _drop_ws_for_ip(self, target_ip: str) -> int:
-        with self._ws_lock:
-            victims = [sock for sock, s_ip in self._ws_sockets.items() if s_ip == target_ip]
-        for sock in victims:
-            with contextlib.suppress(OSError):
-                sock.shutdown(socket.SHUT_RDWR)
-            with contextlib.suppress(OSError):
-                sock.close()
-        return len(victims)
-
     def ensure_mouse_worker(self) -> None:
-        """Start the coalescing mouse/scroll dispatcher thread once on demand."""
-        with self._mouse_cond:
-            if self._mouse_worker_started or self._stop_event.is_set():
-                return
-            self._mouse_worker_started = True
-            worker = threading.Thread(
-                target=self._mouse_worker_loop,
-                name="phone-slider-mouse",
-                daemon=True,
-            )
-            worker.start()
-
-    def _mouse_worker_loop(self) -> None:
-        while not self._stop_event.is_set():
-            with self._mouse_cond:
-                while (
-                    self._pending_dx == 0
-                    and self._pending_dy == 0
-                    and self._pending_scroll == 0
-                    and not self._stop_event.is_set()
-                ):
-                    self._mouse_cond.wait(timeout=0.5)
-                if self._stop_event.is_set():
-                    return
-                dx = self._pending_dx
-                dy = self._pending_dy
-                scroll = self._pending_scroll
-                self._pending_dx = 0
-                self._pending_dy = 0
-                self._pending_scroll = 0
-            try:
-                with self._input_lock:
-                    if dx or dy:
-                        self.backend.move_mouse(dx, dy)
-                    if scroll:
-                        self.backend.scroll_mouse(scroll)
-            except BackendError as exc:
-                logger.warning("Coalesced mouse/scroll error: %s", exc)
+        self.pointer.ensure_worker()
 
     def has_valid_token(self, candidate: str) -> bool:
         return bool(candidate and secrets.compare_digest(candidate, self.config.token))
 
     def get_admin_ip(self) -> str | None:
-        with self._admin_lock:
-            return self.admin_ip
+        return self.admin_policy.get_admin_ip()
 
     def is_token_rate_limited(self, client_ip: str) -> bool:
-        now = time.monotonic()
-        with self._admin_lock:
-            return _prune_window_failures(self._token_failures, client_ip, now, MAX_TOKEN_FAILURES)
+        return self.admin_policy.is_token_rate_limited(client_ip)
 
     def record_token_failure(self, client_ip: str) -> None:
-        now = time.monotonic()
-        with self._admin_lock:
-            _record_window_failure(self._token_failures, client_ip, now)
+        self.admin_policy.record_token_failure(client_ip)
 
     def is_mac_trusted(self, mac: str | None) -> bool:
         return bool(self.trust_store is not None and self.trust_store.is_trusted(mac))
@@ -1030,86 +886,18 @@ class ServerState:
         )
         return new_slide
 
-    def _extract_admin_cookie(self, cookie_header: str) -> str:
-        if not cookie_header:
-            return ""
-        jar: SimpleCookie = SimpleCookie()
-        with contextlib.suppress(Exception):
-            jar.load(cookie_header)
-        morsel = jar.get("ps_admin")
-        return morsel.value if morsel is not None else ""
-
-    def _has_valid_admin_cookie(self, cookie_header: str) -> bool:
-        tok = self._extract_admin_cookie(cookie_header)
-        if not tok:
-            return False
-        now = time.monotonic()
-        with self._admin_lock:
-            expired = [k for k, exp in self._admin_sessions.items() if exp <= now]
-            for k in expired:
-                self._admin_sessions.pop(k, None)
-            sessions = list(self._admin_sessions.keys())
-        matched = False
-        for session in sessions:
-            if secrets.compare_digest(tok, session):
-                matched = True
-        return matched
-
     def is_admin_request(self, client_ip: str, cookie_header: str = "") -> bool:
         """Return True when the caller is authorized to access Admin Console endpoints."""
         with self._ip_lock:
             if client_ip in self._banned_ips:
                 return False
-        if self.config.admin_mode == "password":
-            return self._has_valid_admin_cookie(cookie_header)
-        with self._admin_lock:
-            current_admin = self.admin_ip
-        return is_loopback_host(client_ip) or (current_admin is not None and client_ip == current_admin)
+        return self.admin_policy.is_admin_request(client_ip, cookie_header)
 
     def attempt_admin_login(self, client_ip: str, password: str) -> tuple[bool, int, str]:
-        """Verify preset admin password with rate limiting and return session token or error."""
-        expected = self.config.admin_password
-        if self.config.admin_mode != "password" or not expected:
-            return False, int(HTTPStatus.BAD_REQUEST), "Password admin mode is not enabled."
-        now = time.monotonic()
-        with self._admin_lock:
-            if _prune_window_failures(self._admin_failures, client_ip, now, MAX_ADMIN_FAILURES):
-                return (
-                    False,
-                    int(HTTPStatus.TOO_MANY_REQUESTS),
-                    "Too many failed attempts. Wait 30 seconds before retrying.",
-                )
-
-            if secrets.compare_digest(password, expected):
-                self._admin_failures.pop(client_ip, None)
-                expired = [k for k, exp in self._admin_sessions.items() if exp <= now]
-                for k in expired:
-                    self._admin_sessions.pop(k, None)
-                while len(self._admin_sessions) >= MAX_ADMIN_SESSIONS:
-                    oldest_tok = next(iter(self._admin_sessions))
-                    self._admin_sessions.pop(oldest_tok, None)
-                session_tok = secrets.token_urlsafe(32)
-                self._admin_sessions[session_tok] = now + ADMIN_SESSION_TTL_S
-                ok = True
-            else:
-                _record_window_failure(self._admin_failures, client_ip, now)
-                session_tok = ""
-                ok = False
-
-        if ok:
-            logger.info("Admin console unlocked for %s", client_ip)
-            return True, int(HTTPStatus.OK), session_tok
-        logger.warning("Failed admin password attempt from %s", client_ip)
-        return False, int(HTTPStatus.FORBIDDEN), "Invalid admin password."
+        return self.admin_policy.attempt_admin_login(client_ip, password)
 
     def revoke_admin_session(self, cookie_header: str) -> None:
-        tok = self._extract_admin_cookie(cookie_header)
-        if not tok:
-            return
-        with self._admin_lock:
-            for existing in list(self._admin_sessions):
-                if secrets.compare_digest(tok, existing):
-                    self._admin_sessions.pop(existing, None)
+        self.admin_policy.revoke_admin_session(cookie_header)
 
     def _validate_target_client(self, target_ip: str, *, verb: str) -> str:
         ip = target_ip.strip()
@@ -1117,8 +905,7 @@ class ServerState:
             raise ValueError("Target client IP is required.")
         if is_loopback_host(ip):
             raise ValueError(f"Cannot {verb} host loopback address.")
-        with self._admin_lock:
-            current_admin = self.admin_ip
+        current_admin = self.admin_policy.get_admin_ip()
         if current_admin is not None and ip == current_admin:
             raise ValueError(f"Cannot {verb} the active Admin device.")
         return ip
@@ -1137,7 +924,7 @@ class ServerState:
             else:
                 self._banned_ips.discard(ip)
         if banned:
-            self._drop_ws_for_ip(ip)
+            self.presence.drop_ws_for_ip(ip)
         logger.warning("Client %s %s by admin", ip, "banned" if banned else "unbanned")
         self.notify_state_changed(invalidate_preview=False)
 
@@ -1203,7 +990,8 @@ class ServerState:
             self.presentation.is_blacked = False
         if self.config.pointer_mode:
             self.ensure_mouse_worker()
-        if self.config.presentation_hud or (self.config.pointer_mode and self.config.enable_preview):
+        self._profile_wake_event.set()
+        if self._wants_desktop_watcher():
             self.ensure_desktop_watcher()
         if self.config.presentation_hud and self.presentation is not None:
             win = self.window_inspector.get_active_window(force_refresh=True)
@@ -1225,9 +1013,7 @@ class ServerState:
             },
         )
         wants_preview = bool(
-            self.preview_cache
-            and self.preview_cache.enabled
-            and (self.config.presentation_hud or self.config.pointer_mode)
+            self.preview_cache and self.preview_cache.enabled and self._wants_desktop_watcher()
         )
         self.notify_state_changed(
             invalidate_preview=wants_preview,
@@ -1318,10 +1104,8 @@ class ServerState:
         ip = target_ip.strip()
         if not ip or is_loopback_host(ip):
             raise ValueError("Admin role can only be transferred to a connected non-loopback IP.")
-        with self._ws_lock:
-            live_ips = self._live_ips_locked()
-            is_left = ip in self._left_ips and ip not in live_ips
-        if is_left or (ip not in live_ips and not self.client_resolver.has_client(ip)):
+        is_left, is_live = self.presence.is_ip_left_or_unknown(ip)
+        if is_left or (not is_live and not self.client_resolver.has_client(ip)):
             raise ValueError("Cannot transfer Admin role: client is not connected.")
         with self._ip_lock:
             if ip in self._banned_ips:
@@ -1340,236 +1124,56 @@ class ServerState:
         logger.info("Admin role transferred from %s to %s", prev or "none", ip)
         self.notify_state_changed(invalidate_preview=False)
 
-    def _cancel_transfer_timer_locked(self) -> None:
-        with self._timer_lock:
-            if self._transfer_timer is not None:
-                self._transfer_timer.cancel()
-                self._transfer_timer = None
-
-    def _expire_pending_transfer_locked(self, now: float) -> bool:
-        if self._pending_transfer is not None and now >= self._pending_transfer.expires_at:
-            target = self._pending_transfer.target_ip
-            self._pending_transfer = None
-            self._transfer_outcome = (now, "expired", target)
-            self._cancel_transfer_timer_locked()
-            logger.info("Admin transfer request to %s timed out", target)
-            return True
-        return False
-
-    def _on_transfer_timeout(self, transfer_id: str) -> None:
-        if self._stop_event.is_set():
-            return
-        expired = False
-        with self._admin_lock:
-            if self._pending_transfer and self._pending_transfer.transfer_id == transfer_id:
-                expired = self._expire_pending_transfer_locked(time.monotonic())
-        if expired:
-            self.notify_state_changed(invalidate_preview=False)
-
     def get_pending_transfer_public(self, *, client_ip: str = "") -> dict[str, Any] | None:
-        now = time.monotonic()
-        expired = False
-        res: dict[str, Any] | None = None
-        with self._admin_lock:
-            expired = self._expire_pending_transfer_locked(now)
-            if self._pending_transfer is not None:
-                pt = self._pending_transfer
-                res = {
-                    "id": pt.transfer_id,
-                    "target_ip": pt.target_ip,
-                    "from_ip": pt.from_ip,
-                    "expires_in_s": max(1, round(pt.expires_at - now)),
-                    "requires_password": bool(self.config.transfer_password),
-                    "for_me": bool(client_ip and client_ip == pt.target_ip),
-                }
-        if expired:
-            self.notify_state_changed(invalidate_preview=False)
-        return res
+        return self.admin_policy.get_pending_transfer_public(client_ip=client_ip)
 
     def request_admin_transfer(self, target_ip: str, *, from_ip: str) -> dict[str, Any]:
         """Initiate a timed confirmation request to transfer Admin role to *target_ip*."""
         ip = self._validate_admin_transfer_target(target_ip)
-
-        now = time.monotonic()
-        timeout_s = float(self.config.transfer_timeout)
-        tid = secrets.token_urlsafe(8)
-        with self._admin_lock:
-            if self.admin_ip == ip:
-                raise ValueError("Client is already the active Admin.")
-            self._pending_transfer = PendingAdminTransfer(
-                transfer_id=tid,
-                target_ip=ip,
-                from_ip=from_ip,
-                created_at=now,
-                expires_at=now + timeout_s,
-            )
-            self._transfer_outcome = None
-        with self._timer_lock:
-            if self._transfer_timer is not None:
-                self._transfer_timer.cancel()
-            timer = threading.Timer(timeout_s + 0.05, self._on_transfer_timeout, args=(tid,))
-            timer.daemon = True
-            self._transfer_timer = timer
-            timer.start()
-
-        logger.info(
-            "Admin transfer requested for %s by %s (timeout=%ds)",
-            ip,
-            from_ip,
-            self.config.transfer_timeout,
-        )
-        self.notify_state_changed(invalidate_preview=False)
-        pending = self.get_pending_transfer_public()
-        return (
-            pending
-            if pending is not None
-            else {
-                "id": tid,
-                "target_ip": ip,
-                "from_ip": from_ip,
-                "expires_in_s": max(1, round(timeout_s)),
-                "requires_password": bool(self.config.transfer_password),
-                "for_me": False,
-            }
-        )
+        return self.admin_policy.request_transfer(ip, from_ip=from_ip)
 
     def cancel_admin_transfer(self) -> None:
-        now = time.monotonic()
-        with self._admin_lock:
-            if self._pending_transfer is None:
-                return
-            target = self._pending_transfer.target_ip
-            self._pending_transfer = None
-            self._transfer_outcome = (now, "cancelled", target)
-            self._cancel_transfer_timer_locked()
-        logger.info("Admin transfer request cancelled")
-        self.notify_state_changed(invalidate_preview=False)
+        self.admin_policy.cancel_transfer()
 
     def respond_admin_transfer(
         self, client_ip: str, *, accept: bool, password: str = ""
     ) -> tuple[bool, str]:
         """Target client accepts (with optional transfer password) or declines a pending transfer."""
-        now = time.monotonic()
-        with self._admin_lock:
-            expired = self._expire_pending_transfer_locked(now)
-            pt = self._pending_transfer
-            if pt is None:
-                msg = "Admin transfer request expired." if expired else "No pending admin transfer."
-                raise ValueError(msg)
-            if client_ip != pt.target_ip:
-                raise PermissionError("This admin transfer request is for another device.")
-            if not accept:
-                self._pending_transfer = None
-                self._transfer_outcome = (now, "declined", client_ip)
-                self._cancel_transfer_timer_locked()
-                accepted_flag = False
-            else:
-                expected = self.config.transfer_password
-                if expected:
-                    if _prune_window_failures(
-                        self._transfer_failures, client_ip, now, MAX_ADMIN_FAILURES
-                    ):
-                        raise TransferRateLimitError(
-                            "Too many wrong transfer password attempts. Wait 30 seconds before retrying."
-                        )
-                    if not secrets.compare_digest(password, expected):
-                        _record_window_failure(self._transfer_failures, client_ip, now)
-                        logger.warning("Wrong admin transfer password from %s", client_ip)
-                        raise PermissionError("Incorrect transfer password.")
-                    self._transfer_failures.pop(client_ip, None)
-                self._pending_transfer = None
-                self._transfer_outcome = (now, "accepted", client_ip)
-                self._cancel_transfer_timer_locked()
-                accepted_flag = True
-
-        if not accepted_flag:
+        try:
+            accepted = self.admin_policy.respond_transfer(client_ip, accept=accept, password=password)
+        except (TransferRateLimitError, PermissionError, ValueError):
+            raise
+        if not accepted:
             logger.info("Client %s declined admin transfer", client_ip)
             self.notify_state_changed(invalidate_preview=False)
             return False, "Admin transfer declined."
-
         self.transfer_admin(client_ip)
         return True, "Admin rights accepted."
 
     def queue_mouse_move(
         self, dx: int, dy: int, *, client_ip: str = "unknown", user_agent: str = ""
     ) -> None:
-        dx = max(-500, min(500, dx))
-        dy = max(-500, min(500, dy))
-        if dx or dy:
-            self.ensure_mouse_worker()
-            with self._mouse_cond:
-                self._pending_dx = max(-2000, min(2000, self._pending_dx + dx))
-                self._pending_dy = max(-2000, min(2000, self._pending_dy + dy))
-                self._mouse_cond.notify()
-            self.record_pointer_activity()
-        self.client_resolver.touch_fast(client_ip, action_id="mouse:move")
+        self.pointer.queue_move(dx, dy, client_ip=client_ip)
 
     def queue_mouse_scroll(self, dy: int, *, client_ip: str = "unknown", user_agent: str = "") -> None:
-        dy = max(-20, min(20, dy))
-        if dy:
-            self.ensure_mouse_worker()
-            with self._mouse_cond:
-                self._pending_scroll = max(-60, min(60, self._pending_scroll + dy))
-                self._mouse_cond.notify()
-            self.record_pointer_activity()
-        self.client_resolver.touch_fast(client_ip, action_id="mouse:scroll")
-
-    def _flush_pending_mouse_locked(self) -> None:
-        with self._mouse_cond:
-            dx = self._pending_dx
-            dy = self._pending_dy
-            scroll = self._pending_scroll
-            self._pending_dx = 0
-            self._pending_dy = 0
-            self._pending_scroll = 0
-        if dx or dy:
-            self.backend.move_mouse(dx, dy)
-        if scroll:
-            self.backend.scroll_mouse(scroll)
+        self.pointer.queue_scroll(dy, client_ip=client_ip)
 
     def move_mouse(self, dx: int, dy: int, *, client_ip: str = "unknown", user_agent: str = "") -> None:
-        with self._input_lock:
-            self.backend.move_mouse(dx, dy)
-        self.record_pointer_activity()
-        self.client_resolver.touch_fast(client_ip, action_id="mouse:move")
+        self.pointer.move(dx, dy, client_ip=client_ip)
 
     def click_mouse(self, button: str, *, client_ip: str = "unknown", user_agent: str = "") -> None:
-        with self._input_lock:
-            self._flush_pending_mouse_locked()
-            self.backend.click_mouse(button)
-        self.record_pointer_activity()
-        identity = self.client_resolver.observe(
-            client_ip, user_agent=user_agent, action_id=f"mouse:{button}"
-        )
-        logger.info("Mouse click %r triggered by %s", button, identity.format_log_tag())
-        if self.config.pointer_mode and self.preview_cache and self.preview_cache.enabled:
-            self.notify_state_changed(invalidate_preview=True, delay_preview_s=0.20)
+        self.pointer.click(button, client_ip=client_ip, user_agent=user_agent)
 
     def scroll_mouse(self, dy: int, *, client_ip: str = "unknown", user_agent: str = "") -> None:
-        with self._input_lock:
-            self.backend.scroll_mouse(dy)
-        self.record_pointer_activity()
-        self.client_resolver.touch_fast(client_ip, action_id="mouse:scroll")
+        self.pointer.scroll(dy, client_ip=client_ip)
 
     def type_text(self, text: str, *, client_ip: str = "unknown", user_agent: str = "") -> None:
-        win = self.window_inspector.get_active_window()
-        with self._input_lock:
-            self.backend.set_terminal_focused(win.icon_key == "terminal")
-            self.backend.type_text(text)
-        self.record_pointer_activity()
-        self.client_resolver.observe(client_ip, user_agent=user_agent, action_id="kbd:type")
-        if self.config.pointer_mode and self.preview_cache and self.preview_cache.enabled:
-            self.notify_state_changed(invalidate_preview=True, delay_preview_s=0.20)
+        self.pointer.type_text(text, client_ip=client_ip, user_agent=user_agent)
 
     def press_keyboard_combo(
         self, keys: list[str], *, client_ip: str = "unknown", user_agent: str = ""
     ) -> None:
-        with self._input_lock:
-            self.backend.press_keys(keys)
-        self.record_pointer_activity()
-        self.client_resolver.observe(client_ip, user_agent=user_agent, action_id=f"kbd:{'+'.join(keys)}")
-        if self.config.pointer_mode and self.preview_cache and self.preview_cache.enabled:
-            self.notify_state_changed(invalidate_preview=True, delay_preview_s=0.20)
+        self.pointer.press_keyboard_combo(keys, client_ip=client_ip, user_agent=user_agent)
 
     def get_presentation_snapshot(
         self, *, force_window_refresh: bool = False, client_ip: str = ""
@@ -1620,21 +1224,8 @@ class ServerState:
             policy = self.join_policy
             lock_ip_enabled = self.config.lock_ip
             locked_ip = self.authorized_ip
-        with self._ws_lock:
-            ws_count = len(self._ws_sockets)
-            ws_ips = {ip for ip in self._ws_sockets.values() if ip}
-            live_ips = self._live_ips_locked(now)
-            left_snapshot = set(self._left_ips)
-        with self._admin_lock:
-            current_admin_ip = self.admin_ip
-            admin_sessions = sum(1 for exp in self._admin_sessions.values() if exp > now)
-            self._expire_pending_transfer_locked(now)
-            outcome = self._transfer_outcome
-            recent_outcome = (
-                {"status": outcome[1], "target_ip": outcome[2]}
-                if outcome is not None and (now - outcome[0]) < 8.0
-                else None
-            )
+        ws_count, ws_ips, live_ips, left_snapshot = self.presence.snapshot(now)
+        current_admin_ip, admin_sessions, recent_outcome = self.admin_policy.snapshot_stats()
         pending_transfer = self.get_pending_transfer_public()
         clients = self.client_resolver.snapshot_all()
         for entry in clients:

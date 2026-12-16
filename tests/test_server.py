@@ -495,7 +495,7 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(st, expected_status, f"Unexpected status for {endpoint}")
         self.assertEqual(self.server.state.admin_ip, "198.51.100.6")
 
-        with patch("phone_slider.state.MAX_FAILURE_IPS", 2):
+        with patch("phone_slider.admin_policy.MAX_FAILURE_IPS", 2):
             store: dict[str, list[float]] = {}
             from phone_slider.state import _record_window_failure
 
@@ -1584,6 +1584,55 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(len(devices), 1)
             self.assertEqual(devices[0]["mac"], "aa:bb:cc:11:22:33")
             self.assertEqual(devices[0]["label"], "Stage Tablet")
+
+    def test_modular_web_assets_and_automatic_tablet_stage_elements(self) -> None:
+        st, hdrs, raw_html = self._request("GET", f"/{self.token}/")
+        self.assertEqual(st, 200)
+        html = raw_html.decode("utf-8")
+        self.assertIn("text/html", hdrs.get("content-type", ""))
+        for elem_id in (
+            "presenter-stage",
+            "next-preview-card",
+            "next-preview-img",
+            "stage-notes-card",
+            "stage-notes-body",
+        ):
+            self.assertIn(f'id="{elem_id}"', html)
+        # User explicitly requested automatic tablet detection with NO manual toggle button
+        self.assertNotIn("tablet-toggle", html.lower())
+
+        for asset, expected_mime in (
+            ("tokens.css", "text/css"),
+            ("presenter.css", "text/css"),
+            ("admin_status.js", "application/javascript"),
+            ("admin_clients.js", "application/javascript"),
+            ("admin_logs.js", "application/javascript"),
+        ):
+            ast, ahdrs, abody = self._request(
+                "GET",
+                f"/{self.token}/{asset}",
+                headers={"Accept-Encoding": "gzip"},
+            )
+            self.assertEqual(ast, 200, f"Asset {asset} failed")
+            self.assertIn(expected_mime, ahdrs.get("content-type", ""))
+            self.assertGreater(len(abody), 10)
+
+    def test_desktop_watcher_sleeps_when_zero_subscribers(self) -> None:
+        bus_calls = 0
+        orig_wait = self.server.state.event_bus.wait_for_subscribers
+
+        def tracked_wait(*, timeout: float | None = None) -> bool:
+            nonlocal bus_calls
+            bus_calls += 1
+            self.server.state._stop_event.set()
+            return orig_wait(timeout=0.01)
+
+        with (
+            patch.object(self.server.state, "_stop_event", threading.Event()),
+            patch.object(self.server.state.event_bus, "wait_for_subscribers", side_effect=tracked_wait),
+        ):
+            self.server.state._desktop_watcher_loop()
+        self.assertGreaterEqual(bus_calls, 1)
 
 
 if __name__ == "__main__":

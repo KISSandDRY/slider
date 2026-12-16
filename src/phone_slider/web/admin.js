@@ -1,42 +1,20 @@
-// Admin Console UI: /admin auth route, status/clients/logs tabs, ban/mute, and log export
+// Admin Console UI: /admin auth route, status/clients/logs tabs, transfers, and QR invite
+
+import {
+  FILTER_CONFLICTS,
+  renderFilteredClients,
+  renderTrustedDevices,
+  syncClientFilterButtons,
+} from "./admin_clients.js";
+import { exportLogsToBlob, renderFilteredLogs } from "./admin_logs.js";
+import {
+  buildStatusSections,
+  syncJoinPolicyUi,
+  syncProfileSwitchUi,
+  updateStatusCardsInPlace,
+} from "./admin_status.js";
 
 const ADMIN_TAB_KEY = "phone_slider_admin_tab";
-
-function makeAdminSection(titleText, childNode, headerAction = null) {
-  const sec = document.createElement("div");
-  sec.className = "admin-section";
-  const header = document.createElement("div");
-  header.className = "admin-section-header";
-  const heading = document.createElement("div");
-  heading.className = "admin-section-title";
-  heading.textContent = titleText;
-  header.appendChild(heading);
-  if (headerAction) {
-    header.appendChild(headerAction);
-  }
-  sec.appendChild(header);
-  sec.appendChild(childNode);
-  return sec;
-}
-
-function makeKvGrid(pairs) {
-  const grid = document.createElement("div");
-  grid.className = "admin-kv-grid";
-  pairs.forEach(([key, val]) => {
-    const box = document.createElement("div");
-    box.className = "admin-kv";
-    const kEl = document.createElement("div");
-    kEl.className = "admin-k";
-    kEl.textContent = key;
-    const vEl = document.createElement("div");
-    vEl.className = "admin-v";
-    vEl.textContent = val === null || val === undefined || val === "" ? "—" : String(val);
-    box.appendChild(kEl);
-    box.appendChild(vEl);
-    grid.appendChild(box);
-  });
-  return grid;
-}
 
 export function createAdminController({
   basePath,
@@ -122,14 +100,6 @@ export function createAdminController({
   let adminPollInFlight = false;
   const activeClientFilters = new Set();
 
-  const FILTER_CONFLICTS = {
-    online: ["offline"],
-    offline: ["online"],
-    muted: ["unmuted"],
-    unmuted: ["muted", "banned"],
-    banned: ["unmuted"],
-  };
-
   try {
     const savedTab = sessionStorage.getItem(ADMIN_TAB_KEY);
     if (savedTab && ["status", "clients", "logs"].includes(savedTab)) {
@@ -203,48 +173,25 @@ export function createAdminController({
     }
   }
 
-  function formatKvValue(val) {
-    return val === null || val === undefined || val === "" ? "—" : String(val);
+  function refreshClientsView() {
+    renderFilteredClients({
+      listEl: adminClientsListEl,
+      searchEl: adminClientSearchEl,
+      clients: cachedClients,
+      activeFilters: activeClientFilters,
+      pendingTransferState,
+      adminMode,
+      trustStoreEnabled,
+      postAdmin,
+    });
   }
 
-  function updateStatusCardsInPlace(sections) {
-    const layoutKey = sections
-      .map((s) => `${s.key}:${s.actionKeys || ""}:${s.pairs.map(([k]) => k).join("|")}`)
-      .join("::");
-    if (
-      layoutKey === lastStatusLayoutKey &&
-      adminStatusCardsEl.children.length === sections.length
-    ) {
-      sections.forEach((secSpec, idx) => {
-        const secEl = adminStatusCardsEl.children[idx];
-        const valEls = secEl.querySelectorAll(".admin-v");
-        secSpec.pairs.forEach(([_k, v], pIdx) => {
-          if (valEls[pIdx]) {
-            const nextText = formatKvValue(v);
-            if (valEls[pIdx].textContent !== nextText) {
-              valEls[pIdx].textContent = nextText;
-            }
-          }
-        });
-        if (secSpec.syncActions) {
-          secSpec.syncActions(secEl);
-        }
-      });
-      return;
-    }
-
-    lastStatusLayoutKey = layoutKey;
-    const frag = document.createDocumentFragment();
-    sections.forEach((secSpec) => {
-      frag.appendChild(
-        makeAdminSection(
-          secSpec.title,
-          makeKvGrid(secSpec.pairs),
-          secSpec.buildActions ? secSpec.buildActions() : null
-        )
-      );
+  function refreshLogsView() {
+    renderFilteredLogs({
+      feedEl: adminLogsFeedEl,
+      searchEl: adminLogSearchEl,
+      logs: cachedLogs,
     });
-    adminStatusCardsEl.replaceChildren(frag);
   }
 
   function renderAdminState(data) {
@@ -256,8 +203,8 @@ export function createAdminController({
     trustStoreEnabled = Boolean(data.trust_store_enabled);
     cachedTrustedDevices = Array.isArray(data.trusted_devices) ? data.trusted_devices : [];
     pendingTransferState = data.pending_transfer || null;
-    syncProfileSwitchUi(data.available_profiles);
-    syncJoinPolicyUi();
+    syncProfileSwitchUi(adminProfileSwitchEl, data.available_profiles, currentProfile);
+    syncJoinPolicyUi(adminJoinPolicyEl, currentJoinPolicy);
 
     if (data.transfer_outcome) {
       const key = `${data.transfer_outcome.status}:${data.transfer_outcome.target_ip}`;
@@ -280,477 +227,45 @@ export function createAdminController({
       adminMuteAllBtn.setAttribute("aria-pressed", String(clientsMuted));
     }
 
-    const canReleaseIp = Boolean(data.lock_ip && data.authorized_ip);
-    const overviewPairs = [
-      ["Profile", data.profile],
-      ["Backend", data.backend],
-      ["Platform", data.platform],
-      ["Admin Mode", data.admin_mode === "password" ? "Password" : "First Join"],
-      ["Uptime", `${data.uptime_s ?? 0}s`],
-      ["IP Lock", data.lock_ip ? data.authorized_ip || "Waiting" : "Disabled"],
-      ["Audience Input", clientsMuted ? "Muted (view-only)" : "Active"],
-      ["New Joiners Policy", currentJoinPolicy],
-      ["Trusted MACs", trustStoreEnabled ? cachedTrustedDevices.length : "Disabled"],
-      ["WS Clients", data.ws_clients ?? 0],
-      ["SSE Clients", data.sse_subscribers ?? 0],
-      ["Muted / Banned", `${data.muted_count ?? 0} / ${data.banned_count ?? 0}`],
-      ["Log Lines", data.log_count ?? 0],
-    ];
-
-    const sections = [
-      {
-        key: "overview",
-        title: "Server Overview",
-        actionKeys: `${canReleaseIp ? "rel" : ""}|${trustStoreEnabled ? "trust" : ""}`,
-        pairs: overviewPairs,
-        buildActions() {
-          const overviewActions = document.createElement("div");
-          overviewActions.className = "admin-toolbar-actions";
-
-          const muteAllOverviewBtn = document.createElement("button");
-          muteAllOverviewBtn.type = "button";
-          muteAllOverviewBtn.dataset.ovAction = "mute";
-          muteAllOverviewBtn.className = `mini-btn client-action-btn${clientsMuted ? " primary" : " warn"}`;
-          muteAllOverviewBtn.textContent = clientsMuted ? "Unmute All" : "Mute All";
-          muteAllOverviewBtn.addEventListener("click", () => toggleMuteAll(muteAllOverviewBtn));
-          overviewActions.appendChild(muteAllOverviewBtn);
-
-          if (canReleaseIp) {
-            const releaseLockBtn = document.createElement("button");
-            releaseLockBtn.type = "button";
-            releaseLockBtn.dataset.ovAction = "release-ip";
-            releaseLockBtn.className = "mini-btn client-action-btn warn";
-            releaseLockBtn.textContent = "Release IP lock";
-            releaseLockBtn.addEventListener("click", () => {
-              postAdmin("ip-lock/release", {}, "IP lock released");
-            });
-            overviewActions.appendChild(releaseLockBtn);
-          }
-
-          if (trustStoreEnabled) {
-            const trustedJumpBtn = document.createElement("button");
-            trustedJumpBtn.type = "button";
-            trustedJumpBtn.dataset.ovAction = "trusted";
-            trustedJumpBtn.className = "mini-btn client-action-btn trust";
-            trustedJumpBtn.textContent = `Trusted (${cachedTrustedDevices.length})`;
-            trustedJumpBtn.addEventListener("click", () => {
-              setAdminTab("clients");
-              if (adminTrustedSection) {
-                requestAnimationFrame(() => {
-                  adminTrustedSection.scrollIntoView({ behavior: "smooth", block: "start" });
-                });
-              }
-            });
-            overviewActions.appendChild(trustedJumpBtn);
-          }
-          return overviewActions;
-        },
-        syncActions(secEl) {
-          const muteBtn = secEl.querySelector('[data-ov-action="mute"]');
-          if (muteBtn) {
-            muteBtn.className = `mini-btn client-action-btn${clientsMuted ? " primary" : " warn"}`;
-            muteBtn.textContent = clientsMuted ? "Unmute All" : "Mute All";
-          }
-          const trustedBtn = secEl.querySelector('[data-ov-action="trusted"]');
-          if (trustedBtn) {
-            trustedBtn.textContent = `Trusted (${cachedTrustedDevices.length})`;
-          }
-        },
+    const sections = buildStatusSections(data, {
+      clientsMuted,
+      currentJoinPolicy,
+      trustStoreEnabled,
+      trustedCount: cachedTrustedDevices.length,
+      onToggleMuteAll: (btn) => toggleMuteAll(btn),
+      onReleaseIpLock: () => postAdmin("ip-lock/release", {}, "IP lock released"),
+      onJumpToTrusted: () => {
+        setAdminTab("clients");
+        if (adminTrustedSection) {
+          requestAnimationFrame(() => {
+            adminTrustedSection.scrollIntoView({ behavior: "smooth", block: "start" });
+          });
+        }
       },
-    ];
+    });
+    lastStatusLayoutKey = updateStatusCardsInPlace(
+      adminStatusCardsEl,
+      sections,
+      lastStatusLayoutKey
+    );
 
-    const win = data.window || {};
-    const pres = data.presentation || null;
-    const winPairs = [
-      ["Window Source", data.window_source],
-      ["App", win.app_id],
-      ["Title", win.title],
-    ];
-    if (pres) {
-      const slideText = pres.total_slides ? `${pres.current_slide} / ${pres.total_slides}` : `${pres.current_slide}`;
-      winPairs.push(["Slide", slideText], ["Jump Mode", pres.jump_mode], ["Deck", pres.deck || "Auto / None"]);
-    }
-    if (data.pointer) {
-      winPairs.push(["Scroll Mode", data.pointer.scroll_mode]);
-    }
-    sections.push({ key: "desktop", title: "Desktop & Mode State", pairs: winPairs });
-
-    if (data.hotspot) {
-      sections.push({
-        key: "hotspot",
-        title: "Hotspot",
-        pairs: [
-          ["SSID", data.hotspot.ssid],
-          ["Interface", data.hotspot.ap_iface],
-          ["AP IP", data.hotspot.ap_ip],
-          ["Passthrough", data.hotspot.passthrough ? "Yes" : "No"],
-        ],
-      });
-    }
-
-    updateStatusCardsInPlace(sections);
-
-    const clients = Array.isArray(data.clients) ? data.clients : [];
-    cachedClients = clients;
+    cachedClients = Array.isArray(data.clients) ? data.clients : [];
     const clientsTabBtn = adminConsolePanel.querySelector('[data-admin-tab="clients"]');
     if (clientsTabBtn) {
-      clientsTabBtn.textContent = `Clients (${clients.length})`;
+      clientsTabBtn.textContent = `Clients (${cachedClients.length})`;
     }
-    renderFilteredClients();
-    renderTrustedDevices();
-  }
-
-  function syncProfileSwitchUi(availableProfiles) {
-    if (!adminProfileSwitchEl) {
-      return;
-    }
-    const allowed = Array.isArray(availableProfiles) ? new Set(availableProfiles) : null;
-    adminProfileSwitchEl.querySelectorAll("[data-profile]").forEach((btn) => {
-      const val = btn.getAttribute("data-profile");
-      if (allowed && val) {
-        btn.hidden = !allowed.has(val);
-      }
-      const active = val === currentProfile;
-      btn.classList.toggle("active", active);
-      btn.setAttribute("aria-pressed", String(active));
+    refreshClientsView();
+    lastTrustedSig = renderTrustedDevices({
+      sectionEl: adminTrustedSection,
+      titleEl: adminTrustedTitle,
+      statusEl: adminTrustedStatus,
+      formEl: trustMacForm,
+      listEl: adminTrustedList,
+      trustStoreEnabled,
+      trustedDevices: cachedTrustedDevices,
+      lastTrustedSig,
+      postAdmin,
     });
-  }
-
-  function syncJoinPolicyUi() {
-    if (!adminJoinPolicyEl) {
-      return;
-    }
-    adminJoinPolicyEl.querySelectorAll("[data-join-policy]").forEach((btn) => {
-      const val = btn.getAttribute("data-join-policy");
-      const active = val === currentJoinPolicy;
-      btn.classList.toggle("active", active);
-      btn.setAttribute("aria-pressed", String(active));
-    });
-  }
-
-  function renderTrustedDevices() {
-    if (!adminTrustedSection || !adminTrustedList) {
-      return;
-    }
-    adminTrustedSection.hidden = false;
-    if (adminTrustedTitle) {
-      adminTrustedTitle.textContent = `Trusted MACs (${cachedTrustedDevices.length})`;
-    }
-    if (adminTrustedStatus) {
-      adminTrustedStatus.className = `device-badge ${trustStoreEnabled ? "is-trusted" : "is-offline"}`;
-      adminTrustedStatus.textContent = trustStoreEnabled ? "Active" : "Disabled";
-    }
-    if (trustMacForm) {
-      trustMacForm.hidden = !trustStoreEnabled;
-    }
-    const sig = `${trustStoreEnabled ? 1 : 0}:${JSON.stringify(cachedTrustedDevices)}`;
-    if (sig === lastTrustedSig) {
-      return;
-    }
-    lastTrustedSig = sig;
-    if (!trustStoreEnabled) {
-      const disabledMsg = document.createElement("div");
-      disabledMsg.className = "device-meta";
-      disabledMsg.textContent = "Trust store is disabled (--no-trust-store).";
-      adminTrustedList.replaceChildren(disabledMsg);
-      return;
-    }
-    if (cachedTrustedDevices.length === 0) {
-      const emptyMsg = document.createElement("div");
-      emptyMsg.className = "device-meta";
-      emptyMsg.textContent = "No trusted MACs yet. Add one above or tap Trust MAC on a client card.";
-      adminTrustedList.replaceChildren(emptyMsg);
-      return;
-    }
-    const frag = document.createDocumentFragment();
-    cachedTrustedDevices.forEach((dev) => {
-      const row = document.createElement("div");
-      row.className = "device-card";
-      const top = document.createElement("div");
-      top.className = "device-row";
-      const title = document.createElement("span");
-      title.className = "device-ip";
-      title.textContent = dev.label ? `${dev.label} (${dev.mac})` : dev.mac;
-      const untrustBtn = document.createElement("button");
-      untrustBtn.type = "button";
-      untrustBtn.className = "mini-btn client-action-btn danger";
-      untrustBtn.textContent = "Untrust";
-      untrustBtn.addEventListener("click", () => {
-        postAdmin(
-          "trust",
-          { mac: dev.mac, trusted: false },
-          `Removed trust for ${dev.mac}`,
-          untrustBtn
-        );
-      });
-      top.appendChild(title);
-      top.appendChild(untrustBtn);
-      row.appendChild(top);
-      if (dev.trusted_at) {
-        const meta = document.createElement("div");
-        meta.className = "device-meta";
-        meta.textContent = `Trusted at: ${dev.trusted_at}`;
-        row.appendChild(meta);
-      }
-      frag.appendChild(row);
-    });
-    adminTrustedList.replaceChildren(frag);
-  }
-
-  function syncFilterButtons() {
-    if (!adminClientFiltersEl) {
-      return;
-    }
-    const isAll = activeClientFilters.size === 0;
-    adminClientFiltersEl.querySelectorAll("[data-client-filter]").forEach((btn) => {
-      const key = btn.getAttribute("data-client-filter");
-      const active = key === "all" ? isAll : activeClientFilters.has(key);
-      btn.classList.toggle("active", active);
-      btn.setAttribute("aria-pressed", String(active));
-    });
-  }
-
-  function renderFilteredClients() {
-    const query = (adminClientSearchEl ? adminClientSearchEl.value : "").trim().toLowerCase();
-    const filtered = cachedClients.filter((client) => {
-      if (activeClientFilters.has("online") && !client.online) {
-        return false;
-      }
-      if (activeClientFilters.has("offline") && client.online) {
-        return false;
-      }
-      if (activeClientFilters.has("muted") && !client.muted) {
-        return false;
-      }
-      if (activeClientFilters.has("unmuted") && (client.muted || client.banned)) {
-        return false;
-      }
-      if (activeClientFilters.has("banned") && !client.banned) {
-        return false;
-      }
-      if (query) {
-        const hay = `${client.ip || ""} ${client.hostname || ""} ${client.mac || ""} ${client.device || ""} ${client.role || ""} ${client.last_action || ""}`.toLowerCase();
-        if (!hay.includes(query)) {
-          return false;
-        }
-      }
-      return true;
-    });
-
-    adminClientsListEl.replaceChildren();
-    if (pendingTransferState) {
-      const pendingBar = document.createElement("div");
-      pendingBar.className = "transfer-pending-bar";
-      const txt = document.createElement("span");
-      txt.textContent = `Waiting for ${pendingTransferState.target_ip} to accept (${pendingTransferState.expires_in_s}s)…`;
-      const cancelBtn = document.createElement("button");
-      cancelBtn.type = "button";
-      cancelBtn.className = "mini-btn client-action-btn danger";
-      cancelBtn.textContent = "Cancel";
-      cancelBtn.addEventListener("click", () => {
-        postAdmin("transfer/cancel", {}, "Transfer cancelled", cancelBtn);
-      });
-      pendingBar.appendChild(txt);
-      pendingBar.appendChild(cancelBtn);
-      adminClientsListEl.appendChild(pendingBar);
-    }
-
-    if (filtered.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "device-meta";
-      empty.textContent =
-        cachedClients.length === 0
-          ? "No clients recorded yet."
-          : "No clients match the selected filter.";
-      adminClientsListEl.appendChild(empty);
-      return;
-    }
-
-    filtered.forEach((client) => {
-      const card = document.createElement("div");
-      card.className = `device-card${!client.online && client.role !== "host" ? " is-offline-card" : ""}`;
-
-      const topRow = document.createElement("div");
-      topRow.className = "device-row";
-      const ipEl = document.createElement("span");
-      ipEl.className = "device-ip";
-      ipEl.textContent = client.hostname ? `${client.hostname} (${client.ip})` : client.ip;
-
-      const badges = document.createElement("div");
-      badges.className = "device-badges";
-      if (client.role !== "host") {
-        const connBadge = document.createElement("span");
-        connBadge.className = `device-badge ${client.online ? "is-online" : "is-offline"}`;
-        connBadge.textContent = client.online ? "Online" : "Left";
-        badges.appendChild(connBadge);
-        if (client.online) {
-          const txBadge = document.createElement("span");
-          txBadge.className = `device-badge ${client.ws ? "is-ws" : "is-http"}`;
-          txBadge.textContent = client.ws ? "WS" : "HTTP";
-          badges.appendChild(txBadge);
-        }
-      }
-      if (client.trusted) {
-        const trustBadge = document.createElement("span");
-        trustBadge.className = "device-badge is-trusted";
-        trustBadge.textContent = "Trusted";
-        badges.appendChild(trustBadge);
-      }
-      if (client.role && client.role !== "client") {
-        const roleBadge = document.createElement("span");
-        roleBadge.className = `device-badge role-${client.role}`;
-        roleBadge.textContent = client.role === "host" ? "Host" : "Admin";
-        badges.appendChild(roleBadge);
-      }
-      if (client.muted) {
-        const muteBadge = document.createElement("span");
-        muteBadge.className = "device-badge is-muted";
-        muteBadge.textContent = "Muted";
-        badges.appendChild(muteBadge);
-      }
-      if (client.banned) {
-        const banBadge = document.createElement("span");
-        banBadge.className = "device-badge is-banned";
-        banBadge.textContent = "Banned";
-        badges.appendChild(banBadge);
-      }
-      const badge = document.createElement("span");
-      badge.className = "device-badge";
-      badge.textContent = client.device || "Browser";
-      badges.appendChild(badge);
-
-      topRow.appendChild(ipEl);
-      topRow.appendChild(badges);
-      card.appendChild(topRow);
-
-      const meta = document.createElement("div");
-      meta.className = "device-meta";
-      const macText = client.mac ? `MAC: ${client.mac}` : "MAC: unavailable";
-      const actText = client.last_action ? `Last: ${client.last_action}` : "No actions yet";
-      meta.textContent = `${macText} • ${actText} • ${client.requests} reqs • ${client.last_seen_ago_s}s ago`;
-      card.appendChild(meta);
-
-      if (client.role !== "host") {
-        const actionsRow = document.createElement("div");
-        actionsRow.className = "device-actions";
-
-        if (client.role === "client") {
-          const muteBtn = document.createElement("button");
-          muteBtn.type = "button";
-          muteBtn.className = `mini-btn client-action-btn${client.muted ? "" : " warn"}`;
-          muteBtn.textContent = client.muted ? "Unmute" : "Mute";
-          muteBtn.addEventListener("click", () => {
-            postAdmin(
-              "clients/mute",
-              { ip: client.ip, muted: !client.muted },
-              `${client.muted ? "Unmuted" : "Muted"} ${client.ip}`,
-              muteBtn
-            );
-          });
-          actionsRow.appendChild(muteBtn);
-
-          if (adminMode === "first" && !client.banned) {
-            const makeAdminBtn = document.createElement("button");
-            makeAdminBtn.type = "button";
-            makeAdminBtn.className = "mini-btn client-action-btn";
-            const hasPending = Boolean(pendingTransferState);
-            makeAdminBtn.disabled = !client.online || hasPending;
-            makeAdminBtn.textContent =
-              pendingTransferState && pendingTransferState.target_ip === client.ip
-                ? `Waiting (${pendingTransferState.expires_in_s}s)`
-                : "Make Admin";
-            if (!client.online) {
-              makeAdminBtn.title = "Cannot transfer: client has left";
-            }
-            makeAdminBtn.addEventListener("click", () => {
-              postAdmin(
-                "transfer/request",
-                { ip: client.ip },
-                `Transfer confirmation sent to ${client.ip}`,
-                makeAdminBtn
-              );
-            });
-            actionsRow.appendChild(makeAdminBtn);
-          }
-        }
-
-        if (trustStoreEnabled && client.mac) {
-          const trustBtn = document.createElement("button");
-          trustBtn.type = "button";
-          trustBtn.className = `mini-btn client-action-btn${client.trusted ? "" : " trust"}`;
-          trustBtn.textContent = client.trusted ? "Untrust MAC" : "Trust MAC";
-          trustBtn.addEventListener("click", () => {
-            postAdmin(
-              "trust",
-              { mac: client.mac, ip: client.ip, trusted: !client.trusted },
-              `${client.trusted ? "Untrusted" : "Trusted"} ${client.mac}`,
-              trustBtn
-            );
-          });
-          actionsRow.appendChild(trustBtn);
-        }
-
-        if (client.role === "client") {
-          const banBtn = document.createElement("button");
-          banBtn.type = "button";
-          banBtn.className = `mini-btn client-action-btn${client.banned ? "" : " danger"}`;
-          banBtn.textContent = client.banned ? "Unban" : "Ban";
-          banBtn.addEventListener("click", () => {
-            postAdmin(
-              "clients/ban",
-              { ip: client.ip, banned: !client.banned },
-              `${client.banned ? "Unbanned" : "Banned"} ${client.ip}`,
-              banBtn
-            );
-          });
-          actionsRow.appendChild(banBtn);
-        }
-
-        if (actionsRow.children.length > 0) {
-          card.appendChild(actionsRow);
-        }
-      }
-      adminClientsListEl.appendChild(card);
-    });
-  }
-
-  function renderFilteredLogs() {
-    const q = (adminLogSearchEl.value || "").trim().toLowerCase();
-    const filtered = q
-      ? cachedLogs.filter((entry) => {
-          const text = `${entry.ts} ${entry.level} ${entry.logger} ${entry.message}`.toLowerCase();
-          return text.includes(q);
-        })
-      : cachedLogs;
-
-    if (filtered.length === 0) {
-      adminLogsFeedEl.textContent = q ? "No log entries match your filter." : "No matching log entries yet.";
-      return;
-    }
-
-    const nearBottom =
-      adminLogsFeedEl.scrollHeight - adminLogsFeedEl.scrollTop - adminLogsFeedEl.clientHeight < 40;
-    const frag = document.createDocumentFragment();
-    filtered.forEach((entry) => {
-      const line = document.createElement("div");
-      line.className = "log-line";
-      const tsEl = document.createElement("span");
-      tsEl.className = "log-ts";
-      tsEl.textContent = entry.ts || "";
-      const lvlEl = document.createElement("span");
-      lvlEl.className = `log-lvl log-lvl-${entry.level || "INFO"}`;
-      lvlEl.textContent = `[${entry.level || "INFO"}]`;
-      const msgEl = document.createElement("span");
-      msgEl.textContent = `${entry.logger ? `${entry.logger}: ` : ""}${entry.message || ""}`;
-      line.appendChild(tsEl);
-      line.appendChild(lvlEl);
-      line.appendChild(msgEl);
-      frag.appendChild(line);
-    });
-    adminLogsFeedEl.replaceChildren(frag);
-    if (nearBottom) {
-      adminLogsFeedEl.scrollTop = adminLogsFeedEl.scrollHeight;
-    }
   }
 
   async function loadAdminLogs({ reset = false } = {}) {
@@ -778,7 +293,7 @@ export function createAdminController({
           cachedLogs = cachedLogs.slice(-400);
         }
       }
-      renderFilteredLogs();
+      refreshLogsView();
     } catch (_) {
       if (reset) {
         adminLogsFeedEl.textContent = "Failed to load logs.";
@@ -924,36 +439,17 @@ export function createAdminController({
           (FILTER_CONFLICTS[key] || []).forEach((other) => activeClientFilters.delete(other));
           activeClientFilters.add(key);
         }
-        syncFilterButtons();
-        renderFilteredClients();
+        syncClientFilterButtons(adminClientFiltersEl, activeClientFilters);
+        refreshClientsView();
       });
     });
   }
   if (adminClientSearchEl) {
-    adminClientSearchEl.addEventListener("input", renderFilteredClients);
+    adminClientSearchEl.addEventListener("input", refreshClientsView);
   }
   adminLogLevelEl.addEventListener("change", () => loadAdminLogs({ reset: true }));
-  adminLogSearchEl.addEventListener("input", renderFilteredLogs);
-  adminLogsExportBtn.addEventListener("click", () => {
-    const q = (adminLogSearchEl.value || "").trim().toLowerCase();
-    const lines = cachedLogs
-      .filter((entry) => {
-        if (!q) return true;
-        return `${entry.ts} ${entry.level} ${entry.logger} ${entry.message}`.toLowerCase().includes(q);
-      })
-      .map((e) => `${e.ts || ""} [${e.level || "INFO"}] ${e.logger ? `${e.logger}: ` : ""}${e.message || ""}`);
-    const blob = new Blob([lines.join("\n") + (lines.length ? "\n" : "")], {
-      type: "text/plain;charset=utf-8",
-    });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `phone-slider-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.log`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  });
+  adminLogSearchEl.addEventListener("input", refreshLogsView);
+  adminLogsExportBtn.addEventListener("click", () => exportLogsToBlob(cachedLogs, adminLogSearchEl.value));
 
   adminLogsClearBtn.addEventListener("click", async () => {
     try {
@@ -961,7 +457,7 @@ export function createAdminController({
       if (resp.ok) {
         adminLastLogSeq = 0;
         cachedLogs = [];
-        renderFilteredLogs();
+        refreshLogsView();
       }
     } catch (_) {
       showToast("Failed to clear logs");

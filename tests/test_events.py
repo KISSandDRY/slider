@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 import queue
 import sys
+import threading
+import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -50,6 +52,30 @@ class EventBusTests(unittest.TestCase):
         bus.close()
         self.assertIsNone(sub.get(timeout=0.5))
         self.assertEqual(bus.subscriber_count, 0)
+
+    def test_wait_for_subscribers_sleeps_until_client_subscribes_or_closes(self) -> None:
+        bus = EventBus()
+        self.assertFalse(bus.wait_for_subscribers(timeout=0.02))
+
+        woke = threading.Event()
+        result_holder: list[bool] = []
+
+        def _waiter() -> None:
+            result_holder.append(bus.wait_for_subscribers(timeout=2.0))
+            woke.set()
+
+        t = threading.Thread(target=_waiter, daemon=True)
+        t.start()
+        time.sleep(0.03)
+        self.assertFalse(woke.is_set())
+
+        sub = bus.subscribe()
+        self.assertTrue(woke.wait(timeout=1.0))
+        self.assertEqual(result_holder, [True])
+        sub.close()
+
+        bus.close()
+        self.assertTrue(bus.wait_for_subscribers(timeout=0.02))
 
 
 if __name__ == "__main__":

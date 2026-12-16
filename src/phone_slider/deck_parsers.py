@@ -1,0 +1,818 @@
+"""Slide deck file parsing (.pptx/.odp/.pdf), thumbnail rendering, and bounded disk cache."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+import concurrent.futures
+import contextlib
+from dataclasses import dataclass, field
+import hashlib
+import itertools
+import json
+import logging
+import os
+from pathlib import Path
+import posixpath
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any
+import xml.etree.ElementTree as ET
+import zipfile
+
+from .preview import compute_signatures_from_image
+
+logger = logging.getLogger(__name__)
+
+_PPTX_SLIDE_RE = re.compile(r"^ppt/slides/slide(\d+)\.xml$")
+_PDF_PAGE_RE = re.compile(rb"/Type\s*/Page\b(?!s)")
+_PDF_TITLE_RE = re.compile(rb"/Title\s*\(((?:\\.|[^()\\]){1,240})\)")
+_PDFINFO_PAGES_RE = re.compile(r"^Pages:\s+(\d+)", re.MULTILINE)
+_PDFINFO_TITLE_RE = re.compile(r"^Title:\s*(.+)$", re.MULTILINE)
+_DECK_EXTENSIONS = (".pptx", ".odp", ".pdf")
+
+_MAX_XML_MEMBER_BYTES = 16 * 1024 * 1024
+_MAX_NOTES_CHARS = 4000
+_IGNORED_NOTE_PH_TYPES = frozenset({"sldNum", "ftr", "hdr", "dt"})
+_IGNORED_ODP_NOTE_CLASSES = frozenset({"page-number", "footer", "header", "date-time"})
+
+_DISK_CACHE_VERSION = 1
+_MAX_CACHED_DECKS = 12
+_MAX_CACHE_BYTES = 50 * 1024 * 1024
+
+_DECK_ID_LOCK = threading.Lock()
+_DECK_ID_COUNTER = itertools.count(1)
+
+
+def _next_deck_id() -> int:
+    with _DECK_ID_LOCK:
+        return next(_DECK_ID_COUNTER)
+
+
+def _deck_mtime_ns(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def default_deck_cache_dir() -> Path:
+    """Return the XDG/LocalAppData directory used for cached slide thumbnails and signatures."""
+    override = os.environ.get("PHONE_SLIDER_CACHE_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
+        return base / "phone_slider" / "Cache" / "decks"
+    base = Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))).expanduser()
+    return base / "phone_slider" / "decks"
+
+
+def deck_cache_key(path: Path) -> str | None:
+    """Compute a stable content-freshness key for *path* based on path, mtime, and size."""
+    try:
+        resolved = path.resolve()
+        st = resolved.stat()
+    except OSError:
+        return None
+    raw = f"{resolved}|{st.st_mtime_ns}|{st.st_size}".encode()
+    return hashlib.sha256(raw).hexdigest()[:24]
+
+
+class DeckError(ValueError):
+    """Raised when a presentation deck file cannot be read or parsed."""
+
+
+@dataclass(slots=True)
+class SlideInfo:
+    """Metadata for a single slide/page in the overview grid."""
+
+    number: int
+    title: str = ""
+    thumbnail_path: Path | None = None
+    notes: str = ""
+
+    def to_public_dict(self) -> dict[str, Any]:
+        return {
+            "number": self.number,
+            "title": self.title or f"Slide {self.number}",
+            "has_thumbnail": self.thumbnail_path is not None and self.thumbnail_path.is_file(),
+            "notes": self.notes,
+        }
+
+
+@dataclass
+class PresentationDeck:
+    """Loaded deck metadata plus optional temporary or disk-cached slide thumbnails."""
+
+    source_path: Path
+    deck_type: str
+    slides: list[SlideInfo]
+    deck_title: str = ""
+    _thumb_dir: tempfile.TemporaryDirectory[str] | None = None
+    thumbs_ready: bool = False
+    thumbs_loading: bool = False
+    on_thumbs_ready: Callable[[], None] | None = None
+    deck_id: int = field(default_factory=_next_deck_id)
+    _signatures: list[tuple[tuple[float, ...], tuple[float, ...]] | None] = field(default_factory=list)
+    _closed: threading.Event = field(default_factory=threading.Event)
+    _sig_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+
+    @property
+    def total_slides(self) -> int:
+        return len(self.slides)
+
+    def _compute_slide_sig(self, slide_num: int) -> tuple[tuple[float, ...], tuple[float, ...]] | None:
+        if self._closed.is_set():
+            return None
+        raw = self.get_thumbnail_bytes(slide_num)
+        if raw is None:
+            return None
+        ctype = "image/bmp" if raw.startswith(b"BM") else "image/jpeg"
+        return compute_signatures_from_image(raw, ctype)
+
+    def get_signatures(self) -> list[tuple[tuple[float, ...], tuple[float, ...]] | None]:
+        """Return cached normalized ``(full, center)`` visual signatures aligned with ``slides``."""
+        if self._closed.is_set():
+            return []
+        with self._sig_lock:
+            if self._closed.is_set():
+                return []
+            if len(self._signatures) == len(self.slides):
+                return self._signatures
+            indices = range(1, len(self.slides) + 1)
+            if len(self.slides) >= 4:
+                workers = min(4, max(1, os.cpu_count() or 2), len(self.slides))
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                    sigs = list(pool.map(self._compute_slide_sig, indices))
+            else:
+                sigs = [self._compute_slide_sig(idx) for idx in indices]
+            if self._closed.is_set():
+                return []
+            self._signatures = sigs
+            return self._signatures
+
+    def get_thumbnail_bytes(self, slide_number: int) -> bytes | None:
+        if self._closed.is_set() or not (1 <= slide_number <= len(self.slides)):
+            return None
+        path = self.slides[slide_number - 1].thumbnail_path
+        if path is None or not path.is_file():
+            return None
+        try:
+            return path.read_bytes()
+        except OSError:
+            return None
+
+    def close(self) -> None:
+        self._closed.set()
+        if self._thumb_dir is not None:
+            self._thumb_dir.cleanup()
+            self._thumb_dir = None
+
+
+def _deserialize_signatures(
+    raw_sigs: object, expected_count: int
+) -> list[tuple[tuple[float, ...], tuple[float, ...]] | None] | None:
+    if not isinstance(raw_sigs, list) or len(raw_sigs) != expected_count:
+        return None
+    parsed: list[tuple[tuple[float, ...], tuple[float, ...]] | None] = []
+    for item in raw_sigs:
+        if item is None:
+            parsed.append(None)
+            continue
+        if (
+            not isinstance(item, list)
+            or len(item) != 2
+            or not isinstance(item[0], list)
+            or not isinstance(item[1], list)
+        ):
+            return None
+        try:
+            full_vec = tuple(float(v) for v in item[0])
+            center_vec = tuple(float(v) for v in item[1])
+        except (TypeError, ValueError):
+            return None
+        parsed.append((full_vec, center_vec))
+    return parsed
+
+
+def _load_cached_deck_artifacts(entry_dir: Path, deck: PresentationDeck) -> bool:
+    manifest_path = entry_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return False
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("version") != _DISK_CACHE_VERSION
+        or manifest.get("slide_count") != len(deck.slides)
+        or not deck.slides
+    ):
+        return False
+
+    thumb_paths: list[Path] = []
+    for slide in deck.slides:
+        candidate = entry_dir / f"slide-{slide.number}.jpg"
+        if not candidate.is_file() or candidate.stat().st_size <= 0:
+            return False
+        thumb_paths.append(candidate)
+
+    for slide, thumb_path in zip(deck.slides, thumb_paths, strict=False):
+        slide.thumbnail_path = thumb_path
+    deck.thumbs_ready = True
+
+    sig_path = entry_dir / "signatures.json"
+    if sig_path.is_file():
+        try:
+            loaded_sigs = json.loads(sig_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            loaded_sigs = None
+        parsed_sigs = _deserialize_signatures(loaded_sigs, len(deck.slides))
+        if parsed_sigs is not None:
+            with deck._sig_lock:
+                deck._signatures = parsed_sigs
+
+    manifest["last_used_at"] = time.time()
+    with contextlib.suppress(OSError):
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    return True
+
+
+def _prune_deck_cache(
+    cache_root: Path,
+    *,
+    keep_dir: Path | None = None,
+    max_entries: int = _MAX_CACHED_DECKS,
+    max_bytes: int = _MAX_CACHE_BYTES,
+) -> None:
+    if not cache_root.is_dir():
+        return
+    entries: list[tuple[float, int, Path]] = []
+    for child in cache_root.iterdir():
+        if not child.is_dir():
+            continue
+        last_used = child.stat().st_mtime
+        manifest_path = child / "manifest.json"
+        if manifest_path.is_file():
+            with contextlib.suppress(OSError, json.JSONDecodeError, TypeError, ValueError):
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if isinstance(manifest, dict) and manifest.get("last_used_at") is not None:
+                    last_used = float(manifest["last_used_at"])
+        total_size = 0
+        with contextlib.suppress(OSError):
+            for f in child.iterdir():
+                if f.is_file():
+                    total_size += f.stat().st_size
+        entries.append((last_used, total_size, child))
+
+    entries.sort(key=lambda item: item[0], reverse=True)
+    kept_bytes = 0
+    kept_count = 0
+    for _last_used, size_bytes, child in entries:
+        if keep_dir is not None and child == keep_dir:
+            kept_bytes += size_bytes
+            kept_count += 1
+            continue
+        if kept_count < max_entries and kept_bytes + size_bytes <= max_bytes:
+            kept_bytes += size_bytes
+            kept_count += 1
+            continue
+        shutil.rmtree(child, ignore_errors=True)
+
+
+def _save_cached_deck_artifacts(
+    cache_root: Path,
+    cache_key: str,
+    deck: PresentationDeck,
+    *,
+    max_entries: int = _MAX_CACHED_DECKS,
+    max_bytes: int = _MAX_CACHE_BYTES,
+) -> bool:
+    if not deck.thumbs_ready or not deck.slides or deck._closed.is_set():
+        return False
+    entry_dir = cache_root / cache_key
+    try:
+        cache_root.mkdir(parents=True, exist_ok=True)
+        entry_dir.mkdir(parents=True, exist_ok=True)
+        copied_paths: list[Path] = []
+        total_bytes = 0
+        for slide in deck.slides:
+            src = slide.thumbnail_path
+            if src is None or not src.is_file():
+                return False
+            dst = entry_dir / f"slide-{slide.number}.jpg"
+            shutil.copy2(src, dst)
+            copied_paths.append(dst)
+            total_bytes += dst.stat().st_size
+
+        with deck._sig_lock:
+            sigs_snapshot = list(deck._signatures) if len(deck._signatures) == len(deck.slides) else []
+        if sigs_snapshot:
+            serializable_sigs = [
+                [list(pair[0]), list(pair[1])] if pair is not None else None for pair in sigs_snapshot
+            ]
+            sig_file = entry_dir / "signatures.json"
+            sig_file.write_text(json.dumps(serializable_sigs), encoding="utf-8")
+            total_bytes += sig_file.stat().st_size
+
+        manifest_file = entry_dir / "manifest.json"
+        manifest_file.write_text(
+            json.dumps(
+                {
+                    "version": _DISK_CACHE_VERSION,
+                    "slide_count": len(deck.slides),
+                    "last_used_at": time.time(),
+                    "size_bytes": total_bytes,
+                }
+            ),
+            encoding="utf-8",
+        )
+        for slide, dst in zip(deck.slides, copied_paths, strict=False):
+            slide.thumbnail_path = dst
+        _prune_deck_cache(
+            cache_root,
+            keep_dir=entry_dir,
+            max_entries=max_entries,
+            max_bytes=max_bytes,
+        )
+        return True
+    except OSError as exc:
+        logger.debug("Could not persist deck cache entry %s: %s", entry_dir, exc)
+        shutil.rmtree(entry_dir, ignore_errors=True)
+        return False
+
+
+def _read_zip_xml_limited(zf: zipfile.ZipFile, member: str, path: Path) -> bytes:
+    info = zf.getinfo(member)
+    if info.file_size > _MAX_XML_MEMBER_BYTES:
+        raise DeckError(f"Deck XML entry {member!r} in {path} exceeds size limit.")
+    return zf.read(member)
+
+
+def _trim_notes(lines: list[str]) -> str:
+    joined = "\n".join(line for line in lines if line).strip()
+    if len(joined) > _MAX_NOTES_CHARS:
+        return joined[: _MAX_NOTES_CHARS - 1].rstrip() + "…"
+    return joined
+
+
+def _extract_pptx_notes_text(xml_bytes: bytes) -> str:
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError:
+        return ""
+    lines: list[str] = []
+    shapes = [el for el in root.iter() if el.tag.endswith("}sp") or el.tag == "sp"]
+    containers = shapes if shapes else [root]
+    for shape in containers:
+        skip_shape = False
+        for elem in shape.iter():
+            if elem.tag.endswith("}ph") or elem.tag == "ph":
+                ph_type = elem.attrib.get("type", "")
+                if ph_type in _IGNORED_NOTE_PH_TYPES:
+                    skip_shape = True
+                    break
+        if skip_shape:
+            continue
+        for para in shape.iter():
+            if para.tag.endswith("}p") or para.tag == "p":
+                runs = [t.text for t in para.iter() if (t.tag.endswith("}t") or t.tag == "t") and t.text]
+                line = "".join(runs).strip()
+                if line:
+                    lines.append(line)
+    return _trim_notes(lines)
+
+
+def _extract_pptx_slide_notes(
+    zf: zipfile.ZipFile,
+    slide_member: str,
+    path: Path,
+    available: set[str],
+) -> str:
+    rels_member = f"{posixpath.dirname(slide_member)}/_rels/{posixpath.basename(slide_member)}.rels"
+    if rels_member not in available:
+        return ""
+    try:
+        rels_root = ET.fromstring(_read_zip_xml_limited(zf, rels_member, path))
+    except (DeckError, ET.ParseError):
+        return ""
+    for rel in rels_root.iter():
+        if not (rel.tag.endswith("}Relationship") or rel.tag == "Relationship"):
+            continue
+        rel_type = rel.attrib.get("Type", "")
+        target = rel.attrib.get("Target", "")
+        if not target or not rel_type.endswith("/notesSlide"):
+            continue
+        resolved = (
+            target.lstrip("/")
+            if target.startswith("/")
+            else posixpath.normpath(posixpath.join(posixpath.dirname(slide_member), target))
+        )
+        if resolved.startswith("..") or resolved not in available:
+            continue
+        try:
+            notes_bytes = _read_zip_xml_limited(zf, resolved, path)
+        except DeckError:
+            return ""
+        return _extract_pptx_notes_text(notes_bytes)
+    return ""
+
+
+def _odp_paragraph_text(elem: ET.Element) -> str:
+    parts: list[str] = []
+    if elem.tag.endswith("}page-number"):
+        return ""
+    if elem.tag.endswith("}line-break"):
+        parts.append("\n")
+    elif elem.text:
+        parts.append(elem.text)
+    for child in elem:
+        parts.append(_odp_paragraph_text(child))
+        if child.tail:
+            parts.append(child.tail)
+    return "".join(parts)
+
+
+def _extract_odp_slide_notes(page: ET.Element) -> str:
+    lines: list[str] = []
+    for notes_el in page.iter():
+        if not notes_el.tag.endswith("}notes"):
+            continue
+        frames = [el for el in notes_el.iter() if el.tag.endswith("}frame")]
+        containers = frames if frames else [notes_el]
+        for container in containers:
+            pres_class = next(
+                (v for k, v in container.attrib.items() if k.endswith("}class")),
+                "",
+            )
+            if pres_class in _IGNORED_ODP_NOTE_CLASSES:
+                continue
+            for child in container.iter():
+                if child.tag.endswith("}p") or child.tag.endswith("}h"):
+                    text = _odp_paragraph_text(child).strip()
+                    if text:
+                        lines.append(text)
+    return _trim_notes(lines)
+
+
+def _extract_odp_page_title(page: ET.Element) -> str:
+    for attr_key, attr_val in page.attrib.items():
+        if attr_key.endswith("}name") and attr_val.strip():
+            return attr_val.strip()
+
+    def _walk(node: ET.Element) -> str:
+        if node.tag.endswith("}notes"):
+            return ""
+        if node.tag.endswith("}p") and node.text and node.text.strip():
+            return node.text.strip()[:80]
+        for child in node:
+            found = _walk(child)
+            if found:
+                return found
+        return ""
+
+    return _walk(page)
+
+
+def _extract_pptx_slides(path: Path) -> list[SlideInfo]:
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            names = zf.namelist()
+            available = set(names)
+            numbered: list[tuple[int, str]] = []
+            for name in names:
+                match = _PPTX_SLIDE_RE.match(name)
+                if match:
+                    numbered.append((int(match.group(1)), name))
+            numbered.sort(key=lambda item: item[0])
+            if not numbered:
+                raise DeckError(f"No slides found inside PPTX archive: {path}")
+
+            slides: list[SlideInfo] = []
+            for idx, (_, member) in enumerate(numbered, start=1):
+                title = ""
+                try:
+                    xml_bytes = _read_zip_xml_limited(zf, member, path)
+                    root = ET.fromstring(xml_bytes)
+                    texts = [
+                        elem.text.strip()
+                        for elem in root.iter()
+                        if elem.tag.endswith("}t") and elem.text and elem.text.strip()
+                    ]
+                    if texts:
+                        title = " ".join(texts[:2])[:80]
+                except ET.ParseError:
+                    pass
+                notes = _extract_pptx_slide_notes(zf, member, path, available)
+                slides.append(SlideInfo(number=idx, title=title, notes=notes))
+            return slides
+    except zipfile.BadZipFile as exc:
+        raise DeckError(f"Invalid PPTX file {path}: {exc}") from exc
+
+
+def _extract_odp_slides(path: Path) -> list[SlideInfo]:
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            if "content.xml" not in zf.namelist():
+                raise DeckError(f"Missing content.xml in ODP archive: {path}")
+            root = ET.fromstring(_read_zip_xml_limited(zf, "content.xml", path))
+    except (zipfile.BadZipFile, ET.ParseError) as exc:
+        raise DeckError(f"Invalid ODP file {path}: {exc}") from exc
+
+    pages = [elem for elem in root.iter() if elem.tag.endswith("}page")]
+    if not pages:
+        raise DeckError(f"No <draw:page> slides found in ODP file: {path}")
+
+    slides: list[SlideInfo] = []
+    for idx, page in enumerate(pages, start=1):
+        title = _extract_odp_page_title(page)
+        notes = _extract_odp_slide_notes(page)
+        slides.append(SlideInfo(number=idx, title=title, notes=notes))
+    return slides
+
+
+def _decode_pdf_literal_bytes(raw_val: bytes) -> str:
+    """Decode a PDF literal string (supports basic backslash escapes & UTF-16BE BOM)."""
+    unescaped = bytearray()
+    i = 0
+    n = len(raw_val)
+    while i < n:
+        ch = raw_val[i]
+        if ch == 0x5C and i + 1 < n:
+            nxt = raw_val[i + 1]
+            escape_map = {ord("n"): 10, ord("r"): 13, ord("t"): 9, ord("b"): 8, ord("f"): 12}
+            if nxt in escape_map:
+                unescaped.append(escape_map[nxt])
+                i += 2
+                continue
+            if nxt in (ord("("), ord(")"), 0x5C):
+                unescaped.append(nxt)
+                i += 2
+                continue
+        unescaped.append(ch)
+        i += 1
+    data = bytes(unescaped)
+    if data.startswith(b"\xfe\xff"):
+        return data[2:].decode("utf-16-be", errors="ignore").strip()
+    return (
+        data.decode("utf-8", errors="ignore").strip() or data.decode("latin-1", errors="ignore").strip()
+    )
+
+
+def _extract_pdf_title_from_bytes(raw: bytes) -> str:
+    """Extract PDF ``/Title`` metadata cleanly without external subprocesses."""
+    match = _PDF_TITLE_RE.search(raw)
+    if not match:
+        return ""
+    title = _decode_pdf_literal_bytes(match.group(1))
+    return title[:160].strip() if len(title) >= 2 else ""
+
+
+def _extract_pdf_title_fast(path: Path) -> str:
+    """Read head/tail slices of a PDF to inspect its ``/Title`` metadata."""
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as handle:
+            head = handle.read(32768)
+            tail = b""
+            if size > 32768:
+                handle.seek(max(0, size - 32768))
+                tail = handle.read(32768)
+    except OSError:
+        return ""
+    return _extract_pdf_title_from_bytes(head) or _extract_pdf_title_from_bytes(tail)
+
+
+def _read_pdf_metadata_and_pages(
+    path: Path,
+    *,
+    which: Callable[[str], str | None] = shutil.which,
+    run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> tuple[int, str]:
+    pdf_title = ""
+    pdfinfo = which("pdfinfo")
+    if pdfinfo:
+        try:
+            res = run(
+                [pdfinfo, str(path)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=5,
+                check=False,
+            )
+            if res.returncode == 0:
+                title_m = _PDFINFO_TITLE_RE.search(res.stdout)
+                if title_m:
+                    pdf_title = title_m.group(1).strip()[:160]
+                match = _PDFINFO_PAGES_RE.search(res.stdout)
+                if match:
+                    if not pdf_title:
+                        pdf_title = _extract_pdf_title_fast(path)
+                    return max(1, int(match.group(1))), pdf_title
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    raw = path.read_bytes()
+    count = len(_PDF_PAGE_RE.findall(raw))
+    if count <= 0:
+        raise DeckError(f"Could not determine page count for PDF: {path}")
+    if not pdf_title:
+        pdf_title = _extract_pdf_title_from_bytes(raw[:32768]) or _extract_pdf_title_from_bytes(
+            raw[-32768:]
+        )
+    return count, pdf_title
+
+
+def _count_pdf_pages(
+    path: Path,
+    *,
+    which: Callable[[str], str | None] = shutil.which,
+    run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> int:
+    count, _ = _read_pdf_metadata_and_pages(path, which=which, run=run)
+    return count
+
+
+def _render_pdf_thumbnails(
+    pdf_path: Path,
+    deck: PresentationDeck,
+    *,
+    which: Callable[[str], str | None] = shutil.which,
+    run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> None:
+    pdftoppm = which("pdftoppm")
+    if not pdftoppm or deck._thumb_dir is None:
+        return
+    prefix = Path(deck._thumb_dir.name) / "slide"
+    try:
+        res = run(
+            [pdftoppm, "-jpeg", "-scale-to", "320", str(pdf_path), str(prefix)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if res.returncode != 0:
+            logger.debug("pdftoppm thumbnail generation failed: %s", res.stderr.strip())
+            return
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("pdftoppm execution failed: %s", exc)
+        return
+
+    def _thumb_sort_key(path: Path) -> tuple[int, str]:
+        suffix_num = path.stem.rsplit("-", 1)[-1]
+        return (int(suffix_num) if suffix_num.isdigit() else 0, path.name)
+
+    generated = sorted(Path(deck._thumb_dir.name).glob("slide-*.jpg"), key=_thumb_sort_key)
+    for slide, jpg in zip(deck.slides, generated, strict=False):
+        slide.thumbnail_path = jpg
+    deck.thumbs_ready = bool(generated)
+    logger.debug("Generated %d slide thumbnails from %s", len(generated), pdf_path.name)
+
+
+def _find_soffice(
+    which: Callable[[str], str | None],
+    *,
+    platform: str | None = None,
+) -> str | None:
+    """Locate LibreOffice headless binary on PATH or standard Windows install paths."""
+    found = which("libreoffice") or which("soffice")
+    if found:
+        return found
+    plat = platform if platform is not None else sys.platform
+    if plat == "win32":
+        for env_var in ("ProgramFiles", "ProgramFiles(x86)"):
+            root = os.environ.get(env_var)
+            if not root:
+                continue
+            for exe_name in ("soffice.com", "soffice.exe"):
+                candidate = Path(root) / "LibreOffice" / "program" / exe_name
+                if candidate.is_file():
+                    return str(candidate)
+    return None
+
+
+def load_deck(
+    path: str | Path,
+    *,
+    render_thumbnails: bool = True,
+    async_thumbnails: bool = True,
+    use_disk_cache: bool = True,
+    cache_dir: Path | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+    run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> PresentationDeck:
+    """Load slide count, titles, and optional disk-cached thumbnails from a deck file."""
+    deck_path = Path(path)
+    if not deck_path.is_file():
+        raise DeckError(f"Deck file not found: {deck_path}")
+
+    suffix = deck_path.suffix.lower()
+    deck_title = ""
+    if suffix == ".pptx":
+        slides = _extract_pptx_slides(deck_path)
+    elif suffix == ".odp":
+        slides = _extract_odp_slides(deck_path)
+    elif suffix == ".pdf":
+        page_count, deck_title = _read_pdf_metadata_and_pages(deck_path, which=which, run=run)
+        slides = [SlideInfo(number=i) for i in range(1, page_count + 1)]
+    else:
+        raise DeckError(f"Unsupported deck format {suffix!r}; expected '.pptx', '.odp', or '.pdf'.")
+
+    custom_tools = which is not shutil.which or run is not subprocess.run
+    cache_override = bool(cache_dir is not None or os.environ.get("PHONE_SLIDER_CACHE_DIR", "").strip())
+    disk_cache_active = bool(
+        use_disk_cache and render_thumbnails and (not custom_tools or cache_override)
+    )
+    resolved_cache_root = cache_dir if cache_dir is not None else default_deck_cache_dir()
+    key = deck_cache_key(deck_path) if disk_cache_active else None
+
+    if disk_cache_active and key is not None:
+        cached_deck = PresentationDeck(
+            source_path=deck_path,
+            deck_type=suffix.lstrip("."),
+            slides=slides,
+            deck_title=deck_title,
+        )
+        if _load_cached_deck_artifacts(resolved_cache_root / key, cached_deck):
+            logger.debug("Loaded %d cached thumbnails for %s", len(slides), deck_path.name)
+            return cached_deck
+
+    thumb_dir = tempfile.TemporaryDirectory(prefix="phone-slider-thumbs-") if render_thumbnails else None
+    deck = PresentationDeck(
+        source_path=deck_path,
+        deck_type=suffix.lstrip("."),
+        slides=slides,
+        deck_title=deck_title,
+        _thumb_dir=thumb_dir,
+    )
+
+    if render_thumbnails and which("pdftoppm"):
+        deck.thumbs_loading = True
+
+        def _bg_render() -> None:
+            try:
+                if deck._closed.is_set():
+                    return
+                pdf_for_thumbs: Path | None = deck_path if suffix == ".pdf" else None
+                if pdf_for_thumbs is None:
+                    soffice = _find_soffice(which)
+                    if soffice and deck._thumb_dir is not None:
+                        try:
+                            res = run(
+                                [
+                                    soffice,
+                                    "--headless",
+                                    "--convert-to",
+                                    "pdf",
+                                    "--outdir",
+                                    deck._thumb_dir.name,
+                                    str(deck_path),
+                                ],
+                                stdin=subprocess.DEVNULL,
+                                capture_output=True,
+                                text=True,
+                                errors="replace",
+                                timeout=45,
+                                check=False,
+                            )
+                            if res.returncode == 0 and not deck._closed.is_set():
+                                converted = Path(deck._thumb_dir.name) / f"{deck_path.stem}.pdf"
+                                if converted.is_file():
+                                    pdf_for_thumbs = converted
+                                else:
+                                    pdf_for_thumbs = next(Path(deck._thumb_dir.name).glob("*.pdf"), None)
+                        except (OSError, subprocess.SubprocessError):
+                            pdf_for_thumbs = None
+                if pdf_for_thumbs is not None and not deck._closed.is_set():
+                    _render_pdf_thumbnails(pdf_for_thumbs, deck, which=which, run=run)
+                    if deck.thumbs_ready and not deck._closed.is_set():
+                        deck.get_signatures()
+                        if (
+                            disk_cache_active
+                            and key is not None
+                            and _save_cached_deck_artifacts(resolved_cache_root, key, deck)
+                            and deck._thumb_dir is not None
+                        ):
+                            deck._thumb_dir.cleanup()
+                            deck._thumb_dir = None
+            finally:
+                deck.thumbs_loading = False
+                if deck.on_thumbs_ready is not None and not deck._closed.is_set():
+                    deck.on_thumbs_ready()
+
+        if async_thumbnails:
+            threading.Thread(target=_bg_render, daemon=True).start()
+        else:
+            _bg_render()
+
+    return deck

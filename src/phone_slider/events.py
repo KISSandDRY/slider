@@ -66,6 +66,7 @@ class EventBus:
         self._subscribers: set[Subscription] = set()
         self._version = 1
         self._closed = False
+        self._sub_event = threading.Event()
 
     @property
     def version(self) -> int:
@@ -77,6 +78,10 @@ class EventBus:
         with self._lock:
             return len(self._subscribers)
 
+    def wait_for_subscribers(self, timeout: float | None = None) -> bool:
+        """Block cleanly without polling until at least one subscriber joins or bus closes."""
+        return self._sub_event.wait(timeout=timeout)
+
     def subscribe(self, *, maxsize: int = 16) -> Subscription:
         sub = Subscription(self, maxsize=maxsize)
         with self._lock:
@@ -84,11 +89,14 @@ class EventBus:
                 sub.push(None)
             else:
                 self._subscribers.add(sub)
+            self._sub_event.set()
         return sub
 
     def unsubscribe(self, sub: Subscription) -> None:
         with self._lock:
             self._subscribers.discard(sub)
+            if not self._subscribers and not self._closed:
+                self._sub_event.clear()
 
     def publish(self, event: str, data: dict[str, Any] | None = None) -> EventMessage:
         """Increment version and fan out an event to all active subscribers."""
@@ -110,5 +118,6 @@ class EventBus:
             self._closed = True
             targets = list(self._subscribers)
             self._subscribers.clear()
+            self._sub_event.set()
         for sub in targets:
             sub.push(None)

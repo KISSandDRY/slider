@@ -14,30 +14,19 @@ import queue
 import socket
 import ssl
 import sys
-import threading
-import time
-from typing import Any, TypeGuard
+from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+from .admin_routes import handle_admin_get, handle_admin_post
 from .backends.base import BackendError, InputBackend
 from .config import RemoteConfig
 from .log_buffer import LogBufferHandler
 from .presentation import DeckError, PresentationState
 from .preview import PreviewCache
-from .qr import encode_qr_matrix, format_qr_svg
-from .state import ServerState, TransferRateLimitError
+from .state import ServerState
 from .trust_store import TrustStore
 from .window_info import WindowInspector
-from .ws import (
-    OP_CLOSE,
-    OP_PING,
-    OP_PONG,
-    OP_TEXT,
-    WebSocketError,
-    compute_accept_key,
-    encode_ws_frame,
-    read_ws_frame,
-)
+from .ws_handler import handle_websocket, is_strict_int, validate_keyboard_keys
 
 __all__ = [
     "LogBufferHandler",
@@ -50,12 +39,17 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 STATIC_MIME_TYPES: dict[str, str] = {
+    "tokens.css": "text/css; charset=utf-8",
     "style.css": "text/css; charset=utf-8",
+    "presenter.css": "text/css; charset=utf-8",
     "admin.css": "text/css; charset=utf-8",
     "app.js": "application/javascript; charset=utf-8",
     "remote_pad.js": "application/javascript; charset=utf-8",
     "presenter.js": "application/javascript; charset=utf-8",
     "admin.js": "application/javascript; charset=utf-8",
+    "admin_status.js": "application/javascript; charset=utf-8",
+    "admin_clients.js": "application/javascript; charset=utf-8",
+    "admin_logs.js": "application/javascript; charset=utf-8",
     "favicon.svg": "image/svg+xml; charset=utf-8",
 }
 
@@ -85,21 +79,6 @@ def _accepts_gzip(accept_encoding: str) -> bool:
             param.startswith("q=") and param[2:] in ("0", "0.0", "0.00", "0.000") for param in parts[1:]
         )
     return False
-
-
-def _is_strict_int(value: object) -> TypeGuard[int]:
-    return isinstance(value, int) and not isinstance(value, bool)
-
-
-def _validate_keyboard_keys(raw_keys: object) -> list[str] | None:
-    if (
-        not isinstance(raw_keys, list)
-        or not raw_keys
-        or len(raw_keys) > 4
-        or not all(isinstance(k, str) and k.strip() for k in raw_keys)
-    ):
-        return None
-    return [k.strip() for k in raw_keys]
 
 
 class PhoneSliderHTTPServer(ThreadingHTTPServer):
@@ -480,61 +459,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if subpath == ["api", "admin", "state"]:
-            if not self._require_admin(send_body=send_body):
-                return
-            self._send_json(HTTPStatus.OK, self.server.state.get_admin_snapshot(), send_body=send_body)
-            return
-
-        if subpath == ["api", "admin", "logs"]:
-            if not self._require_admin(send_body=send_body):
-                return
-            qs = parse_qs(query)
-            try:
-                since = int(qs.get("since", ["0"])[0])
-            except ValueError:
-                since = 0
-            try:
-                limit = int(qs.get("limit", ["200"])[0])
-            except ValueError:
-                limit = 200
-            level = qs.get("level", ["ALL"])[0]
-            entries, latest_seq = self.server.state.log_buffer.snapshot(
-                since=since, min_level=level, limit=limit
-            )
-            self._send_json(
-                HTTPStatus.OK,
-                {"ok": True, "entries": entries, "latest_seq": latest_seq},
-                send_body=send_body,
-            )
-            return
-
-        if subpath == ["api", "admin", "invite"]:
-            if not self._require_admin(send_body=send_body):
-                return
-            invite_url = self.server.state.invite_url
-            if not invite_url:
-                scheme = "https" if self.server.is_tls else "http"
-                host_hdr = (self.headers.get("Host") or "").strip() or (
-                    f"127.0.0.1:{self.server.server_address[1]}"
-                )
-                invite_url = f"{scheme}://{host_hdr}/{self.server.state.config.token}/"
-            qr_svg = ""
-            try:
-                qr_svg = format_qr_svg(encode_qr_matrix(invite_url))
-            except ValueError:
-                qr_svg = ""
-            self._send_json(
-                HTTPStatus.OK,
-                {
-                    "ok": True,
-                    "url": invite_url,
-                    "qr_svg": qr_svg,
-                    "lock_ip": self.server.state.config.lock_ip,
-                    "hotspot": self.server.state.hotspot_info,
-                },
-                send_body=send_body,
-            )
+        if handle_admin_get(self, subpath, query, send_body=send_body):
             return
 
         if (
@@ -678,424 +603,10 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         self._handle_get_or_head(send_body=False)
 
     def _handle_websocket(self) -> None:
-        upgrade = (self.headers.get("Upgrade") or "").strip().lower()
-        conn_hdr = (self.headers.get("Connection") or "").lower()
-        ws_key = (self.headers.get("Sec-WebSocket-Key") or "").strip()
-        if upgrade != "websocket" or "upgrade" not in conn_hdr or not ws_key:
-            logger.warning(
-                "Rejected invalid WebSocket headers from %s (upgrade=%r, conn=%r)",
-                self.client_address[0],
-                upgrade,
-                conn_hdr,
-            )
-            self._send_json(
-                HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Expected WebSocket upgrade request"}
-            )
-            return
-
-        if not self._is_same_origin():
-            logger.warning(
-                "Rejected WebSocket from %s due to Origin/Host mismatch (origin=%r, host=%r)",
-                self.client_address[0],
-                self.headers.get("Origin", ""),
-                self.headers.get("Host", ""),
-            )
-            self._send_json(
-                HTTPStatus.FORBIDDEN, {"ok": False, "error": "Cross-origin WebSocket rejected"}
-            )
-            return
-
-        self.close_connection = True
-        with contextlib.suppress(OSError):
-            self.connection.settimeout(None)
-        client_ip = self.client_address[0]
-        user_agent = self.headers.get("User-Agent", "")
-        state = self.server.state
-
-        try:
-            self.send_response(HTTPStatus.SWITCHING_PROTOCOLS)
-            self.send_header("Upgrade", "websocket")
-            self.send_header("Connection", "Upgrade")
-            self.send_header("Sec-WebSocket-Accept", compute_accept_key(ws_key))
-            self.end_headers()
-            self.wfile.flush()
-        except OSError:
-            return
-
-        send_lock = threading.Lock()
-        last_mute_warn = 0.0
-        cookie_header = self.headers.get("Cookie", "")
-
-        def send_frame(opcode: int, payload: bytes = b"") -> None:
-            frame = encode_ws_frame(opcode, payload)
-            with send_lock:
-                self.wfile.write(frame)
-                self.wfile.flush()
-
-        def send_json(data: dict[str, Any]) -> None:
-            send_frame(OP_TEXT, json.dumps(data).encode("utf-8"))
-
-        state.register_ws(self.connection, client_ip, send_frame=send_frame)
-        if state.config.pointer_mode:
-            state.ensure_desktop_watcher()
-        logger.info("WebSocket connected from %s (%s)", client_ip, user_agent or "browser")
-        try:
-            while not state._stop_event.is_set():
-                msg_frame = read_ws_frame(self.rfile)
-                if msg_frame is None:
-                    break
-                opcode, payload = msg_frame
-                if opcode == OP_CLOSE:
-                    with contextlib.suppress(OSError):
-                        send_frame(OP_CLOSE)
-                    break
-                if opcode == OP_PING:
-                    send_frame(OP_PONG, payload)
-                    continue
-                if opcode != OP_TEXT:
-                    continue
-                try:
-                    msg = json.loads(payload.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError):
-                    send_json({"t": "err", "error": "Invalid JSON message"})
-                    continue
-                if not isinstance(msg, dict):
-                    continue
-                kind = msg.get("t")
-                if kind in ("m", "s", "c", "kt", "kk") and state.is_client_muted(
-                    client_ip, cookie_header
-                ):
-                    now = time.monotonic()
-                    if now - last_mute_warn > 2.0 or kind in ("c", "kt", "kk"):
-                        last_mute_warn = now
-                        send_json({"t": "err", "error": "Input muted by admin"})
-                    continue
-                self._dispatch_ws_message(msg, client_ip, user_agent, send_json)
-        except (WebSocketError, BrokenPipeError, ConnectionResetError, ssl.SSLError, OSError):
-            logger.debug("WebSocket disconnected (%s)", client_ip)
-        finally:
-            state.unregister_ws(self.connection)
-
-    def _dispatch_ws_message(
-        self,
-        msg: dict[str, Any],
-        client_ip: str,
-        user_agent: str,
-        send_json: Callable[[dict[str, Any]], None],
-    ) -> None:
-        kind = msg.get("t")
-        state = self.server.state
-        try:
-            if kind == "m":
-                dx, dy = msg.get("dx", 0), msg.get("dy", 0)
-                if _is_strict_int(dx) and _is_strict_int(dy):
-                    state.queue_mouse_move(dx, dy, client_ip=client_ip, user_agent=user_agent)
-                return
-            if kind == "s":
-                dy = msg.get("dy", 0)
-                if _is_strict_int(dy):
-                    state.queue_mouse_scroll(dy, client_ip=client_ip, user_agent=user_agent)
-                return
-            if kind == "c":
-                state.click_mouse(
-                    str(msg.get("button", "left")), client_ip=client_ip, user_agent=user_agent
-                )
-                return
-            if kind == "kt":
-                raw_text = msg.get("text")
-                if isinstance(raw_text, str) and 1 <= len(raw_text) <= 1000:
-                    state.type_text(raw_text, client_ip=client_ip, user_agent=user_agent)
-                else:
-                    send_json({"t": "err", "error": "'text' must be 1..1000 characters"})
-                return
-            if kind == "kk":
-                keys = _validate_keyboard_keys(msg.get("keys"))
-                if keys is not None:
-                    state.press_keyboard_combo(keys, client_ip=client_ip, user_agent=user_agent)
-                else:
-                    send_json({"t": "err", "error": "'keys' must be 1..4 non-empty strings"})
-                return
-            if kind == "ping":
-                send_json({"t": "pong"})
-                return
-        except BackendError as exc:
-            send_json({"t": "err", "error": str(exc)})
+        handle_websocket(self)
 
     def _handle_admin_post(self, tail: list[str], client_ip: str) -> None:
-        if tail == ["login"]:
-            body = self._read_json_body()
-            if body is None or not isinstance(body.get("password"), str):
-                self._send_json(
-                    HTTPStatus.BAD_REQUEST, {"ok": False, "error": "'password' must be a string"}
-                )
-                return
-            ok, status, val = self.server.state.attempt_admin_login(client_ip, body["password"])
-            if not ok:
-                self._send_json(status, {"ok": False, "error": val})
-                return
-            self._send_json(
-                HTTPStatus.OK,
-                {"ok": True, "is_admin": True},
-                extra_headers={"Set-Cookie": self._admin_cookie_header(val)},
-            )
-            return
-
-        if tail == ["logout"]:
-            self.server.state.revoke_admin_session(self.headers.get("Cookie", ""))
-            self._send_json(
-                HTTPStatus.OK,
-                {"ok": True},
-                extra_headers={"Set-Cookie": self._admin_cookie_header("", max_age=0)},
-            )
-            return
-
-        if tail == ["transfer", "respond"]:
-            body = self._read_json_body()
-            if body is None or not isinstance(body.get("accept"), bool):
-                self._send_json(
-                    HTTPStatus.BAD_REQUEST,
-                    {"ok": False, "error": 'Expected JSON {"accept": bool}'},
-                )
-                return
-            password = str(body.get("password", ""))
-            try:
-                accepted, msg = self.server.state.respond_admin_transfer(
-                    client_ip,
-                    accept=body["accept"],
-                    password=password,
-                )
-            except TransferRateLimitError as exc:
-                self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"ok": False, "error": str(exc)})
-                return
-            except PermissionError as exc:
-                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
-                return
-            except ValueError as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-                return
-            self._send_json(
-                HTTPStatus.OK,
-                {
-                    "ok": True,
-                    "accepted": accepted,
-                    "is_admin": self.server.state.is_admin_request(
-                        client_ip, self.headers.get("Cookie", "")
-                    ),
-                    "message": msg,
-                },
-            )
-            return
-
-        if not self._require_admin():
-            return
-
-        if tail == ["logs", "clear"]:
-            cleared = self.server.state.log_buffer.clear()
-            self._send_json(HTTPStatus.OK, {"ok": True, "cleared": cleared})
-            return
-
-        if tail == ["ip-lock", "release"]:
-            prev = self.server.state.release_ip_lock()
-            self._send_json(
-                HTTPStatus.OK,
-                {"ok": True, "released": prev, "state": self.server.state.get_admin_snapshot()},
-            )
-            return
-
-        if tail == ["ip-lock"]:
-            body = self._read_json_body()
-            if body is None or not isinstance(body.get("lock_ip"), bool):
-                self._send_json(
-                    HTTPStatus.BAD_REQUEST,
-                    {"ok": False, "error": 'Expected JSON {"lock_ip": bool}'},
-                )
-                return
-            locked = self.server.state.set_lock_ip(body["lock_ip"])
-            self._send_json(
-                HTTPStatus.OK,
-                {"ok": True, "lock_ip": locked, "state": self.server.state.get_admin_snapshot()},
-            )
-            return
-
-        if tail == ["policy"]:
-            body = self._read_json_body()
-            if body is None or not isinstance(body.get("policy"), str):
-                self._send_json(
-                    HTTPStatus.BAD_REQUEST,
-                    {"ok": False, "error": 'Expected JSON {"policy": "allow|muted|reject"}'},
-                )
-                return
-            try:
-                updated_policy = self.server.state.set_join_policy(body["policy"])
-            except ValueError as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-                return
-            self._send_json(
-                HTTPStatus.OK,
-                {
-                    "ok": True,
-                    "join_policy": updated_policy,
-                    "state": self.server.state.get_admin_snapshot(),
-                },
-            )
-            return
-
-        if tail == ["profile"]:
-            body = self._read_json_body()
-            if body is None or not isinstance(body.get("profile"), str):
-                self._send_json(
-                    HTTPStatus.BAD_REQUEST,
-                    {"ok": False, "error": 'Expected JSON {"profile": str}'},
-                )
-                return
-            try:
-                updated_profile = self.server.state.set_profile(body["profile"])
-            except ValueError as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-                return
-            self._send_json(
-                HTTPStatus.OK,
-                {
-                    "ok": True,
-                    "profile": updated_profile,
-                    "state": self.server.state.get_admin_snapshot(),
-                },
-            )
-            return
-
-        if tail == ["trust"]:
-            body = self._read_json_body()
-            if body is None or not isinstance(body.get("trusted"), bool):
-                self._send_json(
-                    HTTPStatus.BAD_REQUEST,
-                    {"ok": False, "error": 'Expected JSON {"trusted": bool, ...}'},
-                )
-                return
-            raw_mac = body.get("mac", "")
-            raw_ip = body.get("ip", "")
-            raw_label = body.get("label", "")
-            if (
-                not isinstance(raw_mac, str)
-                or not isinstance(raw_ip, str)
-                or not isinstance(raw_label, str)
-            ):
-                self._send_json(
-                    HTTPStatus.BAD_REQUEST,
-                    {"ok": False, "error": "'mac', 'ip', and 'label' must be strings"},
-                )
-                return
-            try:
-                snap = self.server.state.trust_client(
-                    mac=raw_mac,
-                    ip=raw_ip,
-                    trusted=body["trusted"],
-                    label=raw_label,
-                )
-            except ValueError as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-                return
-            self._send_json(HTTPStatus.OK, {"ok": True, "state": snap})
-            return
-
-        if tail == ["transfer", "request"]:
-            body = self._read_json_body()
-            if body is None or not isinstance(body.get("ip"), str):
-                self._send_json(
-                    HTTPStatus.BAD_REQUEST, {"ok": False, "error": 'Expected JSON {"ip": str}'}
-                )
-                return
-            try:
-                pending = self.server.state.request_admin_transfer(body["ip"], from_ip=client_ip)
-            except ValueError as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-                return
-            self._send_json(
-                HTTPStatus.OK,
-                {
-                    "ok": True,
-                    "pending_transfer": pending,
-                    "state": self.server.state.get_admin_snapshot(),
-                },
-            )
-            return
-
-        if tail == ["transfer", "cancel"]:
-            self.server.state.cancel_admin_transfer()
-            self._send_json(
-                HTTPStatus.OK,
-                {"ok": True, "state": self.server.state.get_admin_snapshot()},
-            )
-            return
-
-        if tail == ["transfer"]:
-            body = self._read_json_body()
-            if body is None or not isinstance(body.get("ip"), str):
-                self._send_json(
-                    HTTPStatus.BAD_REQUEST, {"ok": False, "error": 'Expected JSON {"ip": str}'}
-                )
-                return
-            try:
-                self.server.state.transfer_admin(body["ip"])
-            except ValueError as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-                return
-            caller_is_admin = self.server.state.is_admin_request(
-                self.client_address[0], self.headers.get("Cookie", "")
-            )
-            self._send_json(
-                HTTPStatus.OK,
-                {
-                    "ok": True,
-                    "caller_is_admin": caller_is_admin,
-                    "state": self.server.state.get_admin_snapshot(),
-                },
-            )
-            return
-
-        if tail == ["clients", "mute-all"]:
-            body = self._read_json_body()
-            if body is None or not isinstance(body.get("muted"), bool):
-                self._send_json(
-                    HTTPStatus.BAD_REQUEST,
-                    {"ok": False, "error": 'Expected JSON {"muted": bool}'},
-                )
-                return
-            self.server.state.set_all_clients_muted(body["muted"])
-            self._send_json(
-                HTTPStatus.OK,
-                {"ok": True, "state": self.server.state.get_admin_snapshot()},
-            )
-            return
-
-        if tail in (["clients", "ban"], ["clients", "mute"]):
-            action_kind = tail[1]
-            body = self._read_json_body()
-            field_name = "banned" if action_kind == "ban" else "muted"
-            if (
-                body is None
-                or not isinstance(body.get("ip"), str)
-                or not isinstance(body.get(field_name), bool)
-            ):
-                self._send_json(
-                    HTTPStatus.BAD_REQUEST,
-                    {"ok": False, "error": f'Expected JSON {{"ip": str, "{field_name}": bool}}'},
-                )
-                return
-            try:
-                if action_kind == "ban":
-                    self.server.state.set_client_banned(body["ip"], body[field_name])
-                else:
-                    self.server.state.set_client_muted(body["ip"], body[field_name])
-            except ValueError as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-                return
-            self._send_json(
-                HTTPStatus.OK,
-                {"ok": True, "state": self.server.state.get_admin_snapshot()},
-            )
-            return
-
-        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Unknown admin endpoint"})
+        handle_admin_post(self, tail, client_ip)
 
     def _handle_mouse_post(self, endpoint: str, client_ip: str, user_agent: str) -> None:
         body = self._read_json_body()
@@ -1106,7 +617,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         try:
             if endpoint == "move":
                 raw_dx, raw_dy = body.get("dx", 0), body.get("dy", 0)
-                if not _is_strict_int(raw_dx) or not _is_strict_int(raw_dy):
+                if not is_strict_int(raw_dx) or not is_strict_int(raw_dy):
                     self._send_json(
                         HTTPStatus.BAD_REQUEST, {"ok": False, "error": "'dx' and 'dy' must be integers"}
                     )
@@ -1144,7 +655,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
 
             if endpoint == "scroll":
                 raw_dy = body.get("dy", 0)
-                if not _is_strict_int(raw_dy):
+                if not is_strict_int(raw_dy):
                     self._send_json(
                         HTTPStatus.BAD_REQUEST, {"ok": False, "error": "'dy' must be an integer"}
                     )
@@ -1207,7 +718,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if endpoint == "key":
-                keys = _validate_keyboard_keys(body.get("keys"))
+                keys = validate_keyboard_keys(body.get("keys"))
                 if keys is None:
                     self._send_json(
                         HTTPStatus.BAD_REQUEST,
@@ -1239,7 +750,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": 'Expected JSON {"slide": N}'})
             return
         raw_slide = body.get("slide")
-        if not _is_strict_int(raw_slide):
+        if not is_strict_int(raw_slide):
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "'slide' must be an integer"})
             return
         try:
@@ -1280,9 +791,9 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         try:
             cur = body.get("current_slide")
             tot = body.get("total_slides")
-            if cur is not None and not _is_strict_int(cur):
+            if cur is not None and not is_strict_int(cur):
                 raise DeckError("'current_slide' must be an integer.")
-            if tot is not None and not _is_strict_int(tot):
+            if tot is not None and not is_strict_int(tot):
                 raise DeckError("'total_slides' must be an integer.")
             pres.update_bounds(current_slide=cur, total_slides=tot)
             if "jump_mode" in body:

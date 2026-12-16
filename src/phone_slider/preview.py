@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import functools
+import io
 import logging
 import math
 import os
@@ -121,14 +122,14 @@ def _configure_win32_gdi_apis(user32: Any, gdi32: Any) -> None:
     gdi32.DeleteDC.restype = wintypes.BOOL
 
 
-def _capture_windows_foreground_bmp(
+def _capture_windows_foreground_raw(
     window: WindowInfo,
     *,
     max_width: int = 480,
     platform: str | None = None,
     user32: Any | None = None,
     gdi32: Any | None = None,
-) -> bytes | None:
+) -> tuple[int, int, bytes] | None:
     plat = platform if platform is not None else sys.platform
     if plat != "win32":
         return None
@@ -221,7 +222,7 @@ def _capture_windows_foreground_bmp(
                 return None
             row_stride = (dst_w * 3 + 3) & ~3
             raw = ctypes.string_at(bits_ptr, row_stride * dst_h)
-            return encode_rgb24_bmp(dst_w, dst_h, raw)
+            return dst_w, dst_h, raw
         finally:
             gdi32.SelectObject(mem_dc, old_obj)
             gdi32.DeleteObject(hbmp)
@@ -229,6 +230,57 @@ def _capture_windows_foreground_bmp(
             user32.ReleaseDC(0, screen_dc)
     except Exception:
         return None
+
+
+@functools.lru_cache(maxsize=1)
+def _load_pil_image() -> Any | None:
+    """Return ``PIL.Image`` module when optional Pillow is installed, else ``None``."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    return Image
+
+
+@functools.lru_cache(maxsize=1)
+def _resolve_default_capture_bins() -> tuple[str | None, str | None, str | None]:
+    """Cache desktop screenshot CLI paths once to avoid per-frame PATH scans."""
+    return (shutil.which("grim"), shutil.which("import"), shutil.which("screencapture"))
+
+
+def _encode_windows_dib_preview(width: int, height: int, bottom_up_bgr: bytes) -> tuple[bytes, str]:
+    """Encode bottom-up 24-bit BGR DIB pixels as compact JPEG (via Pillow) or BMP."""
+    pil_image = _load_pil_image()
+    if pil_image is not None:
+        try:
+            row_stride = (width * 3 + 3) & ~3
+            img = pil_image.frombytes(
+                "RGB", (width, height), bottom_up_bgr, "raw", "BGR", row_stride, -1
+            )
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=68)
+            jpg = buf.getvalue()
+            if jpg:
+                return jpg, "image/jpeg"
+        except Exception:
+            pass
+    return encode_rgb24_bmp(width, height, bottom_up_bgr), "image/bmp"
+
+
+def _capture_windows_foreground_bmp(
+    window: WindowInfo,
+    *,
+    max_width: int = 480,
+    platform: str | None = None,
+    user32: Any | None = None,
+    gdi32: Any | None = None,
+) -> bytes | None:
+    raw = _capture_windows_foreground_raw(
+        window, max_width=max_width, platform=platform, user32=user32, gdi32=gdi32
+    )
+    if raw is None:
+        return None
+    return encode_rgb24_bmp(*raw)
 
 
 def capture_window_preview(
@@ -242,11 +294,17 @@ def capture_window_preview(
     plat = platform if platform is not None else sys.platform
 
     if plat == "win32":
-        bmp = _capture_windows_foreground_bmp(window)
-        return (bmp, "image/bmp") if bmp else None
+        raw_win = _capture_windows_foreground_raw(window, platform=plat)
+        return _encode_windows_dib_preview(*raw_win) if raw_win is not None else None
+
+    if which is shutil.which:
+        grim, im_import, screencap = _resolve_default_capture_bins()
+    else:
+        grim = which("grim")
+        im_import = which("import")
+        screencap = which("screencapture")
 
     if plat == "darwin":
-        screencap = which("screencapture")
         if not screencap:
             return None
         with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp:
@@ -265,7 +323,6 @@ def capture_window_preview(
         return None
 
     if plat.startswith("linux"):
-        grim = which("grim")
         if grim and os.environ.get("WAYLAND_DISPLAY"):
             cmd = [grim, "-s", "0.35", "-t", "jpeg", "-q", "65"]
             if window.rect is not None:
@@ -280,7 +337,6 @@ def capture_window_preview(
             except (OSError, subprocess.SubprocessError):
                 return None
 
-        im_import = which("import")
         if im_import and os.environ.get("DISPLAY"):
             target = str(window.wid) if window.wid else "root"
             cmd = [im_import, "-window", target, "-resize", "520x", "-quality", "65", "jpg:-"]
@@ -402,6 +458,17 @@ def decode_grayscale_grid(
         return _parse_bmp_gray(data)
     if data.startswith((b"P5", b"P6")):
         return _parse_pnm_gray(data)
+
+    if which is shutil.which and run is subprocess.run:
+        pil_image = _load_pil_image()
+        if pil_image is not None:
+            try:
+                with pil_image.open(io.BytesIO(data)) as img:
+                    resample = getattr(pil_image, "Resampling", pil_image).BILINEAR
+                    gray_img = img.convert("L").resize((48, 36), resample)
+                    return 48, 36, gray_img.tobytes()
+            except Exception:
+                pass
 
     if which is shutil.which:
         djpeg, im_tool, ffmpeg = _resolve_default_gray_decoders()

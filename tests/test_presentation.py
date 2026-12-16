@@ -397,7 +397,7 @@ class PresentationTests(unittest.TestCase):
                 state.close()
 
     def test_rejects_oversized_xml_zip_member(self) -> None:
-        from phone_slider import presentation as pres_mod
+        from phone_slider import deck_parsers
 
         with tempfile.TemporaryDirectory() as tmp:
             odp = Path(tmp) / "huge.odp"
@@ -407,7 +407,7 @@ class PresentationTests(unittest.TestCase):
                     '<office:document-content xmlns:office="urn:o"><office:body><office:presentation><draw:page xmlns:draw="urn:d" draw:name="Big"/></office:presentation></office:body></office:document-content>',
                 )
             with (
-                patch.object(pres_mod, "_MAX_XML_MEMBER_BYTES", 32),
+                patch.object(deck_parsers, "_MAX_XML_MEMBER_BYTES", 32),
                 self.assertRaises(DeckError),
             ):
                 load_deck(odp, render_thumbnails=False)
@@ -673,6 +673,87 @@ class PresentationTests(unittest.TestCase):
                 self.assertIsNotNone(deck._signatures[1])
             finally:
                 deck.close()
+
+    def test_load_deck_disk_cache_hits_invalidates_on_change_and_prunes_lru(self) -> None:
+        from phone_slider import deck_parsers
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_root = root / "cache"
+            pdf_path = root / "slides.pdf"
+            pdf_path.write_bytes(b"%PDF-1.4\n/Type /Page\n")
+            thumb_bmp = encode_rgb24_bmp(16, 9, b"\x22\x44\x66" * (16 * 9))
+            pdftoppm_calls = 0
+
+            def fake_which(name: str) -> str | None:
+                return f"/usr/bin/{name}" if name in ("pdfinfo", "pdftoppm") else None
+
+            def fake_run(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+                nonlocal pdftoppm_calls
+                if cmd[0].endswith("pdfinfo"):
+                    return SimpleNamespace(
+                        returncode=0, stdout="Pages: 2\nTitle: CachedTalk\n", stderr=""
+                    )
+                if cmd[0].endswith("pdftoppm"):
+                    pdftoppm_calls += 1
+                    prefix = Path(cmd[-1])
+                    (prefix.parent / f"{prefix.name}-1.jpg").write_bytes(thumb_bmp)
+                    (prefix.parent / f"{prefix.name}-2.jpg").write_bytes(thumb_bmp)
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                return SimpleNamespace(returncode=1, stdout="", stderr="")
+
+            # First load renders thumbnails + persists cache entry
+            d1 = load_deck(
+                pdf_path,
+                render_thumbnails=True,
+                async_thumbnails=False,
+                cache_dir=cache_root,
+                which=fake_which,
+                run=fake_run,
+            )
+            self.assertEqual(pdftoppm_calls, 1)
+            self.assertTrue(d1.thumbs_ready)
+            self.assertIsNotNone(d1.get_thumbnail_bytes(1))
+            d1.close()
+
+            # Second load with identical file metadata hits disk cache (no extra pdftoppm!)
+            d2 = load_deck(
+                pdf_path,
+                render_thumbnails=True,
+                async_thumbnails=False,
+                cache_dir=cache_root,
+                which=fake_which,
+                run=fake_run,
+            )
+            self.assertEqual(pdftoppm_calls, 1)
+            self.assertTrue(d2.thumbs_ready)
+            self.assertEqual(d2.get_thumbnail_bytes(2), thumb_bmp)
+            self.assertEqual(len(d2._signatures), 2)
+            d2.close()
+
+            # Modify file size & mtime -> invalidates disk cache and re-renders
+            pdf_path.write_bytes(b"%PDF-1.4\n%updated\n/Type /Page\n")
+            new_ns = time.time_ns() + 10_000_000_000
+            os.utime(pdf_path, ns=(new_ns, new_ns))
+            d3 = load_deck(
+                pdf_path,
+                render_thumbnails=True,
+                async_thumbnails=False,
+                cache_dir=cache_root,
+                which=fake_which,
+                run=fake_run,
+            )
+            self.assertEqual(pdftoppm_calls, 2)
+            d3.close()
+
+            # LRU prune keeps only max_entries most recent directories
+            old_dir = cache_root / "stale-entry"
+            old_dir.mkdir(parents=True, exist_ok=True)
+            (old_dir / "manifest.json").write_text('{"last_used_at": 1.0}', encoding="utf-8")
+            deck_parsers._prune_deck_cache(cache_root, max_entries=2)
+            remaining = [p for p in cache_root.iterdir() if p.is_dir()]
+            self.assertEqual(len(remaining), 2)
+            self.assertFalse(old_dir.exists())
 
 
 if __name__ == "__main__":

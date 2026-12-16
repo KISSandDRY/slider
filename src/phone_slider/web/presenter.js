@@ -37,11 +37,20 @@ export function createPresenterController({
   const slidesOpenBtn = document.getElementById("slides-open-btn");
 
   const previewToggleBtn = document.getElementById("preview-toggle-btn");
+  const presenterStage = document.getElementById("presenter-stage");
   const previewCard = document.getElementById("preview-card");
   const previewEmpty = document.getElementById("preview-empty");
   const previewBlack = document.getElementById("preview-black");
   const previewSpinner = document.getElementById("preview-spinner");
   const previewRefreshBtn = document.getElementById("preview-refresh-btn");
+  const nextPreviewCard = document.getElementById("next-preview-card");
+  const nextSlideBadge = document.getElementById("next-slide-badge");
+  const nextPreviewImg = document.getElementById("next-preview-img");
+  const nextPreviewEmpty = document.getElementById("next-preview-empty");
+  const nextSlideTitle = document.getElementById("next-slide-title");
+  const stageNotesCard = document.getElementById("stage-notes-card");
+  const stageNotesBadge = document.getElementById("stage-notes-badge");
+  const stageNotesBody = document.getElementById("stage-notes-body");
 
   const slidesModal = document.getElementById("slides-modal");
   const slidesDrawerTabs = document.getElementById("slides-drawer-tabs");
@@ -72,10 +81,18 @@ export function createPresenterController({
   let latestState = null;
   let activeBlobUrl = null;
   let lastNoteKey = "";
+  let lastStageNoteKey = "";
+  let lastNextThumbKey = "";
   let hasNotesForSlide = false;
   let activeDrawerPane = "slides";
 
+  const tabletStageMq =
+    typeof window.matchMedia === "function"
+      ? window.matchMedia("(min-width: 768px) and (min-height: 520px)")
+      : null;
   const canShowPreview = () => previewEnabled && (pointerMode || (presentationHud && isPresenting));
+  const wantsTabletStage = () =>
+    Boolean(tabletStageMq && tabletStageMq.matches && presentationHud && !pointerMode && isPresenting);
 
   function revokeActiveBlob() {
     if (activeBlobUrl) {
@@ -117,20 +134,111 @@ export function createPresenterController({
     hasNotesForSlide = Boolean(trimmed);
     const cur = state && state.current_slide ? state.current_slide : 1;
     const tot = state ? state.total_slides : null;
+    const badgeText = tot ? `Slide ${cur} / ${tot}` : `Slide ${cur}`;
+    const bodyText = hasNotesForSlide ? trimmed : "No speaker notes on this slide.";
+    const noteKey = state ? `${state.deck_id || 0}:${cur}` : "";
     if (notesSlideBadge) {
-      notesSlideBadge.textContent = tot ? `Slide ${cur} / ${tot}` : `Slide ${cur}`;
+      notesSlideBadge.textContent = badgeText;
     }
     if (speakerNotesBody) {
-      const noteKey = state ? `${state.deck_id || 0}:${cur}` : "";
       if (noteKey !== lastNoteKey) {
         lastNoteKey = noteKey;
         speakerNotesBody.scrollTop = 0;
       }
-      speakerNotesBody.textContent = hasNotesForSlide ? trimmed : "No speaker notes on this slide.";
+      speakerNotesBody.textContent = bodyText;
       speakerNotesBody.classList.toggle("is-empty", !hasNotesForSlide);
+    }
+    if (stageNotesBadge) {
+      stageNotesBadge.textContent = badgeText;
+    }
+    if (stageNotesBody) {
+      if (noteKey !== lastStageNoteKey) {
+        lastStageNoteKey = noteKey;
+        stageNotesBody.scrollTop = 0;
+      }
+      stageNotesBody.textContent = bodyText;
+      stageNotesBody.classList.toggle("is-empty", !hasNotesForSlide);
     }
     if (notesTabDot) {
       notesTabDot.hidden = !hasNotesForSlide;
+    }
+  }
+
+  function clearNextPreviewImg(message = "No next slide thumbnail") {
+    lastNextThumbKey = "";
+    if (nextPreviewImg) {
+      nextPreviewImg.hidden = true;
+      nextPreviewImg.removeAttribute("src");
+    }
+    if (nextPreviewEmpty) {
+      nextPreviewEmpty.textContent = message;
+      nextPreviewEmpty.hidden = false;
+    }
+  }
+
+  function syncTabletStage(state) {
+    if (!presenterStage || !nextPreviewCard || !stageNotesCard) {
+      return;
+    }
+    const tabletActive = wantsTabletStage();
+    presenterStage.classList.toggle("is-tablet-stage", tabletActive);
+    presenterStage.classList.toggle("no-current-preview", tabletActive && previewCard.hidden);
+    nextPreviewCard.hidden = !tabletActive;
+    stageNotesCard.hidden = !tabletActive;
+    presenterStage.hidden = previewCard.hidden && !tabletActive;
+
+    if (!tabletActive) {
+      clearNextPreviewImg();
+      return;
+    }
+
+    const cur = (state && state.current_slide) || 1;
+    const tot = state ? state.total_slides : null;
+    const nextNum = cur + 1;
+    if (tot && cur >= tot) {
+      if (nextSlideBadge) {
+        nextSlideBadge.textContent = "Final slide";
+      }
+      if (nextSlideTitle) {
+        nextSlideTitle.textContent = "End of presentation";
+      }
+      clearNextPreviewImg("End of presentation");
+      return;
+    }
+
+    if (nextSlideBadge) {
+      nextSlideBadge.textContent = tot ? `Slide ${nextNum} / ${tot}` : `Slide ${nextNum}`;
+    }
+    const slides = state && Array.isArray(state.slides) ? state.slides : [];
+    const nextMeta = slides.find((s) => s.number === nextNum);
+    if (nextSlideTitle) {
+      nextSlideTitle.textContent = (nextMeta && nextMeta.title) ? nextMeta.title : `Slide ${nextNum}`;
+    }
+
+    const hasThumb = Boolean(
+      state &&
+        state.deck_id &&
+        state.thumbs_ready &&
+        (!tot || nextNum <= tot) &&
+        (!nextMeta || nextMeta.has_thumbnail !== false)
+    );
+    if (!hasThumb) {
+      const waitMsg =
+        state && state.thumbs_loading
+          ? "Rendering slide thumbnails…"
+          : "No next slide thumbnail";
+      clearNextPreviewImg(waitMsg);
+      return;
+    }
+
+    const nextKey = `${state.deck_id}:${nextNum}`;
+    if (nextKey !== lastNextThumbKey && nextPreviewImg) {
+      lastNextThumbKey = nextKey;
+      if (nextPreviewEmpty) {
+        nextPreviewEmpty.hidden = true;
+      }
+      nextPreviewImg.hidden = false;
+      nextPreviewImg.src = `${basePath}/api/slides/${nextNum}/thumb?d=${encodeURIComponent(state.deck_id)}`;
     }
   }
 
@@ -296,8 +404,10 @@ export function createPresenterController({
         previewImg.removeAttribute("src");
       }
       previewCard.classList.remove("is-loading", "is-loaded");
+      syncTabletStage(latestState);
       return;
     }
+    syncTabletStage(latestState);
     if (!showBlack) {
       syncPreviewForState(latestState, { force: !latestState && lastPreviewVersion < 0 });
     }
@@ -611,6 +721,9 @@ export function createPresenterController({
                 if (data.current_slide !== undefined) {
                   latestState.current_slide = data.current_slide;
                 }
+                if (data.total_slides !== undefined) {
+                  latestState.total_slides = data.total_slides;
+                }
                 if (data.preview_version !== undefined) {
                   latestState.preview_version = data.preview_version;
                 }
@@ -625,6 +738,7 @@ export function createPresenterController({
                 slidesGrid.replaceChildren();
               }
               updatePreviewVisibility();
+              syncTabletStage(latestState || data);
               if (!isBlacked) {
                 syncPreviewForState(data);
               }
@@ -809,6 +923,28 @@ export function createPresenterController({
 
   slidesModal.addEventListener("touchcancel", resetDrawerGestures);
 
+  if (nextPreviewImg) {
+    nextPreviewImg.addEventListener("error", () => {
+      nextPreviewImg.hidden = true;
+      if (nextPreviewEmpty) {
+        nextPreviewEmpty.textContent = "Thumbnail unavailable";
+        nextPreviewEmpty.hidden = false;
+      }
+    });
+  }
+
+  if (tabletStageMq) {
+    const onTabletMqChange = () => {
+      updatePreviewVisibility();
+      syncTabletStage(latestState);
+    };
+    if (typeof tabletStageMq.addEventListener === "function") {
+      tabletStageMq.addEventListener("change", onTabletMqChange);
+    } else if (typeof tabletStageMq.addListener === "function") {
+      tabletStageMq.addListener(onTabletMqChange);
+    }
+  }
+
   jumpGoBtn.addEventListener("click", () => jumpToSlide(jumpInput.value));
   jumpInput.addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
@@ -859,7 +995,18 @@ export function createPresenterController({
       presenterBar.hidden = true;
       slidesOpenBtn.hidden = true;
       previewToggleBtn.hidden = true;
+      if (presenterStage) {
+        presenterStage.hidden = true;
+        presenterStage.classList.remove("is-tablet-stage", "no-current-preview");
+      }
       previewCard.hidden = true;
+      if (nextPreviewCard) {
+        nextPreviewCard.hidden = true;
+      }
+      if (stageNotesCard) {
+        stageNotesCard.hidden = true;
+      }
+      clearNextPreviewImg();
       revokeActiveBlob();
     },
   };
