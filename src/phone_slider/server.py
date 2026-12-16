@@ -940,6 +940,29 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if tail == ["profile"]:
+            body = self._read_json_body()
+            if body is None or not isinstance(body.get("profile"), str):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error": 'Expected JSON {"profile": str}'},
+                )
+                return
+            try:
+                updated_profile = self.server.state.set_profile(body["profile"])
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "profile": updated_profile,
+                    "state": self.server.state.get_admin_snapshot(),
+                },
+            )
+            return
+
         if tail == ["trust"]:
             body = self._read_json_body()
             if body is None or not isinstance(body.get("trusted"), bool):

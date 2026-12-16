@@ -227,6 +227,16 @@
           <button class="seg-btn" type="button" role="tab" aria-selected="false" data-admin-tab="logs">Logs</button>
         </div>
         <div id="admin-tab-status" class="admin-tab-pane">
+          <div class="join-policy-row profile-switch-row">
+            <span class="join-policy-label">Remote mode</span>
+            <div id="admin-profile-switch" class="segmented profile-switch-seg" role="group" aria-label="Switch active remote profile live">
+              <button class="seg-btn" type="button" aria-pressed="false" data-profile="presentation">Presentation</button>
+              <button class="seg-btn" type="button" aria-pressed="false" data-profile="remote">Remote</button>
+              <button class="seg-btn" type="button" aria-pressed="false" data-profile="media">Media</button>
+              <button class="seg-btn" type="button" aria-pressed="false" data-profile="navigation">Nav</button>
+              <button class="seg-btn" type="button" aria-pressed="false" data-profile="simple">Simple</button>
+            </div>
+          </div>
           <div id="admin-status-cards" class="admin-cards">Loading...</div>
           <details class="admin-raw-wrap">
             <summary>Raw JSON</summary>

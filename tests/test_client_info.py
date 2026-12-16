@@ -110,6 +110,29 @@ class ClientInfoTests(unittest.TestCase):
         self.assertEqual(mac_calls, 1)
         self.assertEqual(lease_calls, 1)
 
+    def test_is_enriched_and_touch_fast_preserves_lru(self) -> None:
+        resolver = ClientResolver(
+            platform="linux",
+            ttl_seconds=60.0,
+            max_clients=2,
+            enable_dns=False,
+            mac_lookup=lambda _ip: None,
+            lease_lookup=lambda _ip: None,
+        )
+        resolver.observe("10.0.0.1", user_agent="Android/Chrome")
+        for _ in range(30):
+            if resolver.is_enriched("10.0.0.1", user_agent="Android/Chrome"):
+                break
+            time.sleep(0.01)
+        self.assertTrue(resolver.is_enriched("10.0.0.1", user_agent="Android/Chrome"))
+
+        resolver.observe("10.0.0.2", user_agent="iPhone/Safari")
+        # Touching 10.0.0.1 moves it to MRU so adding 10.0.0.3 evicts 10.0.0.2 instead.
+        resolver.touch_fast("10.0.0.1", action_id="next")
+        resolver.observe("10.0.0.3", user_agent="Firefox")
+        ips = {c["ip"] for c in resolver.snapshot_all()}
+        self.assertEqual(ips, {"10.0.0.1", "10.0.0.3"})
+
 
 if __name__ == "__main__":
     unittest.main()

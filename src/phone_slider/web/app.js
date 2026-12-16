@@ -53,6 +53,48 @@ let wsRetryMs = 800;
 let lastWsAttemptAt = 0;
 let wsOpenedOnce = false;
 let wsFallbackNoticeShown = false;
+let configReloadInFlight = false;
+
+function disconnectControlSocket() {
+  clearTimeout(wsReconnectTimer);
+  wsReconnectTimer = null;
+  clearInterval(wsPingTimer);
+  wsPingTimer = null;
+  if (controlWs) {
+    const sock = controlWs;
+    controlWs = null;
+    try {
+      sock.close();
+    } catch (_) {}
+  }
+}
+
+async function reloadRemoteConfig() {
+  if (isAdminRoute || configReloadInFlight) {
+    return;
+  }
+  configReloadInFlight = true;
+  try {
+    const resp = await fetch(`${basePath}/api/config`);
+    if (!resp.ok) {
+      return;
+    }
+    const config = await resp.json();
+    renderControls(config);
+    if (pointerCtrl.isEnabled()) {
+      wsRetryMs = 800;
+      connectControlSocket();
+    } else {
+      disconnectControlSocket();
+    }
+    if (presenterCtrl.isHudEnabled() || pointerCtrl.isEnabled()) {
+      presenterCtrl.fetchState();
+    }
+  } catch (_) {
+  } finally {
+    configReloadInFlight = false;
+  }
+}
 let swipeConfig = { left: null, right: null };
 let touchStartX = null;
 let touchStartY = null;
@@ -283,6 +325,9 @@ const presenterCtrl = createPresenterController({
     if (isAdminRoute && adminCtrl) {
       adminCtrl.refreshIfOpen();
     }
+  },
+  onConfigChanged() {
+    reloadRemoteConfig();
   },
 });
 
@@ -561,9 +606,7 @@ document.addEventListener("visibilitychange", () => {
     refreshHealth();
     wsRetryMs = 800;
     connectControlSocket();
-    if (presenterCtrl.isHudEnabled() || pointerCtrl.isEnabled()) {
-      presenterCtrl.fetchState();
-    }
+    presenterCtrl.fetchState();
     adminCtrl.refreshIfOpen();
   }
 });

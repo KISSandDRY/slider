@@ -27,6 +27,7 @@ export function createPresenterController({
   onBlackChange,
   onTransferChange,
   onAdminStateChanged,
+  onConfigChanged,
 }) {
   const presenterBar = document.getElementById("presenter-bar");
   const windowIconEl = document.getElementById("window-icon");
@@ -58,6 +59,7 @@ export function createPresenterController({
   let previewImg = null;
   let eventSource = null;
   let fallbackPollTimer = null;
+  let currentProfile = "";
   let presentationHud = false;
   let pointerMode = false;
   let isPresenting = false;
@@ -411,6 +413,12 @@ export function createPresenterController({
     if (!state) {
       return;
     }
+    if (state.profile && currentProfile && state.profile !== currentProfile) {
+      if (onConfigChanged) {
+        onConfigChanged(state.profile);
+      }
+      return;
+    }
     if (onMutedChange && state.client_muted !== undefined) {
       onMutedChange(Boolean(state.client_muted));
     }
@@ -543,9 +551,23 @@ export function createPresenterController({
     if (typeof EventSource === "function") {
       const es = new EventSource(`${basePath}/api/events`);
       eventSource = es;
+      es.addEventListener("config", (evt) => {
+        try {
+          const data = JSON.parse(evt.data);
+          if (data && data.profile && data.profile !== currentProfile && onConfigChanged) {
+            onConfigChanged(data.profile);
+          }
+        } catch (_) {}
+      });
       es.addEventListener("state", (evt) => {
         try {
           const data = JSON.parse(evt.data);
+          if (data && data.profile && currentProfile && data.profile !== currentProfile) {
+            if (onConfigChanged) {
+              onConfigChanged(data.profile);
+            }
+            return;
+          }
           if (data.window) {
             renderPresenterState(data);
           } else {
@@ -805,9 +827,22 @@ export function createPresenterController({
 
   return {
     applyConfig(config) {
+      const nextProfile = config.profile || "";
+      const profileChanged = Boolean(currentProfile && nextProfile && currentProfile !== nextProfile);
+      currentProfile = nextProfile;
       presentationHud = Boolean(config.presentation_hud);
       pointerMode = Boolean(config.pointer_mode);
       previewEnabled = Boolean(config.enable_preview);
+      if (profileChanged) {
+        isPresenting = false;
+        isBlacked = false;
+        lastPreviewKey = "";
+        lastPreviewVersion = -1;
+        revokeActiveBlob();
+      }
+      if (!presentationHud && slidesModal && !slidesModal.hidden) {
+        closeModal(slidesModal);
+      }
       presenterBar.hidden = !(presentationHud && isPresenting);
       slidesOpenBtn.hidden = !(presentationHud && isPresenting);
       updatePreviewVisibility();

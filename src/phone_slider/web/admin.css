@@ -341,6 +341,27 @@
   color: #fca5a5;
 }
 
+.profile-switch-row {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 9px 10px;
+}
+
+.profile-switch-seg {
+  flex: 1;
+  min-width: 220px;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.profile-switch-seg .seg-btn {
+  min-height: 34px;
+  padding: 4px 10px;
+  font-size: 0.78rem;
+  flex: 1 1 auto;
+}
+
 .admin-trusted-section {
   display: flex;
   flex-direction: column;

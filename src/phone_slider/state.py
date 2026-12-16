@@ -21,7 +21,15 @@ from typing import Any
 from . import __version__
 from .backends.base import BackendError, InputBackend
 from .client_info import ClientResolver
-from .config import VALID_JOIN_POLICIES, ActionConfig, RemoteConfig
+from .config import (
+    PROFILE_ALIASES,
+    PROFILES,
+    VALID_JOIN_POLICIES,
+    ActionConfig,
+    ConfigError,
+    RemoteConfig,
+    get_profile,
+)
 from .events import EventBus
 from .log_buffer import LogBufferHandler
 from .network import is_loopback_host
@@ -266,7 +274,12 @@ class ServerState:
                     break
                 with self._ws_lock:
                     has_listeners = bool(self._ws_sockets or self._sse_clients)
-                if not has_listeners or self.preview_cache is None or not self.preview_cache.enabled:
+                if (
+                    not has_listeners
+                    or not self.config.pointer_mode
+                    or self.preview_cache is None
+                    or not self.preview_cache.enabled
+                ):
                     break
                 win = self.window_inspector.get_active_window()
                 t0 = time.monotonic()
@@ -374,7 +387,9 @@ class ServerState:
     def _desktop_watcher_loop(self) -> None:
         """Poll window metadata at 1.0s intervals only while SSE subscribers exist."""
         while not self._stop_event.wait(1.0):
-            if self.event_bus.subscriber_count == 0:
+            if self.event_bus.subscriber_count == 0 or not (
+                self.config.presentation_hud or (self.config.pointer_mode and self.config.enable_preview)
+            ):
                 continue
             win = self.window_inspector.get_active_window(force_refresh=True)
             fp = _window_fingerprint(win)
@@ -466,6 +481,7 @@ class ServerState:
         with self._admin_lock:
             current_admin_ip = self.admin_ip
         return {
+            "profile": self.config.profile,
             "is_presenting": is_presenting,
             "is_blacked": bool(hud and pres and pres.is_blacked and is_presenting),
             "admin_ip": current_admin_ip,
@@ -864,6 +880,16 @@ class ServerState:
         if not allowed:
             return False
 
+        needs_identity = bool(muted_by_policy or newly_locked or will_claim_first_admin)
+        if (
+            already_admitted
+            and not needs_identity
+            and self.client_resolver.is_enriched(client_ip, user_agent=user_agent)
+        ):
+            self.client_resolver.touch_fast(client_ip)
+            self.record_client_activity(client_ip)
+            return True
+
         identity = self.client_resolver.observe(client_ip, user_agent=user_agent)
         self.record_client_activity(client_ip)
         if muted_by_policy:
@@ -1145,6 +1171,69 @@ class ServerState:
             "muted (view-only mode)" if muted else "unmuted",
         )
         self.notify_state_changed(invalidate_preview=False)
+
+    def set_profile(self, profile_name: str) -> str:
+        """Switch the active remote layout profile live across all connected clients."""
+        cleaned = profile_name.strip().lower()
+        try:
+            profile_def = get_profile(cleaned)
+        except ConfigError as exc:
+            raise ValueError(str(exc)) from exc
+        canonical = PROFILE_ALIASES.get(cleaned, cleaned)
+        prev_profile = self.config.profile
+        prev_def = PROFILES.get(prev_profile)
+
+        with self._timer_lock:
+            if self._preview_timer is not None:
+                self._preview_timer.cancel()
+                self._preview_timer = None
+            self.config.profile = canonical
+            if prev_def is None or self.config.title == prev_def.title:
+                self.config.title = profile_def.title
+            self.config.actions = profile_def.actions
+            self.config.swipe_left_action = profile_def.swipe_left_action
+            self.config.swipe_right_action = profile_def.swipe_right_action
+            self.config.presentation_hud = canonical == "presentation"
+            self.config.pointer_mode = canonical == "remote"
+            self._actions_by_id = self.config.action_map()
+            self._last_win_fp = None
+            self._last_watcher_grid = None
+
+        if not self.config.presentation_hud and self.presentation is not None:
+            self.presentation.is_blacked = False
+        if self.config.pointer_mode:
+            self.ensure_mouse_worker()
+        if self.config.presentation_hud or (self.config.pointer_mode and self.config.enable_preview):
+            self.ensure_desktop_watcher()
+        if self.config.presentation_hud and self.presentation is not None:
+            win = self.window_inspector.get_active_window(force_refresh=True)
+            self.presentation.sync_from_window(win)
+
+        logger.info(
+            "Profile switched live from %r to %r (hud=%s, pointer=%s)",
+            prev_profile,
+            canonical,
+            self.config.presentation_hud,
+            self.config.pointer_mode,
+        )
+        self.event_bus.publish(
+            "config",
+            {
+                "profile": canonical,
+                "presentation_hud": bool(self.config.presentation_hud),
+                "pointer_mode": bool(self.config.pointer_mode),
+            },
+        )
+        wants_preview = bool(
+            self.preview_cache
+            and self.preview_cache.enabled
+            and (self.config.presentation_hud or self.config.pointer_mode)
+        )
+        self.notify_state_changed(
+            invalidate_preview=wants_preview,
+            delay_preview_s=0.05 if wants_preview else 0.0,
+        )
+        return canonical
 
     def set_join_policy(self, policy: str) -> str:
         """Set default policy for new incoming LAN clients: allow, muted, or reject."""
@@ -1507,6 +1596,7 @@ class ServerState:
                 "slides": [],
                 "window": window.to_public_dict(),
             }
+        payload["profile"] = self.config.profile
         payload["state_version"] = self.event_bus.version
         payload["preview_version"] = self.preview_cache.version if self.preview_cache else 0
         payload["pending_transfer"] = self.get_pending_transfer_public(client_ip=client_ip)
@@ -1575,6 +1665,7 @@ class ServerState:
             "version": __version__,
             "platform": sys.platform,
             "profile": self.config.profile,
+            "available_profiles": list(PROFILES.keys()),
             "backend": self.backend.name,
             "admin_mode": self.config.admin_mode,
             "admin_ip": current_admin_ip,

@@ -637,6 +637,43 @@ class PresentationTests(unittest.TestCase):
             self.assertEqual(results, [5, 5, 5, 5])
             deck.close()
 
+    def test_load_deck_prewarms_signatures_during_background_thumbnail_render(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf_path = Path(tmp) / "talk.pdf"
+            pdf_path.write_bytes(b"%PDF-1.4\n/Type /Page\n")
+            thumb_bmp = encode_rgb24_bmp(16, 9, b"\xaa\xbb\xcc" * (16 * 9))
+
+            def fake_which(name: str) -> str | None:
+                if name in ("pdfinfo", "pdftoppm"):
+                    return f"/usr/bin/{name}"
+                return None
+
+            def fake_run(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+                if cmd[0].endswith("pdfinfo"):
+                    return SimpleNamespace(returncode=0, stdout="Pages: 2\nTitle: Demo\n", stderr="")
+                if cmd[0].endswith("pdftoppm"):
+                    prefix = Path(cmd[-1])
+                    (prefix.parent / f"{prefix.name}-1.jpg").write_bytes(thumb_bmp)
+                    (prefix.parent / f"{prefix.name}-2.jpg").write_bytes(thumb_bmp)
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                return SimpleNamespace(returncode=1, stdout="", stderr="")
+
+            deck = load_deck(
+                pdf_path,
+                render_thumbnails=True,
+                async_thumbnails=False,
+                which=fake_which,
+                run=fake_run,
+            )
+            try:
+                self.assertTrue(deck.thumbs_ready)
+                self.assertFalse(deck.thumbs_loading)
+                self.assertEqual(len(deck._signatures), 2)
+                self.assertIsNotNone(deck._signatures[0])
+                self.assertIsNotNone(deck._signatures[1])
+            finally:
+                deck.close()
+
 
 if __name__ == "__main__":
     unittest.main()

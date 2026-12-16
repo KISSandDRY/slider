@@ -75,6 +75,7 @@ export function createAdminController({
   const adminRawEl = document.getElementById("admin-raw");
   const adminRefreshBtn = document.getElementById("admin-refresh-btn");
   const adminInviteBtn = document.getElementById("admin-invite-btn");
+  const adminProfileSwitchEl = document.getElementById("admin-profile-switch");
   const adminJoinPolicyEl = document.getElementById("admin-join-policy");
   const adminTrustedSection = document.getElementById("admin-trusted-section");
   const inviteModal = document.getElementById("invite-modal");
@@ -98,6 +99,7 @@ export function createAdminController({
   let adminMode = "first";
   let myClientIp = "";
   let clientsMuted = false;
+  let currentProfile = "";
   let currentJoinPolicy = "allow";
   let trustStoreEnabled = true;
   let cachedTrustedDevices = [];
@@ -197,10 +199,12 @@ export function createAdminController({
     adminRawEl.textContent = JSON.stringify(data, null, 2);
     adminStatusCardsEl.replaceChildren();
     clientsMuted = Boolean(data.clients_muted);
+    currentProfile = data.profile || "";
     currentJoinPolicy = data.join_policy || "allow";
     trustStoreEnabled = Boolean(data.trust_store_enabled);
     cachedTrustedDevices = Array.isArray(data.trusted_devices) ? data.trusted_devices : [];
     pendingTransferState = data.pending_transfer || null;
+    syncProfileSwitchUi(data.available_profiles);
     syncJoinPolicyUi();
 
     if (data.transfer_outcome) {
@@ -305,6 +309,22 @@ export function createAdminController({
     }
     renderFilteredClients();
     renderTrustedDevices();
+  }
+
+  function syncProfileSwitchUi(availableProfiles) {
+    if (!adminProfileSwitchEl) {
+      return;
+    }
+    const allowed = Array.isArray(availableProfiles) ? new Set(availableProfiles) : null;
+    adminProfileSwitchEl.querySelectorAll("[data-profile]").forEach((btn) => {
+      const val = btn.getAttribute("data-profile");
+      if (allowed && val) {
+        btn.hidden = !allowed.has(val);
+      }
+      const active = val === currentProfile;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    });
   }
 
   function syncJoinPolicyUi() {
@@ -825,6 +845,18 @@ export function createAdminController({
       showToast("Failed to clear logs");
     }
   });
+
+  if (adminProfileSwitchEl) {
+    adminProfileSwitchEl.querySelectorAll("[data-profile]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const target = btn.getAttribute("data-profile");
+        if (!target || target === currentProfile) {
+          return;
+        }
+        postAdmin("profile", { profile: target }, `Switched mode to ${target}`, btn);
+      });
+    });
+  }
 
   if (adminJoinPolicyEl) {
     adminJoinPolicyEl.querySelectorAll("[data-join-policy]").forEach((btn) => {

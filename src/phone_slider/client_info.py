@@ -216,6 +216,17 @@ class ClientResolver:
         with self._lock:
             return ip in self._clients
 
+    def is_enriched(self, ip: str, *, user_agent: str = "", now: float | None = None) -> bool:
+        """Return True when *ip* completed enrichment within TTL and has a device hint if sent."""
+        cur = time.time() if now is None else now
+        with self._lock:
+            entry = self._clients.get(ip)
+            if entry is None or entry._resolved_at <= 0.0:
+                return False
+            if (cur - entry._resolved_at) >= self._ttl:
+                return False
+            return not (user_agent and not entry.device_hint)
+
     @staticmethod
     def _default_dns_lookup(ip: str) -> str | None:
         if ip in ("127.0.0.1", "::1"):
@@ -319,6 +330,7 @@ class ClientResolver:
                 entry.request_count += 1
                 if action_id is not None:
                     entry.last_action = action_id
+                self._clients.move_to_end(ip)
                 return
         self.observe(ip, action_id=action_id)
 

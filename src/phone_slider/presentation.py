@@ -639,6 +639,8 @@ def load_deck(
                             pdf_for_thumbs = None
                 if pdf_for_thumbs is not None and not deck._closed.is_set():
                     _render_pdf_thumbnails(pdf_for_thumbs, deck, which=which, run=run)
+                    if deck.thumbs_ready and not deck._closed.is_set():
+                        deck.get_signatures()
             finally:
                 deck.thumbs_loading = False
                 if deck.on_thumbs_ready is not None and not deck._closed.is_set():

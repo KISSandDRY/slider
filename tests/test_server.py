@@ -1454,6 +1454,119 @@ class ServerTests(unittest.TestCase):
         self.assertNotIn("content-encoding", img_headers)
         self.assertEqual(img_body, b"JPGDATA")
 
+    def test_authorize_uses_touch_fast_after_enrichment(self) -> None:
+        from phone_slider.server import ServerState
+
+        cfg = RemoteConfig(
+            host="127.0.0.1",
+            port=0,
+            token="fast-tok",
+            profile="presentation",
+            lock_ip=False,
+        )
+        state = ServerState(config=cfg, backend=MockBackend())
+        try:
+            self.assertTrue(state.authorize("fast-tok", "198.51.100.12", user_agent="Android/Chrome"))
+            for _ in range(40):
+                if state.client_resolver.is_enriched("198.51.100.12", user_agent="Android/Chrome"):
+                    break
+                time.sleep(0.01)
+            self.assertTrue(
+                state.client_resolver.is_enriched("198.51.100.12", user_agent="Android/Chrome")
+            )
+
+            with (
+                patch.object(
+                    state.client_resolver, "observe", wraps=state.client_resolver.observe
+                ) as obs_spy,
+                patch.object(
+                    state.client_resolver, "touch_fast", wraps=state.client_resolver.touch_fast
+                ) as fast_spy,
+            ):
+                for _ in range(5):
+                    self.assertTrue(
+                        state.authorize("fast-tok", "198.51.100.12", user_agent="Android/Chrome")
+                    )
+                self.assertEqual(obs_spy.call_count, 0)
+                self.assertEqual(fast_spy.call_count, 5)
+        finally:
+            state.close()
+
+    def test_live_profile_switching_endpoint_and_sse_sync(self) -> None:
+        # Subscribe to SSE stream to observe real-time "config" broadcast
+        sse_conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+        try:
+            sse_conn.request("GET", f"/{self.token}/api/events")
+            sse_resp = sse_conn.getresponse()
+            self.assertEqual(sse_resp.status, 200)
+            # Drain initial state event
+            while True:
+                line = sse_resp.readline().decode("utf-8")
+                if line == "\n" or line == "\r\n" or not line:
+                    break
+
+            # Invalid profile name fails with 400
+            st, _, bad = self._request(
+                "POST",
+                f"/{self.token}/api/admin/profile",
+                body=json.dumps({"profile": "nonexistent"}).encode(),
+            )
+            self.assertEqual(st, 400)
+            self.assertIn("Unknown profile", json.loads(bad)["error"])
+
+            # Switch presentation -> remote live
+            st, _, body = self._request(
+                "POST",
+                f"/{self.token}/api/admin/profile",
+                body=json.dumps({"profile": "remote"}).encode(),
+            )
+            self.assertEqual(st, 200)
+            res = json.loads(body)
+            self.assertEqual(res["profile"], "remote")
+            self.assertIn("media", res["state"]["available_profiles"])
+
+            # SSE delivers config event with new profile
+            seen_config = False
+            for _ in range(10):
+                line = sse_resp.readline().decode("utf-8").strip()
+                if line == "event: config":
+                    data_line = sse_resp.readline().decode("utf-8").strip()
+                    self.assertEqual(json.loads(data_line.removeprefix("data: "))["profile"], "remote")
+                    seen_config = True
+                    break
+            self.assertTrue(seen_config)
+
+            # /api/config reflects new profile & actions
+            _, _, cfg_raw = self._request("GET", f"/{self.token}/api/config")
+            cfg = json.loads(cfg_raw)
+            self.assertEqual(cfg["profile"], "remote")
+            self.assertTrue(cfg["pointer_mode"])
+            self.assertFalse(cfg["presentation_hud"])
+
+            # Switch remote -> media live and verify media trigger works
+            st, _, body = self._request(
+                "POST",
+                f"/{self.token}/api/admin/profile",
+                body=json.dumps({"profile": "media"}).encode(),
+            )
+            self.assertEqual(st, 200)
+            st_trig, _, _ = self._request("POST", f"/{self.token}/api/trigger/play_pause")
+            self.assertEqual(st_trig, 200)
+            self.assertEqual(self.backend.history[-1], ["media_play_pause"])
+
+            # Switch back to presentation
+            st, _, _ = self._request(
+                "POST",
+                f"/{self.token}/api/admin/profile",
+                body=json.dumps({"profile": "presentation"}).encode(),
+            )
+            self.assertEqual(st, 200)
+            _, _, cfg_back = self._request("GET", f"/{self.token}/api/config")
+            self.assertEqual(json.loads(cfg_back)["profile"], "presentation")
+            self.assertTrue(json.loads(cfg_back)["presentation_hud"])
+        finally:
+            sse_conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()
