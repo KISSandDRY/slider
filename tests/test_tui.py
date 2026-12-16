@@ -388,6 +388,10 @@ class TuiWidgetAndLoopTests(unittest.TestCase):
         self.assertTrue(tui.handle_key("m", clients_count=len(clients), selected_client=clients[1]))
         self.assertEqual(src.muted_calls[-1], ("192.168.1.21", False))
         self.assertTrue(tui.handle_key("x", clients_count=len(clients), selected_client=clients[1]))
+        self.assertIsNotNone(tui.pending_confirm)
+        self.assertEqual(src.banned_calls, [])
+        self.assertTrue(tui.handle_key("y"))
+        self.assertIsNone(tui.pending_confirm)
         self.assertEqual(src.banned_calls[-1], ("192.168.1.21", True))
         clients_frame = _strip_ansi(tui.render_frame(width=100, height=24, snap=src.snap, logs=src.logs))
         self.assertIn("192.168.1.20", clients_frame)
@@ -568,9 +572,64 @@ class TuiWidgetAndLoopTests(unittest.TestCase):
                 parent.removeHandler(file_h)
                 file_h.close()
 
+    def test_confirmation_dialog_for_quit_clear_ban_and_force_commands(self) -> None:
+        src = _FakeSource()
+        tui = PhoneSliderTUI(src, unicode_blocks=True)
+
+        # Pressing 'q' opens confirmation dialog and ignores stray extra 'q'/'ENTER'
+        self.assertTrue(tui.handle_key("q"))
+        self.assertIsNotNone(tui.pending_confirm)
+        self.assertFalse(src.shutdown_called)
+        self.assertFalse(tui.handle_key("q"))
+        self.assertFalse(tui.handle_key("ENTER"))
+        self.assertFalse(src.shutdown_called)
+
+        # Overlay renders cleanly within draw width budget
+        rendered = tui.render_frame(width=80, height=28, snap=src.snap, logs=src.logs)
+        body = rendered.removeprefix("\x1b[H").removesuffix("\x1b[J")
+        for line in body.split("\n"):
+            self.assertLessEqual(_display_width(_strip_ansi(line.removesuffix("\x1b[K"))), 78)
+        plain = _strip_ansi(body.replace("\x1b[K", ""))
+        self.assertIn("Confirm Quit", plain)
+        self.assertIn("[n / Esc] Cancel", plain)
+
+        # Esc cancels cleanly
+        self.assertTrue(tui.handle_key("ESC"))
+        self.assertIsNone(tui.pending_confirm)
+        self.assertIn("cancelled", tui.status_message)
+
+        # Confirming with 'y' shuts down
+        tui.handle_key("q")
+        self.assertTrue(tui.handle_key("y"))
+        self.assertTrue(src.shutdown_called)
+
+        # ':q!' forces exit immediately without confirmation dialog
+        src2 = _FakeSource()
+        tui2 = PhoneSliderTUI(src2, unicode_blocks=False)
+        for ch in [*":q!", "ENTER"]:
+            tui2.handle_key(ch)
+        self.assertIsNone(tui2.pending_confirm)
+        self.assertTrue(src2.shutdown_called)
+
+        # ':unlock' and ':mute all' require confirmation unless forced
+        src3 = _FakeSource()
+        tui3 = PhoneSliderTUI(src3, unicode_blocks=False)
+        for ch in [*":unlock", "ENTER"]:
+            tui3.handle_key(ch)
+        self.assertIsNotNone(tui3.pending_confirm)
+        self.assertFalse(src3.unlocked)
+        tui3.handle_key("y")
+        self.assertTrue(src3.unlocked)
+
+        for ch in [*":mute all", "ENTER"]:
+            tui3.handle_key(ch)
+        self.assertIsNotNone(tui3.pending_confirm)
+        tui3.handle_key("n")
+        self.assertEqual(src3.muted_calls, [])
+
     def test_run_tui_loop_interactive_command_and_detach(self) -> None:
         src = _FakeSource()
-        keys = [*":profile remote", "ENTER", "2", "f", "x", "q"]
+        keys = [*":profile remote", "ENTER", "2", "f", "x", "y", "q", "y"]
         console = _FakeConsole(keys)
         ticks = 0
 

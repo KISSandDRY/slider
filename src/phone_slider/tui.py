@@ -39,6 +39,14 @@ class _TabSpec:
     keys: tuple[str, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class _ConfirmPrompt:
+    title: str
+    message: str
+    confirm_label: str
+    action: Callable[[], str]
+
+
 _TABS: tuple[_TabSpec, ...] = (
     _TabSpec("info", "1 Info/QR", ("1", "i", "I")),
     _TabSpec("logs", "2 Logs", ("2",)),
@@ -224,6 +232,43 @@ def _box_card(
     for line in inner_lines:
         out.append(f"{border_color}{v}{_RESET} {_pad_ansi(line, inner_w)} {border_color}{v}{_RESET}")
     out.append(f"{border_color}{bl}{h * (w - 2)}{br}{_RESET}")
+    return out
+
+
+def _overlay_confirm_dialog(
+    body_lines: list[str],
+    draw_w: int,
+    prompt: _ConfirmPrompt,
+    *,
+    unicode_box: bool,
+) -> list[str]:
+    """Render a crisp centered confirmation dialog box cleanly over *body_lines*."""
+    dialog_w = min(
+        draw_w,
+        max(40, min(68, max(_display_width(prompt.title) + 10, _display_width(prompt.message) + 8))),
+    )
+    inner_w = max(20, dialog_w - 4)
+    msg_rows = _wrap_cells(prompt.message, inner_w)
+    btn_line = (
+        f"{_BG_BADGE_RED}{_BOLD} [y] {prompt.confirm_label} {_RESET}   "
+        f"{_BG_TAB} [n / Esc] Cancel {_RESET}"
+    )
+    dialog_rows = _box_card(
+        prompt.title,
+        [*msg_rows, "", btn_line],
+        dialog_w,
+        unicode_box=unicode_box,
+        border_color=_YELLOW,
+        title_color=_YELLOW,
+    )
+    out = list(body_lines)
+    top_row = max(0, (len(out) - len(dialog_rows)) // 2)
+    left_col = max(0, (draw_w - dialog_w) // 2)
+    margin = " " * left_col
+    for idx, dline in enumerate(dialog_rows):
+        row_idx = top_row + idx
+        if row_idx < len(out):
+            out[row_idx] = _clip_line(margin + dline, draw_w)
     return out
 
 
@@ -685,6 +730,7 @@ class PhoneSliderTUI:
         self.selected_client_idx = 0
         self.command_active = False
         self.search_active = False
+        self.pending_confirm: _ConfirmPrompt | None = None
         self.command_buf = ""
         self.status_message = ""
         self.status_expires_at = 0.0
@@ -754,7 +800,8 @@ class PhoneSliderTUI:
             if cmd in ("help", "h", "?"):
                 return (
                     "Commands: info|qr, logs [lvl], filter <txt>, clients, profile <p>, "
-                    "mute/unmute <ip|all>, ban/unban <ip>, policy <p>, unlock, open, admin, copy, clear, quit"
+                    "mute/unmute <ip|all>, ban/unban <ip>, policy <p>, unlock, wrap|nowrap, "
+                    "open, admin, copy, clear, quit (append '!' to skip confirm)"
                 )
             if cmd in ("info", "qr"):
                 self.view = "info"
@@ -836,7 +883,7 @@ class PhoneSliderTUI:
                 self._detached = True
                 self._should_exit = True
                 return "Detaching TUI (server continues running)."
-            if cmd in ("quit", "exit", "stop"):
+            if cmd in ("q", "quit", "exit", "stop"):
                 self._should_exit = True
                 self.source.request_shutdown()
                 return "Stopping server..."
@@ -847,10 +894,116 @@ class PhoneSliderTUI:
 
         return f"Unknown command {cmd!r}. Type 'help'."
 
+    def _ask_confirm(
+        self,
+        *,
+        title: str,
+        message: str,
+        confirm_label: str,
+        action: Callable[[], str],
+    ) -> bool:
+        self.pending_confirm = _ConfirmPrompt(
+            title=title,
+            message=message,
+            confirm_label=confirm_label,
+            action=action,
+        )
+        return True
+
+    def _run_quit_action(self) -> str:
+        self._should_exit = True
+        self.source.request_shutdown()
+        return "Stopping server..."
+
+    def _submit_command_bar(self, raw_line: str) -> str:
+        """Run `:command` from the interactive prompt, confirming destructive actions unless forced with `!`."""
+        stripped = raw_line.strip().lstrip(":/")
+        if not stripped:
+            return ""
+        try:
+            parts = shlex.split(stripped)
+        except ValueError as exc:
+            return f"Parse error: {exc}"
+        if not parts:
+            return ""
+
+        raw_cmd = parts[0].lower()
+        forced = raw_cmd.endswith("!")
+        cmd = raw_cmd[:-1] if forced else raw_cmd
+        args = parts[1:]
+
+        if not forced:
+            if cmd in ("quit", "q", "exit", "stop"):
+                target_desc = (
+                    "Stop background Phone Slider server and exit?"
+                    if self.source.supports_detach
+                    else "Stop Phone Slider server and disconnect all clients?"
+                )
+                self._ask_confirm(
+                    title="Confirm Stop Server",
+                    message=target_desc,
+                    confirm_label="Stop server",
+                    action=self._run_quit_action,
+                )
+                return ""
+            if cmd == "ban" and args:
+                ip = args[0]
+                self._ask_confirm(
+                    title="Confirm Ban",
+                    message=f"Ban client {ip} and drop its active connections?",
+                    confirm_label="Ban IP",
+                    action=lambda: self.execute_command(f"ban {shlex.quote(ip)}"),
+                )
+                return ""
+            if cmd == "clear":
+                self._ask_confirm(
+                    title="Confirm Clear Logs",
+                    message="Clear all buffered server log entries?",
+                    confirm_label="Clear logs",
+                    action=lambda: self.execute_command("clear"),
+                )
+                return ""
+            if cmd == "mute" and args and args[0].lower() == "all":
+                self._ask_confirm(
+                    title="Confirm Mute All",
+                    message="Mute input from all non-admin connected clients?",
+                    confirm_label="Mute all",
+                    action=lambda: self.execute_command("mute all"),
+                )
+                return ""
+            if cmd == "unlock":
+                self._ask_confirm(
+                    title="Confirm Release IP Lock",
+                    message="Release the current first-device IP lock so another phone can claim it?",
+                    confirm_label="Release lock",
+                    action=lambda: self.execute_command("unlock"),
+                )
+                return ""
+
+        normalized = " ".join([cmd, *(shlex.quote(a) for a in args)])
+        return self.execute_command(normalized)
+
     def handle_key(
         self, key: str, *, clients_count: int = 0, selected_client: dict[str, Any] | None = None
     ) -> bool:
         """Process a single keystroke; return True when an immediate redraw is needed."""
+        if self.pending_confirm is not None:
+            if key in ("y", "Y"):
+                prompt = self.pending_confirm
+                self.pending_confirm = None
+                try:
+                    msg = prompt.action()
+                    if msg:
+                        self.set_toast(msg)
+                except Exception as exc:
+                    self.set_toast(f"Action failed: {exc}")
+                return True
+            if key in ("n", "N", "ESC"):
+                self.pending_confirm = None
+                self.set_toast("Action cancelled.", ttl_s=3.0)
+                return True
+            return False
+
         if self.command_active or self.search_active:
             if key == "ESC":
                 self.command_active = False
@@ -873,7 +1026,7 @@ class PhoneSliderTUI:
                         else "Cleared log search filter."
                     )
                     return True
-                msg = self.execute_command(raw)
+                msg = self._submit_command_bar(raw)
                 if msg:
                     self.set_toast(msg)
                 return True
@@ -926,9 +1079,12 @@ class PhoneSliderTUI:
                 self._detached = True
                 self._should_exit = True
                 return True
-            self._should_exit = True
-            self.source.request_shutdown()
-            return True
+            return self._ask_confirm(
+                title="Confirm Quit",
+                message="Stop Phone Slider server and disconnect all clients?",
+                confirm_label="Stop server",
+                action=self._run_quit_action,
+            )
         if key in ("d", "D") and self.source.supports_detach:
             self._detached = True
             self._should_exit = True
@@ -957,8 +1113,12 @@ class PhoneSliderTUI:
                 self.log_x_offset += 16
                 return True
             if key in ("x", "X"):
-                self.set_toast(self.execute_command("clear"))
-                return True
+                return self._ask_confirm(
+                    title="Confirm Clear Logs",
+                    message="Clear all buffered server log entries?",
+                    confirm_label="Clear logs",
+                    action=lambda: self.execute_command("clear"),
+                )
             if key in ("UP", "k"):
                 self.log_scroll_offset += 1
                 return True
@@ -1006,8 +1166,14 @@ class PhoneSliderTUI:
             if key in ("x", "X") and selected_client and selected_client.get("ip"):
                 ip = str(selected_client["ip"])
                 target_banned = not bool(selected_client.get("banned"))
-                cmd_name = "ban" if target_banned else "unban"
-                self.set_toast(self.execute_command(f"{cmd_name} {ip}"))
+                if target_banned:
+                    return self._ask_confirm(
+                        title="Confirm Ban",
+                        message=f"Ban client {ip} and drop its active connections?",
+                        confirm_label="Ban IP",
+                        action=lambda: self.execute_command(f"ban {ip}"),
+                    )
+                self.set_toast(self.execute_command(f"unban {ip}"))
                 return True
 
         return False
@@ -1093,14 +1259,29 @@ class PhoneSliderTUI:
 
         while len(body_lines) < body_height:
             body_lines.append("")
-        lines.extend(body_lines[:body_height])
+        body_lines = body_lines[:body_height]
+        if self.pending_confirm is not None:
+            body_lines = _overlay_confirm_dialog(
+                body_lines,
+                draw_w,
+                self.pending_confirm,
+                unicode_box=self._unicode,
+            )
+        lines.extend(body_lines)
 
         lines.append(_DIM + (h * draw_w) + _RESET)
         if active_toast:
             lines.append(_clip_line(f"{_YELLOW}{_BOLD}{dot_on} {active_toast}{_RESET}", draw_w))
 
         cursor = "\x1b[7m \x1b[0m"
-        if self.command_active:
+        if self.pending_confirm is not None:
+            lines.append(
+                _clip_line(
+                    f"{_YELLOW}{_BOLD}Confirmation required:{_RESET} [y] {self.pending_confirm.confirm_label} | [n / Esc] Cancel",
+                    draw_w,
+                )
+            )
+        elif self.command_active:
             left_p = f"{_BOLD}{_CYAN}:{_RESET} {self.command_buf}{cursor}"
             right_p = f"{_DIM}Enter Run | Esc Cancel | :help{_RESET}"
             p_gap = draw_w - _ansi_len(left_p) - _ansi_len(right_p)
