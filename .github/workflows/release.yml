@@ -136,7 +136,7 @@ jobs:
         run: |
           BIN_PATH=$(ls dist-bin/phone-slider-* | head -n 1)
           echo "Testing standalone binary: $BIN_PATH"
-          ABS_BIN=$(python -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve())' "$BIN_PATH")
+          ABS_BIN=$(python -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve().as_posix())' "$BIN_PATH" | tr -d '\r')
           (
             cd "${RUNNER_TEMP:-/tmp}"
             VER_OUT=$("$ABS_BIN" --version | tr -d '\r')
