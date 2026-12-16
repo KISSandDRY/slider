@@ -110,6 +110,9 @@ class ServerState:
     event_bus: EventBus = field(default_factory=EventBus)
     trust_store: TrustStore | None = None
     invite_url: str = ""
+    tls_sha256: str = ""
+    ctl_secret: str = ""
+    on_shutdown_requested: Callable[[], None] | None = None
     hotspot_info: dict[str, Any] | None = None
     authorized_ip: str | None = None
     started_at: float = field(default_factory=time.time)
@@ -142,6 +145,8 @@ class ServerState:
     pointer: PointerCoalescer = field(init=False)
 
     def __post_init__(self) -> None:
+        if not self.ctl_secret:
+            self.ctl_secret = secrets.token_urlsafe(32)
         self._actions_by_id = self.config.action_map()
         self.join_policy = self.config.join_policy
         if self.presentation is None:
@@ -691,12 +696,21 @@ class ServerState:
         client_ip: str,
         *,
         user_agent: str = "",
+        ctl_header: str = "",
     ) -> bool:
         """Verify URL token, ban list, join policy, IP lock, and first-admin role."""
         if not token_segment or not secrets.compare_digest(token_segment, self.config.token):
             return False
 
         is_loopback = is_loopback_host(client_ip)
+        if (
+            is_loopback
+            and ctl_header
+            and self.ctl_secret
+            and secrets.compare_digest(ctl_header.strip(), self.ctl_secret)
+        ):
+            return True
+
         with self._ip_lock:
             if client_ip in self._banned_ips:
                 return False
@@ -895,12 +909,35 @@ class ServerState:
         )
         return new_slide
 
-    def is_admin_request(self, client_ip: str, cookie_header: str = "") -> bool:
+    def is_admin_request(
+        self,
+        client_ip: str,
+        cookie_header: str = "",
+        ctl_header: str = "",
+    ) -> bool:
         """Return True when the caller is authorized to access Admin Console endpoints."""
         with self._ip_lock:
             if client_ip in self._banned_ips:
                 return False
+        if (
+            ctl_header
+            and self.ctl_secret
+            and is_loopback_host(client_ip)
+            and secrets.compare_digest(ctl_header.strip(), self.ctl_secret)
+        ):
+            return True
         return self.admin_policy.is_admin_request(client_ip, cookie_header)
+
+    def request_shutdown(self) -> None:
+        """Initiate server shutdown from an authenticated local control request."""
+        self._stop_event.set()
+        cb = self.on_shutdown_requested
+        if cb is not None:
+            threading.Thread(
+                target=cb,
+                name="phone-slider-ctl-shutdown",
+                daemon=True,
+            ).start()
 
     def attempt_admin_login(self, client_ip: str, password: str) -> tuple[bool, int, str]:
         return self.admin_policy.attempt_admin_login(client_ip, password)
@@ -1271,6 +1308,8 @@ class ServerState:
         payload: dict[str, Any] = {
             "version": __version__,
             "platform": sys.platform,
+            "invite_url": self.invite_url,
+            "tls_sha256": self.tls_sha256,
             "profile": self.config.profile,
             "available_profiles": list(PROFILES.keys()),
             "backend": self.backend.name,

@@ -155,6 +155,11 @@ def handle_admin_post(handler: RemoteRequestHandler, tail: list[str], client_ip:
         handler._send_json(HTTPStatus.OK, {"ok": True, "cleared": cleared})
         return
 
+    if tail == ["shutdown"]:
+        handler._send_json(HTTPStatus.OK, {"ok": True, "stopping": True})
+        state.request_shutdown()
+        return
+
     if tail == ["ip-lock", "release"]:
         prev = state.release_ip_lock()
         handler._send_json(

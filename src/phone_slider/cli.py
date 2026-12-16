@@ -13,6 +13,7 @@ import platform
 import shutil
 import signal
 import sys
+import threading
 
 from . import __version__
 from .backends import AVAILABLE_BACKENDS, BackendError, create_backend, detect_backend_name
@@ -30,14 +31,22 @@ from .config import (
     ConfigError,
     build_config,
 )
+from .ctl import CONTROL_SUBCOMMANDS, ctl_main, launch_background_server
 from .firewall import TemporaryFirewallPort, detect_firewall_advice
 from .hotspot import HotspotSession, detect_hotspot_capability, format_wifi_qr_payload
 from .network import detect_local_ip, render_terminal_qr
 from .presentation import DeckError, PresentationDeck, PresentationState, load_deck
 from .server import create_server
+from .session_file import (
+    LocalSessionInfo,
+    remove_session_if_pid,
+    resolve_loopback_connect_host,
+    write_session_file,
+)
 from .tls import TlsConfig, TlsError, prepare_tls_config
 from .tray import detect_tray_capability, run_server_with_tray
 from .trust_store import TrustStore
+from .tui import DirectStateSource, run_tui_loop
 from .window_info import WindowInspector
 
 logger = logging.getLogger(__name__)
@@ -45,9 +54,17 @@ logger = logging.getLogger(__name__)
 
 def build_parser() -> argparse.ArgumentParser:
     """Construct the CLI argument parser."""
+    epilog = (
+        "control subcommands (target the running foreground or --background server):\n"
+        "  status | qr | logs [-f] | clients | profile <name> | mute <ip|all> |\n"
+        "  unmute <ip|all> | ban <ip> | unban <ip> | policy <allow|muted|reject> |\n"
+        "  unlock | attach | stop   (or run 'phone-slider ctl --help')"
+    )
     parser = argparse.ArgumentParser(
         prog="phone-slider",
         description="Turn your phone into a secure Wi-Fi remote control for presentations, media, and shortcuts.",
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument(
@@ -196,6 +213,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="Show a desktop system-tray icon (requires phone-slider[tray]) and QR popup window while keeping terminal logs and control active.",
     )
     parser.add_argument(
+        "-d",
+        "--background",
+        action="store_true",
+        help="Run Phone Slider detached in the background, print the URL/QR code once, and return to the shell prompt.",
+    )
+    parser.add_argument(
+        "--tui",
+        action="store_true",
+        help="Force the interactive terminal UI (Info/QR, Live Logs, Clients, and command prompt).",
+    )
+    parser.add_argument(
+        "--no-tui",
+        "--plain",
+        dest="plain",
+        action="store_true",
+        help="Use classic scrolling console logs instead of the interactive terminal UI.",
+    )
+    parser.add_argument(
+        "--view",
+        choices=("info", "logs", "clients"),
+        default="info",
+        help="Initial interactive terminal UI view (default: info).",
+    )
+    parser.add_argument(
+        "--_daemon-child", dest="daemon_child", action="store_true", help=argparse.SUPPRESS
+    )
+    parser.add_argument(
         "--no-firewall-check",
         action="store_true",
         help="Skip automatic firewall port opening and firewall checks on startup.",
@@ -341,8 +385,12 @@ def _configure_safe_stdio() -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint."""
     _configure_safe_stdio()
+    raw_argv = list(argv) if argv is not None else list(sys.argv[1:])
+    if raw_argv and raw_argv[0] in CONTROL_SUBCOMMANDS:
+        return ctl_main(raw_argv)
+
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
     _configure_logging(level_name=args.log_level, verbose=args.verbose, log_file=args.log_file)
 
     if args.doctor:
@@ -383,6 +431,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         logger.error("Configuration error: %s", exc)
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
+
+    if args.background and not args.daemon_child:
+        return launch_background_server(raw_argv, no_qr=bool(args.no_qr))
 
     deck: PresentationDeck | None = None
     if config.deck_path:
@@ -457,6 +508,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     fw_session: TemporaryFirewallPort | None = None
     hotspot_session: HotspotSession | None = None
     tls_session: TlsConfig | None = None
+    hs_ssid = ""
+    hs_password = ""
+    pid = os.getpid()
+
+    def _shutdown_server_async() -> None:
+        threading.Thread(
+            target=server.shutdown,
+            name="phone-slider-shutdown",
+            daemon=True,
+        ).start()
+
+    server.state.on_shutdown_requested = _shutdown_server_async
 
     def _handle_sigterm(signum: int, frame: object) -> None:
         logger.info("Received SIGTERM; shutting down")
@@ -474,6 +537,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             hs_res = candidate_hs.start()
             if hs_res.started:
                 hotspot_session = candidate_hs
+                hs_ssid = hs_res.ssid
+                hs_password = hs_res.password
                 server.state.hotspot_info = {
                     "ssid": hs_res.ssid,
                     "ap_iface": hs_res.ap_iface,
@@ -508,6 +573,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if tls_session is not None:
                     server.ssl_context = tls_session.create_ssl_context()
                     server.is_tls = True
+                    server.state.tls_sha256 = tls_session.sha256_fingerprint
             except TlsError as exc:
                 logger.error("TLS error: %s", exc)
                 print(f"TLS error: {exc}", file=sys.stderr)
@@ -516,6 +582,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         scheme = "https" if server.is_tls else "http"
         url = f"{scheme}://{display_ip}:{actual_port}/{config.token}/"
         server.state.invite_url = url
+
+        if isinstance(getattr(server.state, "ctl_secret", None), str):
+            with contextlib.suppress(OSError):
+                write_session_file(
+                    LocalSessionInfo(
+                        pid=pid,
+                        host=config.host,
+                        port=actual_port,
+                        connect_host=resolve_loopback_connect_host(config.host),
+                        is_tls=bool(server.is_tls),
+                        tls_sha256=str(getattr(server.state, "tls_sha256", "") or ""),
+                        token=config.token,
+                        ctl_secret=server.state.ctl_secret,
+                        invite_url=url,
+                        profile=config.profile,
+                        admin_mode=config.admin_mode,
+                        started_at=float(getattr(server.state, "started_at", 0.0)),
+                        hotspot=server.state.hotspot_info
+                        if isinstance(getattr(server.state, "hotspot_info", None), dict)
+                        else None,
+                    )
+                )
 
         if not args.no_firewall_check:
             candidate_fw = TemporaryFirewallPort(
@@ -539,41 +627,83 @@ def main(argv: Sequence[str] | None = None) -> int:
                     if fw_result.fallback_message:
                         print(fw_result.fallback_message)
 
-        print("=" * 56)
-        print(f"Phone Slider v{__version__} | Profile: {config.profile} | Backend: {backend.name}")
-        print("=" * 56)
-        print("Open this URL on your phone:")
-        print(f"  {url}")
-        if display_ip == "127.0.0.1" and config.host in ("0.0.0.0", "::", ""):
-            print("Note: Only loopback IP detected; connect to Wi-Fi/hotspot for phone access.")
-        if config.lock_ip:
-            print("Security: URL token + automatic lock to first connected IP.")
-        else:
-            print("Security: URL token only (--no-ip-lock enabled).")
-        if config.admin_mode == "password":
-            print(f"Admin Console: {url}admin (protected by preset admin password)")
-        else:
-            print(f"Admin Console: {url}admin (automatic: host + first connected device)")
-        if tls_session is not None:
-            cert_kind = "ephemeral self-signed" if tls_session.is_self_signed else "custom PEM"
-            print(f"TLS ({cert_kind}): SHA-256 {tls_session.sha256_fingerprint}")
+        is_tty = bool(sys.stdin and sys.stdout and sys.stdin.isatty() and sys.stdout.isatty())
+        use_tui = (not args.plain and not args.daemon_child) and (args.tui or is_tty)
 
-        if not args.no_qr:
-            qr = render_terminal_qr(url)
-            if qr:
-                step_label = "2) Scan to open remote:" if hotspot_session else "Scan QR code:"
-                print(f"\n{step_label}")
-                print(qr)
-
-        print("\nWaiting for connection... Press Ctrl+C to stop.", flush=True)
-        if args.tray:
-            run_server_with_tray(server, remote_url=url)
+        if use_tui:
+            tui_source = DirectStateSource(
+                server,
+                remote_url=url,
+                tls_fingerprint=server.state.tls_sha256,
+                no_qr=bool(args.no_qr),
+                hotspot_ssid=hs_ssid,
+                hotspot_password=hs_password,
+                on_quit=_shutdown_server_async,
+            )
+            if args.tray:
+                run_server_with_tray(
+                    server,
+                    remote_url=url,
+                    main_loop=lambda stop_ev, tick_fn, _quit: run_tui_loop(
+                        tui_source,
+                        initial_view=args.view,
+                        stop_event=stop_ev,
+                        tick_fn=tick_fn,
+                    ),
+                )
+            else:
+                server_thread = threading.Thread(
+                    target=server.serve_forever,
+                    name="phone-slider-http",
+                    daemon=True,
+                )
+                server_thread.start()
+                try:
+                    run_tui_loop(
+                        tui_source,
+                        initial_view=args.view,
+                        stop_event=server.state._stop_event,
+                    )
+                finally:
+                    _shutdown_server_async()
+                    server_thread.join(timeout=2.0)
         else:
-            server.serve_forever()
+            print("=" * 56)
+            print(f"Phone Slider v{__version__} | Profile: {config.profile} | Backend: {backend.name}")
+            print("=" * 56)
+            print("Open this URL on your phone:")
+            print(f"  {url}")
+            if display_ip == "127.0.0.1" and config.host in ("0.0.0.0", "::", ""):
+                print("Note: Only loopback IP detected; connect to Wi-Fi/hotspot for phone access.")
+            if config.lock_ip:
+                print("Security: URL token + automatic lock to first connected IP.")
+            else:
+                print("Security: URL token only (--no-ip-lock enabled).")
+            if config.admin_mode == "password":
+                print(f"Admin Console: {url}admin (protected by preset admin password)")
+            else:
+                print(f"Admin Console: {url}admin (automatic: host + first connected device)")
+            if tls_session is not None:
+                cert_kind = "ephemeral self-signed" if tls_session.is_self_signed else "custom PEM"
+                print(f"TLS ({cert_kind}): SHA-256 {tls_session.sha256_fingerprint}")
+
+            if not args.no_qr:
+                qr = render_terminal_qr(url)
+                if qr:
+                    step_label = "2) Scan to open remote:" if hotspot_session else "Scan QR code:"
+                    print(f"\n{step_label}")
+                    print(qr)
+
+            print("\nWaiting for connection... Press Ctrl+C to stop.", flush=True)
+            if args.tray:
+                run_server_with_tray(server, remote_url=url)
+            else:
+                server.serve_forever()
     except KeyboardInterrupt:
         print("\nShutting down Phone Slider...")
     finally:
         signal.signal(signal.SIGTERM, previous_sigterm)
+        remove_session_if_pid(pid)
         server.state.close()
         server.server_close()
         backend.stop()

@@ -182,7 +182,12 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             logger.warning("Rejected unauthorized %s %s from %s", self.command, raw_path, client_ip)
             self._send_forbidden(send_body=send_body)
             return None
-        if not self.server.state.authorize(segments[0], client_ip, user_agent=user_agent):
+        if not self.server.state.authorize(
+            segments[0],
+            client_ip,
+            user_agent=user_agent,
+            ctl_header=self.headers.get("X-Phone-Slider-Ctl", ""),
+        ):
             if not self.server.state.has_valid_token(segments[0]):
                 self.server.state.record_token_failure(client_ip)
             logger.warning("Rejected unauthorized %s %s from %s", self.command, raw_path, client_ip)
@@ -307,7 +312,12 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         )
 
     def _require_admin(self, *, send_body: bool = True) -> bool:
-        if self.server.state.is_admin_request(self.client_address[0], self.headers.get("Cookie", "")):
+        ctl_hdr = self.headers.get("X-Phone-Slider-Ctl", "")
+        if self.server.state.is_admin_request(
+            self.client_address[0],
+            self.headers.get("Cookie", ""),
+            ctl_hdr,
+        ):
             return True
         self._send_json(
             HTTPStatus.FORBIDDEN,
@@ -904,22 +914,28 @@ def create_server(
     backend: InputBackend,
     *,
     on_client_locked: Callable[[str], None] | None = None,
+    on_shutdown_requested: Callable[[], None] | None = None,
     presentation: PresentationState | None = None,
     window_inspector: WindowInspector | None = None,
     preview_cache: PreviewCache | None = None,
     ssl_context: ssl.SSLContext | None = None,
     trust_store: TrustStore | None = None,
     invite_url: str = "",
+    ctl_secret: str = "",
+    tls_sha256: str = "",
 ) -> PhoneSliderHTTPServer:
     """Create a configured ``PhoneSliderHTTPServer`` instance."""
     state = ServerState(
         config=config,
         backend=backend,
         on_client_locked=on_client_locked,
+        on_shutdown_requested=on_shutdown_requested,
         presentation=presentation,
         window_inspector=window_inspector or WindowInspector(),
         preview_cache=preview_cache,
         trust_store=trust_store,
         invite_url=invite_url,
+        ctl_secret=ctl_secret,
+        tls_sha256=tls_sha256,
     )
     return PhoneSliderHTTPServer((config.host, config.port), state, ssl_context=ssl_context)
