@@ -32,8 +32,13 @@ from .config import (
     build_config,
 )
 from .ctl import CONTROL_SUBCOMMANDS, ctl_main, launch_background_server
-from .firewall import TemporaryFirewallPort, detect_firewall_advice
-from .hotspot import HotspotSession, detect_hotspot_capability, format_wifi_qr_payload
+from .firewall import TemporaryFirewallPort, configure_server_firewall, detect_firewall_advice
+from .hotspot import (
+    HotspotSession,
+    detect_hotspot_capability,
+    format_wifi_qr_payload,
+    start_hotspot_with_logging,
+)
 from .log_buffer import LogBufferHandler
 from .network import detect_local_ip, render_terminal_qr
 from .presentation import DeckError, PresentationDeck, PresentationState, load_deck
@@ -520,7 +525,7 @@ def _main_with_parsed_args(
             config,
             backend,
             on_client_locked=(
-                None if use_tui else (lambda tag: print(f"[SECURE] Remote locked to device: {tag}"))
+                None if use_tui else (lambda tag: print(f"Remote locked to device: {tag}"))
             ),
             presentation=presentation_state,
             window_inspector=window_inspector,
@@ -562,13 +567,12 @@ def _main_with_parsed_args(
     previous_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
     try:
         if args.hotspot:
-            logger.info("[HOTSPOT] Starting temporary Wi-Fi hotspot with internet passthrough...")
             candidate_hs = HotspotSession(
                 ssid=args.hotspot_ssid,
                 password=args.hotspot_password,
                 ifname=args.hotspot_ifname,
             )
-            hs_res = candidate_hs.start()
+            hs_res = start_hotspot_with_logging(candidate_hs)
             if hs_res.started:
                 hotspot_session = candidate_hs
                 hs_ssid = hs_res.ssid
@@ -583,15 +587,9 @@ def _main_with_parsed_args(
                     display_ip = hs_res.ap_ip
                 if hs_res.ap_iface:
                     fw_iface = hs_res.ap_iface
-                logger.info(
-                    "[HOTSPOT] Active SSID: %r | AP IP: %s | Passthrough: %s",
-                    hs_res.ssid,
-                    display_ip,
-                    hs_res.passthrough,
-                )
                 if not use_tui:
                     print(
-                        f"[HOTSPOT] Active SSID: {hs_res.ssid!r} | Password: {hs_res.password!r} | AP IP: {display_ip}"
+                        f"Hotspot active SSID: {hs_res.ssid!r} | Password: {hs_res.password!r} | AP IP: {display_ip}"
                     )
                     if not args.no_qr and hs_res.ssid:
                         wifi_qr = render_terminal_qr(
@@ -600,10 +598,6 @@ def _main_with_parsed_args(
                         if wifi_qr:
                             print("\n1) Scan to join Wi-Fi hotspot:")
                             print(wifi_qr)
-            else:
-                logger.warning("[HOTSPOT] Could not start hotspot (%s).", hs_res.reason)
-                if hs_res.fallback_advice:
-                    logger.warning("[HOTSPOT] Tip: %s", hs_res.fallback_advice)
 
         if config.tls or config.tls_cert:
             try:
@@ -617,12 +611,6 @@ def _main_with_parsed_args(
                     server.ssl_context = tls_session.create_ssl_context()
                     server.is_tls = True
                     server.state.tls_sha256 = tls_session.sha256_fingerprint
-                    cert_kind = "ephemeral self-signed" if tls_session.is_self_signed else "custom PEM"
-                    logger.info(
-                        "[TLS] Enabled (%s) SHA-256=%s",
-                        cert_kind,
-                        tls_session.sha256_fingerprint,
-                    )
             except TlsError as exc:
                 logger.error("TLS error: %s", exc)
                 print(f"TLS error: {exc}", file=sys.stderr)
@@ -631,64 +619,21 @@ def _main_with_parsed_args(
         scheme = "https" if server.is_tls else "http"
         url = f"{scheme}://{display_ip}:{actual_port}/{config.token}/"
         server.state.invite_url = url
+        _persist_runtime_session(
+            server=server,
+            config=config,
+            pid=pid,
+            actual_port=actual_port,
+            invite_url=url,
+        )
 
-        if isinstance(getattr(server.state, "ctl_secret", None), str):
-            with contextlib.suppress(OSError):
-                write_session_file(
-                    LocalSessionInfo(
-                        pid=pid,
-                        host=config.host,
-                        port=actual_port,
-                        connect_host=resolve_loopback_connect_host(config.host),
-                        is_tls=bool(server.is_tls),
-                        tls_sha256=str(getattr(server.state, "tls_sha256", "") or ""),
-                        token=config.token,
-                        ctl_secret=server.state.ctl_secret,
-                        invite_url=url,
-                        profile=config.profile,
-                        admin_mode=config.admin_mode,
-                        started_at=float(getattr(server.state, "started_at", 0.0)),
-                        hotspot=server.state.hotspot_info
-                        if isinstance(getattr(server.state, "hotspot_info", None), dict)
-                        else None,
-                    )
-                )
-
-        if args.no_firewall_check:
-            logger.info("[FIREWALL] Automatic check skipped (--no-firewall-check).")
-        else:
-            candidate_fw = TemporaryFirewallPort(
-                config.host,
-                actual_port,
-                default_iface=fw_iface,
-            )
-            advice = candidate_fw.detect()
-            if advice is None:
-                logger.info("[FIREWALL] No active local firewall detected for TCP port %d.", actual_port)
-            else:
-                logger.info(
-                    "[FIREWALL] Detected %s; requesting temporary access for TCP port %d...",
-                    advice.manager,
-                    actual_port,
-                )
-                fw_result = candidate_fw.open(advice)
-                if fw_result.opened and fw_result.manager:
-                    fw_session = candidate_fw
-                    logger.info(
-                        "[FIREWALL] Temporarily opened TCP port %d (%s); will remove on exit.",
-                        actual_port,
-                        fw_result.manager,
-                    )
-                elif not fw_result.opened:
-                    logger.warning(
-                        "[FIREWALL] Could not auto-open port %d (%s).",
-                        actual_port,
-                        fw_result.reason,
-                    )
-                    if fw_result.fallback_message:
-                        for tip_line in fw_result.fallback_message.splitlines():
-                            if tip_line.strip():
-                                logger.warning("[FIREWALL] %s", tip_line.rstrip())
+        candidate_fw = (
+            None
+            if args.no_firewall_check
+            else TemporaryFirewallPort(config.host, actual_port, default_iface=fw_iface)
+        )
+        if configure_server_firewall(candidate_fw, actual_port, skip=bool(args.no_firewall_check)):
+            fw_session = candidate_fw
 
         logger.info(
             "Server listening on %s (profile=%s, backend=%s, ip_lock=%s, admin=%s)",
@@ -737,33 +682,15 @@ def _main_with_parsed_args(
                     _shutdown_server_async()
                     server_thread.join(timeout=2.0)
         else:
-            print("=" * 56)
-            print(f"Phone Slider v{__version__} | Profile: {config.profile} | Backend: {backend.name}")
-            print("=" * 56)
-            print("Open this URL on your phone:")
-            print(f"  {url}")
-            if display_ip == "127.0.0.1" and config.host in ("0.0.0.0", "::", ""):
-                print("Note: Only loopback IP detected; connect to Wi-Fi/hotspot for phone access.")
-            if config.lock_ip:
-                print("Security: URL token + automatic lock to first connected IP.")
-            else:
-                print("Security: URL token only (--no-ip-lock enabled).")
-            if config.admin_mode == "password":
-                print(f"Admin Console: {url}admin (protected by preset admin password)")
-            else:
-                print(f"Admin Console: {url}admin (automatic: host + first connected device)")
-            if tls_session is not None:
-                cert_kind = "ephemeral self-signed" if tls_session.is_self_signed else "custom PEM"
-                print(f"TLS ({cert_kind}): SHA-256 {tls_session.sha256_fingerprint}")
-
-            if not args.no_qr:
-                qr = render_terminal_qr(url)
-                if qr:
-                    step_label = "2) Scan to open remote:" if hotspot_session else "Scan QR code:"
-                    print(f"\n{step_label}")
-                    print(qr)
-
-            print("\nWaiting for connection... Press Ctrl+C to stop.", flush=True)
+            _print_plain_banner(
+                config=config,
+                backend_name=backend.name,
+                url=url,
+                display_ip=display_ip,
+                tls_session=tls_session,
+                hotspot_active=hotspot_session is not None,
+                no_qr=bool(args.no_qr),
+            )
             if args.tray:
                 run_server_with_tray(server, remote_url=url)
             else:
@@ -780,10 +707,84 @@ def _main_with_parsed_args(
             tls_session.cleanup()
         if fw_session is not None and not fw_session.close():
             print(
-                f"[FIREWALL] Note: could not auto-remove temporary port {actual_port}; "
+                f"Note: could not auto-remove temporary firewall port {actual_port}; "
                 "it will clear on firewall reload/reboot."
             )
         if hotspot_session is not None and not hotspot_session.stop():
-            print("[HOTSPOT] Note: could not automatically tear down the temporary hotspot.")
+            print("Note: could not automatically tear down the temporary hotspot.")
 
     return 0
+
+
+def _persist_runtime_session(
+    *,
+    server: object,
+    config: object,
+    pid: int,
+    actual_port: int,
+    invite_url: str,
+) -> None:
+    """Persist runtime local session metadata when real server state is active."""
+    state = getattr(server, "state", None)
+    ctl_secret = getattr(state, "ctl_secret", None)
+    if not isinstance(ctl_secret, str):
+        return
+    hs_info = getattr(state, "hotspot_info", None)
+    with contextlib.suppress(OSError):
+        write_session_file(
+            LocalSessionInfo(
+                pid=pid,
+                host=getattr(config, "host", "0.0.0.0"),
+                port=actual_port,
+                connect_host=resolve_loopback_connect_host(getattr(config, "host", "0.0.0.0")),
+                is_tls=bool(getattr(server, "is_tls", False)),
+                tls_sha256=str(getattr(state, "tls_sha256", "") or ""),
+                token=getattr(config, "token", ""),
+                ctl_secret=ctl_secret,
+                invite_url=invite_url,
+                profile=getattr(config, "profile", "presentation"),
+                admin_mode=getattr(config, "admin_mode", "first"),
+                started_at=float(getattr(state, "started_at", 0.0)),
+                hotspot=hs_info if isinstance(hs_info, dict) else None,
+            )
+        )
+
+
+def _print_plain_banner(
+    *,
+    config: object,
+    backend_name: str,
+    url: str,
+    display_ip: str,
+    tls_session: TlsConfig | None,
+    hotspot_active: bool,
+    no_qr: bool,
+) -> None:
+    """Print startup banner, security summary, and QR code for plain console runs."""
+    print("=" * 56)
+    print(f"Phone Slider v{__version__} | Profile: {config.profile} | Backend: {backend_name}")  # type: ignore[attr-defined]
+    print("=" * 56)
+    print("Open this URL on your phone:")
+    print(f"  {url}")
+    if display_ip == "127.0.0.1" and getattr(config, "host", "") in ("0.0.0.0", "::", ""):
+        print("Note: Only loopback IP detected; connect to Wi-Fi/hotspot for phone access.")
+    if getattr(config, "lock_ip", True):
+        print("Security: URL token + automatic lock to first connected IP.")
+    else:
+        print("Security: URL token only (--no-ip-lock enabled).")
+    if getattr(config, "admin_mode", "first") == "password":
+        print(f"Admin Console: {url}admin (protected by preset admin password)")
+    else:
+        print(f"Admin Console: {url}admin (automatic: host + first connected device)")
+    if tls_session is not None:
+        cert_kind = "ephemeral self-signed" if tls_session.is_self_signed else "custom PEM"
+        print(f"TLS ({cert_kind}): SHA-256 {tls_session.sha256_fingerprint}")
+
+    if not no_qr:
+        qr = render_terminal_qr(url)
+        if qr:
+            step_label = "2) Scan to open remote:" if hotspot_active else "Scan QR code:"
+            print(f"\n{step_label}")
+            print(qr)
+
+    print("\nWaiting for connection... Press Ctrl+C to stop.", flush=True)

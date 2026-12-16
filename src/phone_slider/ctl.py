@@ -18,6 +18,7 @@ import time
 from typing import IO, Any
 
 from .config import PROFILE_ALIASES
+from .log_buffer import LOG_LEVELS
 from .network import render_terminal_qr
 from .session_file import (
     LocalSessionInfo,
@@ -414,7 +415,7 @@ def build_ctl_parser() -> argparse.ArgumentParser:
     p_logs.add_argument("--tail", type=int, default=50, help="Initial entries to show (default: 50).")
     p_logs.add_argument(
         "--level",
-        choices=("ALL", "DEBUG", "INFO", "WARNING", "ERROR"),
+        choices=LOG_LEVELS,
         default="ALL",
         help="Minimum log level filter.",
     )

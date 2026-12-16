@@ -17,8 +17,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Security policy & threat-model documentation in `SECURITY.md`.
 
 ### Changed
+- Centralized `LOG_LEVELS` / `LOG_LEVEL_BADGES` in `log_buffer.py`, tab registry `_TABS` in `tui.py`, JSON/error validation helpers in `admin_routes.py`, and module-owned structured logging in `firewall.py`, `hotspot.py`, and `tls.py` (removing hardcoded component prefixes and repetitive handler boilerplate).
 - Modularized backend architecture cleanly across `deck_parsers.py`, `deck_discovery.py`, `admin_policy.py`, `presence.py`, `pointer_worker.py`, `admin_routes.py`, and `ws_handler.py`, keeping `ServerState`, `PresentationState`, and `RemoteRequestHandler` cohesive and backwards-compatible.
 - Split frontend UI into `web/tokens.css`, `web/presenter.css`, `web/admin_status.js`, `web/admin_clients.js`, and `web/admin_logs.js` (removing duplicate CSS rules).
+
+### Fixed
+- Fixed host-local connections (`127.0.0.1` or the host machine's own LAN/AP interface IP) claiming `authorized_ip` or `admin_ip` when opened before scanning the phone QR code, which previously caused phones to receive `403 Forbidden`.
+- Fixed 2-column TUI right-edge overflow and Unicode East Asian / wide-character border shifts (`.help`, top tab arrows, and right card borders) across terminal emulators.
 
 ### Performance
 - Added bounded LRU disk cache for rendered `.pptx`/`.odp`/`.pdf` slide thumbnails and visual signatures under XDG Cache / `LOCALAPPDATA` keyed by `(path, mtime_ns, size)`.

@@ -8,6 +8,22 @@ import threading
 import time
 from typing import Any
 
+LOG_LEVEL_VALUES: dict[str, int] = {
+    "ALL": logging.NOTSET,
+    "INFO": logging.INFO,
+    "WARNING": logging.WARNING,
+    "ERROR": logging.ERROR,
+    "DEBUG": logging.DEBUG,
+}
+LOG_LEVELS: tuple[str, ...] = tuple(LOG_LEVEL_VALUES.keys())
+LOG_LEVEL_BADGES: dict[str, str] = {
+    "ALL": "ALL",
+    "INFO": "INF",
+    "WARNING": "WRN",
+    "ERROR": "ERR",
+    "DEBUG": "DBG",
+}
+
 
 class LogBufferHandler(logging.Handler):
     """Captures recent ``phone_slider`` log records for live inspection in the Admin Console."""
@@ -52,14 +68,7 @@ class LogBufferHandler(logging.Handler):
         limit: int = 200,
     ) -> tuple[list[dict[str, Any]], int]:
         """Return buffered entries with ``seq > since`` meeting *min_level*, plus latest seq."""
-        level_map = {
-            "ALL": logging.NOTSET,
-            "DEBUG": logging.DEBUG,
-            "INFO": logging.INFO,
-            "WARNING": logging.WARNING,
-            "ERROR": logging.ERROR,
-        }
-        threshold = level_map.get(min_level.upper(), logging.NOTSET)
+        threshold = LOG_LEVEL_VALUES.get(min_level.upper(), logging.NOTSET)
         capped = max(1, min(400, limit))
         with self._lock:
             latest = self._seq

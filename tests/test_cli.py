@@ -120,9 +120,11 @@ class CliTests(unittest.TestCase):
         self.assertEqual(len(captured_buffers), 1)
         entries, _ = captured_buffers[0].snapshot(since=0, min_level="ALL", limit=200)
         joined = "\n".join(str(e["message"]) for e in entries)
-        self.assertIn("[FIREWALL] Detected firewalld", joined)
+        self.assertIn("Detected firewalld", joined)
         self.assertIn("sudo firewall-cmd --zone=home --add-port=0/tcp", joined)
         self.assertIn("Server listening on http://127.0.0.1:", joined)
+        fw_entries = [e for e in entries if e.get("logger") == "firewall"]
+        self.assertGreaterEqual(len(fw_entries), 3)
         self.assertEqual(len(pkg_logger.handlers), len(handlers_before))
 
 

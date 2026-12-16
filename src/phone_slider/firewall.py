@@ -445,3 +445,41 @@ class TemporaryFirewallPort:
         except (OSError, subprocess.SubprocessError) as exc:
             logger.warning("Failed to remove temporary firewall port: %s", exc)
             return False
+
+
+def configure_server_firewall(
+    firewall: TemporaryFirewallPort | None,
+    port: int,
+    *,
+    skip: bool = False,
+) -> bool:
+    """Detect and open a temporary firewall port with structured logging on ``firewall``."""
+    if skip or firewall is None:
+        logger.info("Automatic firewall check skipped (--no-firewall-check).")
+        return False
+
+    advice = firewall.detect()
+    if advice is None:
+        logger.info("No active local firewall detected for TCP port %d.", port)
+        return False
+
+    logger.info(
+        "Detected %s; requesting temporary access for TCP port %d...",
+        advice.manager,
+        port,
+    )
+    res = firewall.open(advice)
+    if res.opened and res.manager:
+        logger.info(
+            "Temporarily opened TCP port %d (%s); will remove on exit.",
+            port,
+            res.manager,
+        )
+        return True
+    if not res.opened:
+        logger.warning("Could not auto-open port %d (%s).", port, res.reason)
+        if res.fallback_message:
+            for tip_line in res.fallback_message.splitlines():
+                if tip_line.strip():
+                    logger.warning("%s", tip_line.rstrip())
+    return False

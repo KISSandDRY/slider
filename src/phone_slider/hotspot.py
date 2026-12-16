@@ -692,3 +692,21 @@ class HotspotSession:
             return res.returncode == 0
         except (OSError, subprocess.SubprocessError):
             return False
+
+
+def start_hotspot_with_logging(session: HotspotSession) -> HotspotStartResult:
+    """Start *session* and emit structured lifecycle messages on the ``hotspot`` logger."""
+    logger.info("Starting temporary Wi-Fi hotspot with internet passthrough...")
+    res = session.start()
+    if res.started:
+        logger.info(
+            "Active hotspot SSID=%r | AP_IP=%s | Passthrough=%s",
+            res.ssid,
+            res.ap_ip,
+            res.passthrough,
+        )
+    else:
+        logger.warning("Could not start hotspot (%s).", res.reason)
+        if res.fallback_advice:
+            logger.warning("Tip: %s", res.fallback_advice)
+    return res

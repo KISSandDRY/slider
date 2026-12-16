@@ -8,12 +8,15 @@ import contextlib
 from dataclasses import dataclass
 import hashlib
 import ipaddress
+import logging
 import os
 from pathlib import Path
 import shutil
 import ssl
 import subprocess
 import tempfile
+
+logger = logging.getLogger(__name__)
 
 
 class TlsError(Exception):
@@ -111,6 +114,7 @@ def prepare_tls_config(
             sha256_fingerprint=fp,
         )
         cfg.create_ssl_context()
+        logger.info("TLS enabled (custom PEM) SHA-256=%s", fp)
         return cfg
 
     if not tls_enabled:
@@ -170,6 +174,7 @@ def prepare_tls_config(
             _temp_dir=temp_dir,
         )
         cfg.create_ssl_context()
+        logger.info("TLS enabled (ephemeral self-signed) SHA-256=%s", fp)
         return cfg
     except Exception:
         temp_dir.cleanup()
