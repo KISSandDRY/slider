@@ -21,6 +21,7 @@ from phone_slider.tui import (
     DirectStateSource,
     PhoneSliderTUI,
     _ConsoleIO,
+    _display_width,
     _SilencedStreamHandlers,
     _strip_ansi,
     run_tui_loop,
@@ -490,6 +491,25 @@ class TuiWidgetAndLoopTests(unittest.TestCase):
         self.assertEqual(tui.selected_client_idx, 1)
         self.assertTrue(tui.handle_key("g", clients_count=2))
         self.assertEqual(tui.selected_client_idx, 0)
+
+    def test_frame_width_never_exceeds_margin_and_handles_wide_chars(self) -> None:
+        src = _FakeSource()
+        src.snap["window"] = {"title": "日本語タイトル 🔥 Test Deck"}
+        tui = PhoneSliderTUI(src, unicode_blocks=True)
+        tui.command_active = True
+        tui.command_buf = "help"
+        rendered = tui.render_frame(width=80, height=32, snap=src.snap, logs=src.logs)
+        body = rendered.removeprefix("\x1b[H").removesuffix("\x1b[J")
+        for raw_line in body.split("\n"):
+            visible = _strip_ansi(raw_line.removesuffix("\x1b[K"))
+            self.assertLessEqual(
+                _display_width(visible),
+                78,
+                f"Line overflowed 2-col safety cushion at width=80: {visible!r}",
+            )
+        plain = _strip_ansi(body.replace("\x1b[K", ""))
+        self.assertIn(":help", plain)
+        self.assertIn("< h/Left  Tabs  l/Right >", plain)
 
     def test_silenced_stream_handlers_preserves_file_handler(self) -> None:
         lg = logging.getLogger("phone_slider.test_silence")
