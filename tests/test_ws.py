@@ -15,12 +15,12 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider.backends.mock import MockBackend
-from phone_slider.config import RemoteConfig
-from phone_slider.preview import PreviewCache, encode_rgb24_bmp
-from phone_slider.server import create_server
-from phone_slider.window_info import WindowInfo
-from phone_slider.ws import (
+from slider.backends.mock import MockBackend
+from slider.config import RemoteConfig
+from slider.preview import PreviewCache, encode_rgb24_bmp
+from slider.server import create_server
+from slider.window_info import WindowInfo
+from slider.ws import (
     OP_BINARY,
     OP_CLOSE,
     OP_CONT,
@@ -99,7 +99,7 @@ class WebSocketTests(unittest.TestCase):
     def test_server_websocket_streaming_coalescing_and_unicode_typing(self) -> None:
         token = "ws-secret-tok"
         backend = MockBackend()
-        cfg = RemoteConfig(host="127.0.0.1", port=0, token=token, profile="remote", lock_ip=False)
+        cfg = RemoteConfig(host="127.0.0.1", port=0, token=token, mode="remote", lock_ip=False)
         server = create_server(cfg, backend)
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -251,7 +251,7 @@ class WebSocketTests(unittest.TestCase):
             host="127.0.0.1",
             port=0,
             token=token,
-            profile="remote",
+            mode="remote",
             lock_ip=False,
         )
         # Generate two visually distinct 16x16 BMP frames so change detection triggers

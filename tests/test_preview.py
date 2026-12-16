@@ -11,8 +11,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider import preview as preview_mod
-from phone_slider.preview import (
+from slider import preview as preview_mod
+from slider.preview import (
     PreviewCache,
     capture_window_preview,
     compute_signatures_from_image,
@@ -20,7 +20,7 @@ from phone_slider.preview import (
     encode_rgb24_bmp,
     ncc_similarity,
 )
-from phone_slider.window_info import WindowInfo
+from slider.window_info import WindowInfo
 
 
 class PreviewTests(unittest.TestCase):
@@ -121,7 +121,7 @@ class PreviewTests(unittest.TestCase):
         self.assertLess(ncc_similarity(top_sig[0], right_sig[0]), 0.3)
 
     def test_capture_x11_macos_and_pnm_decoder(self) -> None:
-        from phone_slider.preview import decode_grayscale_grid
+        from slider.preview import decode_grayscale_grid
 
         with patch.dict("os.environ", {"DISPLAY": ":0", "WAYLAND_DISPLAY": ""}, clear=False):
             res = capture_window_preview(

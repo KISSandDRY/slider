@@ -11,7 +11,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider.events import EventBus
+from slider.events import EventBus
 
 
 class EventBusTests(unittest.TestCase):

@@ -1,4 +1,4 @@
-# Phone Slider
+# Slider
 
 A lightweight, secure, cross-platform Wi-Fi remote control that turns your phone's browser into a remote for presentations, media playback, touchpad mouse control, or custom keyboard shortcuts — built with the Python standard library so it works out of the box without installing extra packages.
 
@@ -9,12 +9,12 @@ A lightweight, secure, cross-platform Wi-Fi remote control that turns your phone
   - **Linux (Wayland):** Uses `ydotool` and **automatically starts & cleans up `ydotoold`** in the background when no daemon is running — no extra terminal window required. Also supports `wtype` as an option.
   - **Linux (X11):** Uses `xdotool`.
   - **macOS:** Uses native CoreGraphics `CGEvent` via `ctypes` (with `osascript` fallback for media/volume keys).
-- **Rich Presentation Mode (`presentation` profile):**
+- **Rich Presentation Mode (`presentation` mode):**
   - Displays the active presentation window title, mini app icon, **event-driven live slide preview** (`Preview` toggle + `↻` refresh when presenting; captured on slide/window changes via SSE + `ETag` caching using `grim` on Wayland, `import` on X11, built-in `BitBlt` on Windows, or `screencapture` on macOS, plus synced Black Screen state), and a dynamic slide counter (`Slide X` or `Slide X / Y` auto-discovered from LibreOffice, OnlyOffice, PowerPoint COM, PDF viewers, or browser titles).
   - Swipe up (or tap **All Slides** / **Notes**) to open the unified **All Slides & Speaker Notes** drawer, swipe left/right between the thumbnail grid and private `.pptx`/`.odp` speaker notes, and swipe down on mobile touch devices to open a slide-down **Laser Pointer** touchpad (swipe up to close).
   - **Automatic Tablet / Landscape Presenter Stage:** On wide/tablet screens (`>= 768×520`), `presentation` mode automatically switches to a 3-pane cockpit showing **Current Slide**, **Next Slide**, and scrollable **Speaker Notes** side-by-side without affecting mobile layouts.
-  - **Persistent Deck Disk Cache & Zero-Idle Background Watcher:** Rendered `.pptx`/`.odp`/`.pdf` thumbnails and visual sync signatures are cached in a bounded LRU folder (`~/.cache/phone_slider/decks` / `%LOCALAPPDATA%\phone_slider\Cache\decks`) keyed by file timestamp and size, and the desktop polling loop sleeps with zero wakeups when no client UI is connected.
-- **Desktop Remote Mode (`remote` profile, alias `touchpad`):**
+  - **Persistent Deck Disk Cache & Zero-Idle Background Watcher:** Rendered `.pptx`/`.odp`/`.pdf` thumbnails and visual sync signatures are cached in a bounded LRU folder (`~/.cache/slider/decks` / `%LOCALAPPDATA%\slider\Cache\decks`) keyed by file timestamp and size, and the desktop polling loop sleeps with zero wakeups when no client UI is connected.
+- **Desktop Remote Mode (`remote` mode, alias `touchpad`):**
   - Turn your phone screen into a full wireless desktop remote with a large touchpad (low-latency WebSocket + direct kernel `/dev/uinput` mouse streaming on Linux, adaptive binary WebSocket live preview frames during active touch gestures, cursor movement, tap-to-click, two-finger scroll/right-click, **Natural / Regular scroll toggle** via `--scroll-mode`, adjustable persisted cursor speed, and physical click buttons), a **pop-out mobile keyboard** (`⌨ Keys` for multilingual Android/iOS soft-keyboard typing and shortcut chips like `Ctrl+C`/`Alt+Tab`), and quick volume/media/escape controls.
 - **Admin Console & Live Telemetry (`/<token>/admin`):**
   - Logs client IP, hostname (non-blocking DNS + DHCP lease lookup), MAC address (ARP/neighbor table), live online/left presence, and device/browser hint, plus a filterable/searchable in-memory server log stream with `.log` export and a **Share QR** invite card.
@@ -23,29 +23,29 @@ A lightweight, secure, cross-platform Wi-Fi remote control that turns your phone
 - **Optional LAN HTTPS/WSS (`--tls` / `--tls-cert` / `--tls-key`):**
   - Pass `--tls` for an automatic per-session self-signed ECDSA certificate via `openssl` (encrypts LAN HTTP/WebSockets and unlocks mobile `wakeLock`), or pass `--tls-cert` & `--tls-key` to use an existing Let's Encrypt, `mkcert`, or custom CA certificate cleanly.
 - **General & Customizable:**
-  - Built-in profiles: `presentation` (default), `remote` (alias `touchpad`), `simple`, `media`, and `navigation`.
+  - Built-in modes: `presentation` (default), `remote` (alias `touchpad`), `simple`, `media`, and `navigation`.
   - Custom `.toml` or `.json` layouts with custom buttons, colors, icons, sizes, and key combinations (e.g. `["ctrl", "f5"]`).
 - **Mobile-first Web UI:**
   - Responsive touch buttons, swipe left/right/up gestures, haptic vibration, connection status indicator, and screen wake lock.
 - **Security & Privacy:**
   - Random per-session URL token verified with constant-time comparison (`secrets.compare_digest`), automatic first-device IP lock (optional `--no-ip-lock`), Origin-checked WebSockets, optional `--tls` HTTPS/WSS, and session-scoped firewall rules — see [SECURITY.md](SECURITY.md) for the full LAN threat model.
 - **Optional Desktop Tray & QR Control Window (`--tray`):**
-  - Launch with `--tray` (and optional `pip install "phone-slider[tray]"`) to display a cross-platform `pystray` system-tray icon (`Show QR Code`, `Open Admin Console`, `Open Remote UI`, `Copy Remote URL`, `Quit`) and a clickable Tkinter QR popup window on Linux and Windows — while keeping terminal logs, interactive TTY commands (`qr`, `status`, `quit`), and `Ctrl+C` active.
+  - Launch with `--tray` (and optional `pip install "slider[tray]"`) to display a cross-platform `pystray` system-tray icon (`Show QR Code`, `Open Admin Console`, `Open Remote UI`, `Copy Remote URL`, `Quit`) and a clickable Tkinter QR popup window on Linux and Windows — while keeping terminal logs, interactive TTY commands (`qr`, `status`, `quit`), and `Ctrl+C` active.
 - **Terminal QR Code (Windows & Linux out of the box):**
-  - Built-in pure-Python QR encoder ([qr.py](src/phone_slider/qr.py)) works immediately on Windows PowerShell, Windows CMD (with automatic ASCII fallback for non-UTF-8 codepages), and Linux without extra packages — or uses optional `qrcode` / `qrencode` if installed.
+  - Built-in pure-Python QR encoder ([qr.py](src/slider/qr.py)) works immediately on Windows PowerShell, Windows CMD (with automatic ASCII fallback for non-UTF-8 codepages), and Linux without extra packages — or uses optional `qrcode` / `qrencode` if installed.
 
 ## Web UI Modes
 
 | `presentation` (default) | `simple` | `media` | `navigation` | `remote` (`touchpad`) | Admin Console (`/admin`) |
 | :---: | :---: | :---: | :---: | :---: | :---: |
 | ![Presentation Remote](docs/screenshots/presentation.png) | ![Simple Remote](docs/screenshots/simple.png) | ![Media Remote](docs/screenshots/media.png) | ![Navigation Remote](docs/screenshots/navigation.png) | ![Desktop Remote](docs/screenshots/remote.png) | ![Admin Console](docs/screenshots/admin.png) |
-| `python main.py` | `python main.py -p simple` | `python main.py -p media` | `python main.py -p navigation` | `python main.py -p remote` | `/<token>/admin` |
+| `python main.py` | `python main.py -m simple` | `python main.py -m media` | `python main.py -m navigation` | `python main.py -m remote` | `/<token>/admin` |
 
 ## Quick Start & Dependency Management
 
 ### 1. Standalone Executables (No Python Required)
 
-Download the pre-built single-file binaries from **GitHub Releases** (`phone-slider-v*-windows-x86_64.exe` for Windows, `phone-slider-v*-linux-x86_64` for Linux — bundled with `[qr,preview,tray]`), or build one locally on your OS with [build_exe.py](scripts/build_exe.py):
+Download the pre-built single-file binaries from **GitHub Releases** (`slider-v*-windows-x86_64.exe` for Windows, `slider-v*-linux-x86_64` for Linux — bundled with `[qr,preview,tray]`), or build one locally on your OS with [build_exe.py](scripts/build_exe.py):
 
 ```bash
 # Install package + optional QR/Pillow/tray extras + PyInstaller build group
@@ -67,7 +67,7 @@ python main.py
 python -m venv .venv
 source .venv/bin/activate   # Windows PowerShell: .venv\Scripts\Activate.ps1
 
-# Editable install (core CLI `phone-slider` only)
+# Editable install (core CLI `slider` only)
 pip install -e .
 
 # Optional user feature extras:
@@ -84,9 +84,9 @@ uv sync --extra qr --extra preview --extra tray --group dev
 
 #### How `pillow`, `pystray`, and `pyproject.toml` Work Together
 
-- **`preview` (`pillow`):** In [preview.py](src/phone_slider/preview.py), `_load_pil_image()` checks for `PIL.Image` lazily. When present, slide visual matching decodes & resizes JPEGs in-process at C speed instead of spawning `djpeg`/`ffmpeg` subprocesses per frame, and Windows `StretchBlt` captures compress directly to JPEG instead of raw BMP.
-- **`tray` (`pystray` + `pillow`):** In [tray.py](src/phone_slider/tray.py), `--tray` uses Pillow's `ImageDraw` to render the split blue/green chevron tray badge matching `favicon.svg`, `pystray` to register the OS tray icon/menu (`Win32` on Windows; `AppIndicator`/`GTK`/`Xorg` on Linux), and Python's stdlib `tkinter` for the clickable QR popup window — while leaving terminal logs, interactive TTY commands (`qr`, `open`, `admin`, `status`, `quit`), and `Ctrl+C` active.
-- **`[dependency-groups]` (`dev`, `build`):** Unlike `[project].dependencies` or `[project.optional-dependencies]`, `dev` (`ruff`, `mypy`, `pytest`, `coverage`) and `build` (`pyinstaller`) are strictly development/packaging tools and are never installed on normal end-user `pip install phone-slider` runs.
+- **`preview` (`pillow`):** In [preview.py](src/slider/preview.py), `_load_pil_image()` checks for `PIL.Image` lazily. When present, slide visual matching decodes & resizes JPEGs in-process at C speed instead of spawning `djpeg`/`ffmpeg` subprocesses per frame, and Windows `StretchBlt` captures compress directly to JPEG instead of raw BMP.
+- **`tray` (`pystray` + `pillow`):** In [tray.py](src/slider/tray.py), `--tray` uses Pillow's `ImageDraw` to render the split blue/green chevron tray badge matching `favicon.svg`, `pystray` to register the OS tray icon/menu (`Win32` on Windows; `AppIndicator`/`GTK`/`Xorg` on Linux), and Python's stdlib `tkinter` for the clickable QR popup window — while leaving terminal logs, interactive TTY commands (`qr`, `open`, `admin`, `status`, `quit`), and `Ctrl+C` active.
+- **`[dependency-groups]` (`dev`, `build`):** Unlike `[project].dependencies` or `[project.optional-dependencies]`, `dev` (`ruff`, `mypy`, `pytest`, `coverage`) and `build` (`pyinstaller`) are strictly development/packaging tools and are never installed on normal end-user `pip install slider` runs.
 
 ## Usage Examples
 
@@ -102,10 +102,10 @@ python main.py --deck talk.pdf --jump-mode relative_steps
 python main.py --slides 25 --slide 1
 
 # Classic 2-button Left/Right layout
-python main.py --profile simple
+python main.py --mode simple
 
 # Media remote (Play/Pause, Next, Prev, Volume)
-python main.py --profile media
+python main.py --mode media
 
 # Custom port and allow multiple phones to connect
 python main.py --port 8080 --no-ip-lock
@@ -123,7 +123,7 @@ python main.py --doctor
 python main.py --hotspot
 
 # Desktop Remote (touchpad + pop-out phone keyboard + volume/media controls; alias: touchpad)
-python main.py --profile remote --scroll-mode regular
+python main.py --mode remote --scroll-mode regular
 
 # Multi-user remote with password-protected Admin Console, join policy & HTTPS
 python main.py --no-ip-lock --admin-password mysecret --join-policy muted --tls
@@ -132,7 +132,7 @@ python main.py --no-ip-lock --admin-password mysecret --join-policy muted --tls
 python main.py --tls-cert fullchain.pem --tls-key privkey.pem
 
 # Write detailed debug logs to a file
-python main.py --log-level debug --log-file phone-slider.log
+python main.py --log-level debug --log-file slider.log
 
 # Show a desktop tray icon + clickable QR window (terminal TUI/logs & commands remain active)
 python main.py --tray
@@ -141,10 +141,10 @@ python main.py --tray
 python main.py --view logs                # Start directly on Logs tab (or --plain / --no-tui for classic stream)
 
 # Detached background daemon + second-terminal CLI control (Linux & Windows)
-python main.py -d --profile presentation  # Start in background, print URL + QR, return to shell
-python main.py status                     # Inspect profile, URL, IP lock, and active clients
+python main.py -d --mode presentation     # Start in background, print URL + QR, return to shell
+python main.py status                     # Inspect mode, URL, IP lock, and active clients
 python main.py logs -f --level INFO       # Follow live server logs from any terminal
-python main.py profile remote             # Switch profile live (or mute/unmute/ban/policy/unlock)
+python main.py mode remote                # Switch mode live (or mute/unmute/ban/policy/unlock)
 python main.py attach                     # Re-attach the Interactive TUI (press 'd' to detach)
 python main.py stop                       # Gracefully stop the background server
 ```
@@ -199,7 +199,7 @@ Campus, corporate, and conference Wi-Fi networks often enable **AP/Client Isolat
 ### Linux (Firewalls & Wayland)
 
 - **Firewalls (`firewalld`, `ufw`, `nftables`, `iptables`, `OpenSnitch`):**
-  On startup (unless `--no-firewall-check` is passed), Phone Slider detects the active Linux firewall and **attempts to open the TCP port temporarily for the current session only** (via native Polkit for `firewalld`, `pkexec`, or interactive `sudo`) and **removes the rule automatically on exit** — never writing permanent rules.
+  On startup (unless `--no-firewall-check` is passed), Slider detects the active Linux firewall and **attempts to open the TCP port temporarily for the current session only** (via native Polkit for `firewalld`, `pkexec`, or interactive `sudo`) and **removes the rule automatically on exit** — never writing permanent rules.
   If authentication is cancelled or unavailable, it prints the exact manual fallback commands:
   - **`firewalld`** (Fedora, Arch, RHEL):
     ```bash
@@ -221,16 +221,16 @@ Campus, corporate, and conference Wi-Fi networks often enable **AP/Client Isolat
     # Remove when done:
     sudo iptables -D INPUT -p tcp --dport 41458 -j ACCEPT
     ```
-  - **`OpenSnitch`:** OpenSnitch filters **outbound** connections, whereas Phone Slider only accepts **inbound** connections on your LAN. On Linux, Phone Slider reads `/proc/net/route` instead of probing `8.8.8.8`, so OpenSnitch should not pop up an outbound prompt on startup.
+  - **`OpenSnitch`:** OpenSnitch filters **outbound** connections, whereas Slider only accepts **inbound** connections on your LAN. On Linux, Slider reads `/proc/net/route` instead of probing `8.8.8.8`, so OpenSnitch should not pop up an outbound prompt on startup.
 - **Wayland input (`ydotool`):** Install `ydotool` (e.g. `sudo pacman -S ydotool` on Arch, `sudo apt install ydotool` on Debian/Ubuntu).
-  - Phone Slider automatically detects whether `ydotoold` is already running. If not, it launches a private `ydotoold` instance and stops it cleanly on exit.
+  - Slider automatically detects whether `ydotoold` is already running. If not, it launches a private `ydotoold` instance and stops it cleanly on exit.
   - Your user needs write permission on `/dev/uinput` (most distros grant this via the `input` group or udev rules). Alternatively, you can enable the systemd user service:
     ```bash
     systemctl --user enable --now ydotool
     ```
   - If you prefer `wtype` on wlroots compositors (Sway/Hyprland), run with `--backend wtype`.
-  - **Media playback (`media` / `remote` profiles):** Play/Pause, Next, and Previous automatically prefer **MPRIS D-Bus** (`playerctl` or `busctl --user`) when available so Firefox/Chrome YouTube and desktop players respond even on compositors without hardware media-key daemons.
-  - **Keyboard typing (`⌨ Keys` in `remote` profile):** Uses `ydotool type` for ASCII and `wtype` or clipboard paste (`wl-copy` on Wayland, `xclip`/`xsel` on X11) for non-English/Unicode text.
+  - **Media playback (`media` / `remote` modes):** Play/Pause, Next, and Previous automatically prefer **MPRIS D-Bus** (`playerctl` or `busctl --user`) when available so Firefox/Chrome YouTube and desktop players respond even on compositors without hardware media-key daemons.
+  - **Keyboard typing (`⌨ Keys` in `remote` mode):** Uses `ydotool type` for ASCII and `wtype` or clipboard paste (`wl-copy` on Wayland, `xclip`/`xsel` on X11) for non-English/Unicode text.
 
 ### Windows
 
@@ -238,11 +238,11 @@ Campus, corporate, and conference Wi-Fi networks often enable **AP/Client Isolat
 - **Presentations on Windows:** Supports live **PowerPoint COM** slide sync + file discovery via PowerShell, built-in `BitBlt`/`StretchBlt` DPI-aware active-window previews, and LibreOffice headless thumbnail conversion (auto-detecting `soffice.exe` under `Program Files` as well as `PATH` when `pdftoppm` is available).
 - **Windows Defender Firewall:**
   1. Ensure your Wi-Fi network profile is set to **Private** (Windows Settings → Network & internet → Wi-Fi → Network profile type → **Private**). New Wi-Fi networks often default to **Public**, which blocks incoming LAN connections.
-  2. When running from an Administrator terminal, Phone Slider automatically adds a temporary inbound rule for the active port and removes it on exit. Otherwise, click **Allow access** in the Windows Security Alert dialog or run in an Administrator PowerShell:
+  2. When running from an Administrator terminal, Slider automatically adds a temporary inbound rule for the active port and removes it on exit. Otherwise, click **Allow access** in the Windows Security Alert dialog or run in an Administrator PowerShell:
      ```powershell
-     New-NetFirewallRule -DisplayName "Phone Slider (TCP 41458)" -Direction Inbound -Protocol TCP -LocalPort 41458 -Action Allow -Profile Private
+     New-NetFirewallRule -DisplayName "Slider (TCP 41458)" -Direction Inbound -Protocol TCP -LocalPort 41458 -Action Allow -Profile Private
      # Remove when done:
-     Remove-NetFirewallRule -DisplayName "Phone Slider (TCP 41458)"
+     Remove-NetFirewallRule -DisplayName "Slider (TCP 41458)"
      ```
 - **UAC note:** Windows blocks `SendInput` from controlling elevated (Administrator) windows unless `python` is also running with the same privilege level.
 
@@ -255,19 +255,19 @@ Campus, corporate, and conference Wi-Fi networks often enable **AP/Client Isolat
 ## Project Structure
 
 ```text
-phone_slider/
+slider/
 ├── main.py                     # Direct launcher wrapper
 ├── pyproject.toml              # Package metadata, optional extras & CLI script entry
 ├── SECURITY.md                 # LAN threat model, TLS/token/Admin security controls
 ├── scripts/
 │   └── build_exe.py            # PyInstaller builder for standalone Windows .exe & Linux binary
-├── src/phone_slider/
+├── src/slider/
 │   ├── _priv.py                # Shared privilege-elevation helpers
 │   ├── admin_policy.py         # Admin auth cookies, brute-force lockouts & role transfers
 │   ├── admin_routes.py         # /api/admin/* GET/POST route handlers
 │   ├── cli.py                  # Argument parsing, --doctor diagnostics, --background & --tray
 │   ├── client_info.py          # Bounded IP -> hostname, MAC, and User-Agent resolver
-│   ├── config.py               # Profiles, validation, TOML/JSON loader
+│   ├── config.py               # Built-in modes, validation, TOML/JSON loader
 │   ├── ctl.py                  # Detached background launcher & loopback CLI control subcommands
 │   ├── deck_discovery.py       # OS process, PowerPoint COM & browser deck auto-discovery
 │   ├── deck_parsers.py         # .pptx/.odp/.pdf parsers, LibreOffice/pdftoppm & disk cache

@@ -9,7 +9,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider.client_info import (
+from slider.client_info import (
     ClientResolver,
     parse_dnsmasq_leases,
     parse_proc_net_arp,

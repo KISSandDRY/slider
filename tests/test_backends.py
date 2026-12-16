@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider.backends.base import (
+from slider.backends.base import (
     BackendError,
     InputBackend,
     normalize_combo,
@@ -21,19 +21,19 @@ from phone_slider.backends.base import (
     try_linux_clipboard_type,
     try_linux_mpris_media,
 )
-from phone_slider.backends.factory import create_backend, detect_backend_name
-from phone_slider.backends.linux_wtype import WtypeBackend, build_wtype_args
-from phone_slider.backends.linux_xdotool import XdotoolBackend, format_xdotool_combo
-from phone_slider.backends.linux_ydotool import (
+from slider.backends.factory import create_backend, detect_backend_name
+from slider.backends.linux_wtype import WtypeBackend, build_wtype_args
+from slider.backends.linux_xdotool import XdotoolBackend, format_xdotool_combo
+from slider.backends.linux_ydotool import (
     YdotoolBackend,
     _UInputMouse,
     candidate_ydotool_sockets,
     is_unix_socket_alive,
     resolve_ydotool_keycodes,
 )
-from phone_slider.backends.macos import MacOSBackend, resolve_macos_events
-from phone_slider.backends.mock import MockBackend
-from phone_slider.backends.windows import (
+from slider.backends.macos import MacOSBackend, resolve_macos_events
+from slider.backends.mock import MockBackend
+from slider.backends.windows import (
     INPUT,
     INPUT_KEYBOARD,
     INPUT_MOUSE,
@@ -191,7 +191,7 @@ class BackendTests(unittest.TestCase):
 
     def test_run_input_command_maps_subprocess_errors(self) -> None:
         with patch(
-            "phone_slider.backends.base.subprocess.run",
+            "slider.backends.base.subprocess.run",
             side_effect=subprocess.CalledProcessError(1, ["xdotool"], stderr="bad display"),
         ):
             with self.assertRaises(BackendError) as ctx:
@@ -238,7 +238,7 @@ class BackendTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, stdout="mpd\tPaused\nfirefox\tPlaying\n")
             return subprocess.CompletedProcess(cmd, 0, stdout="")
 
-        with patch.dict("phone_slider.backends.base._MPRIS_STATE", {"last_player": None}):
+        with patch.dict("slider.backends.base._MPRIS_STATE", {"last_player": None}):
             handled = try_linux_mpris_media(
                 ["media_play_pause"],
                 which=lambda name: "/usr/bin/playerctl" if name == "playerctl" else None,
@@ -281,7 +281,7 @@ class BackendTests(unittest.TestCase):
                 )
             return subprocess.CompletedProcess(cmd, 0, stdout="")
 
-        with patch.dict("phone_slider.backends.base._MPRIS_STATE", {"last_player": None}):
+        with patch.dict("slider.backends.base._MPRIS_STATE", {"last_player": None}):
             handled = try_linux_mpris_media(
                 ["media_next"],
                 which=lambda name: "/usr/bin/busctl" if name == "busctl" else None,
@@ -302,7 +302,7 @@ class BackendTests(unittest.TestCase):
         )
 
         # Returns False cleanly when no MPRIS service is running.
-        with patch.dict("phone_slider.backends.base._MPRIS_STATE", {"last_player": None}):
+        with patch.dict("slider.backends.base._MPRIS_STATE", {"last_player": None}):
             self.assertFalse(
                 try_linux_mpris_media(
                     ["media_play_pause"],
@@ -327,7 +327,7 @@ class BackendTests(unittest.TestCase):
         win_backend.type_text("ab")
         self.assertEqual(fake_user32.calls[0][0], 4)
 
-        with patch("phone_slider.backends.linux_ydotool.run_input_command") as run_ydo:
+        with patch("slider.backends.linux_ydotool.run_input_command") as run_ydo:
             y_backend = YdotoolBackend(auto_start_daemon=False)
             y_backend._ensure_ready = lambda: "/usr/bin/ydotool"  # type: ignore[method-assign]
             y_backend.type_text("hello")
@@ -337,12 +337,12 @@ class BackendTests(unittest.TestCase):
             )
             self.assertEqual(run_ydo.call_args.kwargs["input_text"], "hello")
 
-            with patch("phone_slider.backends.linux_ydotool.try_linux_mpris_media", return_value=True):
+            with patch("slider.backends.linux_ydotool.try_linux_mpris_media", return_value=True):
                 run_ydo.reset_mock()
                 y_backend.press_keys(["media_play_pause"])
                 run_ydo.assert_not_called()
 
-        with patch("phone_slider.backends.linux_xdotool.run_input_command") as run_xdo:
+        with patch("slider.backends.linux_xdotool.run_input_command") as run_xdo:
             x_backend = XdotoolBackend()
             x_backend._xdotool_bin = "/usr/bin/xdotool"
             x_backend.type_text("hello")
@@ -352,14 +352,14 @@ class BackendTests(unittest.TestCase):
             )
             self.assertEqual(run_xdo.call_args.kwargs["input_text"], "hello")
 
-        with patch("phone_slider.backends.linux_wtype.run_input_command") as run_wtype:
+        with patch("slider.backends.linux_wtype.run_input_command") as run_wtype:
             w_backend = WtypeBackend()
             w_backend._wtype_bin = "/usr/bin/wtype"
             w_backend.type_text("привіт")
             self.assertEqual(run_wtype.call_args.args[0], ["/usr/bin/wtype", "-"])
             self.assertEqual(run_wtype.call_args.kwargs["input_text"], "привіт")
 
-        with patch("phone_slider.backends.macos.run_input_command") as run_mac:
+        with patch("slider.backends.macos.run_input_command") as run_mac:
             m_backend = MacOSBackend(cg=object(), check_accessibility=False)
             m_backend.type_text("hello")
             self.assertEqual(run_mac.call_args.args[0][0], "osascript")
@@ -392,9 +392,9 @@ class BackendTests(unittest.TestCase):
         y_backend = YdotoolBackend(auto_start_daemon=False)
         y_backend.set_terminal_focused(True)
         with (
-            patch("phone_slider.backends.linux_ydotool.shutil.which", return_value=None),
+            patch("slider.backends.linux_ydotool.shutil.which", return_value=None),
             patch(
-                "phone_slider.backends.linux_ydotool.try_linux_clipboard_type", return_value=True
+                "slider.backends.linux_ydotool.try_linux_clipboard_type", return_value=True
             ) as clip_mock,
         ):
             y_backend.type_text("Привіт")
@@ -402,8 +402,8 @@ class BackendTests(unittest.TestCase):
 
         # Explicit error when neither wtype nor clipboard tool is installed.
         with (
-            patch("phone_slider.backends.linux_ydotool.shutil.which", return_value=None),
-            patch("phone_slider.backends.linux_ydotool.try_linux_clipboard_type", return_value=False),
+            patch("slider.backends.linux_ydotool.shutil.which", return_value=None),
+            patch("slider.backends.linux_ydotool.try_linux_clipboard_type", return_value=False),
             self.assertRaises(BackendError),
         ):
             y_backend.type_text("Привіт")
@@ -431,7 +431,7 @@ class BackendTests(unittest.TestCase):
         y_backend = YdotoolBackend(auto_start_daemon=False)
         y_backend._uinput_probed = True
         y_backend._uinput_mouse = _FakeUInput()
-        with patch("phone_slider.backends.linux_ydotool.run_input_command") as run_ydo:
+        with patch("slider.backends.linux_ydotool.run_input_command") as run_ydo:
             y_backend.move_mouse(12, -5)
             y_backend.click_mouse("left")
             y_backend.scroll_mouse(2)
@@ -510,7 +510,7 @@ class BackendTests(unittest.TestCase):
             mac.click_mouse("extra")
 
         # XdotoolBackend mouse move/click/scroll dispatch
-        with patch("phone_slider.backends.linux_xdotool.run_input_command") as run_xdo:
+        with patch("slider.backends.linux_xdotool.run_input_command") as run_xdo:
             x_backend = XdotoolBackend()
             x_backend._xdotool_bin = "/usr/bin/xdotool"
             x_backend.move_mouse(4, 6)
@@ -534,7 +534,7 @@ class BackendTests(unittest.TestCase):
 
         y_backend._uinput_probed = True
         y_backend._uinput_mouse = _BrokenUInput()
-        with patch("phone_slider.backends.linux_ydotool.run_input_command") as run_ydo:
+        with patch("slider.backends.linux_ydotool.run_input_command") as run_ydo:
             y_backend.move_mouse(3, 4)
             run_ydo.assert_called_once()
         self.assertIsNone(y_backend._uinput_mouse)
@@ -592,8 +592,8 @@ class BackendTests(unittest.TestCase):
         w._wtype_bin = "/usr/bin/wtype"
         w.type_text("")  # no-op
         with (
-            patch("phone_slider.backends.linux_wtype.try_linux_mpris_media", return_value=False),
-            patch("phone_slider.backends.linux_wtype.run_input_command") as run_w,
+            patch("slider.backends.linux_wtype.try_linux_mpris_media", return_value=False),
+            patch("slider.backends.linux_wtype.run_input_command") as run_w,
         ):
             w.press_keys(["right"])
             run_w.assert_called_once()
@@ -604,7 +604,7 @@ class BackendTests(unittest.TestCase):
         x.set_terminal_focused(True)
         self.assertEqual(x._paste_keys, ("ctrl", "shift", "v"))
         x._xdotool_bin = "/usr/bin/xdotool"
-        with patch("phone_slider.backends.linux_xdotool.run_input_command") as run_x:
+        with patch("slider.backends.linux_xdotool.run_input_command") as run_x:
             x.move_mouse(0, 0)
             x.scroll_mouse(0)
             x.type_text("")

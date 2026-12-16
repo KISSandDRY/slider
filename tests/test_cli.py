@@ -11,7 +11,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider.cli import main
+from slider.cli import build_parser, main
 
 
 class CliTests(unittest.TestCase):
@@ -57,9 +57,9 @@ class CliTests(unittest.TestCase):
 
         out_buf = io.StringIO()
         with (
-            patch("phone_slider.cli.create_backend") as mk_backend,
-            patch("phone_slider.cli.create_server", return_value=fake_srv),
-            patch("phone_slider.cli.prepare_tls_config", return_value=fake_tls),
+            patch("slider.cli.create_backend") as mk_backend,
+            patch("slider.cli.create_server", return_value=fake_srv),
+            patch("slider.cli.prepare_tls_config", return_value=fake_tls),
             contextlib.redirect_stdout(out_buf),
         ):
             mk_backend.return_value.name = "mock"
@@ -86,8 +86,8 @@ class CliTests(unittest.TestCase):
         from types import SimpleNamespace
         from unittest.mock import patch
 
-        from phone_slider.firewall import FirewallAdvice, FirewallOpenResult
-        from phone_slider.server import create_server
+        from slider.firewall import FirewallAdvice, FirewallOpenResult
+        from slider.server import create_server
 
         captured_buffers = []
 
@@ -108,13 +108,13 @@ class CliTests(unittest.TestCase):
             close=lambda: True,
         )
         out_buf = io.StringIO()
-        pkg_logger = logging.getLogger("phone_slider")
+        pkg_logger = logging.getLogger("slider")
         handlers_before = list(pkg_logger.handlers)
         with (
             tempfile.TemporaryDirectory() as tmp_state,
-            patch.dict("os.environ", {"PHONE_SLIDER_STATE_DIR": tmp_state}),
-            patch("phone_slider.cli.create_server", side_effect=_wrapping_create_server),
-            patch("phone_slider.cli.TemporaryFirewallPort", return_value=fake_fw),
+            patch.dict("os.environ", {"SLIDER_STATE_DIR": tmp_state}),
+            patch("slider.cli.create_server", side_effect=_wrapping_create_server),
+            patch("slider.cli.TemporaryFirewallPort", return_value=fake_fw),
             contextlib.redirect_stdout(out_buf),
         ):
             rc = main(["--backend", "mock", "--host", "127.0.0.1", "--port", "0", "--no-qr", "--plain"])
@@ -128,6 +128,19 @@ class CliTests(unittest.TestCase):
         fw_entries = [e for e in entries if e.get("logger") == "firewall"]
         self.assertGreaterEqual(len(fw_entries), 3)
         self.assertEqual(len(pkg_logger.handlers), len(handlers_before))
+
+    def test_cli_mode_flag_replaces_profile_flag(self) -> None:
+        parser = build_parser()
+        parsed_short = parser.parse_args(["-m", "remote"])
+        self.assertEqual(parsed_short.mode, "remote")
+        parsed_long = parser.parse_args(["--mode", "media"])
+        self.assertEqual(parsed_long.mode, "media")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+            parser.parse_args(["-p", "remote"])
+        self.assertEqual(ctx.exception.code, 2)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx2:
+            parser.parse_args(["--profile", "remote"])
+        self.assertEqual(ctx2.exception.code, 2)
 
 
 if __name__ == "__main__":

@@ -1,11 +1,11 @@
-# Phone Slider — Agent & Contributor Guidelines
+# Slider — Agent & Contributor Guidelines
 
-This document describes the architecture, invariants, and coding standards for **Phone Slider** (`phone-slider`). Future agents and contributors should follow these rules when modifying the repository.
+This document describes the architecture, invariants, and coding standards for **Slider** (`slider`). Future agents and contributors should follow these rules when modifying the repository.
 
 ## Architecture Overview
 
 ```text
-main.py                         # Root wrapper adding src/ to sys.path -> phone_slider.cli.main
+main.py                         # Root wrapper adding src/ to sys.path -> slider.cli.main
 pyproject.toml                  # Single-source version & PEP 621/735 metadata, Ruff/Mypy/Coverage
 CHANGELOG.md                    # Keep a Changelog history synced with v* release tags
 CONTRIBUTING.md                 # Developer setup, lint/type/test & release guide
@@ -14,13 +14,13 @@ SECURITY.md                     # LAN threat model, token/TLS/Admin defenses & v
 .github/workflows/release.yml   # Tag-triggered v* wheel/sdist + standalone exe Release pipeline
 scripts/
 └── build_exe.py                # Cross-platform PyInstaller builder (Windows .exe & Linux ELF)
-src/phone_slider/
+src/slider/
 ├── _priv.py                    # Shared privilege-elevation helpers (root/Admin/Polkit/pkexec/sudo)
 ├── admin_policy.py             # Admin cookies, brute-force throttles, timed role transfers
 ├── admin_routes.py             # /api/admin/* HTTP GET/POST route handlers
 ├── cli.py                      # Argparse CLI, --doctor, --tui, --background & ctl routing
 ├── client_info.py              # Bounded LRU cache for IP -> hostname, MAC & User-Agent
-├── config.py                   # ActionConfig/RemoteConfig, built-in profiles, TOML/JSON loader
+├── config.py                   # ActionConfig/RemoteConfig, built-in modes, TOML/JSON loader
 ├── ctl.py                      # Background daemon launcher & TLS-pinned loopback CLI control client
 ├── deck_discovery.py           # OS process / COM / browser / recently-used deck auto-discovery
 ├── deck_parsers.py             # .pptx/.odp/.pdf parsers, LibreOffice/pdftoppm & LRU disk cache

@@ -2,10 +2,10 @@
 
 ## Threat Model & Trust Boundaries
 
-**Phone Slider** exposes an HTTP/WebSocket remote control server on a local network (`0.0.0.0:41458` by default) that translates browser actions into desktop mouse, keyboard, and media events on the host machine.
+**Slider** exposes an HTTP/WebSocket remote control server on a local network (`0.0.0.0:41458` by default) that translates browser actions into desktop mouse, keyboard, and media events on the host machine.
 
 - **Intended environment:** Trusted local Wi-Fi networks, peer-to-peer phone hotspots, or the built-in temporary `--hotspot` network.
-- **Not designed for direct public-internet exposure:** Do not port-forward Phone Slider to the public internet without a reverse proxy/VPN and `--tls-cert`/`--tls-key`.
+- **Not designed for direct public-internet exposure:** Do not port-forward Slider to the public internet without a reverse proxy/VPN and `--tls-cert`/`--tls-key`.
 
 ## Built-in Security Controls
 

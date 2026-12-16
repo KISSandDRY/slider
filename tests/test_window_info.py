@@ -10,7 +10,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider.window_info import (
+from slider.window_info import (
     WindowInspector,
     infer_icon_key,
     parse_hyprctl_activewindow,

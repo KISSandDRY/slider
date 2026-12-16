@@ -16,26 +16,26 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider import cli
-from phone_slider.backends.base import X11_KEYSYMS, normalize_combo
-from phone_slider.backends.linux_ydotool import LINUX_KEYCODES
-from phone_slider.backends.macos import MACOS_KEYCODES, MACOS_MEDIA_SCRIPTS
-from phone_slider.backends.windows import (
+from slider import cli
+from slider.backends.base import X11_KEYSYMS, normalize_combo
+from slider.backends.linux_ydotool import LINUX_KEYCODES
+from slider.backends.macos import MACOS_KEYCODES, MACOS_MEDIA_SCRIPTS
+from slider.backends.windows import (
     EXTENDED_VKS,
     KEYEVENTF_EXTENDEDKEY,
     WIN32_VK_CODES,
     build_key_events,
 )
-from phone_slider.client_info import lookup_mac_address
-from phone_slider.config import PROFILES
-from phone_slider.firewall import detect_firewall_advice
-from phone_slider.hotspot import HotspotSession
-from phone_slider.presentation import _find_soffice, probe_windows_powerpoint
-from phone_slider.preview import _capture_windows_foreground_bmp, decode_grayscale_grid
-from phone_slider.server import PhoneSliderHTTPServer, create_server
-from phone_slider.state import WEB_ASSET_FILES
-from phone_slider.trust_store import default_trust_store_path
-from phone_slider.window_info import WindowInfo, _query_windows_foreground
+from slider.client_info import lookup_mac_address
+from slider.config import MODES
+from slider.firewall import detect_firewall_advice
+from slider.hotspot import HotspotSession
+from slider.presentation import _find_soffice, probe_windows_powerpoint
+from slider.preview import _capture_windows_foreground_bmp, decode_grayscale_grid
+from slider.server import SliderHTTPServer, create_server
+from slider.state import WEB_ASSET_FILES
+from slider.trust_store import default_trust_store_path
+from slider.window_info import WindowInfo, _query_windows_foreground
 
 
 class _WinApiFn:
@@ -61,15 +61,15 @@ class CrossPlatformTests(unittest.TestCase):
         self.assertEqual(macos_keys, linux_keys)
         self.assertEqual(x11_keys, linux_keys)
 
-        # Every action in every built-in profile must map cleanly on every OS backend.
-        for profile_name, prof in PROFILES.items():
-            for action in prof.actions:
+        # Every action in every built-in mode must map cleanly on every OS backend.
+        for mode_name, mode_def in MODES.items():
+            for action in mode_def.actions:
                 combo = normalize_combo(action.keys)
                 for key in combo:
-                    self.assertIn(key, windows_keys, f"{profile_name}.{action.id}")
-                    self.assertIn(key, macos_keys, f"{profile_name}.{action.id}")
-                    self.assertIn(key, linux_keys, f"{profile_name}.{action.id}")
-                    self.assertIn(key, x11_keys, f"{profile_name}.{action.id}")
+                    self.assertIn(key, windows_keys, f"{mode_name}.{action.id}")
+                    self.assertIn(key, macos_keys, f"{mode_name}.{action.id}")
+                    self.assertIn(key, linux_keys, f"{mode_name}.{action.id}")
+                    self.assertIn(key, x11_keys, f"{mode_name}.{action.id}")
 
         # Verify extended keys (including Insert & Delete) set KEYEVENTF_EXTENDEDKEY on Windows.
         self.assertIn(0x2D, EXTENDED_VKS)
@@ -286,19 +286,19 @@ class CrossPlatformTests(unittest.TestCase):
         with (
             patch.dict(
                 "os.environ",
-                {"APPDATA": "/tmp/win-roaming", "PHONE_SLIDER_TRUST_STORE": ""},
+                {"APPDATA": "/tmp/win-roaming", "SLIDER_TRUST_STORE": ""},
                 clear=False,
             ),
-            patch("phone_slider.trust_store.sys.platform", "win32"),
+            patch("slider.trust_store.sys.platform", "win32"),
         ):
             ts_path = default_trust_store_path()
-            self.assertEqual(ts_path, Path("/tmp/win-roaming/phone_slider/trusted_devices.json"))
+            self.assertEqual(ts_path, Path("/tmp/win-roaming/slider/trusted_devices.json"))
 
         # Windows ConnectionAbortedError (WSAECONNABORTED) should log quietly without traceback.
-        from phone_slider.backends.mock import MockBackend
-        from phone_slider.config import RemoteConfig
+        from slider.backends.mock import MockBackend
+        from slider.config import RemoteConfig
 
-        srv: PhoneSliderHTTPServer = create_server(
+        srv: SliderHTTPServer = create_server(
             RemoteConfig(host="127.0.0.1", port=0, token="crossplat-tok"),
             MockBackend(),
         )
@@ -346,10 +346,10 @@ class CrossPlatformTests(unittest.TestCase):
         with (
             patch.object(sys, "stdout", wrapped),
             patch(
-                "phone_slider.cli.WindowInspector.get_active_window",
+                "slider.cli.WindowInspector.get_active_window",
                 return_value=WindowInfo(title="Презентація 😀 — Deck", app_id="POWERPNT.EXE"),
             ),
-            patch("phone_slider.cli.detect_firewall_advice", return_value=None),
+            patch("slider.cli.detect_firewall_advice", return_value=None),
         ):
             rc = cli.run_doctor(host="127.0.0.1", port=41458)
             wrapped.flush()
@@ -358,7 +358,7 @@ class CrossPlatformTests(unittest.TestCase):
         self.assertIn("Diagnostics complete", text)
 
         # Verify all packaged static web assets declared in WEB_ASSET_FILES exist via importlib.resources.
-        web_root = resources.files("phone_slider.web")
+        web_root = resources.files("slider.web")
         for asset_name in WEB_ASSET_FILES:
             data = web_root.joinpath(asset_name).read_bytes()
             self.assertGreater(len(data), 0, f"Empty asset: {asset_name}")

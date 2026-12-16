@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT_DIR / "scripts"))
 
 import build_exe  # noqa: E402
 
-from phone_slider import state as state_mod  # noqa: E402
+from slider import state as state_mod  # noqa: E402
 
 
 class PackagingTests(unittest.TestCase):
@@ -25,35 +25,35 @@ class PackagingTests(unittest.TestCase):
             build_exe.default_binary_stem(
                 platform_name="linux", machine="x86_64", version="1.2.3", include_version=False
             ),
-            "phone-slider-linux-x86_64",
+            "slider-linux-x86_64",
         )
         self.assertEqual(
             build_exe.default_binary_stem(
                 platform_name="win32", machine="AMD64", version="1.2.3", include_version=True
             ),
-            "phone-slider-v1.2.3-windows-x86_64",
+            "slider-v1.2.3-windows-x86_64",
         )
         self.assertEqual(
             build_exe.default_binary_stem(
                 platform_name="linux", machine="aarch64", version="1.2.3", include_version=True
             ),
-            "phone-slider-v1.2.3-linux-arm64",
+            "slider-v1.2.3-linux-arm64",
         )
 
         win_path = build_exe.expected_binary_path(
-            Path("dist"), "phone-slider-windows-x86_64", platform_name="win32", onefile=True
+            Path("dist"), "slider-windows-x86_64", platform_name="win32", onefile=True
         )
-        self.assertEqual(win_path, Path("dist/phone-slider-windows-x86_64.exe"))
+        self.assertEqual(win_path, Path("dist/slider-windows-x86_64.exe"))
 
         lin_path = build_exe.expected_binary_path(
-            Path("dist"), "phone-slider-linux-x86_64", platform_name="linux", onefile=False
+            Path("dist"), "slider-linux-x86_64", platform_name="linux", onefile=False
         )
-        self.assertEqual(lin_path, Path("dist/phone-slider-linux-x86_64/phone-slider-linux-x86_64"))
+        self.assertEqual(lin_path, Path("dist/slider-linux-x86_64/slider-linux-x86_64"))
 
     def test_build_pyinstaller_args_windows_and_linux_with_optional_extras(self) -> None:
         fake_find = lambda mod: object() if mod in ("tkinter", "PIL", "qrcode", "pystray") else None  # noqa: E731
         win_args = build_exe.build_pyinstaller_args(
-            stem="phone-slider-windows-x86_64",
+            stem="slider-windows-x86_64",
             platform_name="win32",
             icon_path=Path("build/icon.ico"),
             find_spec=fake_find,
@@ -63,20 +63,20 @@ class PackagingTests(unittest.TestCase):
         self.assertIn("--onefile", win_args)
         self.assertIn("--console", win_args)
         self.assertIn("--copy-metadata", win_args)
-        self.assertIn(";phone_slider/web", joined)
+        self.assertIn(";slider/web", joined)
         self.assertIn("PIL.Image", win_args)
         self.assertIn("pystray", win_args)
         self.assertIn("--collect-submodules", win_args)
         self.assertIn("--icon", win_args)
 
         lin_minimal = build_exe.build_pyinstaller_args(
-            stem="phone-slider-linux-x86_64",
+            stem="slider-linux-x86_64",
             platform_name="linux",
             include_optional=False,
             find_spec=fake_find,
             has_dist_metadata=False,
         )
-        self.assertIn(f"{ROOT_DIR / 'src' / 'phone_slider' / 'web'}:phone_slider/web", lin_minimal)
+        self.assertIn(f"{ROOT_DIR / 'src' / 'slider' / 'web'}:slider/web", lin_minimal)
         self.assertNotIn("pystray", lin_minimal)
         self.assertNotIn("--copy-metadata", lin_minimal)
 
@@ -100,7 +100,7 @@ class PackagingTests(unittest.TestCase):
     def test_frozen_meipass_web_asset_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             bundle_dir = Path(tmp)
-            web_dir = bundle_dir / "phone_slider" / "web"
+            web_dir = bundle_dir / "slider" / "web"
             web_dir.mkdir(parents=True)
             (web_dir / "index.html").write_text("<html>frozen-ok</html>", encoding="utf-8")
             with (

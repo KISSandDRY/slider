@@ -1,6 +1,6 @@
-# Contributing to Phone Slider
+# Contributing to Slider
 
-Thank you for contributing to **Phone Slider**! This guide explains the development setup, code quality checks, and architectural guidelines.
+Thank you for contributing to **Slider**! This guide explains the development setup, code quality checks, and architectural guidelines.
 
 ## Development Setup
 
@@ -59,7 +59,7 @@ pre-commit install
 
 See [AGENTS.md](AGENTS.md) for the full architecture map and invariants:
 
-- **DRY & shallow nesting:** Share input command execution and key tables in `src/phone_slider/backends/base.py`, privilege elevation in `src/phone_slider/_priv.py`, admin auth/policy in `src/phone_slider/admin_policy.py`, and HTTP helpers across `src/phone_slider/server.py`, `admin_routes.py`, and `ws_handler.py`.
+- **DRY & shallow nesting:** Share input command execution and key tables in `src/slider/backends/base.py`, privilege elevation in `src/slider/_priv.py`, admin auth/policy in `src/slider/admin_policy.py`, and HTTP helpers across `src/slider/server.py`, `admin_routes.py`, and `ws_handler.py`.
 - **Non-blocking hot path:** Never run synchronous reverse DNS or heavy desktop IPC on button-press handlers without TTL caching or background workers.
 - **Security invariants:** See [SECURITY.md](SECURITY.md) for the full threat model and expectations:
   - Compare URL tokens with `secrets.compare_digest`.
@@ -93,7 +93,7 @@ Guidelines:
 
 ## Cutting a Release
 
-`pyproject.toml` (`[project].version`) is the single source of truth for `phone_slider.__version__` and CLI output (`--version`, `--doctor`, Admin Console). To publish a synchronized release:
+`pyproject.toml` (`[project].version`) is the single source of truth for `slider.__version__` and CLI output (`--version`, `--doctor`, Admin Console). To publish a synchronized release:
 
 1. Update `[project].version` in `pyproject.toml` and add a matching `## [<version>]` section in `CHANGELOG.md`.
 2. Run all quality checks (`ruff`, `mypy`, `unittest`, `--doctor`) and commit cleanly (e.g. `chore(release): prepare v1.1.0`).
@@ -102,4 +102,4 @@ Guidelines:
    git tag -a v1.1.0 -m "Release v1.1.0"
    git push origin main v1.1.0
    ```
-   Pushing `v*` triggers `.github/workflows/release.yml`, which verifies `tag == v<pyproject.toml version> == phone_slider.__version__`, runs CI tests, builds the wheel & source tarball, smoke-tests the installed wheel outside the repo, and publishes the GitHub Release with SHA-256 checksums.
+   Pushing `v*` triggers `.github/workflows/release.yml`, which verifies `tag == v<pyproject.toml version> == slider.__version__`, runs CI tests, builds the wheel & source tarball, smoke-tests the installed wheel outside the repo, and publishes the GitHub Release with SHA-256 checksums.

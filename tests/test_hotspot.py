@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider.hotspot import (
+from slider.hotspot import (
     _LINUX_CONCURRENT_START_SCRIPT,
     _LINUX_CONCURRENT_STOP_SCRIPT,
     _LINUX_HOTSPOT_STOP_SCRIPT,
@@ -119,7 +119,7 @@ class HotspotTests(unittest.TestCase):
                 )
             return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-        with patch("phone_slider.hotspot.detect_linux_default_interface", return_value="wlan0"):
+        with patch("slider.hotspot.detect_linux_default_interface", return_value="wlan0"):
             session = HotspotSession(
                 ssid="TestSlides",
                 password="secretpassword",
@@ -176,7 +176,7 @@ class HotspotTests(unittest.TestCase):
         def fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
             return SimpleNamespace(returncode=0, stdout="wlan0:wifi:disconnected\n", stderr="")
 
-        with patch("phone_slider.hotspot.detect_linux_default_interface", return_value="eth0"):
+        with patch("slider.hotspot.detect_linux_default_interface", return_value="eth0"):
             session = HotspotSession(
                 password="short",
                 platform="linux",
@@ -191,7 +191,7 @@ class HotspotTests(unittest.TestCase):
         def fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
             return SimpleNamespace(returncode=0, stdout="wlan0:wifi:disconnected\n", stderr="")
 
-        with patch("phone_slider.hotspot.detect_linux_default_interface", return_value="eth0"):
+        with patch("slider.hotspot.detect_linux_default_interface", return_value="eth0"):
             bad_long = HotspotSession(
                 ssid="A" * 33,
                 password="secretpassword",
@@ -248,7 +248,7 @@ class HotspotTests(unittest.TestCase):
                         "_",
                         "wlan0",
                         "ps-ap0",
-                        "phone-slider-ap-test",
+                        "slider-ap-test",
                         "DemoSSID",
                         "secretpass",
                         "",
@@ -261,7 +261,7 @@ class HotspotTests(unittest.TestCase):
                 )
                 self.assertNotEqual(res.returncode, 0)
                 logged = log_file.read_text(encoding="utf-8")
-                self.assertIn("nmcli connection delete phone-slider-ap-test", logged)
+                self.assertIn("nmcli connection delete slider-ap-test", logged)
                 self.assertIn("iw dev ps-ap0 del", logged)
 
     def test_hotspot_capability_platforms_and_nm_hotspot_lifecycle(self) -> None:
@@ -289,7 +289,7 @@ class HotspotTests(unittest.TestCase):
                 return SimpleNamespace(returncode=0, stdout="7: wlan0 inet 10.42.0.1/24\n", stderr="")
             return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-        with patch("phone_slider.hotspot.detect_linux_default_interface", return_value="eth0"):
+        with patch("slider.hotspot.detect_linux_default_interface", return_value="eth0"):
             session = HotspotSession(
                 ssid="HallSlides",
                 password="secretpassword",

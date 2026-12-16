@@ -18,11 +18,11 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider.backends.mock import MockBackend
-from phone_slider.config import RemoteConfig
-from phone_slider.server import create_server
-from phone_slider.tls import TlsError, compute_pem_sha256, prepare_tls_config
-from phone_slider.ws import OP_CLOSE, OP_TEXT, compute_accept_key
+from slider.backends.mock import MockBackend
+from slider.config import RemoteConfig
+from slider.server import create_server
+from slider.tls import TlsError, compute_pem_sha256, prepare_tls_config
+from slider.ws import OP_CLOSE, OP_TEXT, compute_accept_key
 
 
 class TlsTests(unittest.TestCase):
@@ -86,7 +86,7 @@ class TlsTests(unittest.TestCase):
             host="127.0.0.1",
             port=0,
             token="tls-tok",
-            profile="remote",
+            mode="remote",
             lock_ip=False,
             admin_password="tls-admin-pw",
             tls=True,

@@ -12,8 +12,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider.network import render_terminal_qr
-from phone_slider.qr import encode_qr_matrix, format_qr_svg, format_qr_terminal
+from slider.network import render_terminal_qr
+from slider.qr import encode_qr_matrix, format_qr_svg, format_qr_terminal
 
 
 class QrTests(unittest.TestCase):
@@ -34,7 +34,7 @@ class QrTests(unittest.TestCase):
         ascii_qr = format_qr_terminal(matrix, border=1, unicode_blocks=False)
         self.assertTrue(all(ch in ("#", " ", "\n") for ch in ascii_qr))
 
-        with patch("phone_slider.network.sys.stdout") as fake_stdout:
+        with patch("slider.network.sys.stdout") as fake_stdout:
             fake_stdout.encoding = "cp1251"
             rendered = render_terminal_qr("http://192.168.0.111:41458/abc/")
         self.assertIsNotNone(rendered)

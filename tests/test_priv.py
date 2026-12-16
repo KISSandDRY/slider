@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider._priv import is_privileged, run_privileged_command, select_privilege_mode
+from slider._priv import is_privileged, run_privileged_command, select_privilege_mode
 
 
 class PrivilegeHelperTests(unittest.TestCase):
@@ -19,7 +19,7 @@ class PrivilegeHelperTests(unittest.TestCase):
         self.assertTrue(is_privileged("linux", is_root_override=True))
         self.assertFalse(is_privileged("linux", is_root_override=False))
         self.assertFalse(is_privileged("darwin", is_root_override=None))
-        with patch("phone_slider._priv.os.geteuid", return_value=0, create=True):
+        with patch("slider._priv.os.geteuid", return_value=0, create=True):
             self.assertTrue(is_privileged("linux"))
 
     def test_select_privilege_mode_paths(self) -> None:

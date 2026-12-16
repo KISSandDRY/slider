@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider.network import (
+from slider.network import (
     _detect_linux_route_ip,
     _supports_unicode_blocks,
     detect_linux_default_interface,
@@ -32,9 +32,9 @@ class NetworkTests(unittest.TestCase):
 
     def test_detect_local_ip_falls_back_when_offline(self) -> None:
         with (
-            patch("phone_slider.network._detect_linux_route_ip", return_value=None),
-            patch("phone_slider.network.socket.socket") as mock_socket_cls,
-            patch("phone_slider.network.socket.getaddrinfo", side_effect=OSError("No DNS")),
+            patch("slider.network._detect_linux_route_ip", return_value=None),
+            patch("slider.network.socket.socket") as mock_socket_cls,
+            patch("slider.network.socket.getaddrinfo", side_effect=OSError("No DNS")),
         ):
             mock_socket_cls.return_value.connect.side_effect = OSError("Network unreachable")
             self.assertEqual(detect_local_ip(), "127.0.0.1")
@@ -58,11 +58,11 @@ class NetworkTests(unittest.TestCase):
             def fake_path(arg: str) -> Path:
                 return route_path if arg == "/proc/net/route" else orig_path(arg)
 
-            with patch("phone_slider.network.Path", side_effect=fake_path):
+            with patch("slider.network.Path", side_effect=fake_path):
                 self.assertEqual(detect_linux_default_interface(), "wlan0")
 
         with (
-            patch("phone_slider.network.detect_linux_default_interface", return_value="wlan0"),
+            patch("slider.network.detect_linux_default_interface", return_value="wlan0"),
             patch.dict(
                 sys.modules,
                 {
@@ -80,7 +80,7 @@ class NetworkTests(unittest.TestCase):
             raise OSError("SIOCGIFADDR failed")
 
         with (
-            patch("phone_slider.network.detect_linux_default_interface", return_value="wlan0"),
+            patch("slider.network.detect_linux_default_interface", return_value="wlan0"),
             patch.dict(sys.modules, {"fcntl": SimpleNamespace(ioctl=_fail_ioctl)}),
         ):
             self.assertIsNone(_detect_linux_route_ip())
@@ -98,7 +98,7 @@ class NetworkTests(unittest.TestCase):
             self.assertIn("##", ascii_qr)
 
             # Long URL exceeding built-in Version 9 (>230 bytes) returns None when qrencode absent.
-            with patch("phone_slider.network.shutil.which", return_value=None):
+            with patch("slider.network.shutil.which", return_value=None):
                 self.assertIsNone(
                     render_terminal_qr("http://example.com/" + "a" * 240, unicode_blocks=False)
                 )
@@ -107,8 +107,8 @@ class NetworkTests(unittest.TestCase):
         mock_sock = unittest.mock.MagicMock()
         mock_sock.getsockname.return_value = ("10.20.30.40", 0)
         with (
-            patch("phone_slider.network._detect_linux_route_ip", return_value=None),
-            patch("phone_slider.network.socket.socket", return_value=mock_sock),
+            patch("slider.network._detect_linux_route_ip", return_value=None),
+            patch("slider.network.socket.socket", return_value=mock_sock),
         ):
             self.assertEqual(detect_local_ip(), "10.20.30.40")
         self.assertIsInstance(struct.pack("!I", 0), bytes)

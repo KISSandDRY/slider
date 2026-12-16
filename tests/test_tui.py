@@ -13,13 +13,13 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider.backends.mock import MockBackend
-from phone_slider.config import RemoteConfig
-from phone_slider.server import PhoneSliderHTTPServer
-from phone_slider.state import ServerState
-from phone_slider.tui import (
+from slider.backends.mock import MockBackend
+from slider.config import RemoteConfig
+from slider.server import SliderHTTPServer
+from slider.state import ServerState
+from slider.tui import (
     DirectStateSource,
-    PhoneSliderTUI,
+    SliderTUI,
     _ConsoleIO,
     _display_width,
     _SilencedStreamHandlers,
@@ -29,12 +29,12 @@ from phone_slider.tui import (
 
 
 class _FakeSource:
-    """In-memory TuiDataSource for unit-testing PhoneSliderTUI and run_tui_loop."""
+    """In-memory TuiDataSource for unit-testing SliderTUI and run_tui_loop."""
 
     def __init__(self, *, supports_detach: bool = False, no_qr: bool = False) -> None:
         self._supports_detach = supports_detach
         self._no_qr = no_qr
-        self.profile = "presentation"
+        self.mode = "presentation"
         self.policy = "allow"
         self.muted_calls: list[tuple[str, bool]] = []
         self.banned_calls: list[tuple[str, bool]] = []
@@ -47,7 +47,7 @@ class _FakeSource:
             {"id": 3, "ts": "12:00:02", "level": "ERROR", "logger": "ws", "message": "Err line"},
         ]
         self.snap: dict[str, object] = {
-            "profile": "presentation",
+            "mode": "presentation",
             "backend": "mock",
             "ws_clients": 1,
             "lock_ip": True,
@@ -131,12 +131,12 @@ class _FakeSource:
         self.logs.clear()
         return count
 
-    def set_profile(self, profile: str) -> str:
-        if profile not in ("presentation", "remote", "media", "navigation", "simple"):
-            raise ValueError(f"Unknown profile {profile}")
-        self.profile = profile
-        self.snap["profile"] = profile
-        return profile
+    def set_mode(self, mode: str) -> str:
+        if mode not in ("presentation", "remote", "media", "navigation", "simple"):
+            raise ValueError(f"Unknown mode {mode}")
+        self.mode = mode
+        self.snap["mode"] = mode
+        return mode
 
     def set_join_policy(self, policy: str) -> str:
         if policy not in ("allow", "muted", "reject"):
@@ -198,14 +198,14 @@ class _FakeConsole:
 class DirectStateSourceTests(unittest.TestCase):
     def test_direct_source_wraps_server_state(self) -> None:
         cfg = RemoteConfig(
-            profile="presentation",
+            mode="presentation",
             host="127.0.0.1",
             port=0,
             lock_ip=True,
             token="secret123456",
         )
         state = ServerState(cfg, MockBackend())
-        server = PhoneSliderHTTPServer(("127.0.0.1", 0), state)
+        server = SliderHTTPServer(("127.0.0.1", 0), state)
         quit_called = False
 
         def _on_quit() -> None:
@@ -228,7 +228,7 @@ class DirectStateSourceTests(unittest.TestCase):
 
             snap = source.get_snapshot()
             self.assertEqual(snap["tls_sha256"], "DE:AD:BE:EF")
-            self.assertEqual(source.set_profile("touchpad"), "remote")
+            self.assertEqual(source.set_mode("touchpad"), "remote")
             self.assertEqual(source.set_join_policy("muted"), "muted")
             self.assertIn("muted", source.set_client_muted("10.0.0.2", True))
             self.assertIn("unmuted", source.set_client_muted("all", False))
@@ -250,15 +250,15 @@ class DirectStateSourceTests(unittest.TestCase):
 class ConsoleIOTests(unittest.TestCase):
     def test_parse_posix_keys_sequences_utf8_and_pasted_commands(self) -> None:
         raw = (
-            b":profile remote\r"
+            b":mode remote\r"
             b"\x1b[A\x1b[B\x1b[C\x1b[D\x1b[Z\x1b[5~\x1b[6~\x1b[H\x1b[F\x1b[1~\x1b[4~"
             b"\x1bOC\x1bOD\x1b[1;5D\x1b\t\x15\x04\x02\x06\x7f" + "ж".encode()
         )
         keys = _ConsoleIO.parse_posix_keys(raw)
-        self.assertEqual(keys[:15], list(":profile remote"))
-        self.assertEqual(keys[15], "ENTER")
+        self.assertEqual(keys[:12], list(":mode remote"))
+        self.assertEqual(keys[12], "ENTER")
         self.assertEqual(
-            keys[16:],
+            keys[13:],
             [
                 "UP",
                 "DOWN",
@@ -310,7 +310,7 @@ class ConsoleIOTests(unittest.TestCase):
         fake_msvcrt.getwch = lambda: next(seq)  # type: ignore[attr-defined]
 
         console = _ConsoleIO(out=io.StringIO(), platform="win32")
-        with patch("phone_slider.tui.importlib.import_module", return_value=fake_msvcrt):
+        with patch("slider.tui.importlib.import_module", return_value=fake_msvcrt):
             self.assertEqual(console.read_key(0.05), "a")
             self.assertEqual(console.read_key(0.05), "ENTER")
             self.assertEqual(console.read_key(0.05), "BACKSPACE")
@@ -326,7 +326,7 @@ class ConsoleIOTests(unittest.TestCase):
                 console.read_key(0.05)
 
         fake_msvcrt.kbhit = lambda: False  # type: ignore[attr-defined]
-        with patch("phone_slider.tui.importlib.import_module", return_value=fake_msvcrt):
+        with patch("slider.tui.importlib.import_module", return_value=fake_msvcrt):
             self.assertIsNone(console.read_key(0.01))
 
     def test_windows_vt_console_context_setup_and_restore(self) -> None:
@@ -349,7 +349,7 @@ class ConsoleIOTests(unittest.TestCase):
 class TuiWidgetAndLoopTests(unittest.TestCase):
     def test_render_info_logs_clients_and_small_qr_fallback(self) -> None:
         src = _FakeSource()
-        tui = PhoneSliderTUI(src, unicode_blocks=True)
+        tui = SliderTUI(src, unicode_blocks=True)
 
         # Tall wide terminal fits side-by-side cards (Session + Scan on Phone QR)
         frame = _strip_ansi(tui.render_frame(width=130, height=45, snap=src.snap, logs=src.logs))
@@ -402,7 +402,7 @@ class TuiWidgetAndLoopTests(unittest.TestCase):
         src = _FakeSource(supports_detach=False, no_qr=True)
         opened: list[str] = []
         copied: list[str] = []
-        tui = PhoneSliderTUI(
+        tui = SliderTUI(
             src,
             browser_opener=opened.append,
             clipboard_fn=lambda text: copied.append(text) or True,
@@ -414,8 +414,8 @@ class TuiWidgetAndLoopTests(unittest.TestCase):
         self.assertIn("DEBUG", tui.execute_command("logs DEBUG"))
         self.assertIn("Unknown log level", tui.execute_command("logs TRACE"))
         self.assertIn("Clients view", tui.execute_command("clients"))
-        self.assertIn("Profile: presentation", tui.execute_command("status"))
-        self.assertIn("Profile switched", tui.execute_command("profile media"))
+        self.assertIn("Mode: presentation", tui.execute_command("status"))
+        self.assertIn("Mode switched", tui.execute_command("mode media"))
         self.assertIn("Join policy", tui.execute_command("policy reject"))
         self.assertIn("muted", tui.execute_command("mute 192.168.1.20"))
         self.assertIn("banned", tui.execute_command("ban 192.168.1.20"))
@@ -437,7 +437,7 @@ class TuiWidgetAndLoopTests(unittest.TestCase):
     def test_vim_keys_arrow_tabs_and_log_search_filter(self) -> None:
         src = _FakeSource()
         opened: list[str] = []
-        tui = PhoneSliderTUI(src, browser_opener=opened.append, unicode_blocks=True)
+        tui = SliderTUI(src, browser_opener=opened.append, unicode_blocks=True)
 
         # Arrow, Tab, and Vim h/l cycle cleanly across tabs
         self.assertEqual(tui.view, "info")
@@ -499,7 +499,7 @@ class TuiWidgetAndLoopTests(unittest.TestCase):
     def test_frame_width_never_exceeds_margin_and_handles_wide_chars(self) -> None:
         src = _FakeSource()
         src.snap["window"] = {"title": "日本語タイトル 🔥 Test Deck"}
-        tui = PhoneSliderTUI(src, unicode_blocks=True)
+        tui = SliderTUI(src, unicode_blocks=True)
         tui.command_active = True
         tui.command_buf = "help"
         rendered = tui.render_frame(width=80, height=32, snap=src.snap, logs=src.logs)
@@ -526,7 +526,7 @@ class TuiWidgetAndLoopTests(unittest.TestCase):
                 "message": "Auto-started daemon at /tmp/ydotool-sock with parameters alpha bravo charlie END_TAIL_MARKER",
             }
         ]
-        tui = PhoneSliderTUI(src, initial_view="logs", unicode_blocks=True)
+        tui = SliderTUI(src, initial_view="logs", unicode_blocks=True)
 
         # Wrap ON by default: full module name + tail of long message are both visible
         wrapped_frame = _strip_ansi(tui.render_frame(width=80, height=24, snap=src.snap, logs=src.logs))
@@ -554,8 +554,8 @@ class TuiWidgetAndLoopTests(unittest.TestCase):
         self.assertEqual(tui.log_x_offset, 0)
 
     def test_silenced_stream_handlers_preserves_file_handler(self) -> None:
-        lg = logging.getLogger("phone_slider.test_silence")
-        parent = logging.getLogger("phone_slider")
+        lg = logging.getLogger("slider.test_silence")
+        parent = logging.getLogger("slider")
         stream_h = logging.StreamHandler(sys.stdout)
         with tempfile.TemporaryDirectory() as tmp:
             file_h = logging.FileHandler(Path(tmp) / "t.log", encoding="utf-8")
@@ -574,7 +574,7 @@ class TuiWidgetAndLoopTests(unittest.TestCase):
 
     def test_confirmation_dialog_for_quit_clear_ban_and_force_commands(self) -> None:
         src = _FakeSource()
-        tui = PhoneSliderTUI(src, unicode_blocks=True)
+        tui = SliderTUI(src, unicode_blocks=True)
 
         # Pressing 'q' opens confirmation dialog and ignores stray extra 'q'/'ENTER'
         self.assertTrue(tui.handle_key("q"))
@@ -605,7 +605,7 @@ class TuiWidgetAndLoopTests(unittest.TestCase):
 
         # ':q!' forces exit immediately without confirmation dialog
         src2 = _FakeSource()
-        tui2 = PhoneSliderTUI(src2, unicode_blocks=False)
+        tui2 = SliderTUI(src2, unicode_blocks=False)
         for ch in [*":q!", "ENTER"]:
             tui2.handle_key(ch)
         self.assertIsNone(tui2.pending_confirm)
@@ -613,7 +613,7 @@ class TuiWidgetAndLoopTests(unittest.TestCase):
 
         # ':unlock' and ':mute all' require confirmation unless forced
         src3 = _FakeSource()
-        tui3 = PhoneSliderTUI(src3, unicode_blocks=False)
+        tui3 = SliderTUI(src3, unicode_blocks=False)
         for ch in [*":unlock", "ENTER"]:
             tui3.handle_key(ch)
         self.assertIsNotNone(tui3.pending_confirm)
@@ -629,7 +629,7 @@ class TuiWidgetAndLoopTests(unittest.TestCase):
 
     def test_run_tui_loop_interactive_command_and_detach(self) -> None:
         src = _FakeSource()
-        keys = [*":profile remote", "ENTER", "2", "f", "x", "y", "q", "y"]
+        keys = [*":mode remote", "ENTER", "2", "f", "x", "y", "q", "y"]
         console = _FakeConsole(keys)
         ticks = 0
 
@@ -645,7 +645,7 @@ class TuiWidgetAndLoopTests(unittest.TestCase):
             refresh_interval_s=10.0,
         )
         self.assertFalse(detached)
-        self.assertEqual(src.profile, "remote")
+        self.assertEqual(src.mode, "remote")
         self.assertTrue(src.shutdown_called)
         self.assertGreaterEqual(ticks, 1)
         self.assertTrue(console.entered)

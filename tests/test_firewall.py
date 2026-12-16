@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider.firewall import TemporaryFirewallPort, detect_firewall_advice
+from slider.firewall import TemporaryFirewallPort, detect_firewall_advice
 
 
 def _make_systemd_runner(active_unit: str | None) -> object:
@@ -89,7 +89,7 @@ class FirewallTests(unittest.TestCase):
                 stderr="",
             )
 
-        with patch("phone_slider.firewall.os.geteuid", return_value=0, create=True):
+        with patch("slider.firewall.os.geteuid", return_value=0, create=True):
             advice = detect_firewall_advice(
                 "0.0.0.0",
                 41458,
@@ -107,7 +107,7 @@ class FirewallTests(unittest.TestCase):
             lines = "\n".join("active" if s == "ufw" else "inactive" for s in cmd[2:])
             return SimpleNamespace(returncode=1, stdout=lines + "\n", stderr="")
 
-        with patch("phone_slider.firewall.os.geteuid", return_value=1000, create=True):
+        with patch("slider.firewall.os.geteuid", return_value=1000, create=True):
             advice = detect_firewall_advice(
                 "0.0.0.0",
                 41458,
@@ -222,7 +222,7 @@ class TemporaryFirewallPortTests(unittest.TestCase):
             lines = "\n".join("active" if s == "ufw" else "inactive" for s in cmd[2:])
             return SimpleNamespace(returncode=1, stdout=lines + "\n", stderr="")
 
-        with patch("phone_slider.firewall.os.geteuid", return_value=1000, create=True):
+        with patch("slider.firewall.os.geteuid", return_value=1000, create=True):
             session = TemporaryFirewallPort(
                 "0.0.0.0",
                 41458,

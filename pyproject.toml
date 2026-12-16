@@ -3,9 +3,9 @@ requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "phone-slider"
+name = "slider"
 version = "1.0.0"
-description = "Cross-platform mobile web remote control for presentations, media, touchpad, and shortcuts"
+description = "Cross-platform mobile web remote control for presentations, media, cursor input, and shortcuts"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "GPL-3.0-or-later"
@@ -47,13 +47,13 @@ Homepage = "https://github.com/KISSandDRY/slider"
 Repository = "https://github.com/KISSandDRY/slider"
 
 [project.scripts]
-phone-slider = "phone_slider.cli:main"
+slider = "slider.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-phone_slider = ["web/*"]
+slider = ["web/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -69,7 +69,7 @@ select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 ignore = ["E501", "B027"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["phone_slider"]
+known-first-party = ["slider"]
 force-sort-within-sections = true
 
 [tool.mypy]
@@ -82,7 +82,7 @@ warn_redundant_casts = true
 ignore_missing_imports = true
 
 [tool.coverage.run]
-source = ["phone_slider"]
+source = ["slider"]
 branch = true
 
 [tool.coverage.report]

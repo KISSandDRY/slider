@@ -1,4 +1,4 @@
-"""Tests for configuration parsing, profiles, and validation."""
+"""Tests for configuration parsing, modes, and validation."""
 
 from __future__ import annotations
 
@@ -9,8 +9,8 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider.config import (
-    PROFILES,
+from slider.config import (
+    MODES,
     ActionConfig,
     ConfigError,
     RemoteConfig,
@@ -19,13 +19,13 @@ from phone_slider.config import (
 
 
 class ConfigTests(unittest.TestCase):
-    def test_builtin_profiles_are_valid(self) -> None:
-        for name, profile_def in PROFILES.items():
-            cfg = RemoteConfig(profile=name)
+    def test_builtin_modes_are_valid(self) -> None:
+        for name, mode_def in MODES.items():
+            cfg = RemoteConfig(mode=name)
             self.assertGreater(len(cfg.actions), 0)
-            self.assertEqual(cfg.title, profile_def.title)
+            self.assertEqual(cfg.title, mode_def.title)
             public = cfg.to_public_dict()
-            self.assertEqual(public["profile"], name)
+            self.assertEqual(public["mode"], name)
             self.assertNotIn("token", public)
 
     def test_boolean_port_rejected(self) -> None:
@@ -98,12 +98,12 @@ size = "large"
             self.assertEqual(cfg.title, "JSON Remote")
             self.assertEqual(cfg.actions[0].keys, ("enter",))
 
-    def test_touchpad_profile_alias_resolves_to_remote(self) -> None:
-        cfg = RemoteConfig(profile="touchpad")
-        self.assertEqual(cfg.profile, "remote")
+    def test_touchpad_mode_alias_resolves_to_remote(self) -> None:
+        cfg = RemoteConfig(mode="touchpad")
+        self.assertEqual(cfg.mode, "remote")
         self.assertEqual(cfg.title, "Desktop Remote")
         self.assertTrue(cfg.pointer_mode)
-        self.assertEqual(cfg.to_public_dict()["profile"], "remote")
+        self.assertEqual(cfg.to_public_dict()["mode"], "remote")
         self.assertTrue(cfg.to_public_dict()["pointer_mode"])
 
     def test_admin_modes_and_password_validation(self) -> None:

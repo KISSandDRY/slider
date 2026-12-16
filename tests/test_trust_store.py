@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider.trust_store import TrustStore, default_trust_store_path, normalize_mac
+from slider.trust_store import TrustStore, default_trust_store_path, normalize_mac
 
 
 class TrustStoreTests(unittest.TestCase):
@@ -43,16 +43,16 @@ class TrustStoreTests(unittest.TestCase):
             self.assertFalse(TrustStore(store_path).is_trusted("aa:bb:cc:dd:ee:ff"))
 
     def test_default_path_respects_env_and_xdg(self) -> None:
-        with patch.dict(os.environ, {"PHONE_SLIDER_TRUST_STORE": "/tmp/custom-trust.json"}):
+        with patch.dict(os.environ, {"SLIDER_TRUST_STORE": "/tmp/custom-trust.json"}):
             self.assertEqual(default_trust_store_path(), Path("/tmp/custom-trust.json"))
         with patch.dict(
             os.environ,
-            {"PHONE_SLIDER_TRUST_STORE": "", "XDG_CONFIG_HOME": "/tmp/xdg-cfg"},
+            {"SLIDER_TRUST_STORE": "", "XDG_CONFIG_HOME": "/tmp/xdg-cfg"},
             clear=False,
         ):
             self.assertEqual(
                 default_trust_store_path(),
-                Path("/tmp/xdg-cfg/phone_slider/trusted_devices.json"),
+                Path("/tmp/xdg-cfg/slider/trusted_devices.json"),
             )
 
 

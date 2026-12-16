@@ -16,13 +16,13 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider.backends.base import BackendError
-from phone_slider.backends.mock import MockBackend
-from phone_slider.config import RemoteConfig
-from phone_slider.presentation import PresentationDeck, PresentationState, SlideInfo
-from phone_slider.preview import PreviewCache
-from phone_slider.server import create_server
-from phone_slider.window_info import WindowInfo
+from slider.backends.base import BackendError
+from slider.backends.mock import MockBackend
+from slider.config import RemoteConfig
+from slider.presentation import PresentationDeck, PresentationState, SlideInfo
+from slider.preview import PreviewCache
+from slider.server import create_server
+from slider.window_info import WindowInfo
 
 
 class _FailingBackend(MockBackend):
@@ -38,7 +38,7 @@ class ServerTests(unittest.TestCase):
             host="127.0.0.1",
             port=0,
             token=self.token,
-            profile="presentation",
+            mode="presentation",
             lock_ip=True,
         )
         self.capture_calls = 0
@@ -129,7 +129,7 @@ class ServerTests(unittest.TestCase):
         status, _, raw = self._request("GET", f"/{self.token}/api/config")
         self.assertEqual(status, 200)
         payload = json.loads(raw)
-        self.assertEqual(payload["profile"], "presentation")
+        self.assertEqual(payload["mode"], "presentation")
         self.assertNotIn(self.token, raw.decode())
 
         status, _, raw = self._request("GET", f"/{self.token}/api/health")
@@ -212,7 +212,7 @@ class ServerTests(unittest.TestCase):
         status, _, raw = self._request("GET", f"/{self.token}/api/admin/state")
         self.assertEqual(status, 200)
         admin_data = json.loads(raw)
-        self.assertEqual(admin_data["profile"], "presentation")
+        self.assertEqual(admin_data["mode"], "presentation")
         self.assertNotIn(self.token, raw.decode())
         self.assertGreaterEqual(len(admin_data["clients"]), 1)
 
@@ -241,7 +241,7 @@ class ServerTests(unittest.TestCase):
         from unittest.mock import patch
 
         with patch(
-            "phone_slider.state.is_local_host_ip",
+            "slider.state.is_local_host_ip",
             side_effect=lambda ip: ip in ("127.0.0.1", "192.168.0.111"),
         ):
             # Host opens UI/Admin via loopback and LAN IP before scanning on phone
@@ -272,10 +272,10 @@ class ServerTests(unittest.TestCase):
             host="127.0.0.1",
             port=0,
             token=self.token,
-            profile="remote",
+            mode="remote",
             lock_ip=False,
         )
-        from phone_slider.server import ServerState
+        from slider.server import ServerState
 
         state = ServerState(config=multi_cfg, backend=MockBackend())
         try:
@@ -361,7 +361,7 @@ class ServerTests(unittest.TestCase):
             host="127.0.0.1",
             port=0,
             token="pw-tok",
-            profile="presentation",
+            mode="presentation",
             lock_ip=False,
             admin_password="my-admin-pass",
         )
@@ -520,9 +520,9 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(st, expected_status, f"Unexpected status for {endpoint}")
         self.assertEqual(self.server.state.admin_ip, "198.51.100.6")
 
-        with patch("phone_slider.admin_policy.MAX_FAILURE_IPS", 2):
+        with patch("slider.admin_policy.MAX_FAILURE_IPS", 2):
             store: dict[str, list[float]] = {}
-            from phone_slider.state import _record_window_failure
+            from slider.state import _record_window_failure
 
             _record_window_failure(store, "1.1.1.1", 10.0)
             _record_window_failure(store, "2.2.2.2", 11.0)
@@ -651,12 +651,12 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(preview_bytes, b"JPGDATA")
         self.assertEqual(self.capture_calls, 1)
 
-    def test_remote_profile_always_enables_live_preview(self) -> None:
+    def test_remote_mode_always_enables_live_preview(self) -> None:
         remote_cfg = RemoteConfig(
             host="127.0.0.1",
             port=0,
             token="rem-tok",
-            profile="remote",
+            mode="remote",
             lock_ip=False,
         )
         captures = 0
@@ -726,12 +726,12 @@ class ServerTests(unittest.TestCase):
             host="127.0.0.1",
             port=0,
             token="xf-tok",
-            profile="presentation",
+            mode="presentation",
             lock_ip=False,
             transfer_password="let-me-in",
             transfer_timeout=15,
         )
-        from phone_slider.server import ServerState
+        from slider.server import ServerState
 
         state = ServerState(config=cfg, backend=MockBackend())
         try:
@@ -839,7 +839,7 @@ class ServerTests(unittest.TestCase):
         import socket
         import struct
 
-        with self.assertLogs("phone_slider.server", level="DEBUG") as cm:
+        with self.assertLogs("slider.server", level="DEBUG") as cm:
             sock = socket.create_connection(("127.0.0.1", self.port), timeout=2)
             try:
                 sock.sendall(
@@ -862,12 +862,12 @@ class ServerTests(unittest.TestCase):
         self.assertNotIn("Unhandled socket error", joined)
 
     def test_keepalive_idle_timeout_suppresses_error_spam(self) -> None:
-        from phone_slider.server import RemoteRequestHandler
+        from slider.server import RemoteRequestHandler
 
         orig_timeout = RemoteRequestHandler.timeout
         RemoteRequestHandler.timeout = 0.08
         try:
-            with self.assertLogs("phone_slider.server", level="DEBUG") as cm:
+            with self.assertLogs("slider.server", level="DEBUG") as cm:
                 conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=2)
                 try:
                     conn.request("GET", f"/{self.token}/api/health")
@@ -890,7 +890,7 @@ class ServerTests(unittest.TestCase):
             host="127.0.0.1",
             port=0,
             token="mute-tok",
-            profile="presentation",
+            mode="presentation",
             lock_ip=False,
             admin_password="pass",
         )
@@ -1009,7 +1009,7 @@ class ServerTests(unittest.TestCase):
             thread.join(timeout=2)
 
     def test_libreoffice_nonfirst_start_syncs_and_host_changes_stream_sse(self) -> None:
-        from phone_slider.preview import PreviewCache, encode_rgb24_bmp
+        from slider.preview import PreviewCache, encode_rgb24_bmp
 
         def make_slide_bmp(slide_idx: int) -> bytes:
             w, h = 32, 18
@@ -1050,7 +1050,7 @@ class ServerTests(unittest.TestCase):
                 host="127.0.0.1",
                 port=0,
                 token="lo-tok",
-                profile="presentation",
+                mode="presentation",
                 lock_ip=False,
             )
             srv = create_server(cfg, backend, preview_cache=preview)
@@ -1154,8 +1154,8 @@ class ServerTests(unittest.TestCase):
             )
             self.assertEqual(st_mismatch, 404)
 
-    def test_security_csrf_transfer_rate_limit_and_profile_guards(self) -> None:
-        from phone_slider.state import MAX_ADMIN_FAILURES, ServerState, TransferRateLimitError
+    def test_security_csrf_transfer_rate_limit_and_mode_guards(self) -> None:
+        from slider.state import MAX_ADMIN_FAILURES, ServerState, TransferRateLimitError
 
         # 1. Cross-origin / scheme-mismatched POSTs must be rejected (403) without invoking backend
         for hdrs in (
@@ -1181,7 +1181,7 @@ class ServerTests(unittest.TestCase):
             host="127.0.0.1",
             port=0,
             token="sec-tok",
-            profile="presentation",
+            mode="presentation",
             lock_ip=False,
             transfer_password="correct-horse",
         )
@@ -1205,9 +1205,9 @@ class ServerTests(unittest.TestCase):
         finally:
             st_obj.close()
 
-        # 3. Non-presentation profile blocks POST /api/jump and POST /api/state
+        # 3. Non-presentation mode blocks POST /api/jump and POST /api/state
         remote_srv = create_server(
-            RemoteConfig(host="127.0.0.1", port=0, token="rem-tok", profile="remote"),
+            RemoteConfig(host="127.0.0.1", port=0, token="rem-tok", mode="remote"),
             MockBackend(),
         )
         remote_thread = threading.Thread(target=remote_srv.serve_forever, daemon=True)
@@ -1263,7 +1263,7 @@ class ServerTests(unittest.TestCase):
             remote_thread.join(timeout=2)
 
     def test_join_policy_trust_store_ip_lock_and_invite_qr(self) -> None:
-        from phone_slider.trust_store import TrustStore
+        from slider.trust_store import TrustStore
 
         with tempfile.TemporaryDirectory() as tmp:
             trust_path = Path(tmp) / "trust.json"
@@ -1272,7 +1272,7 @@ class ServerTests(unittest.TestCase):
                 host="127.0.0.1",
                 port=0,
                 token="policy-tok",
-                profile="remote",
+                mode="remote",
                 lock_ip=True,
                 admin_mode="first",
                 join_policy="allow",
@@ -1393,14 +1393,14 @@ class ServerTests(unittest.TestCase):
                 thread.join(timeout=2)
 
     def test_http_presence_and_admin_navigation_do_not_mark_left(self) -> None:
-        from phone_slider import state as state_mod
-        from phone_slider.server import ServerState
+        from slider import state as state_mod
+        from slider.server import ServerState
 
         cfg = RemoteConfig(
             host="127.0.0.1",
             port=0,
             token="pres-tok",
-            profile="presentation",
+            mode="presentation",
             lock_ip=False,
         )
         state = ServerState(config=cfg, backend=MockBackend())
@@ -1480,13 +1480,13 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(img_body, b"JPGDATA")
 
     def test_authorize_uses_touch_fast_after_enrichment(self) -> None:
-        from phone_slider.server import ServerState
+        from slider.server import ServerState
 
         cfg = RemoteConfig(
             host="127.0.0.1",
             port=0,
             token="fast-tok",
-            profile="presentation",
+            mode="presentation",
             lock_ip=False,
         )
         state = ServerState(config=cfg, backend=MockBackend())
@@ -1517,7 +1517,7 @@ class ServerTests(unittest.TestCase):
         finally:
             state.close()
 
-    def test_live_profile_switching_endpoint_and_sse_sync(self) -> None:
+    def test_live_mode_switching_endpoint_and_sse_sync(self) -> None:
         # Subscribe to SSE stream to observe real-time "config" broadcast
         sse_conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
         try:
@@ -1530,49 +1530,49 @@ class ServerTests(unittest.TestCase):
                 if line == "\n" or line == "\r\n" or not line:
                     break
 
-            # Invalid profile name fails with 400
+            # Invalid mode name fails with 400
             st, _, bad = self._request(
                 "POST",
-                f"/{self.token}/api/admin/profile",
-                body=json.dumps({"profile": "nonexistent"}).encode(),
+                f"/{self.token}/api/admin/mode",
+                body=json.dumps({"mode": "nonexistent"}).encode(),
             )
             self.assertEqual(st, 400)
-            self.assertIn("Unknown profile", json.loads(bad)["error"])
+            self.assertIn("Unknown mode", json.loads(bad)["error"])
 
             # Switch presentation -> remote live
             st, _, body = self._request(
                 "POST",
-                f"/{self.token}/api/admin/profile",
-                body=json.dumps({"profile": "remote"}).encode(),
+                f"/{self.token}/api/admin/mode",
+                body=json.dumps({"mode": "remote"}).encode(),
             )
             self.assertEqual(st, 200)
             res = json.loads(body)
-            self.assertEqual(res["profile"], "remote")
-            self.assertIn("media", res["state"]["available_profiles"])
+            self.assertEqual(res["mode"], "remote")
+            self.assertIn("media", res["state"]["available_modes"])
 
-            # SSE delivers config event with new profile
+            # SSE delivers config event with new mode
             seen_config = False
             for _ in range(10):
                 line = sse_resp.readline().decode("utf-8").strip()
                 if line == "event: config":
                     data_line = sse_resp.readline().decode("utf-8").strip()
-                    self.assertEqual(json.loads(data_line.removeprefix("data: "))["profile"], "remote")
+                    self.assertEqual(json.loads(data_line.removeprefix("data: "))["mode"], "remote")
                     seen_config = True
                     break
             self.assertTrue(seen_config)
 
-            # /api/config reflects new profile & actions
+            # /api/config reflects new mode & actions
             _, _, cfg_raw = self._request("GET", f"/{self.token}/api/config")
             cfg = json.loads(cfg_raw)
-            self.assertEqual(cfg["profile"], "remote")
+            self.assertEqual(cfg["mode"], "remote")
             self.assertTrue(cfg["pointer_mode"])
             self.assertFalse(cfg["presentation_hud"])
 
             # Switch remote -> media live and verify media trigger works
             st, _, body = self._request(
                 "POST",
-                f"/{self.token}/api/admin/profile",
-                body=json.dumps({"profile": "media"}).encode(),
+                f"/{self.token}/api/admin/mode",
+                body=json.dumps({"mode": "media"}).encode(),
             )
             self.assertEqual(st, 200)
             st_trig, _, _ = self._request("POST", f"/{self.token}/api/trigger/play_pause")
@@ -1582,18 +1582,18 @@ class ServerTests(unittest.TestCase):
             # Switch back to presentation
             st, _, _ = self._request(
                 "POST",
-                f"/{self.token}/api/admin/profile",
-                body=json.dumps({"profile": "presentation"}).encode(),
+                f"/{self.token}/api/admin/mode",
+                body=json.dumps({"mode": "presentation"}).encode(),
             )
             self.assertEqual(st, 200)
             _, _, cfg_back = self._request("GET", f"/{self.token}/api/config")
-            self.assertEqual(json.loads(cfg_back)["profile"], "presentation")
+            self.assertEqual(json.loads(cfg_back)["mode"], "presentation")
             self.assertTrue(json.loads(cfg_back)["presentation_hud"])
         finally:
             sse_conn.close()
 
     def test_manual_trust_mac_with_custom_label(self) -> None:
-        from phone_slider.trust_store import TrustStore
+        from slider.trust_store import TrustStore
 
         with tempfile.TemporaryDirectory() as tmp:
             self.server.state.trust_store = TrustStore(Path(tmp) / "trust.json")

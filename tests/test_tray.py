@@ -14,11 +14,11 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider import tray as tray_mod
-from phone_slider.backends.mock import MockBackend
-from phone_slider.config import RemoteConfig
-from phone_slider.server import create_server
-from phone_slider.tray import (
+from slider import tray as tray_mod
+from slider.backends.mock import MockBackend
+from slider.config import RemoteConfig
+from slider.server import create_server
+from slider.tray import (
     TrayCapability,
     _has_x11_systray,
     build_tray_icon_image,
@@ -160,18 +160,18 @@ class TrayTests(unittest.TestCase):
 
     def test_detect_tray_capability_headless_vs_windows(self) -> None:
         with (
-            patch("phone_slider.tray.sys.platform", "linux"),
+            patch("slider.tray.sys.platform", "linux"),
             patch.dict("os.environ", {}, clear=True),
         ):
             cap = detect_tray_capability()
             self.assertFalse(cap.has_display)
             self.assertFalse(cap.tray_ready)
-        with patch("phone_slider.tray.sys.platform", "win32"):
+        with patch("slider.tray.sys.platform", "win32"):
             cap_win = detect_tray_capability()
             self.assertTrue(cap_win.has_display)
 
     def test_tty_command_dispatch(self) -> None:
-        cfg = RemoteConfig(host="127.0.0.1", port=0, token="tray-tok", profile="presentation")
+        cfg = RemoteConfig(host="127.0.0.1", port=0, token="tray-tok", mode="presentation")
         srv = create_server(cfg, MockBackend())
         try:
             events: list[str] = []
@@ -206,9 +206,7 @@ class TrayTests(unittest.TestCase):
 
         class _FakeSrv:
             def __init__(self) -> None:
-                self.state = SimpleNamespace(
-                    config=SimpleNamespace(profile="presentation", lock_ip=True)
-                )
+                self.state = SimpleNamespace(config=SimpleNamespace(mode="presentation", lock_ip=True))
 
             def serve_forever(self) -> None:
                 nonlocal served
@@ -232,10 +230,10 @@ class TrayTests(unittest.TestCase):
             out=out2,
         )
         self.assertEqual(served, 2)
-        self.assertIn("phone-slider[tray]", out2.getvalue())
+        self.assertIn("slider[tray]", out2.getvalue())
 
     def test_run_server_with_mocked_pystray_and_tkinter_lifecycle(self) -> None:
-        cfg = RemoteConfig(host="127.0.0.1", port=0, token="tray-tok", profile="presentation")
+        cfg = RemoteConfig(host="127.0.0.1", port=0, token="tray-tok", mode="presentation")
         srv = create_server(cfg, MockBackend())
         port = srv.server_address[1]
         img_mod, draw_mod, _ = _make_fake_pil()
@@ -305,7 +303,7 @@ class TrayTests(unittest.TestCase):
 
     def test_has_x11_systray_and_daemon_run_fallback_paths(self) -> None:
         # 1) Missing Xlib -> False without crashing
-        with patch("phone_slider.tray.importlib.import_module", side_effect=ImportError("no Xlib")):
+        with patch("slider.tray.importlib.import_module", side_effect=ImportError("no Xlib")):
             self.assertFalse(_has_x11_systray())
 
         # 2) Mocked Xlib selection owner -> True when != NONE, False when == NONE
@@ -323,14 +321,14 @@ class TrayTests(unittest.TestCase):
         )
         fake_x = SimpleNamespace(NONE=0)
         with patch(
-            "phone_slider.tray.importlib.import_module",
+            "slider.tray.importlib.import_module",
             side_effect=lambda name: (
                 fake_x if name == "Xlib.X" else SimpleNamespace(Display=lambda: fake_disp_ok)
             ),
         ):
             self.assertTrue(_has_x11_systray())
         with patch(
-            "phone_slider.tray.importlib.import_module",
+            "slider.tray.importlib.import_module",
             side_effect=lambda name: (
                 fake_x if name == "Xlib.X" else SimpleNamespace(Display=lambda: fake_disp_none)
             ),
@@ -338,7 +336,7 @@ class TrayTests(unittest.TestCase):
             self.assertFalse(_has_x11_systray())
 
         # 3) Real icon with .run() executes on a daemon thread and cleans up cleanly
-        cfg = RemoteConfig(host="127.0.0.1", port=0, token="daemon-tok", profile="presentation")
+        cfg = RemoteConfig(host="127.0.0.1", port=0, token="daemon-tok", mode="presentation")
         srv = create_server(cfg, MockBackend())
         port = srv.server_address[1]
         img_mod, draw_mod, _ = _make_fake_pil()
@@ -379,7 +377,7 @@ class TrayTests(unittest.TestCase):
         )
         out = io.StringIO()
         try:
-            with patch("phone_slider.tray.sys.platform", "linux"):
+            with patch("slider.tray.sys.platform", "linux"):
                 run_server_with_tray(
                     srv,
                     remote_url=f"http://127.0.0.1:{port}/{cfg.token}/",
@@ -397,7 +395,7 @@ class TrayTests(unittest.TestCase):
             srv.server_close()
 
     def test_xorg_without_x11_systray_bridges_to_appindicator_or_falls_back_cleanly(self) -> None:
-        cfg = RemoteConfig(host="127.0.0.1", port=0, token="wl-tok", profile="presentation")
+        cfg = RemoteConfig(host="127.0.0.1", port=0, token="wl-tok", mode="presentation")
         srv = create_server(cfg, MockBackend())
         port = srv.server_address[1]
         img_mod, draw_mod, _ = _make_fake_pil()
@@ -423,8 +421,8 @@ class TrayTests(unittest.TestCase):
         closed_by_protocol = threading.Event()
         try:
             with (
-                patch("phone_slider.tray._has_x11_systray", return_value=False),
-                patch("phone_slider.tray._find_system_gi_python", return_value=None),
+                patch("slider.tray._has_x11_systray", return_value=False),
+                patch("slider.tray._find_system_gi_python", return_value=None),
                 patch.object(
                     tray_mod.importlib,
                     "import_module",
@@ -460,7 +458,7 @@ class TrayTests(unittest.TestCase):
             srv.server_close()
 
         # Case B: No X11 systray, but system AppIndicator bridge succeeds
-        cfg2 = RemoteConfig(host="127.0.0.1", port=0, token="wl-tok2", profile="presentation")
+        cfg2 = RemoteConfig(host="127.0.0.1", port=0, token="wl-tok2", mode="presentation")
         srv2 = create_server(cfg2, MockBackend())
         port2 = srv2.server_address[1]
         roots.clear()
@@ -479,9 +477,9 @@ class TrayTests(unittest.TestCase):
         out_bridge = io.StringIO()
         try:
             with (
-                patch("phone_slider.tray._has_x11_systray", return_value=False),
-                patch("phone_slider.tray._find_system_gi_python", return_value="/usr/bin/python3"),
-                patch("phone_slider.tray._SystemAppIndicatorTray", _FakeBridge),
+                patch("slider.tray._has_x11_systray", return_value=False),
+                patch("slider.tray._find_system_gi_python", return_value="/usr/bin/python3"),
+                patch("slider.tray._SystemAppIndicatorTray", _FakeBridge),
                 patch.object(
                     tray_mod.importlib,
                     "import_module",

@@ -16,9 +16,9 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider.backends.mock import MockBackend
-from phone_slider.config import RemoteConfig
-from phone_slider.ctl import (
+from slider.backends.mock import MockBackend
+from slider.config import RemoteConfig
+from slider.ctl import (
     ControlError,
     HttpDaemonSource,
     LoopbackControlClient,
@@ -27,8 +27,8 @@ from phone_slider.ctl import (
     launch_background_server,
     read_active_session,
 )
-from phone_slider.server import PhoneSliderHTTPServer
-from phone_slider.session_file import (
+from slider.server import SliderHTTPServer
+from slider.session_file import (
     LocalSessionInfo,
     default_state_dir,
     is_pid_alive,
@@ -38,7 +38,7 @@ from phone_slider.session_file import (
     terminate_pid,
     write_session_file,
 )
-from phone_slider.state import ServerState
+from slider.state import ServerState
 
 
 def _make_sample_session(
@@ -54,7 +54,7 @@ def _make_sample_session(
         token="testtoken123456",
         ctl_secret="ctlsecret123456",
         invite_url=f"{'https' if is_tls else 'http'}://127.0.0.1:{port}/testtoken123456/",
-        profile="presentation",
+        mode="presentation",
         admin_mode="password",
         started_at=1700000000.0,
         hotspot={"ssid": "SliderHotspot", "ap_ip": "10.42.0.1"},
@@ -63,7 +63,7 @@ def _make_sample_session(
 
 class SessionFileTests(unittest.TestCase):
     def test_state_dir_and_loopback_host_resolution(self) -> None:
-        with patch.dict(os.environ, {"PHONE_SLIDER_STATE_DIR": "/tmp/ps_custom_state"}):
+        with patch.dict(os.environ, {"SLIDER_STATE_DIR": "/tmp/ps_custom_state"}):
             self.assertEqual(default_state_dir(), Path("/tmp/ps_custom_state"))
         self.assertEqual(resolve_loopback_connect_host("0.0.0.0"), "127.0.0.1")
         self.assertEqual(resolve_loopback_connect_host("*"), "127.0.0.1")
@@ -96,12 +96,12 @@ class SessionFileTests(unittest.TestCase):
         self.assertFalse(is_pid_alive(-1))
 
         # Test POSIX branch via mocked os.kill so Windows never executes CTRL_C_EVENT (signal 0)
-        with patch("phone_slider.session_file.os.kill", return_value=None) as mk_kill:
+        with patch("slider.session_file.os.kill", return_value=None) as mk_kill:
             self.assertTrue(is_pid_alive(4242, platform="linux"))
             mk_kill.assert_called_once_with(4242, 0)
-        with patch("phone_slider.session_file.os.kill", side_effect=ProcessLookupError):
+        with patch("slider.session_file.os.kill", side_effect=ProcessLookupError):
             self.assertFalse(is_pid_alive(99999999, platform="linux"))
-        with patch("phone_slider.session_file.os.kill", side_effect=PermissionError):
+        with patch("slider.session_file.os.kill", side_effect=PermissionError):
             self.assertTrue(is_pid_alive(1, platform="linux"))
 
         import ctypes
@@ -130,7 +130,7 @@ class SessionFileTests(unittest.TestCase):
 
         fake_kernel32.TerminateProcess.return_value = 1
         with (
-            patch("phone_slider.session_file.sys.platform", "win32"),
+            patch("slider.session_file.sys.platform", "win32"),
             patch.object(ctypes, "WinDLL", create=True, return_value=fake_kernel32),
             patch.dict(sys.modules, {"ctypes.wintypes": fake_wintypes}),
         ):
@@ -143,7 +143,7 @@ class CtlUnitAndServerIntegrationTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.session_path = Path(self.tmp.name) / "session.json"
         self.cfg = RemoteConfig(
-            profile="presentation",
+            mode="presentation",
             host="127.0.0.1",
             port=0,
             lock_ip=True,
@@ -158,7 +158,7 @@ class CtlUnitAndServerIntegrationTests(unittest.TestCase):
             ctl_secret="ctlsecret123456",
             on_shutdown_requested=self.shutdown_called.set,
         )
-        self.server = PhoneSliderHTTPServer(("127.0.0.1", 0), self.state)
+        self.server = SliderHTTPServer(("127.0.0.1", 0), self.state)
         self.port = int(self.server.server_address[1])
         self.state.invite_url = f"http://127.0.0.1:{self.port}/{self.cfg.token}/"
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -174,7 +174,7 @@ class CtlUnitAndServerIntegrationTests(unittest.TestCase):
             token=self.cfg.token,
             ctl_secret="ctlsecret123456",
             invite_url=self.state.invite_url,
-            profile="presentation",
+            mode="presentation",
             admin_mode="password",
             started_at=1700000000.0,
         )
@@ -189,7 +189,7 @@ class CtlUnitAndServerIntegrationTests(unittest.TestCase):
 
     def test_build_daemon_child_argv_python_and_frozen(self) -> None:
         py_argv = build_daemon_child_argv(
-            ["--profile", "media", "-d", "--tui", "--no-qr"],
+            ["--mode", "media", "-d", "--tui", "--no-qr"],
             executable="/usr/bin/python3",
             frozen=False,
         )
@@ -198,8 +198,8 @@ class CtlUnitAndServerIntegrationTests(unittest.TestCase):
             [
                 "/usr/bin/python3",
                 "-m",
-                "phone_slider",
-                "--profile",
+                "slider",
+                "--mode",
                 "media",
                 "--no-qr",
                 "--plain",
@@ -209,12 +209,12 @@ class CtlUnitAndServerIntegrationTests(unittest.TestCase):
 
         exe_argv = build_daemon_child_argv(
             ["--background", "--port", "8080"],
-            executable="C:\\phone-slider.exe",
+            executable="C:\\slider.exe",
             frozen=True,
         )
         self.assertEqual(
             exe_argv,
-            ["C:\\phone-slider.exe", "--port", "8080", "--plain", "--_daemon-child"],
+            ["C:\\slider.exe", "--port", "8080", "--plain", "--_daemon-child"],
         )
 
     def test_read_active_session_missing_and_stale_cleanup(self) -> None:
@@ -225,7 +225,7 @@ class CtlUnitAndServerIntegrationTests(unittest.TestCase):
         stale = _make_sample_session(pid=99999998)
         write_session_file(stale, path=missing)
         with (
-            patch("phone_slider.ctl.is_pid_alive", return_value=False),
+            patch("slider.ctl.is_pid_alive", return_value=False),
             self.assertRaises(ControlError) as ctx,
         ):
             read_active_session(session_path=missing)
@@ -235,11 +235,11 @@ class CtlUnitAndServerIntegrationTests(unittest.TestCase):
     def test_loopback_client_auth_preserves_ip_lock_and_rejects_bad_secret(self) -> None:
         client = LoopbackControlClient(self.session)
         snap = client.get_state()
-        self.assertEqual(snap["profile"], "presentation")
+        self.assertEqual(snap["mode"], "presentation")
         # Loopback control must NOT consume the first-device IP lock
         self.assertIsNone(self.state.authorized_ip)
 
-        self.assertEqual(client.set_profile("touchpad"), "remote")
+        self.assertEqual(client.set_mode("touchpad"), "remote")
         self.assertEqual(client.set_join_policy("muted"), "muted")
         self.assertIn("muted", client.set_client_muted("192.0.2.5", True))
         self.assertIn("unmuted", client.set_client_muted("all", False))
@@ -267,7 +267,7 @@ class CtlUnitAndServerIntegrationTests(unittest.TestCase):
         fake_conn.sock.getpeercert.return_value = der
 
         tls_sess = LocalSessionInfo(**{**self.session.to_dict(), "is_tls": True, "tls_sha256": fp})
-        with patch("phone_slider.ctl.http.client.HTTPSConnection", return_value=fake_conn):
+        with patch("slider.ctl.http.client.HTTPSConnection", return_value=fake_conn):
             conn = LoopbackControlClient(tls_sess)._open_connection()
             self.assertIs(conn, fake_conn)
 
@@ -275,7 +275,7 @@ class CtlUnitAndServerIntegrationTests(unittest.TestCase):
             **{**self.session.to_dict(), "is_tls": True, "tls_sha256": "00:" * 31 + "00"}
         )
         with (
-            patch("phone_slider.ctl.http.client.HTTPSConnection", return_value=fake_conn),
+            patch("slider.ctl.http.client.HTTPSConnection", return_value=fake_conn),
             self.assertRaises(ControlError) as ctx,
         ):
             LoopbackControlClient(bad_sess)._open_connection()
@@ -284,11 +284,11 @@ class CtlUnitAndServerIntegrationTests(unittest.TestCase):
     def test_ctl_main_subcommands_and_stop(self) -> None:
         cases = [
             (["status"], "IP Lock=Waiting"),
-            (["status", "--json"], '"profile": "presentation"'),
+            (["status", "--json"], '"mode": "presentation"'),
             (["qr"], "Remote URL:"),
             (["logs", "--tail", "10"], ""),
             (["clients", "--json"], "["),
-            (["profile", "media"], "Profile switched to 'media'"),
+            (["mode", "media"], "Mode switched to 'media'"),
             (["policy", "muted"], "Join policy set to 'muted'"),
             (["mute", "all"], "All clients muted"),
             (["unmute", "all"], "All clients unmuted"),
@@ -312,8 +312,8 @@ class CtlUnitAndServerIntegrationTests(unittest.TestCase):
         out = io.StringIO()
         err = io.StringIO()
         with (
-            patch("phone_slider.ctl.is_pid_alive", side_effect=lambda _pid: next(alive_checks, False)),
-            patch("phone_slider.ctl.terminate_pid") as mock_term,
+            patch("slider.ctl.is_pid_alive", side_effect=lambda _pid: next(alive_checks, False)),
+            patch("slider.ctl.terminate_pid") as mock_term,
         ):
             rc = ctl_main(["stop"], session_path=self.session_path, out=out, err=err)
         self.assertEqual(rc, 0, err.getvalue())
@@ -326,9 +326,9 @@ class CtlUnitAndServerIntegrationTests(unittest.TestCase):
         self.assertTrue(src.supports_detach)
         self.assertTrue(src.remote_url.startswith("http://127.0.0.1:"))
         self.assertTrue(src.admin_url.endswith("/admin"))
-        self.assertEqual(src.set_profile("navigation"), "navigation")
+        self.assertEqual(src.set_mode("navigation"), "navigation")
         snap = src.get_snapshot()
-        self.assertEqual(snap["profile"], "navigation")
+        self.assertEqual(snap["mode"], "navigation")
         src.request_shutdown()
         self.assertTrue(self.shutdown_called.wait(timeout=1.0))
 
@@ -348,21 +348,21 @@ class CtlUnitAndServerIntegrationTests(unittest.TestCase):
             return fake_proc
 
         out = io.StringIO()
-        with patch("phone_slider.ctl.subprocess.Popen", side_effect=_fake_popen):
+        with patch("slider.ctl.subprocess.Popen", side_effect=_fake_popen):
             rc = launch_background_server(
-                ["--profile", "presentation"],
+                ["--mode", "presentation"],
                 session_path=sess_path,
                 log_path=log_path,
                 no_qr=True,
                 out=out,
             )
         self.assertEqual(rc, 0)
-        self.assertIn("Phone Slider running in background", out.getvalue())
+        self.assertIn("Slider running in background", out.getvalue())
 
         # Attempting to launch a second instance while PID is alive fails cleanly
         err = io.StringIO()
         with (
-            patch("phone_slider.ctl.is_pid_alive", return_value=True),
+            patch("slider.ctl.is_pid_alive", return_value=True),
             patch.object(sys, "stderr", err),
         ):
             rc_dup = launch_background_server(
@@ -389,7 +389,7 @@ class CtlUnitAndServerIntegrationTests(unittest.TestCase):
 
         err2 = io.StringIO()
         with (
-            patch("phone_slider.ctl.subprocess.Popen", side_effect=_dead_popen),
+            patch("slider.ctl.subprocess.Popen", side_effect=_dead_popen),
             patch.object(sys, "stderr", err2),
         ):
             rc_fail = launch_background_server(

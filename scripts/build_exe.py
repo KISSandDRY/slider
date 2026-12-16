@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a standalone single-file Phone Slider executable (Linux ELF / Windows .exe)."""
+"""Build a standalone single-file Slider executable (Linux ELF / Windows .exe)."""
 
 from __future__ import annotations
 
@@ -64,8 +64,8 @@ def default_binary_stem(
     arch_tag = _normalize_arch_tag(machine or platform.machine())
     if include_version:
         ver = version or read_project_version()
-        return f"phone-slider-v{ver}-{os_tag}-{arch_tag}"
-    return f"phone-slider-{os_tag}-{arch_tag}"
+        return f"slider-v{ver}-{os_tag}-{arch_tag}"
+    return f"slider-{os_tag}-{arch_tag}"
 
 
 def expected_binary_path(
@@ -87,7 +87,7 @@ def _generate_windows_ico(ico_path: Path) -> Path | None:
         return None
     if str(SRC_DIR) not in sys.path:
         sys.path.insert(0, str(SRC_DIR))
-    from phone_slider.tray import build_tray_icon_image
+    from slider.tray import build_tray_icon_image
 
     img = build_tray_icon_image(256)
     img.save(
@@ -112,7 +112,7 @@ def build_pyinstaller_args(
     find_spec: Callable[[str], object | None] = importlib.util.find_spec,
     has_dist_metadata: bool | None = None,
 ) -> list[str]:
-    """Assemble PyInstaller CLI arguments for a reproducible Phone Slider build."""
+    """Assemble PyInstaller CLI arguments for a reproducible Slider build."""
     plat = platform_name or sys.platform
     os_tag = _normalize_os_tag(plat)
     data_sep = ";" if os_tag == "windows" else ":"
@@ -136,34 +136,34 @@ def build_pyinstaller_args(
         "--paths",
         str(repo_root / "src"),
         "--add-data",
-        f"{repo_root / 'src' / 'phone_slider' / 'web'}{data_sep}phone_slider/web",
+        f"{repo_root / 'src' / 'slider' / 'web'}{data_sep}slider/web",
         "--add-data",
         f"{repo_root / 'pyproject.toml'}{data_sep}.",
     ]
 
     if has_dist_metadata is None:
         try:
-            importlib.metadata.distribution("phone-slider")
+            importlib.metadata.distribution("slider")
             has_dist_metadata = True
         except importlib.metadata.PackageNotFoundError:
             has_dist_metadata = False
     if has_dist_metadata:
-        args.extend(["--copy-metadata", "phone-slider"])
+        args.extend(["--copy-metadata", "slider"])
 
     if icon_path is not None and os_tag == "windows":
         args.extend(["--icon", str(icon_path)])
 
     hidden_imports = [
-        "phone_slider.tui",
-        "phone_slider.ctl",
-        "phone_slider.session_file",
-        "phone_slider.tray",
-        "phone_slider.backends.windows",
-        "phone_slider.backends.macos",
-        "phone_slider.backends.linux_ydotool",
-        "phone_slider.backends.linux_xdotool",
-        "phone_slider.backends.linux_wtype",
-        "phone_slider.backends.mock",
+        "slider.tui",
+        "slider.ctl",
+        "slider.session_file",
+        "slider.tray",
+        "slider.backends.windows",
+        "slider.backends.macos",
+        "slider.backends.linux_ydotool",
+        "slider.backends.linux_xdotool",
+        "slider.backends.linux_wtype",
+        "slider.backends.mock",
     ]
     if find_spec("tkinter") is not None:
         hidden_imports.append("tkinter")
@@ -185,9 +185,7 @@ def build_pyinstaller_args(
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Build a standalone Phone Slider executable via PyInstaller."
-    )
+    parser = argparse.ArgumentParser(description="Build a standalone Slider executable via PyInstaller.")
     parser.add_argument(
         "--name",
         default=None,
@@ -252,7 +250,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         tmp_path = Path(tmp_dir)
         ico_path: Path | None = None
         if sys.platform == "win32" and not args.minimal and not args.dry_run:
-            ico_path = _generate_windows_ico(tmp_path / "phone-slider.ico")
+            ico_path = _generate_windows_ico(tmp_path / "slider.ico")
 
         pyinstaller_args = build_pyinstaller_args(
             repo_root=REPO_ROOT,

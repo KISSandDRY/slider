@@ -15,8 +15,8 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from phone_slider.backends.mock import MockBackend
-from phone_slider.presentation import (
+from slider.backends.mock import MockBackend
+from slider.presentation import (
     AppSlideProbe,
     DeckError,
     PresentationDeck,
@@ -27,8 +27,8 @@ from phone_slider.presentation import (
     load_deck,
     probe_windows_powerpoint,
 )
-from phone_slider.preview import encode_rgb24_bmp
-from phone_slider.window_info import WindowInfo
+from slider.preview import encode_rgb24_bmp
+from slider.window_info import WindowInfo
 
 
 class PresentationTests(unittest.TestCase):
@@ -397,7 +397,7 @@ class PresentationTests(unittest.TestCase):
                 state.close()
 
     def test_rejects_oversized_xml_zip_member(self) -> None:
-        from phone_slider import deck_parsers
+        from slider import deck_parsers
 
         with tempfile.TemporaryDirectory() as tmp:
             odp = Path(tmp) / "huge.odp"
@@ -600,7 +600,7 @@ class PresentationTests(unittest.TestCase):
                 called.set()
                 return AppSlideProbe(current_slide=3, total_slides=3, deck_path=pptx_path)
 
-            with patch("phone_slider.presentation.probe_windows_powerpoint", side_effect=fake_probe):
+            with patch("slider.presentation.probe_windows_powerpoint", side_effect=fake_probe):
                 state.sync_from_window(win, platform="win32")
                 self.assertTrue(called.wait(timeout=2.0))
                 # Wait briefly for _apply_probe after fake_probe returns
@@ -675,7 +675,7 @@ class PresentationTests(unittest.TestCase):
                 deck.close()
 
     def test_load_deck_disk_cache_hits_invalidates_on_change_and_prunes_lru(self) -> None:
-        from phone_slider import deck_parsers
+        from slider import deck_parsers
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
