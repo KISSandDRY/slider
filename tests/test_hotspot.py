@@ -18,6 +18,7 @@ from slider.hotspot import (
     _LINUX_CONCURRENT_START_SCRIPT,
     _LINUX_CONCURRENT_STOP_SCRIPT,
     _LINUX_HOTSPOT_STOP_SCRIPT,
+    _LINUX_NM_HOTSPOT_START_SCRIPT,
     HotspotSession,
     detect_hotspot_capability,
     format_wifi_qr_payload,
@@ -103,10 +104,11 @@ class HotspotTests(unittest.TestCase):
         self.assertEqual(cap_no.mode, "standalone_only")
 
     def test_linux_concurrent_hotspot_session_start_and_stop(self) -> None:
-        calls: list[list[str]] = []
+        calls: list[tuple[list[str], str | None]] = []
 
         def fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
-            calls.append(cmd)
+            raw_input = kwargs.get("input")
+            calls.append((cmd, raw_input if isinstance(raw_input, str) else None))
             if "nmcli" in cmd[0] and "device" in cmd:
                 return SimpleNamespace(returncode=0, stdout="wlan0:wifi:connected\n", stderr="")
             if "iw" in cmd[0] and "list" in cmd:
@@ -115,7 +117,7 @@ class HotspotTests(unittest.TestCase):
                 return SimpleNamespace(returncode=0, stdout="\tchannel 6 (2437 MHz)\n", stderr="")
             if "ip" in cmd[0]:
                 return SimpleNamespace(
-                    returncode=0, stdout="9: ps-ap0 inet 10.42.0.1/24 scope global\n", stderr=""
+                    returncode=0, stdout="9: slider-ap0 inet 10.42.0.1/24 scope global\n", stderr=""
                 )
             return SimpleNamespace(returncode=0, stdout="", stderr="")
 
@@ -136,14 +138,20 @@ class HotspotTests(unittest.TestCase):
         self.assertEqual(res.ap_ip, "10.42.0.1")
         self.assertTrue(res.passthrough)
 
-        start_cmds = [c for c in calls if c[0].endswith("pkexec") and c[1].endswith("sh")]
-        self.assertEqual(len(start_cmds), 1)
-        self.assertEqual(start_cmds[0][-4:-2], ["bg", "6"])
-        self.assertEqual(start_cmds[0][-2:], ["/usr/bin/iw", "/usr/bin/nmcli"])
+        start_calls = [(c, inp) for c, inp in calls if c[0].endswith("pkexec") and c[1].endswith("sh")]
+        self.assertEqual(len(start_calls), 1)
+        start_cmd, start_stdin = start_calls[0]
+        # Passphrase must NEVER appear in process argv; it must travel via stdin only
+        self.assertNotIn("secretpassword", " ".join(start_cmd))
+        self.assertEqual(start_stdin, "secretpassword\n")
+        self.assertEqual(start_cmd[-4:-2], ["bg", "6"])
+        self.assertEqual(start_cmd[-2:], ["/usr/bin/iw", "/usr/bin/nmcli"])
 
         self.assertTrue(session.stop())
         stop_cmds = [
-            c for c in calls if c[0].endswith("pkexec") and any("connection down" in arg for arg in c)
+            c
+            for c, _inp in calls
+            if c[0].endswith("pkexec") and any("connection down" in arg for arg in c)
         ]
         self.assertEqual(len(stop_cmds), 1)
 
@@ -212,6 +220,7 @@ class HotspotTests(unittest.TestCase):
         sh_bin = shutil.which("sh")
         if sys.platform != "win32" and sh_bin:
             for script in (
+                _LINUX_NM_HOTSPOT_START_SCRIPT,
                 _LINUX_CONCURRENT_START_SCRIPT,
                 _LINUX_CONCURRENT_STOP_SCRIPT,
                 _LINUX_HOTSPOT_STOP_SCRIPT,
@@ -221,9 +230,10 @@ class HotspotTests(unittest.TestCase):
                 )
                 self.assertEqual(chk.returncode, 0, chk.stderr)
 
-            # Simulate `nmcli connection up` failure under POSIX /bin/sh and verify cleanup receives AP_IFACE + CON_NAME.
+            # Simulate `nmcli connection up` failure under POSIX /bin/sh and verify cleanup + stdin PSK.
             with tempfile.TemporaryDirectory() as tmp:
                 log_file = Path(tmp) / "calls.log"
+                stdin_file = Path(tmp) / "nmcli_stdin.log"
                 bin_dir = Path(tmp) / "bin"
                 bin_dir.mkdir()
                 (bin_dir / "iw").write_text(
@@ -232,6 +242,7 @@ class HotspotTests(unittest.TestCase):
                 )
                 (bin_dir / "nmcli").write_text(
                     f"#!/bin/sh\necho \"nmcli $*\" >> '{log_file}'\n"
+                    f'if [ "$1" = "connection" ] && [ "$2" = "edit" ]; then cat >> \'{stdin_file}\'; exit 0; fi\n'
                     f'if [ "$1" = "connection" ] && [ "$2" = "up" ]; then exit 1; fi\nexit 0\n',
                     encoding="utf-8",
                 )
@@ -246,13 +257,13 @@ class HotspotTests(unittest.TestCase):
                         _LINUX_CONCURRENT_START_SCRIPT,
                         "_",
                         "wlan0",
-                        "ps-ap0",
+                        "slider-ap0",
                         "slider-ap-test",
                         "DemoSSID",
-                        "secretpass",
                         "",
                         "",
                     ],
+                    input="secretpass\n",
                     env=env,
                     capture_output=True,
                     text=True,
@@ -260,8 +271,12 @@ class HotspotTests(unittest.TestCase):
                 )
                 self.assertNotEqual(res.returncode, 0)
                 logged = log_file.read_text(encoding="utf-8")
+                self.assertNotIn("secretpass", logged)
                 self.assertIn("nmcli connection delete slider-ap-test", logged)
-                self.assertIn("iw dev ps-ap0 del", logged)
+                self.assertIn("iw dev slider-ap0 del", logged)
+                self.assertIn(
+                    "set 802-11-wireless-security.psk secretpass", stdin_file.read_text(encoding="utf-8")
+                )
 
     def test_hotspot_capability_platforms_and_nm_hotspot_lifecycle(self) -> None:
         self.assertFalse(detect_hotspot_capability(platform="win32", which=lambda _n: None).supported)
@@ -278,10 +293,11 @@ class HotspotTests(unittest.TestCase):
             "unavailable",
         )
 
-        calls: list[list[str]] = []
+        calls: list[tuple[list[str], str | None]] = []
 
-        def fake_nm_run(cmd: list[str], **_kw: object) -> SimpleNamespace:
-            calls.append(cmd)
+        def fake_nm_run(cmd: list[str], **kw: object) -> SimpleNamespace:
+            raw_in = kw.get("input")
+            calls.append((cmd, raw_in if isinstance(raw_in, str) else None))
             if "nmcli" in cmd[0] and "device" in cmd:
                 return SimpleNamespace(returncode=0, stdout="wlan0:wifi:disconnected\n", stderr="")
             if "ip" in cmd[0]:
@@ -301,6 +317,10 @@ class HotspotTests(unittest.TestCase):
             res = session.start()
             self.assertTrue(res.started)
             self.assertEqual(res.ap_ip, "10.42.0.1")
+            sh_starts = [(c, inp) for c, inp in calls if c[0].endswith("sh") and inp is not None]
+            self.assertEqual(len(sh_starts), 1)
+            self.assertNotIn("secretpassword", " ".join(sh_starts[0][0]))
+            self.assertEqual(sh_starts[0][1], "secretpassword\n")
             self.assertTrue(session.stop())
 
 

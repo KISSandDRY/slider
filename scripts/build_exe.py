@@ -142,6 +142,13 @@ def build_pyinstaller_args(
         "--add-data",
         f"{repo_root / 'pyproject.toml'}{data_sep}.",
     ]
+    if os_tag == "linux":
+        args.extend(
+            [
+                "--add-data",
+                f"{repo_root / 'src' / 'slider' / 'tray_appindicator.py'}{data_sep}slider",
+            ]
+        )
     if build_info_path is not None:
         args.extend(["--add-data", f"{build_info_path}{data_sep}."])
 
@@ -162,6 +169,7 @@ def build_pyinstaller_args(
         "slider.ctl",
         "slider.session_file",
         "slider.tray",
+        "slider.tray_appindicator",
         "slider.backends.windows",
         "slider.backends.macos",
         "slider.backends.linux_ydotool",

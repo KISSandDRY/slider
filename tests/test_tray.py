@@ -303,7 +303,9 @@ class TrayTests(unittest.TestCase):
 
     def test_has_x11_systray_and_daemon_run_fallback_paths(self) -> None:
         # 1) Missing Xlib -> False without crashing
-        with patch("slider.tray.importlib.import_module", side_effect=ImportError("no Xlib")):
+        with patch(
+            "slider.tray_appindicator.importlib.import_module", side_effect=ImportError("no Xlib")
+        ):
             self.assertFalse(_has_x11_systray())
 
         # 2) Mocked Xlib selection owner -> True when != NONE, False when == NONE
@@ -321,14 +323,14 @@ class TrayTests(unittest.TestCase):
         )
         fake_x = SimpleNamespace(NONE=0)
         with patch(
-            "slider.tray.importlib.import_module",
+            "slider.tray_appindicator.importlib.import_module",
             side_effect=lambda name: (
                 fake_x if name == "Xlib.X" else SimpleNamespace(Display=lambda: fake_disp_ok)
             ),
         ):
             self.assertTrue(_has_x11_systray())
         with patch(
-            "slider.tray.importlib.import_module",
+            "slider.tray_appindicator.importlib.import_module",
             side_effect=lambda name: (
                 fake_x if name == "Xlib.X" else SimpleNamespace(Display=lambda: fake_disp_none)
             ),

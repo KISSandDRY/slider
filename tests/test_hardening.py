@@ -927,6 +927,117 @@ assert.equal(listEl.childNodes[0].dataset.clientIp, "192.168.1.20");
             srv.state.close()
             t.join(timeout=2.0)
 
+    def test_presence_ws_preview_queue_isolates_slow_client_and_bounds_backlog(self) -> None:
+        from slider.presence import PresenceHub
+        from slider.preview import PreviewFrame
+
+        hub = PresenceHub(on_notify=lambda: None, on_client_offline=lambda _ip: None)
+        slow_started = threading.Event()
+        slow_release = threading.Event()
+        slow_versions: list[int] = []
+        fast_versions: list[int] = []
+        fast_done = threading.Event()
+
+        def slow_send(_op: int, payload: bytes) -> None:
+            ver = int.from_bytes(payload[5:9], "big")
+            slow_versions.append(ver)
+            if len(slow_versions) == 1:
+                slow_started.set()
+                slow_release.wait(timeout=3.0)
+
+        def fast_send(_op: int, payload: bytes) -> None:
+            ver = int.from_bytes(payload[5:9], "big")
+            fast_versions.append(ver)
+            if ver == 5:
+                fast_done.set()
+
+        sock_slow = MagicMock()
+        sock_fast = MagicMock()
+        hub.register_ws(sock_slow, "198.51.100.1", send_frame=slow_send)
+        hub.register_ws(sock_fast, "198.51.100.2", send_frame=fast_send)
+        try:
+            for ver in range(1, 6):
+                frame = PreviewFrame(
+                    data=b"img",
+                    content_type="image/jpeg",
+                    version=ver,
+                    captured_at=float(ver),
+                )
+                queued = hub.broadcast_ws_preview(frame)
+                self.assertEqual(queued, 2)
+                if ver == 1:
+                    self.assertTrue(slow_started.wait(timeout=2.0))
+            # Fast client receives frame 5 immediately while slow client is still blocked on frame 1!
+            self.assertTrue(fast_done.wait(timeout=2.0))
+            self.assertIn(5, fast_versions)
+            self.assertEqual(slow_versions, [1])
+            slow_release.set()
+        finally:
+            slow_release.set()
+            hub.close()
+
+    def test_appindicator_uses_isolated_module_file_not_inline_dash_c(self) -> None:
+        from slider.tray_appindicator import _resolve_bridge_script_path, _SystemAppIndicatorTray
+
+        bridge_path = _resolve_bridge_script_path()
+        self.assertIsNotNone(bridge_path)
+        assert bridge_path is not None
+        self.assertTrue(bridge_path.name == "tray_appindicator.py")
+
+        actions: list[str] = []
+        action_evt = threading.Event()
+        captured_cmd: list[str] = []
+
+        class _FakeStdout:
+            def __init__(self) -> None:
+                self._lines = iter(["ready\n", "show\n", "ignored_bad_cmd\n"])
+
+            def readline(self) -> str:
+                return next(self._lines, "")
+
+            def __iter__(self) -> object:
+                return self
+
+            def __next__(self) -> str:
+                return next(self._lines)
+
+            def close(self) -> None:
+                pass
+
+        fake_proc = MagicMock()
+        fake_proc.stdout = _FakeStdout()
+        fake_proc.stderr = io.StringIO("")
+        fake_proc.stdin = MagicMock()
+        fake_proc.poll.return_value = None
+
+        def _fake_popen(cmd: list[str], **_kw: object) -> MagicMock:
+            captured_cmd.extend(cmd)
+            return fake_proc
+
+        def _on_action(cmd: str) -> None:
+            actions.append(cmd)
+            action_evt.set()
+
+        fake_img = MagicMock()
+        with patch("slider.tray_appindicator.subprocess.Popen", side_effect=_fake_popen):
+            tray = _SystemAppIndicatorTray(
+                python_bin="/usr/bin/python3",
+                icon_img=fake_img,
+                title="Slider",
+                has_qr=True,
+                init_status="0 active",
+                on_action=_on_action,
+            )
+            try:
+                self.assertEqual(captured_cmd[0:3], ["/usr/bin/python3", "-I", str(bridge_path)])
+                self.assertNotIn("-c", captured_cmd)
+                self.assertTrue(action_evt.wait(timeout=2.0))
+                self.assertEqual(actions, ["show"])
+                tray.set_status("1 active\ninjected")
+                fake_proc.stdin.write.assert_any_call("status:1 active injected\n")
+            finally:
+                tray.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

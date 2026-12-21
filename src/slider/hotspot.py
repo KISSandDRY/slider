@@ -21,29 +21,57 @@ VALID_IFACE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$")
 _IW_CHANNEL_RE = re.compile(r"\bchannel\s+(\d+)\s+\((\d+)\s+MHz\)")
 _IP_ADDR_RE = re.compile(r"\binet\s+(\d+\.\d+\.\d+\.\d+)/")
 
+_LINUX_NM_HOTSPOT_START_SCRIPT = """
+set -e
+WIFI_IFACE="$1"
+CON_NAME="$2"
+SSID="$3"
+NMCLI_BIN="${4:-nmcli}"
+IFS= read -r PSK
+cleanup() {
+  "$NMCLI_BIN" connection delete "$CON_NAME" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+printf 'set connection.interface-name %s\nset connection.autoconnect no\nset 802-11-wireless.ssid %s\nset 802-11-wireless.mode ap\nset 802-11-wireless-security.key-mgmt wpa-psk\nset 802-11-wireless-security.psk %s\nset ipv4.method shared\nsave temporary\nquit\n' \
+  "$WIFI_IFACE" "$SSID" "$PSK" \
+  | "$NMCLI_BIN" connection edit type wifi con-name "$CON_NAME" >/dev/null
+"$NMCLI_BIN" connection up "$CON_NAME" >/dev/null
+trap - EXIT
+""".strip()
+
 _LINUX_CONCURRENT_START_SCRIPT = """
 set -e
-IW_BIN="${8:-iw}"
-NMCLI_BIN="${9:-nmcli}"
+WIFI_IFACE="$1"
 AP_IFACE="$2"
 CON_NAME="$3"
+SSID="$4"
+BAND="$5"
+CHANNEL="$6"
+IW_BIN="${7:-iw}"
+NMCLI_BIN="${8:-nmcli}"
+IFS= read -r PSK
 cleanup() {
   "$NMCLI_BIN" connection delete "$CON_NAME" >/dev/null 2>&1 || true
   "$IW_BIN" dev "$AP_IFACE" del >/dev/null 2>&1 || true
 }
-"$IW_BIN" dev "$1" interface add "$AP_IFACE" type __ap
+"$IW_BIN" dev "$WIFI_IFACE" interface add "$AP_IFACE" type __ap
 trap cleanup EXIT
 "$NMCLI_BIN" device set "$AP_IFACE" managed yes >/dev/null 2>&1 || true
-if [ -n "$6" ] && [ -n "$7" ]; then
-  "$NMCLI_BIN" connection add type wifi ifname "$AP_IFACE" con-name "$CON_NAME" autoconnect no \
-    ssid "$4" mode ap ipv4.method shared \
-    wifi.band "$6" wifi.channel "$7" \
-    wifi-sec.key-mgmt wpa-psk wifi-sec.psk "$5" >/dev/null
-else
-  "$NMCLI_BIN" connection add type wifi ifname "$AP_IFACE" con-name "$CON_NAME" autoconnect no \
-    ssid "$4" mode ap ipv4.method shared \
-    wifi-sec.key-mgmt wpa-psk wifi-sec.psk "$5" >/dev/null
-fi
+{
+  printf 'set connection.interface-name %s\n' "$AP_IFACE"
+  printf 'set connection.autoconnect no\n'
+  printf 'set 802-11-wireless.ssid %s\n' "$SSID"
+  printf 'set 802-11-wireless.mode ap\n'
+  if [ -n "$BAND" ] && [ -n "$CHANNEL" ]; then
+    printf 'set 802-11-wireless.band %s\n' "$BAND"
+    printf 'set 802-11-wireless.channel %s\n' "$CHANNEL"
+  fi
+  printf 'set 802-11-wireless-security.key-mgmt wpa-psk\n'
+  printf 'set 802-11-wireless-security.psk %s\n' "$PSK"
+  printf 'set ipv4.method shared\n'
+  printf 'save temporary\n'
+  printf 'quit\n'
+} | "$NMCLI_BIN" connection edit type wifi con-name "$CON_NAME" >/dev/null
 "$NMCLI_BIN" connection up "$CON_NAME" >/dev/null
 trap - EXIT
 """.strip()
@@ -549,22 +577,25 @@ class HotspotSession:
                 ),
             )
 
+        sh_bin = self._which("sh") or "/bin/sh"
         cmd = [
-            nmcli,
-            "dev",
-            "wifi",
-            "hotspot",
-            "ifname",
+            sh_bin,
+            "-c",
+            _LINUX_NM_HOTSPOT_START_SCRIPT,
+            "_",
             wifi_iface,
-            "con-name",
             self._con_name,
-            "ssid",
             self._ssid,
-            "password",
-            self._password,
+            nmcli,
         ]
         try:
-            res = run_privileged_command(cmd, mode, which=self._which, run=self._run)
+            res = run_privileged_command(
+                cmd,
+                mode,
+                which=self._which,
+                run=self._run,
+                input_text=f"{self._password}\n",
+            )
         except (OSError, subprocess.SubprocessError) as exc:
             return HotspotStartResult(started=False, reason=str(exc))
 
@@ -641,14 +672,19 @@ class HotspotSession:
             ap_iface,
             self._con_name,
             self._ssid,
-            self._password,
             band or "",
             str(channel) if channel else "",
             iw,
             nmcli,
         ]
         try:
-            res = run_privileged_command(cmd, mode, which=self._which, run=self._run)
+            res = run_privileged_command(
+                cmd,
+                mode,
+                which=self._which,
+                run=self._run,
+                input_text=f"{self._password}\n",
+            )
         except (OSError, subprocess.SubprocessError) as exc:
             return HotspotStartResult(
                 started=False,

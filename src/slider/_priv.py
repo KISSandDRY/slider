@@ -70,6 +70,7 @@ def run_privileged_command(
     which: Callable[[str], str | None],
     run: CommandRunner,
     gui_timeout: float = 120.0,
+    input_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run *base_cmd* under the selected privilege elevation mode."""
     cmd = list(base_cmd)
@@ -87,7 +88,12 @@ def run_privileged_command(
     interactive_tty = mode == "sudo"
     timeout = None if interactive_tty else (15.0 if mode == "direct" else gui_timeout)
     kwargs: dict[str, object] = {"timeout": timeout, "check": False}
-    if not interactive_tty:
+    if input_text is not None:
+        kwargs["input"] = input_text
+        kwargs["text"] = True
+        if not interactive_tty:
+            kwargs["capture_output"] = True
+    elif not interactive_tty:
         kwargs["stdin"] = subprocess.DEVNULL
         kwargs["capture_output"] = True
         kwargs["text"] = True

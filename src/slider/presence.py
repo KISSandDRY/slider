@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable
 import contextlib
 import socket
@@ -19,6 +19,7 @@ MAX_WS_CONNECTIONS = 32
 MAX_WS_PER_IP = 8
 MAX_SSE_CONNECTIONS = 64
 MAX_SSE_PER_IP = 8
+MAX_WS_PREVIEW_QUEUE = 2
 
 _BINARY_PREVIEW_MAGIC = b"PSF1"
 _MIME_TO_BINARY_CODE: dict[str, int] = {
@@ -31,6 +32,60 @@ def encode_binary_preview_packet(frame: PreviewFrame) -> bytes:
     """Encode a ``PreviewFrame`` into a compact binary WebSocket payload."""
     code = _MIME_TO_BINARY_CODE.get(frame.content_type, 0)
     return _BINARY_PREVIEW_MAGIC + bytes([code]) + int(frame.version).to_bytes(4, "big") + frame.data
+
+
+class _WsPreviewSender:
+    """Per-client bounded async queue isolating slow WebSockets from preview broadcasts."""
+
+    __slots__ = ("_closed", "_cond", "_queue", "_send_frame", "_worker_started")
+
+    def __init__(self, send_frame: Callable[[int, bytes], None]) -> None:
+        self._send_frame = send_frame
+        self._cond = threading.Condition()
+        self._queue: deque[bytes] = deque(maxlen=MAX_WS_PREVIEW_QUEUE)
+        self._closed = False
+        self._worker_started = False
+
+    def enqueue(self, packet: bytes) -> bool:
+        """Queue *packet* without blocking; drop oldest pending frame when saturated."""
+        start_worker = False
+        with self._cond:
+            if self._closed:
+                return False
+            self._queue.append(packet)
+            if not self._worker_started:
+                self._worker_started = True
+                start_worker = True
+            self._cond.notify()
+        if start_worker:
+            threading.Thread(
+                target=self._run,
+                name="slider-ws-preview",
+                daemon=True,
+            ).start()
+        return True
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                while not self._queue and not self._closed:
+                    self._cond.wait()
+                if self._closed:
+                    return
+                packet = self._queue.popleft()
+            try:
+                self._send_frame(OP_BINARY, packet)
+            except (OSError, ValueError):
+                with self._cond:
+                    self._closed = True
+                    self._queue.clear()
+                return
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._queue.clear()
+            self._cond.notify_all()
 
 
 class PresenceHub:
@@ -46,7 +101,7 @@ class PresenceHub:
         self._on_client_offline = on_client_offline
         self._ws_lock = threading.Lock()
         self._ws_sockets: dict[socket.socket, str] = {}
-        self._ws_frame_senders: dict[socket.socket, Callable[[int, bytes], None]] = {}
+        self._ws_frame_senders: dict[socket.socket, _WsPreviewSender] = {}
         self._sse_clients: dict[int, str] = {}
         self._sse_entries: dict[int, tuple[Subscription, socket.socket | None]] = {}
         self._stream_started_seq: dict[int, int] = {}
@@ -157,37 +212,40 @@ class PresenceHub:
         client_ip: str = "",
         send_frame: Callable[[int, bytes], None] | None = None,
     ) -> None:
+        prev_sender: _WsPreviewSender | None = None
         with self._ws_lock:
             self._ws_sockets[sock] = client_ip
             self._presence_seq += 1
             self._stream_started_seq[id(sock)] = self._presence_seq
             if send_frame is not None:
-                self._ws_frame_senders[sock] = send_frame
+                prev_sender = self._ws_frame_senders.get(sock)
+                self._ws_frame_senders[sock] = _WsPreviewSender(send_frame)
             if client_ip:
                 self._left_ips.pop(client_ip, None)
+        if prev_sender is not None:
+            prev_sender.close()
         self._on_notify()
 
     def broadcast_ws_preview(self, frame: PreviewFrame) -> int:
         with self._ws_lock:
-            targets = list(self._ws_frame_senders.items())
+            targets = list(self._ws_frame_senders.values())
         if not targets:
             return 0
         packet = encode_binary_preview_packet(frame)
         delivered = 0
-        for _sock, sender in targets:
-            try:
-                sender(OP_BINARY, packet)
+        for sender in targets:
+            if sender.enqueue(packet):
                 delivered += 1
-            except (OSError, ValueError):
-                continue
         return delivered
 
     def unregister_ws(self, sock: socket.socket) -> None:
         now = time.monotonic()
         with self._ws_lock:
             c_ip = self._ws_sockets.pop(sock, "")
-            self._ws_frame_senders.pop(sock, None)
+            sender = self._ws_frame_senders.pop(sock, None)
             became_offline_ip = self._mark_stream_disconnected_locked(id(sock), c_ip, now)
+        if sender is not None:
+            sender.close()
         if became_offline_ip:
             self._on_client_offline(became_offline_ip)
         elif c_ip:
@@ -247,6 +305,7 @@ class PresenceHub:
     def close(self) -> None:
         with self._ws_lock:
             sockets = list(self._ws_sockets.keys())
+            ws_senders = list(self._ws_frame_senders.values())
             sse_entries = list(self._sse_entries.values())
             self._ws_sockets.clear()
             self._ws_frame_senders.clear()
@@ -255,6 +314,8 @@ class PresenceHub:
             self._stream_started_seq.clear()
             self._http_last_seen.clear()
             self._left_ips.clear()
+        for sender in ws_senders:
+            sender.close()
         for sub, sock in sse_entries:
             sub.push(None)
             if sock is not None:
