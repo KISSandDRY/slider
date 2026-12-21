@@ -120,9 +120,12 @@ def is_unix_socket_alive(path: Path) -> bool:
     # Reject symlinked or untrusted-user sockets (especially in world-writable /tmp).
     if path.parent == Path("/tmp") and hasattr(os, "getuid") and st.st_uid not in (0, os.getuid()):
         return False
+    af_unix = getattr(socket, "AF_UNIX", None)
+    if af_unix is None:  # Windows Python builds without Unix domain sockets
+        return False
     for sock_type in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
         try:
-            with socket.socket(socket.AF_UNIX, sock_type) as sock:
+            with socket.socket(af_unix, sock_type) as sock:
                 sock.connect(str(path))
                 return True
         except OSError as exc:

@@ -696,7 +696,10 @@ class BackendTests(unittest.TestCase):
                     if len(attempts) == 1:
                         raise OSError(_errno.EPROTOTYPE, "wrong protocol type")
 
-            with patch("slider.backends.linux_ydotool.socket.socket", _FakeUnixSock):
+            with (
+                patch("slider.backends.linux_ydotool.socket.socket", _FakeUnixSock),
+                patch.object(socket, "AF_UNIX", 1, create=True),
+            ):
                 self.assertTrue(is_unix_socket_alive(fake_sock_path))
             self.assertEqual(len(attempts), 2)
 

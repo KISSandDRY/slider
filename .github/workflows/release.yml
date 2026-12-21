@@ -120,7 +120,7 @@ jobs:
           coverage report --skip-covered --fail-under=78
           python -O -m unittest discover -s tests
           slider --doctor
-          python -c "import json, subprocess; d = json.loads(subprocess.check_output(['slider', '--doctor', '--json'], text=True)); assert d['version'] and d['platform'] and 'mdns' in d and 'overlay' in d"
+          python -c "import json, subprocess; d = json.loads(subprocess.check_output(['slider', '--doctor', '--json'], text=True)); assert d['version'] and d['os']['platform'] and 'mdns' in d and 'overlay' in d"
 
   build-binaries:
     needs: [verify-version, verify-release-tests]

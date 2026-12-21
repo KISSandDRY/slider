@@ -69,4 +69,4 @@ jobs:
         run: |
           python main.py --doctor
           slider --doctor
-          python -c "import json, subprocess; d = json.loads(subprocess.check_output(['slider', '--doctor', '--json'], text=True)); assert d['version'] and d['platform']"
+          python -c "import json, subprocess; d = json.loads(subprocess.check_output(['slider', '--doctor', '--json'], text=True)); assert d['version'] and d['os']['platform']"
