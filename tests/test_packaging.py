@@ -127,3 +127,47 @@ class PackagingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WorkflowSchemaTests(unittest.TestCase):
+    """Catch GitHub Actions step keys placed outside ``with:`` (workflow fails in 0s on GitHub)."""
+
+    STEP_KEYS = frozenset(
+        {
+            "name",
+            "id",
+            "if",
+            "uses",
+            "with",
+            "env",
+            "continue-on-error",
+            "timeout-minutes",
+            "shell",
+            "working-directory",
+            "run",
+        }
+    )
+
+    def test_workflow_step_keys_are_valid(self) -> None:
+        import re
+
+        root = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+        for wf in sorted(root.glob("*.yml")):
+            lines = wf.read_text(encoding="utf-8").splitlines()
+            step_indent: int | None = None
+            for no, line in enumerate(lines, 1):
+                m = re.match(r"^(\s*)- (\w[\w-]*):", line)
+                if m and m.group(2) in self.STEP_KEYS:
+                    step_indent = len(m.group(1)) + 2
+                    continue
+                if step_indent is None or not line.strip() or line.lstrip().startswith("#"):
+                    continue
+                indent = len(line) - len(line.lstrip())
+                if indent < step_indent:
+                    step_indent = None
+                    continue
+                key = re.match(r"^(\w[\w-]*):", line.strip())
+                if indent == step_indent and key:
+                    self.assertIn(
+                        key.group(1), self.STEP_KEYS, f"{wf.name}:{no} invalid step key {key.group(1)!r}"
+                    )
