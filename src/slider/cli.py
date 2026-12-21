@@ -17,8 +17,10 @@ from . import format_version
 from ._security import format_host_for_url, mask_token_in_text
 from .backends import BackendError, create_backend
 from .cli_args import build_parser
+from .cli_completions import SUPPORTED_SHELLS, generate_completion
 from .cli_doctor import create_debug_bundle, debug_bundle_main, run_doctor
 from .config import DEFAULT_HOST, DEFAULT_PORT, ConfigError, RemoteConfig, build_config
+from .config_lint import lint_config_file, migrate_config_file
 from .ctl import CONTROL_SUBCOMMANDS, ctl_main, launch_background_server
 from .firewall import TemporaryFirewallPort, configure_server_firewall
 from .hotspot import HotspotSession, format_wifi_qr_payload, start_hotspot_with_logging
@@ -209,12 +211,67 @@ def _run_foreground_interface(
         server.serve_forever()
 
 
+def _config_subcommand_main(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="slider config",
+        description="Lint or safely migrate Slider .toml/.json configuration files.",
+    )
+    sub = parser.add_subparsers(dest="action", required=True)
+    p_lint = sub.add_parser("lint", help="Validate a config file with line-level diagnostics.")
+    p_lint.add_argument("path", help="Path to .toml or .json config file.")
+    p_mig = sub.add_parser(
+        "migrate", help="Upgrade deprecated keys and schema_version with automatic .bak backup."
+    )
+    p_mig.add_argument("path", help="Path to .toml or .json config file.")
+    p_mig.add_argument("--dry-run", action="store_true", help="Print unified diff without writing.")
+    args = parser.parse_args(list(argv))
+    target = Path(args.path).expanduser()
+    if args.action == "lint":
+        report = lint_config_file(target)
+        for diag in report.diagnostics:
+            print(diag.format_line())
+        if report.ok:
+            print(f"OK: {target} passed config lint (schema v{report.schema_version}).")
+            return 0
+        return 2
+    try:
+        res = migrate_config_file(target, dry_run=bool(args.dry_run))
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"Config migration error: {exc}", file=sys.stderr)
+        return 2
+    if not res["changed"]:
+        print(f"No migration needed for {target}.")
+        return 0
+    if res["diff"]:
+        print(res["diff"], end="")
+    if res["dry_run"]:
+        print("Dry run only — no files modified.")
+    else:
+        print(f"Migrated {target} (backup saved to {res['backup_path']}).")
+    return 0
+
+
+def _completions_subcommand_main(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="slider completions",
+        description="Print shell completion script for bash, zsh, fish, or PowerShell.",
+    )
+    parser.add_argument("shell", choices=SUPPORTED_SHELLS, help="Target shell.")
+    args = parser.parse_args(list(argv))
+    print(generate_completion(args.shell), end="")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint."""
     _configure_safe_stdio()
     raw_argv = list(argv) if argv is not None else list(sys.argv[1:])
     if raw_argv and raw_argv[0] == "debug-bundle":
         return debug_bundle_main(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "config":
+        return _config_subcommand_main(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "completions":
+        return _completions_subcommand_main(raw_argv[1:])
     if raw_argv and raw_argv[0] in CONTROL_SUBCOMMANDS:
         return ctl_main(raw_argv)
 
@@ -288,6 +345,7 @@ def _setup_optional_mdns(
     )
     if candidate.start():
         server.state.mdns_url = f"{scheme}://{candidate.hostname}:{actual_port}/{config.token}/"
+        server.state.set_mdns_responder(candidate, scheme=scheme, port=actual_port)
         return candidate
     return None
 

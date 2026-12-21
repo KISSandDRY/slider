@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import logging
 from pathlib import Path
 import re
 import secrets
@@ -12,6 +13,16 @@ from typing import Any
 
 from .mdns import DEFAULT_MDNS_NAME, validate_mdns_name
 from .network import is_local_host_ip
+
+logger = logging.getLogger(__name__)
+
+_DEPRECATED_CONFIG_ALIASES: dict[str, str] = {
+    "profile": "mode",
+    "ip_lock": "lock_ip",
+    "admin_pass": "admin_password",
+    "mdns": "enable_mdns",
+    "pin_viewer": "auto_viewer_on_connect",
+}
 
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 41458
@@ -405,7 +416,19 @@ def load_config_file(path: str | Path) -> dict[str, Any]:
 
     if not isinstance(data, dict):
         raise ConfigError("Config root must be a table/object.")
-    return data
+    normalized = dict(data)
+    for old_key, new_key in _DEPRECATED_CONFIG_ALIASES.items():
+        if old_key in normalized:
+            logger.warning(
+                "Config %s uses deprecated key %r; use %r instead (run `slider config migrate %s`).",
+                file_path,
+                old_key,
+                new_key,
+                file_path,
+            )
+            if new_key not in normalized:
+                normalized[new_key] = normalized[old_key]
+    return normalized
 
 
 def build_config(

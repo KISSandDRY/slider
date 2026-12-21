@@ -257,13 +257,16 @@ class MdnsResponder:
         socket_factory: Callable[..., Any] = socket.socket,
         use_avahi: bool | None = None,
     ) -> None:
-        self.name = validate_mdns_name(name)
+        self._base_name = validate_mdns_name(name)
+        self.name = self._base_name
         self.ipv4 = ipv4
         self.port = int(port)
         self.is_tls = bool(is_tls)
         self.hostname = f"{self.name}.local"
         self.service_type = "_https._tcp.local." if self.is_tls else "_http._tcp.local."
         self.instance_name = f"Slider ({self.name})"
+        self.conflict_count = 0
+        self._on_hostname_change: Callable[[str], None] | None = None
         # Security invariant: NEVER include URL tokens or credentials in mDNS TXT records.
         self.txt_entries = (
             "path=/",
@@ -503,6 +506,83 @@ class MdnsResponder:
         logger.info("mDNS active: %s -> %s:%d", self.hostname, self.ipv4, self.port)
         return True
 
+    def set_hostname_callback(self, callback: Callable[[str], None] | None) -> None:
+        self._on_hostname_change = callback
+
+    def status_dict(self) -> dict[str, Any]:
+        return {
+            "active": self._active,
+            "hostname": self.hostname,
+            "requested_name": f"{self._base_name}.local",
+            "conflict_count": self.conflict_count,
+            "ipv4": self.ipv4,
+            "port": self.port,
+        }
+
+    def detect_conflict_in_packet(self, packet: bytes) -> str | None:
+        """Return conflicting IPv4 address if *packet* advertises our ``.local`` name for another host."""
+        if len(packet) < 12:
+            return None
+        _txid, flags, qdcount, ancount, _nscount, _arcount = struct.unpack("!HHHHHH", packet[:12])
+        if (flags & 0x8000) == 0 or ancount == 0:
+            return None
+        offset = 12
+        try:
+            for _ in range(min(qdcount, 16)):
+                _, offset = decode_dns_name(packet, offset)
+                if offset + 4 > len(packet):
+                    return None
+                offset += 4
+            our_fqdn = f"{self.name}.local."
+            for _ in range(min(ancount, 32)):
+                rname, offset = decode_dns_name(packet, offset)
+                if offset + 10 > len(packet):
+                    return None
+                rtype, _rclass, ttl, rdlen = struct.unpack("!HHIH", packet[offset : offset + 10])
+                offset += 10
+                if offset + rdlen > len(packet):
+                    return None
+                rdata = packet[offset : offset + rdlen]
+                offset += rdlen
+                if rtype == TYPE_A and rdlen == 4 and ttl > 0 and rname.lower() == our_fqdn:
+                    peer_ip = socket.inet_ntoa(rdata)
+                    if peer_ip != self.ipv4:
+                        return peer_ip
+        except ValueError:
+            return None
+        return None
+
+    def resolve_name_conflict(self, conflicting_ip: str = "") -> str:
+        """RFC 6762 §9 conflict handler: step ``slider`` -> ``slider-2`` .. ``slider-9``."""
+        with self._stop_lock:
+            if self.conflict_count >= 8:
+                return self.hostname
+            self.conflict_count += 1
+            suffix = f"-{self.conflict_count + 1}"
+            stem = self._base_name[: 63 - len(suffix)].rstrip("-") or "slider"
+            self.name = validate_mdns_name(f"{stem}{suffix}")
+            self.hostname = f"{self.name}.local"
+            self.instance_name = f"Slider ({self.name})"
+            old_avahi = self._avahi_proc
+            self._avahi_proc = None
+            new_hostname = self.hostname
+        if old_avahi is not None:
+            with contextlib.suppress(OSError):
+                old_avahi.terminate()
+        if self._active:
+            self._try_start_avahi_publish()
+        logger.warning(
+            "mDNS collision detected for %s.local (peer %s); switched to %s",
+            self._base_name,
+            conflicting_ip or "LAN peer",
+            new_hostname,
+        )
+        cb = self._on_hostname_change
+        if cb is not None:
+            with contextlib.suppress(Exception):
+                cb(new_hostname)
+        return new_hostname
+
     def _serve_loop(self, sock: Any, mcast_dest: tuple[str, int], repeat_announce: bool) -> None:
         reannounced = not repeat_announce
         started_at = time.monotonic()
@@ -518,6 +598,12 @@ class MdnsResponder:
             except OSError:
                 break
             if not _is_local_mdns_source(addr):
+                continue
+            conflict_ip = self.detect_conflict_in_packet(data)
+            if conflict_ip is not None:
+                self.resolve_name_conflict(conflict_ip)
+                with contextlib.suppress(OSError):
+                    sock.sendto(self.build_announcement(ttl=DEFAULT_TTL), mcast_dest)
                 continue
             src_ip = str(addr[0]) if isinstance(addr, tuple) and addr else ""
             src_port = int(addr[1]) if isinstance(addr, tuple) and len(addr) >= 2 else MDNS_PORT

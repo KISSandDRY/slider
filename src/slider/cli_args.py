@@ -17,14 +17,35 @@ from .config import (
     VALID_SCROLL_MODES,
 )
 
+SUBCOMMANDS: tuple[str, ...] = (
+    "status",
+    "qr",
+    "logs",
+    "clients",
+    "mode",
+    "mute",
+    "unmute",
+    "ban",
+    "unban",
+    "policy",
+    "unlock",
+    "attach",
+    "stop",
+    "ctl",
+    "debug-bundle",
+    "config",
+    "completions",
+)
+
 
 def build_parser() -> argparse.ArgumentParser:
     """Construct the main Slider CLI argument parser."""
     epilog = (
         "control & diagnostic subcommands:\n"
         "  status | qr | logs [-f] | clients | mode <name> | mute <ip|all> |\n"
-        "  unmute <ip|all> | ban <ip> | unban <ip> | policy <allow|muted|reject> |\n"
-        "  unlock | attach | stop | debug-bundle [-o path.zip]   (or 'slider ctl --help')"
+        "  unmute <ip|all> | ban <ip> | unban <ip> | policy <allow|viewer|muted|reject> |\n"
+        "  unlock | attach | stop | debug-bundle [-o path.zip] |\n"
+        "  config <lint|migrate> <file> | completions <bash|zsh|fish|powershell>"
     )
     parser = argparse.ArgumentParser(
         prog="slider",

@@ -107,6 +107,21 @@ def format_host_for_url(host: str) -> str:
     return cleaned
 
 
+def atomic_write_text(path: Path, text: str) -> None:
+    """Atomically write UTF-8 *text* to *path* using a sibling temporary file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            fp.write(text)
+        os.replace(tmp_path, path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def atomic_write_private_json(path: Path, payload: dict[str, Any]) -> None:
     """Atomically write *payload* as JSON to *path* with owner-only (0o600) permissions."""
     path.parent.mkdir(parents=True, exist_ok=True)
