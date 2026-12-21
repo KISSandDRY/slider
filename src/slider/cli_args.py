@@ -172,6 +172,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Preset password required to unlock the /<token>/admin console (automatically sets --admin-mode password).",
     )
     parser.add_argument(
+        "--join-pin",
+        default=None,
+        help="Require a 4-8 character PIN after scanning the QR code (with per-IP exponential backoff).",
+    )
+    parser.add_argument(
+        "--require-pin",
+        action="store_true",
+        default=False,
+        help="Auto-generate a random 6-digit Join PIN required after scanning the QR code.",
+    )
+    parser.add_argument(
         "--transfer-password",
         default=None,
         help="Optional password required when accepting an Admin role transfer in automatic mode.",
@@ -245,6 +256,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--tray",
         action="store_true",
         help="Show a desktop system-tray icon (requires slider[tray]) and QR popup window while keeping terminal logs and control active.",
+    )
+    parser.add_argument(
+        "--gui",
+        action="store_true",
+        help="Launch the PySide6 (Qt 6) Desktop Control GUI and Qt system tray (requires slider[gui]).",
     )
     parser.add_argument(
         "-d",

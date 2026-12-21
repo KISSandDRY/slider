@@ -561,6 +561,13 @@ def run_server_with_tray(
     )
 
     if tray_icon is None and appindicator_bridge is None and qr_window is None:
+        if main_loop is None:
+            from .gui_qt import detect_qt_capability, run_server_with_qt_gui
+
+            if detect_qt_capability().gui_ready and run_server_with_qt_gui(
+                server, remote_url=remote_url, start_minimized=True
+            ):
+                return
         print(
             "[TRAY] Desktop tray/window unavailable; continuing in terminal mode.",
             file=stream,

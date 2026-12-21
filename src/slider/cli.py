@@ -23,7 +23,9 @@ from .config import DEFAULT_HOST, DEFAULT_PORT, ConfigError, RemoteConfig, build
 from .config_lint import lint_config_file, migrate_config_file
 from .ctl import CONTROL_SUBCOMMANDS, ctl_main, launch_background_server
 from .firewall import TemporaryFirewallPort, configure_server_firewall
+from .gui_qt import run_server_with_qt_gui
 from .hotspot import HotspotSession, format_wifi_qr_payload, start_hotspot_with_logging
+from .join_security import generate_join_pin
 from .log_buffer import LogBufferHandler
 from .mdns import MdnsResponder, is_mdns_eligible_ip
 from .network import detect_local_ip, render_terminal_qr
@@ -162,7 +164,14 @@ def _run_foreground_interface(
     use_tui: bool,
     shutdown_async: Any,
 ) -> None:
-    """Run TUI, desktop tray, or classic plain console serving loop."""
+    """Run PySide6 Qt GUI, TUI, desktop tray, or classic plain console serving loop."""
+    if getattr(args, "gui", False):
+        if run_server_with_qt_gui(server, remote_url=url):
+            return
+        print(
+            "[GUI] PySide6 unavailable; falling back to terminal/tray mode (`pip install 'slider[gui]'`).",
+            file=sys.stderr,
+        )
     if use_tui:
         tui_source = DirectStateSource(
             server,
@@ -296,6 +305,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def _build_runtime_config(args: argparse.Namespace) -> RemoteConfig:
+    resolved_pin = args.join_pin
+    if not resolved_pin and getattr(args, "require_pin", False):
+        resolved_pin = generate_join_pin()
     return build_config(
         config_path=args.config,
         host=args.host,
@@ -314,6 +326,7 @@ def _build_runtime_config(args: argparse.Namespace) -> RemoteConfig:
         deck_path=args.deck,
         admin_mode=args.admin_mode,
         admin_password=args.admin_password,
+        join_pin=resolved_pin,
         transfer_password=args.transfer_password,
         transfer_timeout=args.transfer_timeout,
         tls=True if args.tls else None,
