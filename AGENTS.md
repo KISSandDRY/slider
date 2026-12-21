@@ -29,25 +29,25 @@ src/slider/
 ├── config.py                   # ActionConfig/RemoteConfig, built-in modes, TOML/JSON loader
 ├── ctl.py                      # Background daemon launcher & TLS-pinned loopback CLI control client
 ├── deck_discovery.py           # OS process / COM / browser / recently-used deck auto-discovery
-├── deck_parsers.py             # .pptx/.odp/.pdf parsers, LibreOffice/pdftoppm & LRU disk cache
+├── deck_parsers.py             # .pptx/.odp/.pdf parsers, 960px LibreOffice/pdftoppm & content-hashed LRU disk cache
 ├── desktop_watcher.py          # Zero-idle desktop watcher, adaptive pointer stream & visual slide sync
 ├── events.py                   # Thread-safe EventBus pub/sub with idle subscriber signaling & trace hook
 ├── firewall.py                 # Cross-distro Linux, Windows & macOS firewall advisor
 ├── hotspot.py                  # Temporary Wi-Fi hotspot (stdin PSK) w/ internet passthrough & checks
 ├── log_buffer.py               # Rotating disk-spooled paged log buffer with token redaction
-├── mdns.py                     # Zero-dep RFC 6762 / DNS-SD mDNS responder (slider.local, token-free)
+├── mdns.py                     # Zero-dep dual-stack IPv4/IPv6 + Avahi RFC 6762 mDNS responder (slider.local)
 ├── network.py                  # Default interface/LAN IP detection (/proc/net/route + fallbacks) & QR
 ├── overlay.py                  # Cross-platform lazy 60 Hz click-through screen overlay controller
 ├── overlay_linux.py            # Hardened python -I GTK3 + GtkLayerShell/X11 + Cairo screen overlay
 ├── overlay_win32.py            # Pure-ctypes Win32 layered window + GDI+ screen overlay (64-bit safe)
-├── pointer_worker.py           # Background 2D mouse/scroll/drag/zoom coalescing & held-button safety
+├── pointer_worker.py           # Background 2D mouse/scroll/drag/optical-pinch coalescing & held-button safety
 ├── presence.py                 # WS/SSE/HTTP presence hub & per-client bounded WS preview queues
-├── presentation.py             # PresentationState HUD, visual NCC slide matching & re-exports
-├── preview.py                  # Event-driven live window preview capture, ETag cache & Pillow fast path
+├── presentation.py             # PresentationState HUD, visual NCC slide matching & live deck hot-reload
+├── preview.py                  # Event-driven live window & full-display+cursor preview capture & Pillow fast path
 ├── qa.py                       # Opt-in rate-limited audience Q&A inbox (works for muted phones)
 ├── qr.py                       # Pure-Python ISO/IEC 18004 QR encoder (Versions 1-9, Unicode/ASCII)
 ├── rehearsal.py                # Opt-in per-slide rehearsal timing, pacing gauge & safe CSV/JSON export
-├── server.py                   # ThreadingHTTPServer (HTTP/HTTPS), static/API routing & security
+├── server.py                   # ThreadingHTTPServer (HTTP/HTTPS), static/API routing & shutdown hardening
 ├── session_file.py             # Owner-only session.json persistence & Win32/POSIX PID supervision
 ├── state.py                    # Thread-safe ServerState coordinator composing focused collaborators
 ├── tls.py                      # Custom PEM & ephemeral openssl self-signed LAN TLS helpers
@@ -72,7 +72,7 @@ src/slider/
 │   ├── linux_xdotool.py        # X11 xdotool
 │   ├── linux_wtype.py          # Wayland wtype
 │   └── mock.py                 # In-memory dry-run backend for testing
-└── web/                        # Modular CSS (tokens/style/presenter/admin) & ES modules + SVG favicon
+└── web/                        # Modular CSS (tokens/style/presenter/admin), SPA routing, fullscreen/dom utils & ES modules + SVG favicon
 tests/                          # Zero-dep stdlib unittest suite + tests/js/ node --test frontend suite
 ```
 

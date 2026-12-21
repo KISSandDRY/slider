@@ -11,23 +11,23 @@ A lightweight, secure, cross-platform Wi-Fi remote control that turns your phone
   - **macOS:** Uses native CoreGraphics `CGEvent` via `ctypes` (with `osascript` fallback for media/volume keys).
 - **Rich Presentation Mode (`presentation` mode):**
   - Displays the active presentation window title, mini app icon, **event-driven live slide preview** (`Preview` toggle + `↻` refresh when presenting; captured on slide/window changes via SSE + `ETag` caching using `grim` on Wayland, `import` on X11, built-in `BitBlt` on Windows, or `screencapture` on macOS, plus synced Black Screen state), and a dynamic slide counter (`Slide X` or `Slide X / Y` auto-discovered from LibreOffice, OnlyOffice, PowerPoint COM, PDF viewers, or browser titles).
-  - Swipe up (or tap **All Slides** / **Notes**) to open the unified **All Slides & Speaker Notes** drawer, swipe left/right between the thumbnail grid and private `.pptx`/`.odp` speaker notes, swipe down on mobile touch devices to open the slide-down **Laser Pointer** touchpad, or tap **`✎ Draw`** on any phone, tablet, or desktop to open **Slide Paint** (live glowing on-screen Laser, Pen, and translucent Highlighter with per-slide ink persistence, Undo, Clear Slide, and Clear All rendered through a click-through host screen overlay on Linux Wayland/X11 via GTK3/Cairo and Windows via native Win32/GDI+; pass `--no-overlay` to keep drawing browser-only).
+  - Swipe up (or tap **All Slides** / **Notes**) to open the unified **All Slides & Speaker Notes** drawer (automatically enlarged on tablets), swipe left/right between the 960px HD thumbnail grid and private `.pptx`/`.odp` speaker notes, swipe down on mobile touch devices to open the full-height visual-only **Laser Pointer** pad, or tap **`✎ Draw`** on any phone, tablet, or desktop to open fullscreen **Slide Paint** (live glowing on-screen Laser, Pen, and translucent Highlighter with visual size dots, swipe-down close handle, per-slide ink persistence, Undo, Clear Slide, and Clear All rendered through a click-through host screen overlay on Linux Wayland/X11 via GTK3/Cairo and Windows via native Win32/GDI+; pass `--no-overlay` to keep drawing browser-only).
   - **Opt-In Rehearsal Pacing & Live Audience Q&A:** Enable `--rehearsal` (with optional `--target-minutes N`) or toggle it live in Admin Console to track per-slide timing, real-time pace (`on_track`/`ahead`/`behind`), and export CSV/JSON analytics; enable `--qa` (or toggle in Admin Console) so audience devices — including **muted/view-only** phones — can submit and upvote questions while presenters Star, Mark Answered, or Dismiss them live.
   - **Automatic Tablet / Landscape Presenter Stage:** On wide/tablet screens (`>= 768×520`), `presentation` mode automatically switches to a 3-pane cockpit showing **Current Slide**, **Next Slide**, and scrollable **Speaker Notes** side-by-side without affecting mobile layouts.
-  - **Persistent Deck Disk Cache & Zero-Idle Background Watcher:** Rendered `.pptx`/`.odp`/`.pdf` thumbnails and visual sync signatures are cached in a bounded LRU folder (`~/.cache/slider/decks` / `%LOCALAPPDATA%\slider\Cache\decks`) keyed by file timestamp and size, and the desktop polling loop sleeps with zero wakeups when no client UI is connected.
+  - **Content-Addressed Deck Cache & Live Hot-Reload:** Rendered `.pptx`/`.odp`/`.pdf` 960px thumbnails and visual sync signatures are cached in a bounded LRU folder (`~/.cache/slider/decks` / `%LOCALAPPDATA%\slider\Cache\decks`) keyed by file path, mtime, size, and SHA-256 content digest. Editing and saving the same presentation file on disk (adding/removing/changing slides) automatically invalidates the cache and hot-reloads slides across all connected clients without restarting Slider, while the background watcher sleeps with zero wakeups when idle.
 - **Desktop Remote Mode (`remote` mode, alias `touchpad`):**
-  - Turn your phone or tablet into a full wireless desktop remote with a multi-touch touchpad (low-latency WebSocket + direct kernel `/dev/uinput` mouse/touchpad streaming on Linux, crisp HD live desktop preview frames with an automatic **side-by-side Tablet Remote cockpit** at `>= 768×520`, cursor movement, tap-to-click, **double-tap-and-drag + 1-tap Drag lock button**, **2-finger omnidirectional scrolling**, **native optical pinch-to-zoom** via Linux `/dev/uinput` precision touchpad & Windows `InjectTouchInput`, 2-finger tap right-click, **Natural / Regular scroll toggle**, persisted cursor speed, toggleable physical mouse buttons via **Buttons**, and a **pop-out mobile keyboard** `⌨ Keys` for multilingual typing & shortcut chips like `Ctrl+C`/`Alt+Tab`).
+  - Turn your phone or tablet into a full wireless desktop remote with a multi-touch touchpad (low-latency WebSocket + direct kernel `/dev/uinput` mouse/touchpad streaming on Linux, **full-display HD live desktop preview with live mouse cursor** across Wayland `grim -c`, X11 `root`, Windows full-monitor `BitBlt` + `DrawIconEx`, and macOS `screencapture -C`, automatic **side-by-side Tablet Remote cockpit** at `>= 768×520`, cursor movement, tap-to-click, **double-tap-and-drag + 1-tap Drag lock button**, **2-finger omnidirectional scrolling**, **native optical pinch-to-zoom** via Linux `/dev/uinput` precision touchpad & Windows `InjectTouchInput`, 2-finger tap right-click, **Natural / Regular scroll toggle**, persisted cursor speed, toggleable physical mouse buttons via **Buttons**, and a **pop-out mobile keyboard** `⌨ Keys` for multilingual typing & shortcut chips like `Ctrl+C`/`Alt+Tab`).
 - **Admin Console & Live Telemetry (`/<token>/admin`):**
-  - Logs client IP, hostname (non-blocking DNS + DHCP lease lookup), MAC address (ARP/neighbor table), live online/left presence, and device/browser hint, plus a filterable/searchable in-memory server log stream with `.log` export and a **Share QR** invite card.
+  - Seamless in-page SPA switching between the Remote UI and Admin Console preserves fullscreen mode across routes, displays client IP, hostname (non-blocking DNS + DHCP lease lookup), MAC address (ARP/neighbor table), live online/left presence, and device/browser hint, plus a filterable/searchable server log stream with one-tap search clear (`✕`), confirmed Clear Logs dialog, `.log` export, and a **Share QR** invite card.
   - **Two Admin Modes:** **Automatic first-join (default)** grants Admin Console access (`🛡` button → `/<token>/admin`) only to the host (`127.0.0.1`) and the first connected device; or set `--admin-password <secret>` so every participant uses the main QR link while admins unlock `/<token>/admin` separately.
-  - **Live Moderation & Trust Controls:** Mute/Unmute individual or all clients, Ban/Unban IPs, set a **Default Join Policy** (`--join-policy allow|muted|reject`), auto-allow returning devices via a persistent MAC trust store (`--trust-store` / `--no-trust-store`), transfer Admin rights with a timed confirmation modal (`--transfer-password` / `--transfer-timeout`), or release the IP lock.
+  - **Live Moderation & Trust Controls:** Switch modes live (`presentation`, `remote`, `media`, `navigation`, `simple`), toggle Rehearsal / Live Q&A, Mute/Unmute individual or all clients, Ban/Unban IPs, set a **Default Join Policy** (`--join-policy allow|muted|reject`), auto-allow returning devices via a persistent MAC trust store (`--trust-store` / `--no-trust-store`) with both a **connected-devices quick-pick dropdown** and manual MAC entry, transfer Admin rights with a timed confirmation modal (`--transfer-password` / `--transfer-timeout`), or release the IP lock.
 - **Optional LAN HTTPS/WSS (`--tls` / `--tls-cert` / `--tls-key`):**
   - Pass `--tls` for an automatic per-session self-signed ECDSA certificate via `openssl` (encrypts LAN HTTP/WebSockets and unlocks mobile `wakeLock`), or pass `--tls-cert` & `--tls-key` to use an existing Let's Encrypt, `mkcert`, or custom CA certificate cleanly.
 - **General & Customizable:**
   - Built-in modes: `presentation` (default), `remote` (alias `touchpad`), `simple`, `media`, and `navigation`.
   - Custom `.toml` or `.json` layouts with custom buttons, colors, icons, sizes, and key combinations (e.g. `["ctrl", "f5"]`).
 - **Mobile-first Web UI:**
-  - Responsive touch buttons, swipe left/right/up gestures, haptic vibration, connection status indicator, and screen wake lock.
+  - Responsive touch buttons, automatic fullscreen on connect/first tap (with a topbar Enter/Exit fullscreen toggle preserved across `/` ↔ `/admin` navigation), swipe left/right/up/down gestures, haptic vibration, connection status indicator, and screen wake lock.
 - **Security & Privacy:**
   - Random per-session URL token verified with constant-time comparison (`secrets.compare_digest`), automatic first-device IP lock (optional `--no-ip-lock`), Origin-checked WebSockets, optional `--tls` HTTPS/WSS, and session-scoped firewall rules — see [SECURITY.md](SECURITY.md) for the full LAN threat model.
 - **Optional Desktop Tray & QR Control Window (`--tray`):**
@@ -101,9 +101,6 @@ python main.py
 python main.py --deck slides.pptx
 python main.py --deck talk.pdf --jump-mode relative_steps
 
-# Set slide count manually when not passing --deck
-python main.py --slides 25 --slide 1
-
 # Classic 2-button Left/Right layout
 python main.py --mode simple
 
@@ -176,7 +173,7 @@ python main.py stop                       # Gracefully stop the background serve
 | --- | --- |
 | **Network & TLS** | `--host`, `--port`, `--random-port`, `--token`, `--tls`, `--tls-cert`, `--tls-key`, `--no-mdns`, `--mdns-name`, `--no-firewall-check` |
 | **Mode & Presentation** | `-m`/`--mode`, `-c`/`--config`, `--title`, `--deck`, `--slides`, `--slide`, `--jump-mode`, `--scroll-mode`, `--no-preview`, `--no-overlay`, `--rehearsal`, `--target-minutes`, `--qa` |
-| **Access & Admin** | `--no-ip-lock`, `--admin-password`, `--join-policy allow\|muted\|reject`, `--transfer-password`, `--transfer-timeout`, `--trust-store`, `--no-trust-store` |
+| **Access & Admin** | `--no-ip-lock`, `--admin-mode first\|password`, `--admin-password`, `--join-policy allow\|muted\|reject`, `--transfer-password`, `--transfer-timeout`, `--trust-store`, `--no-trust-store` |
 | **Interface & Daemon** | `--tui`, `--plain`/`--no-tui`, `--view info\|logs\|clients`, `--tray`, `-d`/`--background`, `--no-qr`, `--version` |
 | **Hotspot & Backend** | `--hotspot`, `--hotspot-ssid`, `--hotspot-password`, `--hotspot-ifname`, `--backend`, `--no-ydotoold`, `--doctor`, `--json` |
 | **Logging & Debug** | `-v`/`--verbose`, `--log-level`, `--log-file`, `--trace-events`, `debug-bundle` |
@@ -298,7 +295,8 @@ slider/
 │   ├── _priv.py                # Shared privilege-elevation helpers
 │   ├── _security.py            # Constant-time auth, ANSI sanitization, token masking & atomic JSON
 │   ├── admin_policy.py         # Admin auth cookies, brute-force lockouts & role transfers
-│   ├── admin_routes.py         # /api/admin/* GET/POST route handlers
+│   ├── admin_routes.py         # /api/admin/* GET/POST route handlers (incl. Q&A & rehearsal)
+│   ├── annotations.py          # Thread-safe per-slide ink strokes & live visual laser state
 │   ├── cli.py                  # Lifecycle runner, signal handling, --background & --tray routing
 │   ├── cli_args.py             # CLI argument parser definitions
 │   ├── cli_doctor.py           # --doctor [--json] diagnostics & sanitized debug-bundle ZIP export
@@ -307,19 +305,25 @@ slider/
 │   ├── config.py               # Built-in modes, validation, TOML/JSON loader
 │   ├── ctl.py                  # Detached background launcher & loopback CLI control subcommands
 │   ├── deck_discovery.py       # OS process, PowerPoint COM & browser deck auto-discovery
-│   ├── deck_parsers.py         # .pptx/.odp/.pdf parsers, LibreOffice/pdftoppm & disk cache
+│   ├── deck_parsers.py         # .pptx/.odp/.pdf parsers, 960px renderer & content-hashed disk cache
 │   ├── desktop_watcher.py      # Zero-idle desktop watcher, adaptive pointer stream & slide sync
 │   ├── events.py               # Thread-safe EventBus pub/sub with idle wakeup signaling
 │   ├── firewall.py             # Cross-distro Linux, Windows & macOS firewall advisor
 │   ├── hotspot.py              # Temporary Wi-Fi hotspot (stdin PSK) & AP+STA capability checks
 │   ├── log_buffer.py           # Rotating disk-spooled paged log buffer with token redaction
+│   ├── mdns.py                 # Zero-dep dual-stack IPv4/IPv6 + Avahi mDNS (slider.local) responder
 │   ├── network.py              # Offline-safe LAN IP & QR helpers
-│   ├── pointer_worker.py       # Coalesced background mouse/scroll input worker
+│   ├── overlay.py              # Cross-platform lazy 60 Hz click-through screen overlay controller
+│   ├── overlay_linux.py        # Hardened python -I GTK3 + GtkLayerShell/X11 + Cairo overlay
+│   ├── overlay_win32.py        # Pure-ctypes Win32 UpdateLayeredWindow + GDI+ screen overlay
+│   ├── pointer_worker.py       # Coalesced background mouse/scroll/drag/optical-pinch input worker
 │   ├── presence.py             # WS/SSE/HTTP presence hub & per-client async preview queues
-│   ├── presentation.py         # PresentationState HUD, visual slide matching & jump state
-│   ├── preview.py              # Event-driven live active-window preview capture & Pillow fast path
+│   ├── presentation.py         # PresentationState HUD, visual slide matching & live deck hot-reload
+│   ├── preview.py              # Event-driven live window & full-display+cursor preview capture
+│   ├── qa.py                   # Opt-in rate-limited audience Q&A inbox (works for muted phones)
 │   ├── qr.py                   # Built-in pure-Python QR code encoder
-│   ├── server.py               # ThreadingHTTPServer (HTTP/HTTPS), routing & HTTP hardening
+│   ├── rehearsal.py            # Opt-in per-slide rehearsal timing, pacing gauge & CSV/JSON export
+│   ├── server.py               # ThreadingHTTPServer (HTTP/HTTPS), routing & shutdown hardening
 │   ├── session_file.py         # Atomic 0o600 local session metadata & OS PID supervision
 │   ├── state.py                # Thread-safe ServerState coordinator
 │   ├── tls.py                  # Custom PEM & automatic ephemeral LAN HTTPS certificate helpers
