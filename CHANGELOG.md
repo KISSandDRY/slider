@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-21
+
+### Fixed
+- Fixed the CI and release smoke tests asserting a non-existent top-level `platform` key in `slider --doctor --json` output (the key is `os.platform`), which failed the Linux CI job and would have failed the release wheel smoke test.
+- Fixed `is_unix_socket_alive()` (`backends/linux_ydotool.py`) raising `AttributeError` on Windows Python builds that lack `socket.AF_UNIX`; it now returns `False`, and the ydotool lifecycle test runs cleanly on Windows.
+
 ## [1.3.0] - 2026-12-21
 
 ### Added
