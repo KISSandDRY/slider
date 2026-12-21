@@ -152,6 +152,7 @@ class ServerState:
     hotspot_info: dict[str, Any] | None = None
     _initial_authorized_ip: str | None = field(default=None, repr=False)
     started_at: float = field(default_factory=time.time)
+    boot_epoch: int = field(default_factory=lambda: int(time.time() * 1000))
     _started_monotonic: float = field(default_factory=time.monotonic)
     log_buffer: LogBufferHandler = field(default_factory=LogBufferHandler)
     _input_lock: threading.Lock = field(default_factory=threading.Lock)
@@ -1156,6 +1157,8 @@ class ServerState:
                 "window": window.to_public_dict(),
             }
         payload["mode"] = snap.mode
+        payload["seq"] = self.event_bus.version
+        payload["epoch"] = self.boot_epoch
         payload["state_version"] = self.event_bus.version
         payload["preview_version"] = self.preview_cache.version if self.preview_cache else 0
         payload["annotation_slide_key"] = self.annotations.active_slide_key

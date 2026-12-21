@@ -18,6 +18,7 @@ import {
 import {
   bindSearchClear,
   bindTablistKeyboard,
+  enhanceSelectDropdown,
   safeStorageGet,
   safeStorageSet,
   syncRovingTabindex,
@@ -76,6 +77,7 @@ export function createAdminController({
   const adminTrustedStatus = document.getElementById("admin-trusted-status");
   const trustMacForm = document.getElementById("trust-mac-form");
   const trustDeviceSelect = document.getElementById("trust-device-select");
+  const trustDeviceDropdown = enhanceSelectDropdown(trustDeviceSelect);
   const trustMacInput = document.getElementById("trust-mac-input");
   const trustLabelInput = document.getElementById("trust-label-input");
   const trustMacSubmit = document.getElementById("trust-mac-submit");
@@ -379,6 +381,7 @@ export function createAdminController({
     }
     refreshClientsView();
     syncTrustDevicePicker(trustDeviceSelect, cachedClients, cachedTrustedDevices);
+    trustDeviceDropdown.sync();
     lastTrustedSig = renderTrustedDevices({
       sectionEl: adminTrustedSection,
       titleEl: adminTrustedTitle,
@@ -712,6 +715,7 @@ export function createAdminController({
         }
         if (trustDeviceSelect) {
           trustDeviceSelect.value = "";
+          trustDeviceDropdown.sync();
         }
       }
     });

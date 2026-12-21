@@ -202,10 +202,11 @@
 .slides-grid {
   overflow-y: auto;
   overscroll-behavior: contain;
+  scrollbar-gutter: stable;
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
   gap: 10px;
-  padding: 2px 0 8px;
+  padding: 4px 4px 10px;
 }
 
 .slide-card {
@@ -532,10 +533,11 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding-right: 2px;
+  padding: 4px;
 }
 
 .rehearsal-row {
@@ -809,6 +811,7 @@
   flex: 1;
   min-height: 0;
   overflow: hidden;
+  padding: 2px;
 }
 
 .slides-pager-track {
@@ -935,6 +938,62 @@
     border-color: var(--accent-border);
     filter: brightness(1.08);
   }
+}
+
+.notes-readability-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.notes-cue-chips {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 2px 2px 4px;
+}
+
+.notes-cue-chip {
+  flex: 0 0 auto;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+body.is-notes-oled .speaker-notes-body,
+body.is-notes-oled .stage-notes-card {
+  background: #000000 !important;
+  color: #ffffff !important;
+  border-color: rgba(255, 255, 255, 0.28) !important;
+}
+
+.speaker-notes-body {
+  font-size: var(--notes-font-size, 0.98rem);
+}
+
+.deck-open-hint {
+  font-size: 0.78rem;
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  border-radius: 10px;
+  padding: 6px 10px;
+}
+
+.overlay-warn-banner {
+  font-size: 0.76rem;
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(251, 191, 36, 0.4);
+  border-radius: 10px;
+  padding: 6px 10px;
+  text-align: center;
 }
 
 @media (prefers-reduced-motion: reduce) {

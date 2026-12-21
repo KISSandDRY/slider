@@ -128,8 +128,12 @@ export function createFullscreenController({
     ) {
       return;
     }
-    disarmAutoListeners();
-    enter();
+    // Keep listeners armed if this gesture was rejected by the browser (e.g. passive swipe).
+    Promise.resolve(enter()).then((entered) => {
+      if (entered || isFullscreenActive(doc) || userDismissed) {
+        disarmAutoListeners();
+      }
+    });
   }
 
   function disarmAutoListeners() {
@@ -138,6 +142,7 @@ export function createFullscreenController({
       return;
     }
     autoArmed = false;
+    doc.removeEventListener("pointerup", onFirstGesture, true);
     doc.removeEventListener("touchend", onFirstGesture, true);
     doc.removeEventListener("click", onFirstGesture, true);
   }
@@ -150,6 +155,7 @@ export function createFullscreenController({
     }
     if (!autoArmed && doc && typeof doc.addEventListener === "function") {
       autoArmed = true;
+      doc.addEventListener("pointerup", onFirstGesture, { capture: true, passive: true });
       doc.addEventListener("touchend", onFirstGesture, { capture: true, passive: true });
       doc.addEventListener("click", onFirstGesture, { capture: true, passive: true });
     }

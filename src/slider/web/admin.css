@@ -93,14 +93,15 @@
 .admin-tab-pane {
   overflow-y: auto;
   overscroll-behavior-y: contain;
+  scrollbar-gutter: stable;
   -webkit-overflow-scrolling: touch;
   touch-action: pan-y;
-  padding: 0 2px 12px 0;
+  padding: 4px 4px 12px;
 }
 
 #admin-tab-logs {
   overflow: hidden;
-  padding: 0;
+  padding: 4px;
 }
 
 .admin-tab-pane .admin-section,

@@ -41,9 +41,15 @@
           <path d="M7.5 3v4.5H3M17 7.5h-4.5V3M12.5 17v-4.5H17M3 12.5h4.5V17"/>
         </svg>
       </button>
+      <button id="settings-btn" class="icon-pill" type="button" title="Settings & Media" aria-label="Settings and Media">⚙</button>
       <a id="admin-btn" class="icon-pill" href="admin" title="Admin Console" aria-label="Admin Console" hidden>🛡</a>
     </div>
   </header>
+
+  <div id="offline-banner" class="offline-banner" role="alert" hidden>
+    <span id="offline-banner-text">Server unreachable — reconnecting…</span>
+    <button id="offline-retry-btn" class="mini-btn" type="button">Retry</button>
+  </div>
 
   <div id="muted-banner" class="muted-banner" role="status" hidden>
     View-only mode — input muted by admin
@@ -66,6 +72,10 @@
   <div class="workspace-shell">
   <section id="presenter-stage" class="presenter-stage" hidden>
     <section id="preview-card" class="preview-card" hidden>
+      <div id="preview-surface-bar" class="preview-surface-bar" hidden>
+        <button id="preview-mode-cursor-btn" class="mini-btn active" type="button" aria-pressed="true" title="Cursor and Scroll on preview">Cursor</button>
+        <button id="preview-mode-zoom-btn" class="mini-btn" type="button" aria-pressed="false" title="Pinch zoom and inspect preview locally">Zoom</button>
+      </div>
       <div id="preview-empty" class="preview-empty" hidden>Preview unavailable for current window</div>
       <div id="preview-black" class="preview-black" hidden>Screen blacked</div>
       <span id="preview-spinner" class="spinner preview-spinner" aria-hidden="true" hidden></span>
@@ -87,8 +97,14 @@
     <section id="stage-notes-card" class="stage-notes-card" hidden>
       <div class="stage-pane-header">
         <span>Speaker Notes</span>
-        <span id="stage-notes-badge" class="notes-slide-badge">Slide 1</span>
+        <div class="notes-readability-bar">
+          <button id="stage-notes-font-dec" class="mini-btn" type="button" title="Decrease notes font" aria-label="Decrease notes font">A−</button>
+          <button id="stage-notes-font-inc" class="mini-btn" type="button" title="Increase notes font" aria-label="Increase notes font">A+</button>
+          <button id="stage-notes-oled-btn" class="mini-btn" type="button" aria-pressed="false" title="High-contrast OLED black">OLED</button>
+          <span id="stage-notes-badge" class="notes-slide-badge">Slide 1</span>
+        </div>
       </div>
+      <div id="stage-notes-cues" class="notes-cue-chips" hidden></div>
       <div id="stage-notes-body" class="speaker-notes-body is-empty">No speaker notes on this slide.</div>
     </section>
   </section>
@@ -154,6 +170,9 @@
   <div id="slides-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="drawer-tab-slides" hidden>
     <div class="modal-backdrop" data-close="slides-modal"></div>
     <div class="modal-sheet slides-sheet">
+      <div class="drawer-handle drawer-handle-top" aria-hidden="true">
+        <span class="drawer-handle-pill"></span>
+      </div>
       <div class="modal-header">
         <div id="slides-drawer-tabs" class="segmented drawer-tabs" role="tablist" aria-label="Presenter drawer view">
           <button id="drawer-tab-slides" class="seg-btn active" type="button" role="tab" tabindex="0" aria-selected="true" aria-controls="drawer-pane-slides" data-drawer-pane="slides">All Slides</button>
@@ -167,6 +186,7 @@
       <div class="slides-pager-viewport">
         <div id="slides-pager-track" class="slides-pager-track">
           <div id="drawer-pane-slides" class="drawer-pane" role="tabpanel" aria-labelledby="drawer-tab-slides">
+            <div id="deck-open-hint" class="deck-open-hint" hidden>Deck open in editor — start slideshow to jump slides.</div>
             <div class="jump-bar">
               <div class="jump-go-group">
                 <label class="field-group">
@@ -176,10 +196,10 @@
                 <button id="jump-go-btn" class="mini-btn primary" type="button">Go</button>
               </div>
               <label class="field-inline">
-                <span>Jump mode</span>
-                <select id="jump-mode-select">
-                  <option value="digits_enter">Digits + Enter (PowerPoint / Impress / Slides)</option>
-                  <option value="relative_steps">Step Arrows (PDF / Image Viewers)</option>
+                <span>Jump</span>
+                <select id="jump-mode-select" aria-label="Jump mode">
+                  <option value="digits_enter">Jump to # (Slides)</option>
+                  <option value="relative_steps">Step Arrows (PDF)</option>
                 </select>
               </label>
             </div>
@@ -188,8 +208,13 @@
           <div id="drawer-pane-notes" class="drawer-pane" role="tabpanel" aria-labelledby="drawer-tab-notes">
             <div class="notes-pane-meta">
               <span id="notes-slide-badge" class="notes-slide-badge">Slide 1</span>
-              <span class="notes-swipe-hint">Swipe ◀ Slides • ▼ Close</span>
+              <div class="notes-readability-bar">
+                <button id="notes-font-dec" class="mini-btn" type="button" title="Decrease notes font" aria-label="Decrease notes font">A−</button>
+                <button id="notes-font-inc" class="mini-btn" type="button" title="Increase notes font" aria-label="Increase notes font">A+</button>
+                <button id="notes-oled-btn" class="mini-btn" type="button" aria-pressed="false" title="High-contrast OLED black">OLED</button>
+              </div>
             </div>
+            <div id="notes-cue-chips" class="notes-cue-chips" hidden></div>
             <div id="speaker-notes-body" class="speaker-notes-body is-empty">No speaker notes on this slide.</div>
           </div>
         </div>
@@ -278,6 +303,9 @@
   <div id="rehearsal-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="rehearsal-modal-title" hidden>
     <div class="modal-backdrop" data-close="rehearsal-modal"></div>
     <div class="modal-sheet rehearsal-sheet">
+      <div class="drawer-handle drawer-handle-top" aria-hidden="true">
+        <span class="drawer-handle-pill"></span>
+      </div>
       <div class="modal-header">
         <h2 id="rehearsal-modal-title">Rehearsal Pacing</h2>
         <button class="modal-close" type="button" data-close="rehearsal-modal" aria-label="Close">✕</button>
@@ -301,6 +329,9 @@
   <div id="qa-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="qa-modal-title" hidden>
     <div class="modal-backdrop" data-close="qa-modal"></div>
     <div class="modal-sheet qa-sheet">
+      <div class="drawer-handle drawer-handle-top" aria-hidden="true">
+        <span class="drawer-handle-pill"></span>
+      </div>
       <div class="modal-header">
         <h2 id="qa-modal-title">Live Audience Q&amp;A</h2>
         <div class="annotate-nav-group">
@@ -476,9 +507,78 @@
     </div>
   </section>
 
+  <div id="settings-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title" hidden>
+    <div class="modal-backdrop" data-close="settings-modal"></div>
+    <div class="modal-sheet settings-sheet">
+      <div class="drawer-handle drawer-handle-top" aria-hidden="true">
+        <span class="drawer-handle-pill"></span>
+      </div>
+      <div class="modal-header">
+        <h2 id="settings-modal-title">Settings &amp; Media</h2>
+        <button class="modal-close" type="button" data-close="settings-modal" aria-label="Close">✕</button>
+      </div>
+      <div class="settings-scroll">
+        <div id="settings-media-group" class="settings-group">
+          <div class="settings-group-title">Media Controls</div>
+          <div class="media-controls-grid">
+            <button class="mini-btn" type="button" data-media-action="seek_back">⏮ Prev</button>
+            <button class="mini-btn primary" type="button" data-media-action="play_pause">⏯ Play</button>
+            <button class="mini-btn" type="button" data-media-action="seek_fwd">⏭ Next</button>
+            <button class="mini-btn" type="button" data-media-action="vol_down">🔉 Vol −</button>
+            <button class="mini-btn" type="button" data-media-action="mute">🔇 Mute</button>
+            <button class="mini-btn" type="button" data-media-action="vol_up">🔊 Vol +</button>
+          </div>
+        </div>
+        <div id="settings-remote-group" class="settings-group">
+          <div class="settings-group-title">Remote &amp; Touchpad</div>
+          <div class="settings-row">
+            <span>Combined Preview + Trackpad</span>
+            <button id="settings-combined-btn" class="mini-btn" type="button" aria-pressed="false">Off</button>
+          </div>
+          <div class="settings-row">
+            <span>Precision / Snail Mode</span>
+            <button id="settings-snail-btn" class="mini-btn" type="button" aria-pressed="false">Off</button>
+          </div>
+          <div class="settings-row">
+            <span>Palm Rejection</span>
+            <button id="settings-palm-btn" class="mini-btn primary" type="button" aria-pressed="true">On</button>
+          </div>
+        </div>
+        <div id="settings-notes-group" class="settings-group">
+          <div class="settings-group-title">Speaker Notes &amp; Display</div>
+          <div class="settings-row">
+            <span>Notes Font Size</span>
+            <div class="notes-readability-bar">
+              <button id="settings-notes-dec" class="mini-btn" type="button">A−</button>
+              <button id="settings-notes-inc" class="mini-btn" type="button">A+</button>
+              <button id="settings-notes-oled" class="mini-btn" type="button" aria-pressed="false">OLED</button>
+            </div>
+          </div>
+          <div id="settings-monitor-row" class="settings-row" hidden>
+            <span>Display Monitor</span>
+            <select id="settings-monitor-select" aria-label="Target display monitor"></select>
+          </div>
+        </div>
+        <div id="settings-clipboard-group" class="settings-group" hidden>
+          <div class="settings-group-title">Host Clipboard Sync</div>
+          <div class="settings-row">
+            <input id="settings-clipboard-input" class="kbd-input" type="text" placeholder="Text to send to host clipboard…" aria-label="Clipboard text">
+          </div>
+          <div class="settings-row">
+            <button id="settings-clipboard-send" class="mini-btn primary" type="button">Send to Host</button>
+            <button id="settings-clipboard-pull" class="mini-btn" type="button">Pull from Host</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div id="transfer-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="transfer-modal-title" hidden>
     <div class="modal-backdrop"></div>
     <div class="modal-sheet transfer-sheet">
+      <div class="drawer-handle drawer-handle-top" aria-hidden="true">
+        <span class="drawer-handle-pill"></span>
+      </div>
       <div class="modal-header">
         <h2 id="transfer-modal-title">Admin Role Transfer</h2>
       </div>

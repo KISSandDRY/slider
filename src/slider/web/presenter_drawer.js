@@ -1,6 +1,36 @@
 // Unified Slides/Notes modal drawer, slide grid, jump controls, and X/Y touch swipe gestures
 
-import { bindTablistKeyboard, isModalVisible, syncRovingTabindex } from "./dom_utils.js";
+import {
+  bindTablistKeyboard,
+  enhanceSelectDropdown,
+  isModalVisible,
+  safeStorageGet,
+  safeStorageSet,
+  syncRovingTabindex,
+} from "./dom_utils.js";
+
+const NOTES_FONT_KEY = "slider_notes_font_rem";
+const NOTES_OLED_KEY = "slider_notes_oled";
+
+export function extractNoteCues(text) {
+  if (!text) {
+    return [];
+  }
+  const lines = String(text).split(/\r?\n/);
+  const cues = [];
+  const cueRe = /^(?:#{1,3}\s+(.+)|\[([^\]]{2,36})\]|(?:CUE|DEMO|Q&A|SECTION|PAUSE)\s*:\s*(.+))$/i;
+  lines.forEach((rawLine, idx) => {
+    const line = rawLine.trim();
+    const m = cueRe.exec(line);
+    if (m) {
+      const label = (m[1] || m[2] || m[3] || "").trim().slice(0, 28);
+      if (label) {
+        cues.push({ label, lineIndex: idx });
+      }
+    }
+  });
+  return cues;
+}
 
 export function extractSlideNotes(state) {
   if (!state) {
@@ -38,15 +68,107 @@ export function createPresenterDrawerController({
   const speakerNotesBody = document.getElementById("speaker-notes-body");
   const stageNotesBadge = document.getElementById("stage-notes-badge");
   const stageNotesBody = document.getElementById("stage-notes-body");
+  const notesCueChips = document.getElementById("notes-cue-chips");
+  const stageNotesCues = document.getElementById("stage-notes-cues");
   const slidesGrid = document.getElementById("slides-grid");
   const jumpInput = document.getElementById("jump-input");
   const jumpGoBtn = document.getElementById("jump-go-btn");
   const jumpModeSelect = document.getElementById("jump-mode-select");
+  const deckOpenHintEl = document.getElementById("deck-open-hint");
+  const jumpModeDropdown = enhanceSelectDropdown(jumpModeSelect);
 
   let activeDrawerPane = "slides";
   let lastDeckId = 0;
   let lastNoteKey = "";
   let lastStageNoteKey = "";
+  let notesFontRem = 0.98;
+  let notesOled = false;
+
+  function applyNotesReadability({ persist = false } = {}) {
+    const clamped = Math.max(0.78, Math.min(1.75, Number(notesFontRem) || 0.98));
+    notesFontRem = Number(clamped.toFixed(2));
+    if (typeof document !== "undefined" && document.documentElement) {
+      document.documentElement.style.setProperty("--notes-font-size", `${notesFontRem}rem`);
+    }
+    if (typeof document !== "undefined" && document.body) {
+      document.body.classList.toggle("is-notes-oled", notesOled);
+    }
+    ["notes-oled-btn", "stage-notes-oled-btn", "settings-notes-oled"].forEach((id) => {
+      const btn = document.getElementById(id);
+      if (btn) {
+        btn.classList.toggle("primary", notesOled);
+        btn.setAttribute("aria-pressed", String(notesOled));
+      }
+    });
+    if (persist) {
+      const store = typeof localStorage !== "undefined" ? localStorage : null;
+      safeStorageSet(store, NOTES_FONT_KEY, String(notesFontRem));
+      safeStorageSet(store, NOTES_OLED_KEY, notesOled ? "1" : "0");
+    }
+  }
+
+  function renderNoteCues(containerEl, bodyEl, text) {
+    if (!containerEl || !bodyEl) {
+      return;
+    }
+    const cues = extractNoteCues(text);
+    containerEl.hidden = cues.length === 0;
+    if (cues.length === 0) {
+      containerEl.replaceChildren();
+      return;
+    }
+    const linesCount = Math.max(1, String(text).split(/\r?\n/).length);
+    const frag = document.createDocumentFragment();
+    cues.slice(0, 8).forEach((cue) => {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "notes-cue-chip";
+      chip.textContent = cue.label;
+      chip.addEventListener("click", () => {
+        const ratio = cue.lineIndex / linesCount;
+        const maxScroll = Math.max(0, (bodyEl.scrollHeight || 0) - (bodyEl.clientHeight || 0));
+        bodyEl.scrollTop = Math.round(maxScroll * ratio);
+      });
+      frag.appendChild(chip);
+    });
+    containerEl.replaceChildren(frag);
+  }
+
+  const savedFont = safeStorageGet(typeof localStorage !== "undefined" ? localStorage : null, NOTES_FONT_KEY);
+  const savedOled = safeStorageGet(typeof localStorage !== "undefined" ? localStorage : null, NOTES_OLED_KEY);
+  if (savedFont) {
+    notesFontRem = Number.parseFloat(savedFont) || 0.98;
+  }
+  notesOled = savedOled === "1";
+  applyNotesReadability({ persist: false });
+
+  ["notes-font-dec", "stage-notes-font-dec", "settings-notes-dec"].forEach((id) => {
+    const btn = document.getElementById(id);
+    if (btn) {
+      btn.addEventListener("click", () => {
+        notesFontRem -= 0.12;
+        applyNotesReadability({ persist: true });
+      });
+    }
+  });
+  ["notes-font-inc", "stage-notes-font-inc", "settings-notes-inc"].forEach((id) => {
+    const btn = document.getElementById(id);
+    if (btn) {
+      btn.addEventListener("click", () => {
+        notesFontRem += 0.12;
+        applyNotesReadability({ persist: true });
+      });
+    }
+  });
+  ["notes-oled-btn", "stage-notes-oled-btn", "settings-notes-oled"].forEach((id) => {
+    const btn = document.getElementById(id);
+    if (btn) {
+      btn.addEventListener("click", () => {
+        notesOled = !notesOled;
+        applyNotesReadability({ persist: true });
+      });
+    }
+  });
 
   function setDrawerPane(pane) {
     activeDrawerPane = pane === "notes" ? "notes" : "slides";
@@ -100,6 +222,7 @@ export function createPresenterDrawerController({
       }
       speakerNotesBody.textContent = bodyText;
       speakerNotesBody.classList.toggle("is-empty", !hasNotes);
+      renderNoteCues(notesCueChips, speakerNotesBody, hasNotes ? trimmed : "");
     }
     if (stageNotesBadge) {
       stageNotesBadge.textContent = badgeText;
@@ -111,6 +234,7 @@ export function createPresenterDrawerController({
       }
       stageNotesBody.textContent = bodyText;
       stageNotesBody.classList.toggle("is-empty", !hasNotes);
+      renderNoteCues(stageNotesCues, stageNotesBody, hasNotes ? trimmed : "");
     }
     if (notesTabDot) {
       notesTabDot.hidden = !hasNotes;
@@ -161,6 +285,7 @@ export function createPresenterDrawerController({
           const img = document.createElement("img");
           img.className = "slide-thumb";
           img.loading = "lazy";
+          img.decoding = "async";
           img.alt = `Slide ${slide.number}`;
           img.addEventListener("load", () => {
             wrap.classList.remove("is-loading");
@@ -214,11 +339,22 @@ export function createPresenterDrawerController({
 
   function syncSlideControls(state) {
     const cur = state.current_slide || 1;
+    const isDeckOpenOnly = state.presentation_phase === "deck_open";
+    if (deckOpenHintEl) {
+      deckOpenHintEl.hidden = !isDeckOpenOnly;
+    }
     if (jumpInput && document.activeElement !== jumpInput) {
       jumpInput.value = String(cur);
     }
+    if (jumpInput) {
+      jumpInput.disabled = isDeckOpenOnly;
+    }
+    if (jumpGoBtn) {
+      jumpGoBtn.disabled = isDeckOpenOnly;
+    }
     if (jumpModeSelect && state.jump_mode) {
       jumpModeSelect.value = state.jump_mode;
+      jumpModeDropdown.sync();
     }
     if (!slidesModal.hidden) {
       renderSlidesGrid(state);
@@ -228,13 +364,17 @@ export function createPresenterDrawerController({
   function open(triggerEl, latestState, pane = "slides") {
     setDrawerPane(pane);
     syncNotesUi(latestState);
-    slidesGrid.classList.remove("is-entering");
-    if (latestState) {
-      renderSlidesGrid(latestState);
-    }
-    void slidesGrid.offsetWidth;
-    slidesGrid.classList.add("is-entering");
     openModal(slidesModal, triggerEl);
+    if (latestState) {
+      const doRender = () => {
+        renderSlidesGrid(latestState);
+      };
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(doRender);
+      } else {
+        doRender();
+      }
+    }
     if (onOpened) {
       onOpened();
     }

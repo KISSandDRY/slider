@@ -160,3 +160,340 @@ export function safeStorageRemove(storage, key) {
     }
   } catch (_) {}
 }
+
+let activePortalSelectClose = null;
+
+export function enhanceSelectDropdown(selectEl) {
+  if (!selectEl || typeof document === "undefined" || !document.body) {
+    return { sync() {} };
+  }
+  if (selectEl._customSelectApi) {
+    selectEl._customSelectApi.sync();
+    return selectEl._customSelectApi;
+  }
+
+  const wrap = document.createElement("div");
+  wrap.className = "custom-select-wrap";
+  const parent = selectEl.parentNode;
+  if (!parent) {
+    return { sync() {} };
+  }
+  parent.insertBefore(wrap, selectEl);
+  selectEl.classList.add("custom-select-native");
+  selectEl.tabIndex = -1;
+  selectEl.setAttribute("aria-hidden", "true");
+  wrap.appendChild(selectEl);
+
+  const trigger = document.createElement("button");
+  trigger.type = "button";
+  trigger.className = "custom-select-trigger";
+  trigger.setAttribute("role", "combobox");
+  trigger.setAttribute("aria-haspopup", "listbox");
+  trigger.setAttribute("aria-expanded", "false");
+  const ariaLabel = selectEl.getAttribute("aria-label");
+  if (ariaLabel) {
+    trigger.setAttribute("aria-label", ariaLabel);
+  }
+  const labelSpan = document.createElement("span");
+  labelSpan.className = "custom-select-label";
+  const chevronSpan = document.createElement("span");
+  chevronSpan.className = "custom-select-chevron";
+  chevronSpan.setAttribute("aria-hidden", "true");
+  chevronSpan.textContent = "▾";
+  trigger.append(labelSpan, chevronSpan);
+  wrap.appendChild(trigger);
+
+  const menu = document.createElement("div");
+  menu.className = "custom-select-menu";
+  menu.setAttribute("role", "listbox");
+  menu.hidden = true;
+  if (ariaLabel) {
+    menu.setAttribute("aria-label", ariaLabel);
+  }
+
+  let isOpen = false;
+  let highlightedIdx = -1;
+
+  function getOptions() {
+    return Array.from(selectEl.options || []);
+  }
+
+  function syncLabel() {
+    const opts = getOptions();
+    const selected = opts.find((o) => o.value === selectEl.value) || opts[0];
+    labelSpan.textContent = selected ? selected.textContent : "";
+    trigger.disabled = Boolean(selectEl.disabled);
+  }
+
+  function positionMenu() {
+    if (!isOpen || typeof trigger.getBoundingClientRect !== "function") {
+      return;
+    }
+    const rect = trigger.getBoundingClientRect();
+    const vw = window.innerWidth || 360;
+    const vh = window.innerHeight || 640;
+    const pad = 8;
+    menu.style.minWidth = `${Math.round(rect.width)}px`;
+    menu.style.maxWidth = `${Math.max(180, vw - pad * 2)}px`;
+    const menuRect = menu.getBoundingClientRect();
+    const spaceBelow = vh - rect.bottom - pad;
+    const spaceAbove = rect.top - pad;
+    const openUp = spaceBelow < Math.min(220, menuRect.height || 180) && spaceAbove > spaceBelow;
+    const maxH = Math.max(120, Math.min(280, (openUp ? spaceAbove : spaceBelow) - 6));
+    menu.style.maxHeight = `${Math.round(maxH)}px`;
+    const top = openUp
+      ? Math.max(pad, rect.top - Math.min(menuRect.height || maxH, maxH) - 4)
+      : Math.min(vh - pad - 40, rect.bottom + 4);
+    const left = Math.max(pad, Math.min(rect.left, vw - Math.max(rect.width, menuRect.width || rect.width) - pad));
+    menu.style.top = `${Math.round(top)}px`;
+    menu.style.left = `${Math.round(left)}px`;
+  }
+
+  function close({ restoreFocus = false } = {}) {
+    if (!isOpen) {
+      return;
+    }
+    isOpen = false;
+    menu.hidden = true;
+    menu.classList.remove("is-open");
+    if (menu.parentNode) {
+      menu.parentNode.removeChild(menu);
+    }
+    trigger.setAttribute("aria-expanded", "false");
+    document.removeEventListener("pointerdown", onDocPointerDown, true);
+    window.removeEventListener("resize", positionMenu);
+    window.removeEventListener("scroll", positionMenu, true);
+    if (activePortalSelectClose === close) {
+      activePortalSelectClose = null;
+    }
+    if (restoreFocus && typeof trigger.focus === "function") {
+      trigger.focus();
+    }
+  }
+
+  function onDocPointerDown(e) {
+    if (trigger.contains(e.target) || menu.contains(e.target)) {
+      return;
+    }
+    close();
+  }
+
+  function selectIndex(idx) {
+    const opts = getOptions();
+    const opt = opts[idx];
+    if (!opt || opt.disabled) {
+      return;
+    }
+    const changed = selectEl.value !== opt.value;
+    selectEl.value = opt.value;
+    syncLabel();
+    close({ restoreFocus: true });
+    if (changed) {
+      selectEl.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+  }
+
+  function renderMenuOptions() {
+    const opts = getOptions();
+    const frag = document.createDocumentFragment();
+    highlightedIdx = Math.max(0, opts.findIndex((o) => o.value === selectEl.value));
+    opts.forEach((opt, idx) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `custom-select-option${opt.value === selectEl.value ? " is-selected" : ""}`;
+      btn.setAttribute("role", "option");
+      btn.setAttribute("aria-selected", String(opt.value === selectEl.value));
+      btn.disabled = Boolean(opt.disabled);
+      btn.textContent = opt.textContent || "";
+      btn.dataset.idx = String(idx);
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        selectIndex(idx);
+      });
+      frag.appendChild(btn);
+    });
+    menu.replaceChildren(frag);
+  }
+
+  function open() {
+    if (isOpen || selectEl.disabled) {
+      return;
+    }
+    if (activePortalSelectClose && activePortalSelectClose !== close) {
+      activePortalSelectClose();
+    }
+    renderMenuOptions();
+    isOpen = true;
+    activePortalSelectClose = close;
+    menu.hidden = false;
+    document.body.appendChild(menu);
+    trigger.setAttribute("aria-expanded", "true");
+    positionMenu();
+    menu.classList.add("is-open");
+    document.addEventListener("pointerdown", onDocPointerDown, true);
+    window.addEventListener("resize", positionMenu);
+    window.addEventListener("scroll", positionMenu, true);
+  }
+
+  trigger.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (isOpen) {
+      close();
+    } else {
+      open();
+    }
+  });
+
+  trigger.addEventListener("keydown", (e) => {
+    const opts = getOptions();
+    if (!opts.length) {
+      return;
+    }
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      if (!isOpen) {
+        open();
+      } else {
+        highlightedIdx = (highlightedIdx + (e.key === "ArrowDown" ? 1 : -1) + opts.length) % opts.length;
+        const buttons = menu.querySelectorAll(".custom-select-option");
+        buttons.forEach((b, i) => b.classList.toggle("is-highlighted", i === highlightedIdx));
+        if (buttons[highlightedIdx] && typeof buttons[highlightedIdx].scrollIntoView === "function") {
+          buttons[highlightedIdx].scrollIntoView({ block: "nearest" });
+        }
+      }
+    } else if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      if (isOpen) {
+        selectIndex(highlightedIdx >= 0 ? highlightedIdx : 0);
+      } else {
+        open();
+      }
+    } else if (e.key === "Escape" && isOpen) {
+      e.preventDefault();
+      e.stopPropagation();
+      close({ restoreFocus: true });
+    }
+  });
+
+  selectEl.addEventListener("change", syncLabel);
+  syncLabel();
+
+  const api = {
+    sync() {
+      syncLabel();
+      if (isOpen) {
+        renderMenuOptions();
+        positionMenu();
+      }
+    },
+    close,
+  };
+  selectEl._customSelectApi = api;
+  return api;
+}
+
+export function attachSheetSwipeToClose(
+  modalEl,
+  { direction = "down", onClose, scrollSelector = null, ignoreSelector = null } = {}
+) {
+  if (!modalEl || typeof modalEl.querySelector !== "function") {
+    return;
+  }
+  const sheet = modalEl.querySelector(".modal-sheet");
+  const backdrop = modalEl.querySelector(".modal-backdrop");
+  if (!sheet) {
+    return;
+  }
+  const isUp = direction === "up";
+  let startX = 0;
+  let startY = 0;
+  let startAt = 0;
+  let tracking = false;
+  let lockedAxis = null;
+  let lastDelta = 0;
+
+  sheet.addEventListener(
+    "touchstart",
+    (e) => {
+      if (!isModalVisible(modalEl) || e.touches.length !== 1) {
+        tracking = false;
+        return;
+      }
+      if (ignoreSelector && e.target && typeof e.target.closest === "function" && e.target.closest(ignoreSelector)) {
+        tracking = false;
+        return;
+      }
+      if (scrollSelector && e.target && typeof e.target.closest === "function") {
+        const scroller = e.target.closest(scrollSelector);
+        if (scroller && !isUp && scroller.scrollTop > 2) {
+          tracking = false;
+          return;
+        }
+      }
+      startX = e.touches[0].clientX;
+      startY = e.touches[0].clientY;
+      startAt = Date.now();
+      tracking = true;
+      lockedAxis = null;
+      lastDelta = 0;
+    },
+    { passive: true }
+  );
+
+  sheet.addEventListener(
+    "touchmove",
+    (e) => {
+      if (!tracking || e.touches.length !== 1) {
+        return;
+      }
+      const dx = e.touches[0].clientX - startX;
+      const dy = e.touches[0].clientY - startY;
+      if (!lockedAxis) {
+        if (Math.hypot(dx, dy) < 10) {
+          return;
+        }
+        lockedAxis = Math.abs(dy) >= Math.abs(dx) ? "y" : "x";
+        if (lockedAxis !== "y" || (isUp ? dy > 0 : dy < 0)) {
+          tracking = false;
+          return;
+        }
+      }
+      const dist = isUp ? Math.min(0, dy) : Math.max(0, dy);
+      lastDelta = dist;
+      sheet.style.transition = "none";
+      sheet.style.transform = `translate3d(0, ${Math.round(dist)}px, 0)`;
+      if (backdrop) {
+        const progress = Math.min(1, Math.abs(dist) / 260);
+        backdrop.style.transition = "none";
+        backdrop.style.opacity = String(Math.max(0.12, 1 - progress * 0.78));
+      }
+      if (e.cancelable) {
+        e.preventDefault();
+      }
+    },
+    { passive: false }
+  );
+
+  function finishDrag() {
+    if (!tracking) {
+      return;
+    }
+    tracking = false;
+    const elapsed = Math.max(1, Date.now() - startAt);
+    const velocity = Math.abs(lastDelta) / elapsed;
+    const shouldDismiss = Math.abs(lastDelta) > 64 || (Math.abs(lastDelta) > 24 && velocity > 0.45);
+    if (backdrop) {
+      backdrop.style.transition = "";
+      backdrop.style.opacity = "";
+    }
+    if (shouldDismiss && typeof onClose === "function") {
+      onClose(modalEl, { fromDrag: true });
+      return;
+    }
+    sheet.style.transition = "";
+    sheet.style.transform = "";
+  }
+
+  sheet.addEventListener("touchend", finishDrag, { passive: true });
+  sheet.addEventListener("touchcancel", finishDrag, { passive: true });
+}

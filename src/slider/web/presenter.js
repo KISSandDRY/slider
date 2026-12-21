@@ -99,15 +99,21 @@ export function createPresenterController({
     if (!state || checkAdminRoute()) {
       return;
     }
+    const incomingSeq =
+      typeof state.seq === "number"
+        ? state.seq
+        : typeof state.state_version === "number"
+          ? state.state_version
+          : null;
     if (
-      typeof state.state_version === "number" &&
-      state.state_version < lastAppliedStateVersion &&
+      incomingSeq !== null &&
+      incomingSeq < lastAppliedStateVersion &&
       (!state.mode || !currentMode || state.mode === currentMode)
     ) {
       return;
     }
-    if (typeof state.state_version === "number") {
-      lastAppliedStateVersion = state.state_version;
+    if (incomingSeq !== null) {
+      lastAppliedStateVersion = incomingSeq;
     }
     latestState = state;
     if (state.mode && currentMode && state.mode !== currentMode) {
@@ -117,7 +123,7 @@ export function createPresenterController({
       return;
     }
     if (onMutedChange && state.client_muted !== undefined) {
-      onMutedChange(Boolean(state.client_muted));
+      onMutedChange(Boolean(state.client_muted), state.client_role || "");
     }
     if (onAdminChange && state.is_admin !== undefined) {
       onAdminChange(Boolean(state.is_admin));
@@ -153,10 +159,12 @@ export function createPresenterController({
 
     const cur = state.current_slide || 1;
     const tot = state.total_slides;
+    const phase = state.presentation_phase || (isPresenting ? "presenting" : "idle");
+    const phaseSuffix = phase === "deck_open" ? " (Deck Open)" : "";
     slideCounterEl.textContent = isPresenting
       ? tot
-        ? `Slide ${cur} / ${tot}`
-        : `Slide ${cur}`
+        ? `Slide ${cur} / ${tot}${phaseSuffix}`
+        : `Slide ${cur}${phaseSuffix}`
       : "No presentation";
 
     if (!isPresenting) {
@@ -218,6 +226,9 @@ export function createPresenterController({
       "total_slides",
       "preview_version",
       "current_notes",
+      "in_slideshow",
+      "presentation_phase",
+      "is_animating",
     ]) {
       if (data[key] !== undefined) {
         latestState[key] = data[key];
@@ -237,6 +248,20 @@ export function createPresenterController({
         onConfigChanged(data.mode);
       }
       return;
+    }
+    const eventSeq =
+      data && typeof data.seq === "number"
+        ? data.seq
+        : data && typeof data.state_version === "number"
+          ? data.state_version
+          : data && typeof data.version === "number"
+            ? data.version
+            : null;
+    if (eventSeq !== null && eventSeq < lastAppliedStateVersion) {
+      return;
+    }
+    if (eventSeq !== null && eventSeq > lastAppliedStateVersion) {
+      lastAppliedStateVersion = eventSeq;
     }
     if (data.window) {
       renderPresenterState(data);

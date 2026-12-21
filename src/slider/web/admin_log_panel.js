@@ -6,7 +6,7 @@ import {
   prependLogsWithAnchor,
   renderFilteredLogs,
 } from "./admin_logs.js";
-import { bindSearchClear } from "./dom_utils.js";
+import { bindSearchClear, enhanceSelectDropdown } from "./dom_utils.js";
 
 export function createAdminLogPanelController({
   basePath,
@@ -15,6 +15,7 @@ export function createAdminLogPanelController({
   confirmAction,
 }) {
   const adminLogLevelEl = document.getElementById("admin-log-level");
+  const adminLogLevelDropdown = enhanceSelectDropdown(adminLogLevelEl);
   const adminLogSearchEl = document.getElementById("admin-log-search");
   const adminLogSearchClearBtn = document.getElementById("admin-log-search-clear");
   const adminLogsExportBtn = document.getElementById("admin-logs-export-btn");
@@ -417,6 +418,9 @@ export function createAdminLogPanelController({
     logHasOlder = false;
     logHasNewer = false;
     cachedLogs = [];
+    if (adminLogLevelEl) {
+      adminLogLevelDropdown.sync();
+    }
     if (adminLogsFeedEl) {
       adminLogsFeedEl.replaceChildren();
     }

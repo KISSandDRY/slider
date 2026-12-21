@@ -1,5 +1,5 @@
 import { createAdminController } from "./admin.js";
-import { getFocusableElements, isModalVisible } from "./dom_utils.js";
+import { attachSheetSwipeToClose, getFocusableElements, isModalVisible } from "./dom_utils.js";
 import { createFullscreenController } from "./fullscreen.js";
 import { createPresenterController } from "./presenter.js";
 import { createAnnotateController } from "./presenter_annotate.js";
@@ -15,9 +15,14 @@ const controlsEl = document.getElementById("controls");
 const titleEl = document.getElementById("remote-title");
 const statusDot = document.getElementById("status-dot");
 const statusTextEl = document.getElementById("status-text");
+const offlineBannerEl = document.getElementById("offline-banner");
+const offlineBannerTextEl = document.getElementById("offline-banner-text");
+const offlineRetryBtn = document.getElementById("offline-retry-btn");
 const mutedBannerEl = document.getElementById("muted-banner");
 const toastEl = document.getElementById("toast");
 const slidesModal = document.getElementById("slides-modal");
+const settingsBtnEl = document.getElementById("settings-btn");
+const settingsModalEl = document.getElementById("settings-modal");
 const adminBtnEl = document.getElementById("admin-btn");
 const adminBackLinkEl = document.getElementById("admin-back-link");
 const adminDeniedBackEl = document.getElementById("admin-denied-back");
@@ -128,6 +133,19 @@ function setStatus(state) {
   if (statusTextEl) {
     statusTextEl.textContent =
       state === "connected" ? "Connected" : state === "error" ? "Connection error" : "Connecting";
+  }
+  if (offlineBannerEl) {
+    if (state === "connected") {
+      offlineBannerEl.hidden = true;
+    } else if (state === "error") {
+      offlineBannerEl.hidden = false;
+      if (offlineBannerTextEl) {
+        offlineBannerTextEl.textContent =
+          typeof navigator !== "undefined" && navigator.onLine === false
+            ? "Device offline — waiting for Wi-Fi…"
+            : "Server unreachable — reconnecting…";
+      }
+    }
   }
 }
 
@@ -298,12 +316,20 @@ function openModal(modalEl, triggerEl) {
   if (sheet) {
     sheet.style.transform = "";
     sheet.style.transition = "";
-    void sheet.offsetHeight;
   }
-  modalEl.classList.add("is-open");
-  const focusables = getFocusableElements(sheet || modalEl);
-  if (focusables.length > 0 && typeof focusables[0].focus === "function") {
-    focusables[0].focus();
+  const openNow = () => {
+    modalEl.classList.add("is-open");
+    const quickFocus =
+      (sheet && sheet.querySelector("[data-autofocus], .modal-close")) ||
+      getFocusableElements(sheet || modalEl)[0];
+    if (quickFocus && typeof quickFocus.focus === "function") {
+      quickFocus.focus();
+    }
+  };
+  if (typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(openNow);
+  } else {
+    openNow();
   }
 }
 
@@ -506,6 +532,59 @@ const pointerCtrl = createPointerController({
 const fullscreenCtrl = createFullscreenController({
   autoEnter: !currentRouteIsAdmin,
   haptic,
+});
+
+if (settingsBtnEl && settingsModalEl) {
+  settingsBtnEl.addEventListener("click", () => {
+    haptic();
+    openModal(settingsModalEl, settingsBtnEl);
+  });
+  settingsModalEl.querySelectorAll("[data-media-action]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      haptic();
+      const act = btn.getAttribute("data-media-action");
+      if (!act) {
+        return;
+      }
+      if (sendWs({ t: "med", action: act })) {
+        setStatus("connected");
+        return;
+      }
+      const res = await postControlJson("/api/media", { action: act });
+      if (!res) {
+        showToast("Media action failed");
+      }
+    });
+  });
+}
+
+if (offlineRetryBtn) {
+  offlineRetryBtn.addEventListener("click", () => {
+    haptic();
+    reconnectAfterNetworkOrResume();
+  });
+}
+window.addEventListener("offline", () => {
+  setStatus("error");
+});
+
+[
+  { id: "rehearsal-modal", scroll: ".rehearsal-bars" },
+  { id: "qa-modal", scroll: ".qa-list", ignore: "textarea, input" },
+  { id: "settings-modal", scroll: ".settings-scroll", ignore: "input, select" },
+  { id: "invite-modal", scroll: null },
+  { id: "confirm-modal", scroll: null },
+  { id: "transfer-modal", scroll: null, ignore: "input" },
+].forEach(({ id, scroll, ignore }) => {
+  const modalNode = document.getElementById(id);
+  if (modalNode) {
+    attachSheetSwipeToClose(modalNode, {
+      direction: "down",
+      scrollSelector: scroll,
+      ignoreSelector: ignore,
+      onClose: closeModal,
+    });
+  }
 });
 
 adminCtrl = createAdminController({

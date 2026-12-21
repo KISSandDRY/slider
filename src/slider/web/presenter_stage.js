@@ -54,6 +54,8 @@ export function createPresenterStageController({ basePath, getFlags }) {
   let activeBlobUrl = null;
   let lastNextThumbKey = "";
   let lastIconKey = "";
+  let previewLoadSeq = 0;
+  let nextThumbLoadSeq = 0;
 
   const tabletStageMq =
     typeof window.matchMedia === "function"
@@ -149,11 +151,35 @@ export function createPresenterStageController({ basePath, getFlags }) {
     const nextKey = `${state.deck_id}:${nextNum}`;
     if (nextKey !== lastNextThumbKey && nextPreviewImg) {
       lastNextThumbKey = nextKey;
-      if (nextPreviewEmpty) {
-        nextPreviewEmpty.hidden = true;
+      const reqToken = ++nextThumbLoadSeq;
+      const url = `${basePath}/api/slides/${nextNum}/thumb?d=${encodeURIComponent(state.deck_id)}`;
+      const preloader = typeof Image === "function" ? new Image() : null;
+      if (preloader) {
+        preloader.decoding = "async";
+        preloader.onload = () => {
+          if (reqToken !== nextThumbLoadSeq || !nextPreviewImg) {
+            return;
+          }
+          if (nextPreviewEmpty) {
+            nextPreviewEmpty.hidden = true;
+          }
+          nextPreviewImg.hidden = false;
+          nextPreviewImg.src = url;
+        };
+        preloader.onerror = () => {
+          if (reqToken !== nextThumbLoadSeq || !nextPreviewImg) {
+            return;
+          }
+          clearNextPreviewImg("Thumbnail unavailable");
+        };
+        preloader.src = url;
+      } else {
+        if (nextPreviewEmpty) {
+          nextPreviewEmpty.hidden = true;
+        }
+        nextPreviewImg.hidden = false;
+        nextPreviewImg.src = url;
       }
-      nextPreviewImg.hidden = false;
-      nextPreviewImg.src = `${basePath}/api/slides/${nextNum}/thumb?d=${encodeURIComponent(state.deck_id)}`;
     }
   }
 
@@ -266,14 +292,42 @@ export function createPresenterStageController({ basePath, getFlags }) {
       lastPreviewVersion = version;
     }
     lastPreviewKey = force ? `force:${Date.now()}` : `live:${lastPreviewVersion}`;
-    previewCard.classList.add("is-loading");
-    if (previewSpinner) {
-      previewSpinner.hidden = false;
-    }
     const qs = force ? `force=1&t=${Date.now()}` : `v=${lastPreviewVersion}`;
+    const targetUrl = `${basePath}/api/preview?${qs}`;
     const img = ensurePreviewImg();
+    const alreadyLoaded = previewCard.classList.contains("is-loaded");
+    const reqToken = ++previewLoadSeq;
+
+    // Double-buffer in Remote mode (and when a frame is already visible) to eliminate dark flash/spinner flicker.
+    if (alreadyLoaded && !force && typeof Image === "function") {
+      const preloader = new Image();
+      preloader.decoding = "async";
+      preloader.onload = () => {
+        if (reqToken !== previewLoadSeq) {
+          return;
+        }
+        revokeActiveBlob();
+        img.src = targetUrl;
+        img.hidden = false;
+        previewEmpty.hidden = true;
+        previewCard.classList.remove("is-loading");
+        previewCard.classList.add("is-loaded");
+        if (previewSpinner) {
+          previewSpinner.hidden = true;
+        }
+      };
+      preloader.src = targetUrl;
+      return;
+    }
+
+    if (!f.pointerMode || !alreadyLoaded) {
+      previewCard.classList.add("is-loading");
+      if (previewSpinner) {
+        previewSpinner.hidden = false;
+      }
+    }
     revokeActiveBlob();
-    img.src = `${basePath}/api/preview?${qs}`;
+    img.src = targetUrl;
     if (img.complete && img.naturalWidth > 0) {
       img.hidden = false;
       previewEmpty.hidden = true;
@@ -354,13 +408,36 @@ export function createPresenterStageController({ basePath, getFlags }) {
     }
     lastPreviewVersion = decoded.version;
     lastPreviewKey = `live:${decoded.version}`;
+    const reqToken = ++previewLoadSeq;
     const blobUrl = URL.createObjectURL(new Blob([decoded.payload], { type: decoded.mime }));
     const img = ensurePreviewImg();
-    const prevUrl = activeBlobUrl;
-    activeBlobUrl = blobUrl;
-    img.src = blobUrl;
-    if (prevUrl && prevUrl !== blobUrl) {
-      URL.revokeObjectURL(prevUrl);
+    const swapIn = () => {
+      if (reqToken !== previewLoadSeq) {
+        URL.revokeObjectURL(blobUrl);
+        return;
+      }
+      const prevUrl = activeBlobUrl;
+      activeBlobUrl = blobUrl;
+      img.src = blobUrl;
+      img.hidden = false;
+      previewEmpty.hidden = true;
+      previewCard.classList.remove("is-loading");
+      previewCard.classList.add("is-loaded");
+      if (previewSpinner) {
+        previewSpinner.hidden = true;
+      }
+      if (prevUrl && prevUrl !== blobUrl) {
+        URL.revokeObjectURL(prevUrl);
+      }
+    };
+    if (typeof Image === "function" && previewCard.classList.contains("is-loaded")) {
+      const preloader = new Image();
+      preloader.decoding = "async";
+      preloader.onload = swapIn;
+      preloader.onerror = () => URL.revokeObjectURL(blobUrl);
+      preloader.src = blobUrl;
+    } else {
+      swapIn();
     }
   }
 

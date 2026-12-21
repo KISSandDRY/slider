@@ -6,12 +6,43 @@ import { isModalVisible, safeStorageGet, safeStorageSet } from "./dom_utils.js";
 const SCROLL_PREF_KEY = "slider_scroll_mode";
 const SPEED_PREF_KEY = "slider_pointer_speed";
 const MOUSE_BTNS_PREF_KEY = "slider_mouse_btns_visible";
+const COMBINED_PREF_KEY = "slider_remote_combined";
+const SNAIL_PREF_KEY = "slider_pointer_snail";
+const PALM_PREF_KEY = "slider_pointer_palm";
 const MAX_HTTP_IN_FLIGHT = 3;
 const HTTP_PUMP_INTERVAL_MS = 20;
 const DOUBLE_TAP_WINDOW_MS = 280;
 const DOUBLE_TAP_MAX_DIST_PX = 36;
+const INITIAL_MOVE_DEADZONE_PX = 3.5;
+const PALM_EDGE_INSET_PX = 14;
+const PALM_MAX_RADIUS_PX = 34;
+const SNAIL_SPEED_FACTOR = 0.35;
 const TWO_FINGER_PINCH_THRESHOLD_PX = 14;
 const TWO_FINGER_PAN_THRESHOLD_PX = 12;
+
+export function isPalmContact(touch, rect) {
+  if (!touch) {
+    return false;
+  }
+  const rx = Number(touch.radiusX) || 0;
+  const ry = Number(touch.radiusY) || 0;
+  if (rx >= PALM_MAX_RADIUS_PX || ry >= PALM_MAX_RADIUS_PX) {
+    return true;
+  }
+  if (rect && rect.width > 120 && rect.height > 120) {
+    const x = touch.clientX - rect.left;
+    const y = touch.clientY - rect.top;
+    if (
+      x < PALM_EDGE_INSET_PX ||
+      x > rect.width - PALM_EDGE_INSET_PX ||
+      y < PALM_EDGE_INSET_PX ||
+      y > rect.height - PALM_EDGE_INSET_PX
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export function classifyTwoFingerGesture(panAccum, pinchAccum) {
   if (pinchAccum < TWO_FINGER_PINCH_THRESHOLD_PX && panAccum < TWO_FINGER_PAN_THRESHOLD_PX) {
@@ -76,11 +107,25 @@ export function createPointerController({
   const pointerSpeedVal = document.getElementById("pointer-speed-val");
   const scrollNaturalBtn = document.getElementById("scroll-natural-btn");
   const scrollRegularBtn = document.getElementById("scroll-regular-btn");
+  const previewCard = document.getElementById("preview-card");
+  const previewSurfaceBar = document.getElementById("preview-surface-bar");
+  const previewModeCursorBtn = document.getElementById("preview-mode-cursor-btn");
+  const previewModeZoomBtn = document.getElementById("preview-mode-zoom-btn");
+  const settingsCombinedBtn = document.getElementById("settings-combined-btn");
+  const settingsSnailBtn = document.getElementById("settings-snail-btn");
+  const settingsPalmBtn = document.getElementById("settings-palm-btn");
 
   let pointerMode = false;
   let scrollMode = "natural";
   let currentSpeed = 1.5;
   let mouseBtnsVisible = true;
+  let combinedMode = false;
+  let snailMode = false;
+  let palmRejection = true;
+  let previewInspectMode = false;
+  let inspectScale = 1.0;
+  let inspectTx = 0;
+  let inspectTy = 0;
   let dragLocked = false;
   let tapDragging = false;
   let mouseDownSent = false;
@@ -138,6 +183,100 @@ export function createPointerController({
         typeof localStorage !== "undefined" ? localStorage : null,
         MOUSE_BTNS_PREF_KEY,
         mouseBtnsVisible ? "1" : "0"
+      );
+    }
+  }
+
+  function effectiveSpeed() {
+    return snailMode ? currentSpeed * SNAIL_SPEED_FACTOR : currentSpeed;
+  }
+
+  function applyInspectTransform() {
+    if (!previewCard) {
+      return;
+    }
+    const img = previewCard.querySelector("#preview-img");
+    if (!img) {
+      return;
+    }
+    if (!previewInspectMode || inspectScale <= 1.01) {
+      inspectScale = 1.0;
+      inspectTx = 0;
+      inspectTy = 0;
+      img.style.transform = "";
+      return;
+    }
+    img.style.transform = `translate3d(${Math.round(inspectTx)}px, ${Math.round(inspectTy)}px, 0) scale(${inspectScale.toFixed(3)})`;
+  }
+
+  function setPreviewInspectMode(inspect) {
+    previewInspectMode = Boolean(inspect);
+    if (!previewInspectMode) {
+      inspectScale = 1.0;
+      inspectTx = 0;
+      inspectTy = 0;
+    }
+    if (previewCard) {
+      previewCard.classList.toggle("is-inspect-mode", previewInspectMode);
+    }
+    if (previewModeCursorBtn) {
+      previewModeCursorBtn.classList.toggle("active", !previewInspectMode);
+      previewModeCursorBtn.setAttribute("aria-pressed", String(!previewInspectMode));
+    }
+    if (previewModeZoomBtn) {
+      previewModeZoomBtn.classList.toggle("active", previewInspectMode);
+      previewModeZoomBtn.setAttribute("aria-pressed", String(previewInspectMode));
+    }
+    applyInspectTransform();
+  }
+
+  function setCombinedMode(enabled, { persist = true } = {}) {
+    combinedMode = Boolean(enabled);
+    if (typeof document !== "undefined" && document.body) {
+      document.body.classList.toggle("is-combined-remote", Boolean(pointerMode && combinedMode));
+    }
+    if (settingsCombinedBtn) {
+      settingsCombinedBtn.classList.toggle("primary", combinedMode);
+      settingsCombinedBtn.setAttribute("aria-pressed", String(combinedMode));
+      settingsCombinedBtn.textContent = combinedMode ? "On" : "Off";
+    }
+    if (persist) {
+      safeStorageSet(
+        typeof localStorage !== "undefined" ? localStorage : null,
+        COMBINED_PREF_KEY,
+        combinedMode ? "1" : "0"
+      );
+    }
+  }
+
+  function setSnailMode(enabled, { persist = true } = {}) {
+    snailMode = Boolean(enabled);
+    if (settingsSnailBtn) {
+      settingsSnailBtn.classList.toggle("primary", snailMode);
+      settingsSnailBtn.setAttribute("aria-pressed", String(snailMode));
+      settingsSnailBtn.textContent = snailMode ? "On (0.35x)" : "Off";
+    }
+    if (persist) {
+      safeStorageSet(
+        typeof localStorage !== "undefined" ? localStorage : null,
+        SNAIL_PREF_KEY,
+        snailMode ? "1" : "0"
+      );
+    }
+  }
+
+  function setPalmRejection(enabled, { persist = true } = {}) {
+    palmRejection = Boolean(enabled);
+    if (settingsPalmBtn) {
+      settingsPalmBtn.classList.toggle("primary", palmRejection);
+      settingsPalmBtn.setAttribute("aria-pressed", String(palmRejection));
+      settingsPalmBtn.textContent = palmRejection ? "On" : "Off";
+    }
+    if (persist) {
+      safeStorageSet(
+        typeof localStorage !== "undefined" ? localStorage : null,
+        PALM_PREF_KEY,
+        palmRejection ? "1" : "0"
       );
     }
   }
@@ -531,24 +670,72 @@ export function createPointerController({
         lastPinchScale = scale;
         pendingPinchScale = scale;
       } else if (twoFingerMode === "scroll") {
-        const delta = computeScrollDelta(panDx, panDy, scrollMode, currentSpeed);
+        const delta = computeScrollDelta(panDx, panDy, scrollMode, effectiveSpeed());
         scrollAccumX += delta.dx;
         scrollAccumY += delta.dy;
       }
       scheduleFlush();
     }
 
-    function attachTouchSurface(surfaceEl) {
+    function attachTouchSurface(surfaceEl, { isPreviewOverlay = false } = {}) {
       if (!surfaceEl) {
         return;
       }
+      let inspectStartDist = 0;
+      let inspectBaseScale = 1.0;
+      let inspectLastTapAt = 0;
+      let palmRejected = false;
+      let deadzonePassed = false;
       surfaceEl.addEventListener(
         "touchstart",
         (e) => {
+          if (isPreviewOverlay && !pointerMode) {
+            return;
+          }
+          if (
+            isPreviewOverlay &&
+            e.target &&
+            typeof e.target.closest === "function" &&
+            e.target.closest("button")
+          ) {
+            return;
+          }
           e.preventDefault();
           if (onTouchEnsureWs) {
             onTouchEnsureWs();
           }
+          if (isPreviewOverlay && previewInspectMode) {
+            if (e.touches.length === 2) {
+              const t0 = e.touches[0];
+              const t1 = e.touches[1];
+              inspectStartDist = Math.max(20, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY));
+              inspectBaseScale = inspectScale;
+            } else if (e.touches.length === 1) {
+              const now = Date.now();
+              if (now - inspectLastTapAt < 280) {
+                inspectScale = 1.0;
+                inspectTx = 0;
+                inspectTy = 0;
+                applyInspectTransform();
+                inspectLastTapAt = 0;
+              } else {
+                inspectLastTapAt = now;
+              }
+              lastX = e.touches[0].clientX;
+              lastY = e.touches[0].clientY;
+            }
+            return;
+          }
+          const rect =
+            palmRejection && typeof surfaceEl.getBoundingClientRect === "function"
+              ? surfaceEl.getBoundingClientRect()
+              : null;
+          if (e.touches.length === 1 && palmRejection && isPalmContact(e.touches[0], rect)) {
+            palmRejected = true;
+            return;
+          }
+          palmRejected = false;
+          deadzonePassed = false;
           activeFingers = e.touches.length;
           maxFingers = Math.max(maxFingers, activeFingers);
           if (activeFingers === 1) {
@@ -582,8 +769,34 @@ export function createPointerController({
       surfaceEl.addEventListener(
         "touchmove",
         (e) => {
+          if (isPreviewOverlay && !pointerMode) {
+            return;
+          }
+          if (palmRejected) {
+            return;
+          }
           e.preventDefault();
           if (e.touches.length === 0) {
+            return;
+          }
+          if (isPreviewOverlay && previewInspectMode) {
+            if (e.touches.length >= 2) {
+              const t0 = e.touches[0];
+              const t1 = e.touches[1];
+              const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+              inspectScale = Math.min(4.0, Math.max(1.0, (inspectBaseScale * dist) / Math.max(20, inspectStartDist)));
+              applyInspectTransform();
+            } else if (e.touches.length === 1 && inspectScale > 1.01) {
+              const t = e.touches[0];
+              inspectTx += t.clientX - lastX;
+              inspectTy += t.clientY - lastY;
+              lastX = t.clientX;
+              lastY = t.clientY;
+              const maxPan = 180 * (inspectScale - 1);
+              inspectTx = Math.max(-maxPan, Math.min(maxPan, inspectTx));
+              inspectTy = Math.max(-maxPan, Math.min(maxPan, inspectTy));
+              applyInspectTransform();
+            }
             return;
           }
           if (e.touches.length >= 2) {
@@ -611,6 +824,12 @@ export function createPointerController({
           lastX = curX;
           lastY = curY;
           movedTotal += Math.hypot(rawDx, rawDy);
+          if (!deadzonePassed) {
+            if (movedTotal < INITIAL_MOVE_DEADZONE_PX) {
+              return;
+            }
+            deadzonePassed = true;
+          }
 
           if (tapDragArmed && !tapDragging && movedTotal >= 5) {
             tapDragArmed = false;
@@ -620,8 +839,9 @@ export function createPointerController({
             syncDragVisuals();
           }
 
-          accumDx += rawDx * currentSpeed;
-          accumDy += rawDy * currentSpeed;
+          const spd = effectiveSpeed();
+          accumDx += rawDx * spd;
+          accumDy += rawDy * spd;
           scheduleFlush();
         },
         { passive: false }
@@ -630,6 +850,18 @@ export function createPointerController({
       surfaceEl.addEventListener(
         "touchend",
         (e) => {
+          if (isPreviewOverlay && !pointerMode) {
+            return;
+          }
+          if (palmRejected) {
+            if (e.touches.length === 0) {
+              palmRejected = false;
+            }
+            return;
+          }
+          if (isPreviewOverlay && previewInspectMode) {
+            return;
+          }
           e.preventDefault();
           flushDeltas();
           if (e.touches.length === 0) {
@@ -747,7 +979,23 @@ export function createPointerController({
     }
 
     attachTouchSurface(pointerSurface);
+    attachTouchSurface(previewCard, { isPreviewOverlay: true });
     attachLaserOnlySurface(laserSurface);
+    if (previewModeCursorBtn) {
+      previewModeCursorBtn.addEventListener("click", () => setPreviewInspectMode(false));
+    }
+    if (previewModeZoomBtn) {
+      previewModeZoomBtn.addEventListener("click", () => setPreviewInspectMode(true));
+    }
+    if (settingsCombinedBtn) {
+      settingsCombinedBtn.addEventListener("click", () => setCombinedMode(!combinedMode));
+    }
+    if (settingsSnailBtn) {
+      settingsSnailBtn.addEventListener("click", () => setSnailMode(!snailMode));
+    }
+    if (settingsPalmBtn) {
+      settingsPalmBtn.addEventListener("click", () => setPalmRejection(!palmRejection));
+    }
     window.addEventListener("blur", resetTouchState);
 
     if (laserModal) {
@@ -1017,9 +1265,21 @@ export function createPointerController({
       const savedScroll = safeStorageGet(store, SCROLL_PREF_KEY);
       const savedSpeed = safeStorageGet(store, SPEED_PREF_KEY);
       const savedBtns = safeStorageGet(store, MOUSE_BTNS_PREF_KEY);
+      const savedCombined = safeStorageGet(store, COMBINED_PREF_KEY);
+      const savedSnail = safeStorageGet(store, SNAIL_PREF_KEY);
+      const savedPalm = safeStorageGet(store, PALM_PREF_KEY);
       setScrollMode(savedScroll || config.scroll_mode || "natural", { persist: false });
       setPointerSpeed(savedSpeed || "1.5", { persist: false });
       setMouseButtonsVisible(savedBtns !== "0", { persist: false });
+      setCombinedMode(savedCombined === "1", { persist: false });
+      setSnailMode(savedSnail === "1", { persist: false });
+      setPalmRejection(savedPalm !== "0", { persist: false });
+      if (previewSurfaceBar) {
+        previewSurfaceBar.hidden = !canShowTouchpad;
+      }
+      if (!canShowTouchpad) {
+        setPreviewInspectMode(false);
+      }
 
       kbdToggleBtn.hidden = !canShowTouchpad;
       if (!canShowTouchpad) {
