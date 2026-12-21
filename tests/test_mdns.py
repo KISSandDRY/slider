@@ -85,6 +85,26 @@ class MdnsUnitTests(unittest.TestCase):
         self.assertIn(b"_https", pkt)
         self.assertNotIn(secret_token.encode("ascii"), pkt)
 
+        # Matches AAAA query (with A + NSEC negative-cache) and RFC 6762 §6.7 legacy unicast
+        q_aaaa = _build_query("slider.local.", 28, unicast=False)
+        aaaa_reply = resp.response_for_packet(q_aaaa)
+        self.assertIsNotNone(aaaa_reply)
+        assert aaaa_reply is not None
+        self.assertIn(b"\x00\x01\x40", aaaa_reply[0])  # NSEC bitmap proving only TYPE_A exists
+
+        legacy_q = (
+            struct.pack("!HHHHHH", 0xBEEF, 0x0000, 1, 0, 0, 0)
+            + encode_dns_name("slider.local.")
+            + struct.pack("!HH", TYPE_A, CLASS_IN)
+        )
+        legacy_reply = resp.response_for_packet(legacy_q, src_port=54321)
+        self.assertIsNotNone(legacy_reply)
+        assert legacy_reply is not None
+        legacy_pkt, legacy_unicast = legacy_reply
+        self.assertTrue(legacy_unicast)
+        l_txid, l_flags, l_qd = struct.unpack("!HHH", legacy_pkt[:6])
+        self.assertEqual((l_txid, l_flags, l_qd), (0xBEEF, 0x8400, 1))
+
         # Matches DNS-SD PTR & meta queries; ignores responses & unrelated hostnames
         self.assertIsNotNone(resp.response_for_packet(_build_query("_https._tcp.local.", TYPE_PTR)))
         self.assertIsNotNone(resp.response_for_packet(_build_query(DNS_SD_META_SERVICE, TYPE_PTR)))

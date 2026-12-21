@@ -1,7 +1,9 @@
 """Zero-dependency RFC 6762 / DNS-SD mDNS responder for ``slider.local`` LAN discovery.
 
-Advertises ``<name>.local`` (A record) and ``_http._tcp.local.`` / ``_https._tcp.local.``
-(PTR/SRV/TXT) on ``224.0.0.251:5353``. Secret URL tokens are NEVER placed in mDNS packets.
+Advertises ``<name>.local`` (A + NSEC) and ``_http._tcp.local.`` / ``_https._tcp.local.``
+(PTR/SRV/TXT) on IPv4 (``224.0.0.251:5353``) and IPv6 (``ff02::fb:5353``), supporting both
+multicast and RFC 6762 §6.7 legacy unicast queries plus optional Linux ``avahi-publish``
+integration. Secret URL tokens are NEVER placed in mDNS packets.
 """
 
 from __future__ import annotations
@@ -11,9 +13,13 @@ import contextlib
 import ipaddress
 import logging
 import re
+import shutil
 import socket
 import struct
+import subprocess
+import sys
 import threading
+import time
 from typing import Any
 
 from . import __version__
@@ -21,14 +27,18 @@ from . import __version__
 logger = logging.getLogger(__name__)
 
 MDNS_GROUP = "224.0.0.251"
+MDNS_GROUP_V6 = "ff02::fb"
 MDNS_PORT = 5353
 DEFAULT_MDNS_NAME = "slider"
 DEFAULT_TTL = 120
+LEGACY_UNICAST_TTL = 10
 
 TYPE_A = 1
 TYPE_PTR = 12
 TYPE_TXT = 16
+TYPE_AAAA = 28
 TYPE_SRV = 33
+TYPE_NSEC = 47
 TYPE_ANY = 255
 
 CLASS_IN = 1
@@ -109,30 +119,34 @@ def decode_dns_name(packet: bytes, offset: int) -> tuple[str, int]:
     return (".".join(labels) + "." if labels else ".", end_pos)
 
 
-def parse_mdns_queries(packet: bytes) -> list[tuple[str, int, bool]]:
-    """Parse question records from an incoming mDNS query packet.
-
-    Returns ``[(qname_lower, qtype, unicast_requested), ...]`` or ``[]`` for responses/malformed data.
-    """
+def parse_mdns_query_packet(
+    packet: bytes,
+) -> tuple[int, list[tuple[str, int, bool]], bytes]:
+    """Parse an incoming mDNS query packet into ``(txid, questions, raw_question_section)``."""
     if len(packet) < 12:
-        return []
-    _txid, flags, qdcount, _ancount, _nscount, _arcount = struct.unpack("!HHHHHH", packet[:12])
+        return (0, [], b"")
+    txid, flags, qdcount, _ancount, _nscount, _arcount = struct.unpack("!HHHHHH", packet[:12])
     if flags & 0x8000:
-        # Ignore mDNS responses (QR=1).
-        return []
+        return (0, [], b"")
     offset = 12
     questions: list[tuple[str, int, bool]] = []
     for _ in range(min(qdcount, 32)):
         try:
             qname, offset = decode_dns_name(packet, offset)
         except ValueError:
-            return questions
+            return (txid, questions, b"")
         if offset + 4 > len(packet):
-            return questions
+            return (txid, questions, b"")
         qtype, qclass = struct.unpack("!HH", packet[offset : offset + 4])
         offset += 4
         unicast = bool(qclass & 0x8000)
         questions.append((qname.lower(), qtype, unicast))
+    return (txid, questions, packet[12:offset])
+
+
+def parse_mdns_queries(packet: bytes) -> list[tuple[str, int, bool]]:
+    """Parse question records from an incoming mDNS query packet."""
+    _txid, questions, _raw_q = parse_mdns_query_packet(packet)
     return questions
 
 
@@ -146,6 +160,12 @@ def encode_txt_rdata(entries: Sequence[str]) -> bytes:
         out.append(len(raw))
         out.extend(raw)
     return bytes(out)
+
+
+def _encode_nsec_a_only(fqdn: str) -> bytes:
+    """Encode RFC 6762 §6.1 NSEC rdata asserting only TYPE_A exists for *fqdn*."""
+    # Window block 0, bitmap length 1 byte, bit 1 set (0x40) -> TYPE_A (1) only; proves no AAAA.
+    return encode_dns_name(fqdn) + b"\x00\x01\x40"
 
 
 def _pack_rr(name: str, rtype: int, rclass: int, ttl: int, rdata: bytes) -> bytes:
@@ -165,26 +185,40 @@ def build_mdns_response(
     ttl: int = DEFAULT_TTL,
     include_ptr: bool = True,
     include_meta_ptr: bool = False,
+    include_nsec: bool = True,
+    txid: int = 0,
+    question_count: int = 0,
+    question_section: bytes = b"",
+    legacy_unicast: bool = False,
 ) -> bytes:
-    """Build an RFC 6762 authoritative mDNS response packet with A/PTR/SRV/TXT records."""
+    """Build an RFC 6762 authoritative mDNS response packet with A/NSEC/PTR/SRV/TXT records."""
     fqdn = f"{hostname}.local."
     svc_type = service_type if service_type.endswith(".") else f"{service_type}."
     instance_fqdn = f"{instance_name}.{svc_type}"
     ipv4_bytes = socket.inet_aton(ipv4)
     srv_rdata = struct.pack("!HHH", 0, 0, int(port)) + encode_dns_name(fqdn)
     txt_rdata = encode_txt_rdata(txt_entries)
+    unique_class = CLASS_IN if legacy_unicast else CLASS_IN_FLUSH
+    effective_ttl = min(ttl, LEGACY_UNICAST_TTL) if legacy_unicast else ttl
 
-    records: list[bytes] = []
+    records: list[bytes] = [_pack_rr(fqdn, TYPE_A, unique_class, effective_ttl, ipv4_bytes)]
+    if include_nsec and effective_ttl > 0:
+        records.append(_pack_rr(fqdn, TYPE_NSEC, unique_class, effective_ttl, _encode_nsec_a_only(fqdn)))
     if include_meta_ptr:
-        records.append(_pack_rr(DNS_SD_META_SERVICE, TYPE_PTR, CLASS_IN, ttl, encode_dns_name(svc_type)))
+        records.append(
+            _pack_rr(DNS_SD_META_SERVICE, TYPE_PTR, CLASS_IN, effective_ttl, encode_dns_name(svc_type))
+        )
     if include_ptr:
-        records.append(_pack_rr(svc_type, TYPE_PTR, CLASS_IN, ttl, encode_dns_name(instance_fqdn)))
-    records.append(_pack_rr(instance_fqdn, TYPE_SRV, CLASS_IN_FLUSH, ttl, srv_rdata))
-    records.append(_pack_rr(instance_fqdn, TYPE_TXT, CLASS_IN_FLUSH, ttl, txt_rdata))
-    records.append(_pack_rr(fqdn, TYPE_A, CLASS_IN_FLUSH, ttl, ipv4_bytes))
+        records.append(
+            _pack_rr(svc_type, TYPE_PTR, CLASS_IN, effective_ttl, encode_dns_name(instance_fqdn))
+        )
+    records.append(_pack_rr(instance_fqdn, TYPE_SRV, unique_class, effective_ttl, srv_rdata))
+    records.append(_pack_rr(instance_fqdn, TYPE_TXT, unique_class, effective_ttl, txt_rdata))
 
-    header = struct.pack("!HHHHHH", 0, 0x8400, 0, len(records), 0, 0)
-    return header + b"".join(records)
+    qd_cnt = question_count if (legacy_unicast and question_section) else 0
+    qd_bytes = question_section if qd_cnt > 0 else b""
+    header = struct.pack("!HHHHHH", txid & 0xFFFF, 0x8400, qd_cnt, len(records), 0, 0)
+    return header + qd_bytes + b"".join(records)
 
 
 def is_mdns_eligible_ip(ip: str) -> bool:
@@ -197,7 +231,7 @@ def is_mdns_eligible_ip(ip: str) -> bool:
 
 
 class MdnsResponder:
-    """Background RFC 6762 responder advertising ``<name>.local`` over LAN multicast UDP."""
+    """Background RFC 6762 responder advertising ``<name>.local`` over IPv4 & IPv6 multicast UDP."""
 
     def __init__(
         self,
@@ -207,6 +241,7 @@ class MdnsResponder:
         port: int,
         is_tls: bool = False,
         socket_factory: Callable[..., Any] = socket.socket,
+        use_avahi: bool | None = None,
     ) -> None:
         self.name = validate_mdns_name(name)
         self.ipv4 = ipv4
@@ -222,16 +257,32 @@ class MdnsResponder:
             f"v={__version__}",
         )
         self._socket_factory = socket_factory
+        self._use_avahi = (
+            bool(sys.platform.startswith("linux") and socket_factory is socket.socket)
+            if use_avahi is None
+            else bool(use_avahi)
+        )
         self._sock: Any = None
+        self._sock_v6: Any = None
+        self._avahi_proc: subprocess.Popen[bytes] | None = None
         self._stop_event = threading.Event()
-        self._thread: threading.Thread | None = None
+        self._threads: list[threading.Thread] = []
         self._active = False
 
     @property
     def active(self) -> bool:
         return self._active
 
-    def build_announcement(self, *, ttl: int = DEFAULT_TTL, include_meta: bool = False) -> bytes:
+    def build_announcement(
+        self,
+        *,
+        ttl: int = DEFAULT_TTL,
+        include_meta: bool = False,
+        txid: int = 0,
+        question_count: int = 0,
+        question_section: bytes = b"",
+        legacy_unicast: bool = False,
+    ) -> bytes:
         return build_mdns_response(
             hostname=self.name,
             instance_name=self.instance_name,
@@ -242,11 +293,18 @@ class MdnsResponder:
             ttl=ttl,
             include_ptr=True,
             include_meta_ptr=include_meta,
+            include_nsec=ttl > 0,
+            txid=txid,
+            question_count=question_count,
+            question_section=question_section,
+            legacy_unicast=legacy_unicast,
         )
 
-    def response_for_packet(self, packet: bytes) -> tuple[bytes, bool] | None:
+    def response_for_packet(
+        self, packet: bytes, *, src_port: int = MDNS_PORT
+    ) -> tuple[bytes, bool] | None:
         """Inspect an incoming mDNS query packet and return ``(response_bytes, unicast)`` if matched."""
-        questions = parse_mdns_queries(packet)
+        txid, questions, raw_q = parse_mdns_query_packet(packet)
         if not questions:
             return None
         fqdn = f"{self.name}.local."
@@ -258,7 +316,7 @@ class MdnsResponder:
 
         for qname, qtype, qu in questions:
             if (
-                (qname == fqdn and qtype in (TYPE_A, TYPE_ANY))
+                (qname == fqdn and qtype in (TYPE_A, TYPE_AAAA, TYPE_ANY))
                 or (qname == svc_lower and qtype in (TYPE_PTR, TYPE_ANY))
                 or (qname == instance_fqdn and qtype in (TYPE_SRV, TYPE_TXT, TYPE_ANY))
             ):
@@ -271,7 +329,18 @@ class MdnsResponder:
 
         if not matched:
             return None
-        return (self.build_announcement(ttl=DEFAULT_TTL, include_meta=include_meta), unicast)
+        is_legacy = src_port != MDNS_PORT
+        return (
+            self.build_announcement(
+                ttl=DEFAULT_TTL,
+                include_meta=include_meta,
+                txid=txid if is_legacy else 0,
+                question_count=len(questions) if is_legacy else 0,
+                question_section=raw_q if is_legacy else b"",
+                legacy_unicast=is_legacy,
+            ),
+            unicast or is_legacy,
+        )
 
     def _open_multicast_socket(self) -> Any:
         sock = self._socket_factory(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
@@ -295,8 +364,51 @@ class MdnsResponder:
                 sock.close()
             raise
 
+    def _try_open_ipv6_socket(self) -> Any | None:
+        if not socket.has_ipv6 or self._socket_factory is not socket.socket:
+            return None
+        sock: Any = None
+        try:
+            sock = self._socket_factory(socket.AF_INET6, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            reuse_port = getattr(socket, "SO_REUSEPORT", None)
+            if reuse_port is not None:
+                with contextlib.suppress(OSError):
+                    sock.setsockopt(socket.SOL_SOCKET, reuse_port, 1)
+            with contextlib.suppress(OSError):
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            sock.bind(("::", MDNS_PORT))
+            mreq6 = socket.inet_pton(socket.AF_INET6, MDNS_GROUP_V6) + struct.pack("@I", 0)
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_JOIN_GROUP, mreq6)
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_HOPS, 255)
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_LOOP, 1)
+            sock.settimeout(0.5)
+            return sock
+        except OSError:
+            if sock is not None:
+                with contextlib.suppress(OSError):
+                    sock.close()
+            return None
+
+    def _try_start_avahi_publish(self) -> None:
+        if not self._use_avahi:
+            return
+        avahi_bin = shutil.which("avahi-publish") or shutil.which("avahi-publish-address")
+        if not avahi_bin:
+            return
+        try:
+            proc = subprocess.Popen(
+                [avahi_bin, "-a", "-R", self.hostname, self.ipv4],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            self._avahi_proc = proc
+        except OSError:
+            self._avahi_proc = None
+
     def start(self) -> bool:
-        """Bind UDP 5353, send startup announcement, and begin answering LAN queries."""
+        """Bind UDP 5353 (IPv4 + optional IPv6), send startup announcement, and answer queries."""
         if self._active or not is_mdns_eligible_ip(self.ipv4):
             return False
         try:
@@ -308,51 +420,94 @@ class MdnsResponder:
             return False
 
         self._sock = sock
+        self._sock_v6 = self._try_open_ipv6_socket()
         self._stop_event.clear()
         self._active = True
+        self._try_start_avahi_publish()
+
         packet = self.build_announcement(ttl=DEFAULT_TTL)
         with contextlib.suppress(OSError):
             sock.sendto(packet, (MDNS_GROUP, MDNS_PORT))
-        self._thread = threading.Thread(target=self._serve_loop, name="slider-mdns", daemon=True)
-        self._thread.start()
+        if self._sock_v6 is not None:
+            with contextlib.suppress(OSError):
+                self._sock_v6.sendto(packet, (MDNS_GROUP_V6, MDNS_PORT))
+
+        self._threads = []
+        t4 = threading.Thread(
+            target=self._serve_loop,
+            args=(sock, (MDNS_GROUP, MDNS_PORT), True),
+            name="slider-mdns-v4",
+            daemon=True,
+        )
+        t4.start()
+        self._threads.append(t4)
+        if self._sock_v6 is not None:
+            t6 = threading.Thread(
+                target=self._serve_loop,
+                args=(self._sock_v6, (MDNS_GROUP_V6, MDNS_PORT), False),
+                name="slider-mdns-v6",
+                daemon=True,
+            )
+            t6.start()
+            self._threads.append(t6)
         logger.info("mDNS active: %s -> %s:%d", self.hostname, self.ipv4, self.port)
         return True
 
-    def _serve_loop(self) -> None:
-        sock = self._sock
-        if sock is None:
-            return
+    def _serve_loop(self, sock: Any, mcast_dest: tuple[str, int], repeat_announce: bool) -> None:
+        reannounced = not repeat_announce
+        started_at = time.monotonic()
         while not self._stop_event.is_set():
+            if not reannounced and (time.monotonic() - started_at) >= 1.0:
+                reannounced = True
+                with contextlib.suppress(OSError):
+                    sock.sendto(self.build_announcement(ttl=DEFAULT_TTL), mcast_dest)
             try:
                 data, addr = sock.recvfrom(4096)
             except TimeoutError:
                 continue
             except OSError:
                 break
-            reply = self.response_for_packet(data)
+            src_port = int(addr[1]) if isinstance(addr, tuple) and len(addr) >= 2 else MDNS_PORT
+            reply = self.response_for_packet(data, src_port=src_port)
             if reply is None:
                 continue
             resp_bytes, unicast = reply
             with contextlib.suppress(OSError):
-                sock.sendto(resp_bytes, (MDNS_GROUP, MDNS_PORT))
-                if unicast and addr:
+                if src_port != MDNS_PORT and addr:
                     sock.sendto(resp_bytes, addr)
+                else:
+                    sock.sendto(resp_bytes, mcast_dest)
+                    if unicast and addr:
+                        sock.sendto(resp_bytes, addr)
 
     def stop(self) -> None:
-        """Send TTL=0 mDNS goodbye packet and close the multicast socket cleanly."""
+        """Send TTL=0 mDNS goodbye packets, stop Avahi helper, and close sockets cleanly."""
         was_active = self._active
         self._active = False
         self._stop_event.set()
-        sock = self._sock
-        self._sock = None
-        if sock is not None:
-            if was_active:
-                goodbye = self.build_announcement(ttl=0)
+        goodbye = self.build_announcement(ttl=0) if was_active else b""
+        for sock, dest in (
+            (self._sock, (MDNS_GROUP, MDNS_PORT)),
+            (self._sock_v6, (MDNS_GROUP_V6, MDNS_PORT)),
+        ):
+            if sock is None:
+                continue
+            if goodbye:
                 with contextlib.suppress(OSError):
-                    sock.sendto(goodbye, (MDNS_GROUP, MDNS_PORT))
+                    sock.sendto(goodbye, dest)
             with contextlib.suppress(OSError):
                 sock.close()
-        thread = self._thread
-        self._thread = None
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=1.5)
+        self._sock = None
+        self._sock_v6 = None
+        proc = self._avahi_proc
+        self._avahi_proc = None
+        if proc is not None:
+            with contextlib.suppress(OSError):
+                proc.terminate()
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                proc.wait(timeout=1.0)
+        threads = list(self._threads)
+        self._threads.clear()
+        for thread in threads:
+            if thread.is_alive():
+                thread.join(timeout=1.5)
