@@ -346,10 +346,10 @@ class CrossPlatformTests(unittest.TestCase):
         with (
             patch.object(sys, "stdout", wrapped),
             patch(
-                "slider.cli.WindowInspector.get_active_window",
+                "slider.cli_doctor.WindowInspector.get_active_window",
                 return_value=WindowInfo(title="Презентація 😀 — Deck", app_id="POWERPNT.EXE"),
             ),
-            patch("slider.cli.detect_firewall_advice", return_value=None),
+            patch("slider.cli_doctor.detect_firewall_advice", return_value=None),
         ):
             rc = cli.run_doctor(host="127.0.0.1", port=41458)
             wrapped.flush()

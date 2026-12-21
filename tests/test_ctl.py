@@ -161,7 +161,9 @@ class CtlUnitAndServerIntegrationTests(unittest.TestCase):
         self.server = SliderHTTPServer(("127.0.0.1", 0), self.state)
         self.port = int(self.server.server_address[1])
         self.state.invite_url = f"http://127.0.0.1:{self.port}/{self.cfg.token}/"
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(
+            target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
         self.thread.start()
 
         self.session = LocalSessionInfo(

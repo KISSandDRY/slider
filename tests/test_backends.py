@@ -665,6 +665,273 @@ class BackendTests(unittest.TestCase):
         with self.assertRaises(BackendError):
             win_b.click_mouse("extra")
 
+    def test_ydotool_daemon_lifecycle_uinput_and_text_paths(self) -> None:
+        import errno as _errno
+        import io as _io
+        import subprocess as _sp
+        from types import SimpleNamespace
+
+        from slider.backends.linux_ydotool import is_unix_socket_alive
+
+        # is_unix_socket_alive: missing path, EPROTOTYPE fallback to SOCK_STREAM, and OSError failure
+        self.assertFalse(is_unix_socket_alive(Path("/nonexistent/ydotool.sock")))
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_sock_path = Path(tmp) / "ydotool.sock"
+            fake_sock_path.write_text("", encoding="utf-8")
+
+            attempts: list[int] = []
+
+            class _FakeUnixSock:
+                def __init__(self, _family: int, sock_type: int) -> None:
+                    self._type = sock_type
+
+                def __enter__(self) -> _FakeUnixSock:
+                    return self
+
+                def __exit__(self, *_a: object) -> None:
+                    return None
+
+                def connect(self, _addr: str) -> None:
+                    attempts.append(self._type)
+                    if len(attempts) == 1:
+                        raise OSError(_errno.EPROTOTYPE, "wrong protocol type")
+
+            with patch("slider.backends.linux_ydotool.socket.socket", _FakeUnixSock):
+                self.assertTrue(is_unix_socket_alive(fake_sock_path))
+            self.assertEqual(len(attempts), 2)
+
+            class _RefusedSock(_FakeUnixSock):
+                def connect(self, _addr: str) -> None:
+                    raise OSError(_errno.ECONNREFUSED, "refused")
+
+            with patch("slider.backends.linux_ydotool.socket.socket", _RefusedSock):
+                self.assertFalse(is_unix_socket_alive(fake_sock_path))
+
+        # _UInputMouse.try_open success & failure cleanup, plus _emit BlockingIOError retry & short write
+        fake_fcntl = SimpleNamespace(ioctl=lambda *_a: 0)
+        with (
+            patch("slider.backends.linux_ydotool.sys.platform", "linux"),
+            patch.dict(sys.modules, {"fcntl": fake_fcntl}),
+            patch("slider.backends.linux_ydotool.os.open", return_value=42),
+            patch("slider.backends.linux_ydotool.os.write", side_effect=lambda _fd, data: len(data)),
+            patch("slider.backends.linux_ydotool.os.close") as close_mock,
+            patch("slider.backends.linux_ydotool.time.sleep"),
+        ):
+            uinput = _UInputMouse.try_open()
+            self.assertIsNotNone(uinput)
+            assert uinput is not None
+            uinput.move(4, -2)
+            uinput.click("right")
+            uinput.scroll(1)
+            uinput.close()
+            close_mock.assert_called_once_with(42)
+
+        # _emit retry on BlockingIOError and error on short write / closed fd
+        writes = [0]
+
+        def _flaky_write(_fd: int, buf: memoryview) -> int:
+            writes[0] += 1
+            if writes[0] == 1:
+                raise BlockingIOError()
+            return len(buf)
+
+        ui_retry = _UInputMouse(fd=99)
+        with (
+            patch("slider.backends.linux_ydotool.os.write", side_effect=_flaky_write),
+            patch("slider.backends.linux_ydotool.time.sleep"),
+        ):
+            ui_retry.move(1, 0)
+        self.assertEqual(writes[0], 2)
+
+        with (
+            patch("slider.backends.linux_ydotool.os.write", return_value=0),
+            self.assertRaises(OSError),
+        ):
+            ui_retry.scroll(1)
+        ui_retry._fd = None
+        with self.assertRaises(OSError):
+            ui_retry.move(1, 0)
+
+        # try_open cleans up fd on ioctl OSError
+        bad_fcntl = SimpleNamespace(ioctl=lambda *_a: (_ for _ in ()).throw(OSError("denied")))
+        with (
+            patch("slider.backends.linux_ydotool.sys.platform", "linux"),
+            patch.dict(sys.modules, {"fcntl": bad_fcntl}),
+            patch("slider.backends.linux_ydotool.os.open", return_value=77),
+            patch("slider.backends.linux_ydotool.os.close") as err_close,
+        ):
+            self.assertIsNone(_UInputMouse.try_open())
+            err_close.assert_called_once_with(77)
+
+        # YdotoolBackend.start() missing binary, existing socket, disabled auto-start, missing ydotoold
+        y_missing = YdotoolBackend()
+        with (
+            patch("slider.backends.linux_ydotool.shutil.which", return_value=None),
+            self.assertRaises(BackendError),
+        ):
+            y_missing.start()
+
+        y_existing = YdotoolBackend(auto_start_daemon=False)
+        with (
+            patch("slider.backends.linux_ydotool.shutil.which", return_value="/usr/bin/ydotool"),
+            patch("slider.backends.linux_ydotool.is_unix_socket_alive", return_value=True),
+        ):
+            y_existing.start()
+            self.assertIsNotNone(y_existing._socket_path)
+
+        y_no_daemon = YdotoolBackend(auto_start_daemon=False)
+        with (
+            patch("slider.backends.linux_ydotool.shutil.which", return_value="/usr/bin/ydotool"),
+            patch("slider.backends.linux_ydotool.is_unix_socket_alive", return_value=False),
+            self.assertRaises(BackendError),
+        ):
+            y_no_daemon.start()
+
+        y_no_ydotoold = YdotoolBackend(auto_start_daemon=True)
+        with (
+            patch(
+                "slider.backends.linux_ydotool.shutil.which",
+                side_effect=lambda name: "/usr/bin/ydotool" if name == "ydotool" else None,
+            ),
+            patch("slider.backends.linux_ydotool.is_unix_socket_alive", return_value=False),
+            self.assertRaises(BackendError),
+        ):
+            y_no_ydotoold.start()
+
+        # Managed daemon startup success + stop() timeout -> kill path
+        class _FakeDaemonProc:
+            def __init__(self, *, exit_code: int | None = None, stderr_bytes: bytes = b"") -> None:
+                self.pid = 4242
+                self._exit = exit_code
+                self.stderr = _io.BytesIO(stderr_bytes)
+                self.terminated = False
+                self.killed = False
+                self._waits = 0
+
+            def poll(self) -> int | None:
+                return self._exit
+
+            def terminate(self) -> None:
+                self.terminated = True
+
+            def kill(self) -> None:
+                self.killed = True
+                self._exit = -9
+
+            def wait(self, timeout: float | None = None) -> int:
+                self._waits += 1
+                if self._waits == 1:
+                    raise _sp.TimeoutExpired("ydotoold", timeout or 2.0)
+                return -9
+
+        good_proc = _FakeDaemonProc()
+        socket_checks = [0]
+
+        def _alive_on_second(path: Path) -> bool:
+            if path.name == "ydotool.sock":
+                socket_checks[0] += 1
+                return socket_checks[0] >= 2
+            return False
+
+        y_managed = YdotoolBackend(auto_start_daemon=True, startup_timeout=1.0)
+        with (
+            patch(
+                "slider.backends.linux_ydotool.shutil.which",
+                side_effect=lambda name: f"/usr/bin/{name}",
+            ),
+            patch("slider.backends.linux_ydotool.is_unix_socket_alive", side_effect=_alive_on_second),
+            patch("slider.backends.linux_ydotool.subprocess.Popen", return_value=good_proc),
+            patch("slider.backends.linux_ydotool.atexit.register"),
+        ):
+            y_managed.start()
+            self.assertIs(y_managed._daemon_proc, good_proc)
+            # Exiting daemon causes _ensure_ready to raise BackendError
+            good_proc._exit = 1
+            with self.assertRaises(BackendError):
+                y_managed._ensure_ready()
+            good_proc._exit = None
+            y_managed.stop()
+        self.assertTrue(good_proc.terminated)
+        self.assertTrue(good_proc.killed)
+
+        # Managed daemon immediate crash reports stderr details
+        dead_proc = _FakeDaemonProc(exit_code=1, stderr_bytes=b"permission denied /dev/uinput")
+        y_fail = YdotoolBackend(auto_start_daemon=True, startup_timeout=0.2)
+        with (
+            patch(
+                "slider.backends.linux_ydotool.shutil.which",
+                side_effect=lambda name: f"/usr/bin/{name}",
+            ),
+            patch("slider.backends.linux_ydotool.is_unix_socket_alive", return_value=False),
+            patch("slider.backends.linux_ydotool.subprocess.Popen", return_value=dead_proc),
+            self.assertRaises(BackendError) as ctx_err,
+        ):
+            y_fail.start()
+        self.assertIn("/dev/uinput", str(ctx_err.exception))
+
+        # press_keys, type_text (ASCII, wtype Unicode, clipboard fallback, missing error), mouse CLI fallbacks
+        y_ops = YdotoolBackend(auto_start_daemon=False)
+        y_ops._ydotool_bin = "/usr/bin/ydotool"
+        y_ops._uinput_probed = True
+        y_ops._uinput_mouse = None
+        y_ops.set_terminal_focused(True)
+        self.assertEqual(y_ops._paste_keys, ("ctrl", "shift", "v"))
+
+        with (
+            patch("slider.backends.linux_ydotool.try_linux_mpris_media", return_value=True),
+            patch("slider.backends.linux_ydotool.run_input_command") as run_mpris,
+        ):
+            y_ops.press_keys(["media_play_pause"])
+            run_mpris.assert_not_called()
+
+        with (
+            patch("slider.backends.linux_ydotool.try_linux_mpris_media", return_value=False),
+            patch("slider.backends.linux_ydotool.run_input_command") as run_cmd,
+        ):
+            y_ops.press_keys(["right"])
+            y_ops.type_text("")
+            y_ops.type_text("hello")
+            y_ops.move_mouse(0, 0)
+            y_ops.move_mouse(5, -3)
+            y_ops.click_mouse("middle")
+            y_ops.scroll_mouse(0)
+            y_ops.scroll_mouse(-2)
+            self.assertEqual(run_cmd.call_count, 5)
+
+        with self.assertRaises(BackendError):
+            y_ops.click_mouse("extra")
+
+        # Non-ASCII via Wayland wtype, then wtype failure -> clipboard fallback, then failure error
+        with (
+            patch.dict("os.environ", {"WAYLAND_DISPLAY": "wayland-1"}),
+            patch("slider.backends.linux_ydotool.shutil.which", return_value="/usr/bin/wtype"),
+            patch("slider.backends.linux_ydotool.run_input_command") as run_wtype,
+        ):
+            y_ops.type_text("Привіт")
+            run_wtype.assert_called_once()
+
+        with (
+            patch.dict("os.environ", {"WAYLAND_DISPLAY": "wayland-1"}),
+            patch("slider.backends.linux_ydotool.shutil.which", return_value="/usr/bin/wtype"),
+            patch(
+                "slider.backends.linux_ydotool.run_input_command",
+                side_effect=BackendError("wtype unavailable"),
+            ),
+            patch(
+                "slider.backends.linux_ydotool.try_linux_clipboard_type", return_value=True
+            ) as clip_fn,
+        ):
+            y_ops.type_text("Привіт")
+            clip_fn.assert_called_once()
+
+        with (
+            patch.dict("os.environ", {}, clear=False),
+            patch("slider.backends.linux_ydotool.shutil.which", return_value=None),
+            patch("slider.backends.linux_ydotool.try_linux_clipboard_type", return_value=False),
+            self.assertRaises(BackendError),
+        ):
+            y_ops.type_text("Привіт")
+
 
 if __name__ == "__main__":
     unittest.main()

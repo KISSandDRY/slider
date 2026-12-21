@@ -502,6 +502,165 @@ class TrayTests(unittest.TestCase):
         finally:
             srv2.server_close()
 
+    def test_tk_qr_window_and_appindicator_bridge_lifecycle(self) -> None:
+        from _server_helpers import wait_until
+        from slider.tray_appindicator import (
+            _find_system_gi_python,
+            _resolve_bridge_script_path,
+            _SystemAppIndicatorTray,
+        )
+        from slider.tray_qr import TkQrWindow
+
+        # TkQrWindow hide/show/copy/refresh/pump/close/destroy paths
+        tk_mod, roots = _make_fake_tk()
+        opened: list[str] = []
+        quit_called = [0]
+        win = TkQrWindow(
+            remote_url="http://10.0.0.5:41458/tok/",
+            admin_url="http://10.0.0.5:41458/tok/admin",
+            mode="presentation",
+            lock_ip=False,
+            get_status_text=lambda: "1 online",
+            on_open_url=opened.append,
+            on_quit=lambda: quit_called.__setitem__(0, quit_called[0] + 1),
+            hide_on_close=True,
+            tk_mod=tk_mod,
+        )
+        root = roots[0]
+        root.clipboard_clear = lambda: None
+        root.clipboard_append = lambda _t: None
+        root.focus_force = lambda: None
+
+        win.copy_url()
+        self.assertIn("Copied", win._feedback_var.get())
+        win.hide()
+        self.assertTrue(root.withdrawn)
+        win.show()
+        self.assertTrue(root.deiconified)
+        win.refresh_status()
+        win.pump_once()
+        self.assertEqual(root.updates, 1)
+
+        # Hide on close when enabled, quit when disabled
+        win._handle_window_close()
+        self.assertTrue(root.withdrawn)
+        win.set_hide_on_close(False)
+        win._handle_window_close()
+        self.assertEqual(quit_called[0], 1)
+
+        # Error in pump_once marks window closed cleanly
+        root.update = lambda: (_ for _ in ()).throw(RuntimeError("tk closed"))
+        win.pump_once()
+        self.assertTrue(win._closed)
+        win.show()  # no-op once closed
+        win.hide()
+        win.refresh_status()
+        win.destroy()
+
+        # _has_x11_systray positive path with mocked Xlib
+        class _FakeDisp:
+            def get_default_screen(self) -> int:
+                return 0
+
+            def intern_atom(self, _name: str) -> int:
+                return 10
+
+            def get_selection_owner(self, _atom: int) -> int:
+                return 99
+
+            def close(self) -> None:
+                pass
+
+        fake_xlib_x = SimpleNamespace(NONE=0)
+        fake_xlib_disp = SimpleNamespace(Display=_FakeDisp)
+        with patch.dict(sys.modules, {"Xlib.X": fake_xlib_x, "Xlib.display": fake_xlib_disp}):
+            self.assertTrue(_has_x11_systray())
+
+        # _find_system_gi_python probe paths
+        self.assertIsNotNone(_resolve_bridge_script_path())
+        with (
+            patch("slider.tray_appindicator.sys.platform", "linux"),
+            patch("slider.tray_appindicator.sys.prefix", "/tmp/venv"),
+            patch("slider.tray_appindicator.sys.base_prefix", "/usr"),
+            patch("slider.tray_appindicator.sys.executable", "/tmp/venv/bin/python"),
+            patch("slider.tray_appindicator.shutil.which", return_value="/usr/bin/python3"),
+            patch("slider.tray_appindicator.Path.is_file", return_value=True),
+            patch(
+                "slider.tray_appindicator.subprocess.run",
+                return_value=SimpleNamespace(returncode=0),
+            ) as probe_run,
+        ):
+            found = _find_system_gi_python()
+        self.assertEqual(found, "/usr/bin/python3")
+        self.assertIn("-I", probe_run.call_args.args[0])
+        self.assertIn("--probe", probe_run.call_args.args[0])
+
+        # _SystemAppIndicatorTray happy path: ready, actions, set_status, stop
+        actions_seen: list[str] = []
+
+        class _FakeImg:
+            def save(self, path: Path, _fmt: str) -> None:
+                Path(path).write_bytes(b"PNG")
+
+        class _FakeBridgeProc:
+            def __init__(self, stdout_text: str, stderr_text: str = "") -> None:
+                self.stdin = io.StringIO()
+                self.stdout = io.StringIO(stdout_text)
+                self.stderr = io.StringIO(stderr_text)
+                self._rc: int | None = None
+                self.terminated = False
+
+            def poll(self) -> int | None:
+                return self._rc
+
+            def wait(self, timeout: float | None = None) -> int:
+                self._rc = 0
+                return 0
+
+            def terminate(self) -> None:
+                self.terminated = True
+
+            def kill(self) -> None:
+                self._rc = -9
+
+        proc_ok = _FakeBridgeProc("ready\nshow\nignored\ncopy\n")
+        with (
+            patch("slider.tray_appindicator.subprocess.Popen", return_value=proc_ok) as popen_mock,
+            patch("slider.tray_appindicator.select.select", side_effect=OSError("not real fd")),
+        ):
+            bridge = _SystemAppIndicatorTray(
+                python_bin="/usr/bin/python3",
+                icon_img=_FakeImg(),
+                title="Slider",
+                has_qr=True,
+                init_status="0 online",
+                on_action=actions_seen.append,
+            )
+            self.assertIn("-I", popen_mock.call_args.args[0])
+            self.assertTrue(wait_until(lambda: actions_seen == ["show", "copy"]))
+            bridge.set_status("1 online\nignored newline")
+            stdin_written = proc_ok.stdin.getvalue()
+            self.assertIn("status:1 online ignored newline\n", stdin_written)
+            bridge.stop()
+            bridge.stop()  # idempotent
+
+        # _SystemAppIndicatorTray startup failure raises RuntimeError & cleans up temp dir
+        proc_fail = _FakeBridgeProc("", "GTK display missing")
+        with (
+            patch("slider.tray_appindicator.subprocess.Popen", return_value=proc_fail),
+            patch("slider.tray_appindicator.select.select", side_effect=OSError("not real fd")),
+            self.assertRaises(RuntimeError) as err_ctx,
+        ):
+            _SystemAppIndicatorTray(
+                python_bin="/usr/bin/python3",
+                icon_img=_FakeImg(),
+                title="Slider",
+                has_qr=False,
+                init_status="0 online",
+                on_action=lambda _c: None,
+            )
+        self.assertIn("GTK display missing", str(err_ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

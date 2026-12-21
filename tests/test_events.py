@@ -6,7 +6,6 @@ from pathlib import Path
 import queue
 import sys
 import threading
-import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -66,8 +65,7 @@ class EventBusTests(unittest.TestCase):
 
         t = threading.Thread(target=_waiter, daemon=True)
         t.start()
-        time.sleep(0.03)
-        self.assertFalse(woke.is_set())
+        self.assertFalse(woke.wait(timeout=0.015))
 
         sub = bus.subscribe()
         self.assertTrue(woke.wait(timeout=1.0))

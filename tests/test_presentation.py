@@ -13,6 +13,8 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
+from _server_helpers import wait_until
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from slider.backends.mock import MockBackend
@@ -604,10 +606,7 @@ class PresentationTests(unittest.TestCase):
                 state.sync_from_window(win, platform="win32")
                 self.assertTrue(called.wait(timeout=2.0))
                 # Wait briefly for _apply_probe after fake_probe returns
-                for _ in range(30):
-                    if state.current_slide == 3:
-                        break
-                    time.sleep(0.02)
+                self.assertTrue(wait_until(lambda: state.current_slide == 3, timeout=1.0))
             self.assertEqual(state.current_slide, 3)
             self.assertEqual(state.total_slides, 3)
             deck.close()
@@ -795,7 +794,6 @@ class PresentationTests(unittest.TestCase):
                 )
             thumb_bmp = encode_rgb24_bmp(16, 9, b"\x33\x66\x99" * (16 * 9))
             seen_envs: list[dict[str, str]] = []
-            ready_events: list[bool] = []
             render_gate = threading.Event()
             render_started = threading.Event()
 
@@ -817,12 +815,13 @@ class PresentationTests(unittest.TestCase):
                 (out_dir / "slide-2.jpg").write_bytes(thumb_bmp)
                 return SimpleNamespace(returncode=0, stdout="EXPORTED=2\n", stderr="")
 
+            ready_event = threading.Event()
             deck = load_deck(
                 pptx_path,
                 render_thumbnails=True,
                 async_thumbnails=True,
                 use_disk_cache=False,
-                on_thumbs_ready=lambda: ready_events.append(True),
+                on_thumbs_ready=ready_event.set,
                 platform="win32",
                 which=win_which,
                 run=fake_ppt_run,
@@ -833,10 +832,7 @@ class PresentationTests(unittest.TestCase):
                 self.assertTrue(deck.thumbs_loading)
                 self.assertFalse(deck.thumbs_ready)
                 render_gate.set()
-                deadline = time.monotonic() + 3.0
-                while not ready_events and time.monotonic() < deadline:
-                    time.sleep(0.02)
-                self.assertTrue(ready_events)
+                self.assertTrue(ready_event.wait(timeout=3.0))
                 self.assertTrue(deck.thumbs_ready)
                 self.assertFalse(deck.thumbs_loading)
                 self.assertEqual(deck.get_thumbnail_bytes(1), thumb_bmp)
@@ -930,6 +926,117 @@ class PresentationTests(unittest.TestCase):
                 self.assertEqual(fb_deck.get_thumbnail_bytes(2), thumb_bmp)
             finally:
                 fb_deck.close()
+
+    def test_deck_discovery_browser_xbel_proc_tree_and_powerpoint_edge_cases(self) -> None:
+        from slider.deck_discovery import (
+            _collect_proc_tree_candidates,
+            _recent_xbel_decks,
+            _title_matches_candidate,
+        )
+        from slider.window_info import WindowInfo
+
+        # Title matching edges
+        self.assertFalse(_title_matches_candidate("new tab", "New Tab"))
+        self.assertFalse(_title_matches_candidate("talk", ""))
+        self.assertTrue(_title_matches_candidate("quarterly roadmap", "Quarterly Roadmap"))
+        self.assertTrue(
+            _title_matches_candidate("notes - architecture review 2026", "Architecture Review")
+        )
+        self.assertFalse(_title_matches_candidate("notes", "Architecture Review"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            docs = root / "Documents"
+            docs.mkdir()
+            pdf_deck = docs / "roadmap-slides.pdf"
+            pdf_deck.write_bytes(b"%PDF-1.4\n/Title (Annual Architecture Deck)\n%%EOF\n")
+            odp_deck = docs / "SprintReview.odp"
+            odp_deck.write_bytes(b"PK\x03\x04")
+
+            # _recent_xbel_decks parses file:// bookmarks in reverse recency order
+            xbel = root / "recently-used.xbel"
+            xbel.write_text(
+                f'<xbel><bookmark href="{odp_deck.as_uri()}"/><bookmark href="{pdf_deck.as_uri()}"/>'
+                '<bookmark href="file:///nonexistent/missing.pdf"/></xbel>',
+                encoding="utf-8",
+            )
+            recent = _recent_xbel_decks(xbel)
+            self.assertEqual(recent, [pdf_deck, odp_deck])
+
+            # Browser discovery: generic tab returns None; PDF metadata title & filename match cleanly
+            self.assertIsNone(
+                find_open_deck_for_browser(
+                    WindowInfo(title="New Tab — Mozilla Firefox", icon_key="browser"),
+                    platform="linux",
+                    home_dir=root,
+                    xbel_path=xbel,
+                )
+            )
+            found_by_pdf_title = find_open_deck_for_browser(
+                WindowInfo(title="Annual Architecture Deck — Mozilla Firefox", icon_key="browser"),
+                platform="linux",
+                home_dir=root,
+                xbel_path=xbel,
+            )
+            self.assertEqual(found_by_pdf_title, pdf_deck)
+
+            found_by_folder_name = find_open_deck_for_browser(
+                WindowInfo(title="SprintReview.odp — Chromium", icon_key="browser"),
+                platform="win32",
+                home_dir=root,
+                xbel_path=root / "missing.xbel",
+            )
+            self.assertEqual(found_by_folder_name, odp_deck)
+
+            # _collect_proc_tree_candidates follows /proc/<pid>/task/<tid>/children & cmdline
+            proc_root = root / "proc"
+            parent_dir = proc_root / "100" / "task" / "100"
+            child_dir = proc_root / "200"
+            parent_dir.mkdir(parents=True)
+            child_dir.mkdir(parents=True)
+            (parent_dir / "children").write_text("200\n", encoding="utf-8")
+            (child_dir / "cmdline").write_bytes(f"soffice\x00{odp_deck}\x00".encode())
+            tree_cands = _collect_proc_tree_candidates(100, proc_root)
+            self.assertEqual(tree_cands, [odp_deck])
+
+            # find_open_deck_in_linux_proc preferred_title folder fallback
+            self.assertIsNone(find_open_deck_in_linux_proc(0, proc_root=proc_root))
+            found_folder = find_open_deck_in_linux_proc(
+                100,
+                proc_root=proc_root,
+                preferred_title="roadmap-slides.pdf — Viewer",
+                search_dirs=(docs,),
+                home_dir=root,
+            )
+            self.assertEqual(found_folder, pdf_deck)
+
+        # probe_windows_powerpoint error / missing / https OneDrive filtering paths
+        self.assertIsNone(probe_windows_powerpoint(which=lambda _n: None))
+        self.assertIsNone(
+            probe_windows_powerpoint(
+                which=lambda n: "powershell.exe" if n == "powershell.exe" else None,
+                run=lambda *_a, **_kw: (_ for _ in ()).throw(OSError("spawn failed")),
+            )
+        )
+        self.assertIsNone(
+            probe_windows_powerpoint(
+                which=lambda n: "powershell.exe" if n == "powershell.exe" else None,
+                run=lambda *_a, **_kw: SimpleNamespace(returncode=1, stdout="", stderr="err"),
+            )
+        )
+        http_probe = probe_windows_powerpoint(
+            which=lambda n: "powershell.exe" if n == "powershell.exe" else None,
+            run=lambda *_a, **_kw: SimpleNamespace(
+                returncode=0,
+                stdout="CUR=2\nTOTAL=5\nPATH=https://onedrive.live.com/deck.pptx\n",
+                stderr="",
+            ),
+        )
+        self.assertIsNotNone(http_probe)
+        assert http_probe is not None
+        self.assertEqual(http_probe.current_slide, 2)
+        self.assertEqual(http_probe.total_slides, 5)
+        self.assertIsNone(http_probe.deck_path)
 
 
 if __name__ == "__main__":

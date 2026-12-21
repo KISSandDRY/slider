@@ -42,7 +42,9 @@ if pytest is not None:
                 MockBackend(),
                 client_resolver=ClientResolver(enable_dns=False),
             )
-            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread = threading.Thread(
+                target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+            )
             thread.start()
             started.append((srv, thread))
             return srv

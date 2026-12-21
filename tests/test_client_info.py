@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 import sys
-import time
+import threading
 import unittest
+
+from _server_helpers import wait_until
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -44,11 +46,17 @@ class ClientInfoTests(unittest.TestCase):
         self.assertIsNone(parse_dnsmasq_leases(_SAMPLE_LEASES, "10.42.0.30"))
 
     def test_client_resolver_enriches_and_formats_log_tag(self) -> None:
+        dns_done = threading.Event()
+
+        def fake_dns(ip: str) -> str | None:
+            dns_done.set()
+            return "alex-phone.lan" if ip == "10.42.0.25" else None
+
         resolver = ClientResolver(
             platform="linux",
             mac_lookup=lambda ip: "aa:bb:cc:dd:ee:ff" if ip == "10.42.0.25" else None,
             lease_lookup=lambda _ip: None,
-            dns_lookup=lambda ip: "alex-phone.lan" if ip == "10.42.0.25" else None,
+            dns_lookup=fake_dns,
         )
         first = resolver.observe(
             "10.42.0.25",
@@ -58,12 +66,8 @@ class ClientInfoTests(unittest.TestCase):
         self.assertEqual(first.mac, "aa:bb:cc:dd:ee:ff")
         self.assertEqual(first.device_hint, "iPhone/Safari")
 
-        # Wait briefly for background DNS enrichment thread to populate hostname
-        for _ in range(30):
-            snap = resolver.snapshot_all()[0]
-            if snap["hostname"] == "alex-phone.lan":
-                break
-            time.sleep(0.02)
+        self.assertTrue(dns_done.wait(timeout=1.0))
+        self.assertTrue(wait_until(lambda: resolver.snapshot_all()[0]["hostname"] == "alex-phone.lan"))
 
         updated = resolver.observe("10.42.0.25", action_id="prev")
         tag = updated.format_log_tag()
@@ -79,9 +83,7 @@ class ClientInfoTests(unittest.TestCase):
             lease_lookup=lambda _ip: None,
         )
         resolver.observe("10.0.0.1")
-        time.sleep(0.01)
         resolver.observe("10.0.0.2")
-        time.sleep(0.01)
         resolver.observe("10.0.0.3")
         ips = {c["ip"] for c in resolver.snapshot_all()}
         self.assertEqual(ips, {"10.0.0.2", "10.0.0.3"})
@@ -120,11 +122,9 @@ class ClientInfoTests(unittest.TestCase):
             lease_lookup=lambda _ip: None,
         )
         resolver.observe("10.0.0.1", user_agent="Android/Chrome")
-        for _ in range(30):
-            if resolver.is_enriched("10.0.0.1", user_agent="Android/Chrome"):
-                break
-            time.sleep(0.01)
-        self.assertTrue(resolver.is_enriched("10.0.0.1", user_agent="Android/Chrome"))
+        self.assertTrue(
+            wait_until(lambda: resolver.is_enriched("10.0.0.1", user_agent="Android/Chrome"))
+        )
 
         resolver.observe("10.0.0.2", user_agent="iPhone/Safari")
         # Touching 10.0.0.1 moves it to MRU so adding 10.0.0.3 evicts 10.0.0.2 instead.

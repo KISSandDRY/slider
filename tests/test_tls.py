@@ -93,7 +93,9 @@ class TlsTests(unittest.TestCase):
         )
         server = create_server(cfg, backend, ssl_context=tls_cfg.create_ssl_context())
         port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
         thread.start()
 
         client_ssl = ssl.create_default_context()

@@ -323,6 +323,111 @@ class HotspotTests(unittest.TestCase):
             self.assertEqual(sh_starts[0][1], "secretpassword\n")
             self.assertTrue(session.stop())
 
+    def test_hotspot_error_paths_and_logging_helper(self) -> None:
+        from slider.hotspot import start_hotspot_with_logging
+
+        # Unsupported platforms & password edge cases
+        mac_res = HotspotSession(platform="darwin", password="secretpassword").start()
+        self.assertFalse(mac_res.started)
+        self.assertIn("darwin", mac_res.reason)
+
+        bsd_res = HotspotSession(platform="freebsd", password="secretpassword").start()
+        self.assertFalse(bsd_res.started)
+
+        with patch("slider.hotspot.detect_linux_default_interface", return_value="eth0"):
+            long_pw = HotspotSession(
+                platform="linux",
+                password="x" * 64,
+                which=lambda n: f"/usr/bin/{n}",
+                run=lambda *_a, **_kw: SimpleNamespace(
+                    returncode=0, stdout="wlan0:wifi:disconnected\n", stderr=""
+                ),
+            ).start()
+            self.assertFalse(long_pw.started)
+            self.assertIn("8-63", long_pw.reason)
+
+            ctrl_pw = HotspotSession(
+                platform="linux",
+                password="valid\npass123",
+                which=lambda n: f"/usr/bin/{n}",
+                run=lambda *_a, **_kw: SimpleNamespace(
+                    returncode=0, stdout="wlan0:wifi:disconnected\n", stderr=""
+                ),
+            ).start()
+            self.assertFalse(ctrl_pw.started)
+
+        # Linux missing nmcli, missing wifi interface, missing privilege helper
+        no_nm = HotspotSession(
+            platform="linux", password="secretpassword", which=lambda _n: None
+        ).start()
+        self.assertFalse(no_nm.started)
+        self.assertIn("nmcli", no_nm.reason)
+
+        no_wifi = HotspotSession(
+            platform="linux",
+            password="secretpassword",
+            which=lambda n: f"/usr/bin/{n}",
+            run=lambda *_a, **_kw: SimpleNamespace(
+                returncode=0, stdout="eth0:ethernet:connected\n", stderr=""
+            ),
+        ).start()
+        self.assertFalse(no_wifi.started)
+        self.assertIn("No Wi-Fi adapter", no_wifi.reason)
+
+        with patch("slider.hotspot.detect_linux_default_interface", return_value="eth0"):
+            no_priv = HotspotSession(
+                platform="linux",
+                password="secretpassword",
+                which=lambda n: "/usr/bin/nmcli" if n == "nmcli" else ("/bin/sh" if n == "sh" else None),
+                run=lambda *_a, **_kw: SimpleNamespace(
+                    returncode=0, stdout="wlan0:wifi:disconnected\n", stderr=""
+                ),
+                is_root=False,
+                has_gui=False,
+            ).start()
+        self.assertFalse(no_priv.started)
+        self.assertIn("Polkit", no_priv.reason)
+
+        # Windows missing PowerShell, ERROR output, and stop failure
+        win_missing = HotspotSession(
+            platform="win32", password="secretpassword", which=lambda _n: None
+        ).start()
+        self.assertFalse(win_missing.started)
+
+        win_err = HotspotSession(
+            platform="win32",
+            password="secretpassword",
+            which=lambda n: "powershell.exe" if "powershell" in n else None,
+            run=lambda *_a, **_kw: SimpleNamespace(
+                returncode=1, stdout="ERROR:No active Wi-Fi\n", stderr=""
+            ),
+        ).start()
+        self.assertFalse(win_err.started)
+        self.assertIn("No active Wi-Fi", win_err.reason)
+
+        # start_hotspot_with_logging logs both failure and success cleanly
+        failed_res = start_hotspot_with_logging(HotspotSession(platform="freebsd"))
+        self.assertFalse(failed_res.started)
+
+        from slider.hotspot import HotspotStartResult
+
+        ok_session = HotspotSession(platform="linux", ssid="Demo", password="secretpassword")
+        with patch.object(
+            ok_session,
+            "start",
+            return_value=HotspotStartResult(
+                started=True,
+                ssid="Demo",
+                password="secretpassword",
+                ap_iface="slider-ap0",
+                ap_ip="10.42.0.1",
+                passthrough=True,
+                reason="ok",
+            ),
+        ):
+            ok_res = start_hotspot_with_logging(ok_session)
+            self.assertTrue(ok_res.started)
+
 
 if __name__ == "__main__":
     unittest.main()

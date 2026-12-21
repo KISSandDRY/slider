@@ -222,7 +222,7 @@ class StateAndServerHardeningTests(unittest.TestCase):
             lock_ip=False,
         )
         srv = create_server(cfg, MockBackend())
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         t.start()
         try:
             port = srv.server_address[1]
@@ -905,7 +905,7 @@ assert.equal(listEl.childNodes[0].dataset.clientIp, "192.168.1.20");
             enable_preview=False,
         )
         srv = create_server(cfg, MockBackend())
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         t.start()
         try:
             port = srv.server_address[1]

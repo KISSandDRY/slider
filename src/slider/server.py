@@ -30,6 +30,7 @@ from ._security import (
 )
 from .admin_routes import handle_admin_get, handle_admin_post
 from .backends.base import BackendError, InputBackend
+from .client_info import ClientResolver
 from .config import RANDOM_PORT_MAX, RANDOM_PORT_MIN, RemoteConfig
 from .log_buffer import LogBufferHandler
 from .presentation import DeckError, PresentationState
@@ -1105,6 +1106,7 @@ def create_server(
     *,
     on_client_locked: Callable[[str], None] | None = None,
     on_shutdown_requested: Callable[[], None] | None = None,
+    client_resolver: ClientResolver | None = None,
     presentation: PresentationState | None = None,
     window_inspector: WindowInspector | None = None,
     preview_cache: PreviewCache | None = None,
@@ -1121,6 +1123,7 @@ def create_server(
         backend=backend,
         on_client_locked=on_client_locked,
         on_shutdown_requested=on_shutdown_requested,
+        client_resolver=client_resolver or ClientResolver(),
         presentation=presentation,
         window_inspector=window_inspector or WindowInspector(),
         preview_cache=preview_cache,

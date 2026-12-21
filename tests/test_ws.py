@@ -102,7 +102,9 @@ class WebSocketTests(unittest.TestCase):
         cfg = RemoteConfig(host="127.0.0.1", port=0, token=token, mode="remote", lock_ip=False)
         server = create_server(cfg, backend)
         port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
         thread.start()
 
         try:
@@ -270,7 +272,9 @@ class WebSocketTests(unittest.TestCase):
             title="Editor", app_id="code", icon_key="editor", source="test"
         )
         port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
         thread.start()
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=3) as ws:
