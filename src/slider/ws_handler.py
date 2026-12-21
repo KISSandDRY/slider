@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable
 import contextlib
 from http import HTTPStatus
 import json
 import logging
+import math
 import socket
 import ssl
 import threading
@@ -15,7 +17,9 @@ from typing import TYPE_CHECKING, Any, TypeGuard
 
 from ._security import MAX_TYPE_TEXT_LEN, sanitize_terminal_text
 from .backends.base import BackendError
+from .presence import MAX_WS_PREVIEW_QUEUE
 from .ws import (
+    OP_BINARY,
     OP_CLOSE,
     OP_PING,
     OP_PONG,
@@ -70,7 +74,7 @@ def _dispatch_ws_annotation(
             )
             return True
         if kind == "an":
-            state.handle_annotation_action(msg, client_ip=client_ip)
+            state.handle_annotation_action(msg, client_ip=client_ip, need_snapshot=False)
             return True
     except ValueError as exc:
         send_json({"t": "err", "error": str(exc)})
@@ -117,6 +121,7 @@ def _dispatch_ws_mouse(
             phase in ("begin", "update", "end")
             and not isinstance(raw_scale, bool)
             and isinstance(raw_scale, int | float)
+            and math.isfinite(float(raw_scale))
         ):
             state.pinch_zoom(phase, float(raw_scale), client_ip=client_ip, user_agent=user_agent)
         return True
@@ -218,11 +223,9 @@ def _process_ws_text_payload(
             sanitize_terminal_text(str(kind or "")),
             len(payload),
         )
-    is_active_laser = kind == "lz" and bool(msg.get("active", False))
-    is_active_pinch = kind == "zp" and str(msg.get("phase", "")) != "end"
-    if (
-        kind in ("m", "s", "c", "md", "z", "kt", "kk", "an") or is_active_laser or is_active_pinch
-    ) and state.is_client_muted(client_ip, cookie_header):
+    if kind in ("m", "s", "c", "md", "mu", "z", "zp", "kt", "kk", "an", "lz") and state.is_client_muted(
+        client_ip, cookie_header
+    ):
         now = time.monotonic()
         if now - last_mute_warn > 2.0 or kind in ("c", "md", "z", "kt", "kk", "an"):
             last_mute_warn = now
@@ -230,6 +233,82 @@ def _process_ws_text_payload(
         return last_mute_warn
     dispatch_ws_message(state, msg, client_ip, user_agent, send_json)
     return last_mute_warn
+
+
+def _drain_inline_previews(
+    preview_lock: threading.Lock,
+    preview_queue: deque[bytes],
+    send_frame: Callable[[int, bytes], None],
+) -> None:
+    while True:
+        with preview_lock:
+            if not preview_queue:
+                return
+            packet = preview_queue.popleft()
+        send_frame(OP_BINARY, packet)
+
+
+def _run_ws_frame_loop(
+    handler: RemoteRequestHandler,
+    *,
+    state: ServerState,
+    client_ip: str,
+    user_agent: str,
+    cookie_header: str,
+    is_tls: bool,
+    tls_preview_lock: threading.Lock,
+    tls_preview_queue: deque[bytes],
+    send_frame: Callable[[int, bytes], None],
+    send_json: Callable[[dict[str, Any]], None],
+) -> None:
+    last_mute_warn = 0.0
+    missed_pings = 0
+    last_activity = time.monotonic()
+    while not state.is_stopping():
+        if not state.is_ip_lock_allowed(client_ip):
+            with contextlib.suppress(OSError, ValueError):
+                send_frame(OP_CLOSE, b"")
+            return
+        if is_tls:
+            _drain_inline_previews(tls_preview_lock, tls_preview_queue, send_frame)
+            target_timeout = 0.08 if state.mode_snapshot.pointer_mode else 0.5
+            with contextlib.suppress(OSError):
+                handler.connection.settimeout(target_timeout)
+        try:
+            msg_frame = read_ws_frame(handler.rfile)
+        except TimeoutError:
+            if is_tls:
+                _drain_inline_previews(tls_preview_lock, tls_preview_queue, send_frame)
+                if (time.monotonic() - last_activity) < 45.0:
+                    continue
+            missed_pings += 1
+            if missed_pings >= 2:
+                return
+            last_activity = time.monotonic()
+            send_frame(OP_PING, b"hb")
+            continue
+        missed_pings = 0
+        last_activity = time.monotonic()
+        if msg_frame is None:
+            return
+        opcode, payload = msg_frame
+        if opcode == OP_CLOSE:
+            with contextlib.suppress(OSError, ValueError):
+                send_frame(OP_CLOSE, b"")
+            return
+        if opcode == OP_PING:
+            send_frame(OP_PONG, payload)
+            continue
+        if opcode == OP_TEXT:
+            last_mute_warn = _process_ws_text_payload(
+                state,
+                payload,
+                client_ip=client_ip,
+                user_agent=user_agent,
+                cookie_header=cookie_header,
+                last_mute_warn=last_mute_warn,
+                send_json=send_json,
+            )
 
 
 def handle_websocket(handler: RemoteRequestHandler) -> None:
@@ -242,8 +321,9 @@ def handle_websocket(handler: RemoteRequestHandler) -> None:
     user_agent = handler.headers.get("User-Agent", "")
     state = handler.server.state
     handler.close_connection = True
+    is_tls = isinstance(handler.connection, ssl.SSLSocket)
     with contextlib.suppress(OSError):
-        handler.connection.settimeout(45.0)
+        handler.connection.settimeout(0.1 if is_tls else 45.0)
         handler.connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
 
     try:
@@ -257,7 +337,6 @@ def handle_websocket(handler: RemoteRequestHandler) -> None:
         return
 
     send_lock = threading.Lock()
-    last_mute_warn = 0.0
     cookie_header = handler.headers.get("Cookie", "")
 
     def send_frame(opcode: int, payload: bytes = b"") -> None:
@@ -271,46 +350,41 @@ def handle_websocket(handler: RemoteRequestHandler) -> None:
     def send_json(data: dict[str, Any]) -> None:
         send_frame(OP_TEXT, json.dumps(data).encode("utf-8"))
 
-    state.register_ws(handler.connection, client_ip, send_frame=send_frame)
-    if state.config.pointer_mode:
+    # TLS SSLSockets are not thread-safe for concurrent SSL_read/SSL_write, so drain
+    # binary preview packets inline on the WS handler thread when TLS is active.
+    tls_preview_lock = threading.Lock()
+    tls_preview_queue: deque[bytes] = deque(maxlen=MAX_WS_PREVIEW_QUEUE)
+
+    def enqueue_tls_preview(packet: bytes) -> bool:
+        with tls_preview_lock:
+            tls_preview_queue.append(packet)
+        return True
+
+    if is_tls:
+        state.register_ws(handler.connection, client_ip, enqueue_preview=enqueue_tls_preview)
+    else:
+        state.register_ws(handler.connection, client_ip, send_frame=send_frame)
+
+    if state.mode_snapshot.pointer_mode:
         state.ensure_desktop_watcher()
     logger.info(
         "WebSocket connected from %s (%s)",
         client_ip,
         sanitize_terminal_text(user_agent) or "browser",
     )
-    missed_pings = 0
     try:
-        while not state.is_stopping():
-            try:
-                msg_frame = read_ws_frame(handler.rfile)
-            except TimeoutError:
-                missed_pings += 1
-                if missed_pings >= 2:
-                    break
-                send_frame(OP_PING, b"hb")
-                continue
-            missed_pings = 0
-            if msg_frame is None:
-                break
-            opcode, payload = msg_frame
-            if opcode == OP_CLOSE:
-                with contextlib.suppress(OSError, ValueError):
-                    send_frame(OP_CLOSE)
-                break
-            if opcode == OP_PING:
-                send_frame(OP_PONG, payload)
-                continue
-            if opcode == OP_TEXT:
-                last_mute_warn = _process_ws_text_payload(
-                    state,
-                    payload,
-                    client_ip=client_ip,
-                    user_agent=user_agent,
-                    cookie_header=cookie_header,
-                    last_mute_warn=last_mute_warn,
-                    send_json=send_json,
-                )
+        _run_ws_frame_loop(
+            handler,
+            state=state,
+            client_ip=client_ip,
+            user_agent=user_agent,
+            cookie_header=cookie_header,
+            is_tls=is_tls,
+            tls_preview_lock=tls_preview_lock,
+            tls_preview_queue=tls_preview_queue,
+            send_frame=send_frame,
+            send_json=send_json,
+        )
     except (
         WebSocketError,
         BrokenPipeError,

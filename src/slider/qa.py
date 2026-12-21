@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 import threading
@@ -15,6 +16,8 @@ MAX_QUESTION_LEN = 280
 MAX_AUTHOR_LEN = 40
 MAX_QUESTIONS = 150
 MAX_ACTIVE_PER_CLIENT = 5
+MAX_UPVOTES_PER_ITEM = 2048
+MAX_COOLDOWN_ENTRIES = 512
 SUBMIT_COOLDOWN_S = 10.0
 
 
@@ -49,7 +52,7 @@ class QaInbox:
         self._wall_clock = wall_clock
         self._enabled = bool(enabled)
         self._items: dict[str, _QaItem] = {}
-        self._last_submit_by_client: dict[str, float] = {}
+        self._last_submit_by_client: OrderedDict[str, float] = OrderedDict()
 
     @property
     def enabled(self) -> bool:
@@ -110,6 +113,15 @@ class QaInbox:
             )
             self._items[qid] = item
             self._last_submit_by_client[cid] = now
+            self._last_submit_by_client.move_to_end(cid)
+            if len(self._last_submit_by_client) > MAX_COOLDOWN_ENTRIES:
+                expired = [
+                    k for k, ts in self._last_submit_by_client.items() if (now - ts) >= SUBMIT_COOLDOWN_S
+                ]
+                for k in expired:
+                    self._last_submit_by_client.pop(k, None)
+                while len(self._last_submit_by_client) > MAX_COOLDOWN_ENTRIES:
+                    self._last_submit_by_client.popitem(last=False)
             return self._serialize_item(item, viewer_id=cid, include_client_id=False)
 
     def upvote(self, question_id: str, *, client_id: str) -> dict[str, Any]:
@@ -123,7 +135,7 @@ class QaInbox:
                 raise KeyError(f"Unknown question id: {question_id!r}")
             if cid in item.upvotes:
                 item.upvotes.discard(cid)
-            else:
+            elif len(item.upvotes) < MAX_UPVOTES_PER_ITEM:
                 item.upvotes.add(cid)
             return self._serialize_item(item, viewer_id=cid, include_client_id=False)
 
@@ -155,6 +167,7 @@ class QaInbox:
             if not answered_only:
                 removed = len(self._items)
                 self._items.clear()
+                self._last_submit_by_client.clear()
                 return removed
             to_drop = [qid for qid, it in self._items.items() if it.answered]
             for qid in to_drop:

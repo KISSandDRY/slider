@@ -29,7 +29,6 @@ _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 MAX_MOUSE_DELTA = 500
 MAX_SCROLL_DELTA = 20
 MAX_TYPE_TEXT_LEN = 1000
-MAX_KEY_COMBO_LEN = 6
 
 
 def const_eq(left: str, right: str) -> bool:
@@ -61,10 +60,13 @@ def sanitize_terminal_text(text: str) -> str:
 
 
 def mask_token_in_text(text: str, token: str) -> str:
-    """Replace any occurrences of ``/<token>`` in *text* with ``/<token>`` placeholder."""
+    """Replace any occurrences of ``/<token>`` (and bare long tokens) in *text*."""
     if not text or not token:
         return text
-    return text.replace(f"/{token}", "/<token>")
+    masked = text.replace(f"/{token}", "/<token>")
+    if len(token) >= 8 and token in masked:
+        masked = masked.replace(token, "<token>")
+    return masked
 
 
 class TokenRedactingFilter(logging.Filter):
@@ -72,9 +74,6 @@ class TokenRedactingFilter(logging.Filter):
 
     def __init__(self, token: str = "") -> None:
         super().__init__()
-        self._token = token
-
-    def set_token(self, token: str) -> None:
         self._token = token
 
     def filter(self, record: logging.LogRecord) -> bool:

@@ -55,7 +55,7 @@ class ClientAccessManager:
         self._admitted_ips: OrderedDict[str, None] = OrderedDict()
         self._client_cookies: OrderedDict[str, str] = OrderedDict()
         self._ip_to_cookie: dict[str, str] = {}
-        self._banned_client_cookies: set[str] = set()
+        self._banned_client_cookies: OrderedDict[str, str] = OrderedDict()
         self._authorized_client_cookie: str | None = None
         self._authorized_mac: str = ""
         self._admin_client_cookie: str | None = None
@@ -161,14 +161,7 @@ class ClientAccessManager:
             and candidate_mac == self._authorized_mac
             and self.authorized_ip
             and self.authorized_ip != client_ip
-        )
-        matches_admin_mac = bool(
-            matched_cookie is None
-            and candidate_mac
-            and self._admin_mac
-            and candidate_mac == self._admin_mac
-            and self._admin_policy.admin_ip
-            and self._admin_policy.admin_ip != client_ip
+            and not self._presence.is_online(self.authorized_ip)
         )
 
         roamed_from_ip: str | None = None
@@ -178,9 +171,6 @@ class ClientAccessManager:
             roam_reason = "session cookie"
         elif matches_auth_mac and self.authorized_ip:
             roamed_from_ip = self.authorized_ip
-            roam_reason = "MAC address"
-        elif matches_admin_mac and self._admin_policy.admin_ip:
-            roamed_from_ip = self._admin_policy.admin_ip
             roam_reason = "MAC address"
 
         if roamed_from_ip is None:
@@ -200,9 +190,12 @@ class ClientAccessManager:
                 self._authorized_mac = candidate_mac
             migrated_lock = True
 
+        # Admin role migration requires the HttpOnly session cookie (never MAC-only).
         migrated_admin = False
-        if self._config.admin_mode == "first" and (
-            matches_admin_cookie or matches_admin_mac or self._admin_policy.admin_ip == roamed_from_ip
+        if (
+            matched_cookie is not None
+            and self._config.admin_mode == "first"
+            and (matches_admin_cookie or self._admin_policy.admin_ip == roamed_from_ip)
         ):
             self._admin_policy.admin_ip = client_ip
             self._muted_ips.discard(client_ip)
@@ -211,12 +204,26 @@ class ClientAccessManager:
             migrated_admin = True
 
         carried_cookie = matched_cookie
-        if carried_cookie is not None:
-            if self._ip_to_cookie.get(roamed_from_ip) == carried_cookie:
-                self._ip_to_cookie.pop(roamed_from_ip, None)
-        else:
-            carried_cookie = self._ip_to_cookie.pop(roamed_from_ip, None)
+        if carried_cookie is not None and self._ip_to_cookie.get(roamed_from_ip) == carried_cookie:
+            self._ip_to_cookie.pop(roamed_from_ip, None)
         return roamed_from_ip, roam_reason, migrated_lock, migrated_admin, carried_cookie, False
+
+    def _bind_admitted_session_locked(
+        self,
+        client_ip: str,
+        *,
+        matched_cookie: str | None,
+        candidate_mac: str,
+    ) -> None:
+        bound_tok = self._bind_client_cookie_locked(client_ip, existing_cookie=matched_cookie)
+        if self.authorized_ip == client_ip:
+            self._authorized_client_cookie = bound_tok
+            if candidate_mac:
+                self._authorized_mac = candidate_mac
+        if self._config.admin_mode == "first" and self._admin_policy.admin_ip == client_ip:
+            self._admin_client_cookie = bound_tok
+            if candidate_mac:
+                self._admin_mac = candidate_mac
 
     def _admit_locked(
         self,
@@ -254,6 +261,14 @@ class ClientAccessManager:
             if roamed_from_ip is not None:
                 already_admitted = True
 
+        newly_locked = False
+        if self._config.lock_ip and not is_host_client:
+            if self.authorized_ip is None:
+                self.authorized_ip = client_ip
+                newly_locked = True
+            if client_ip != self.authorized_ip:
+                return False, False, False, False, False, None, "", False, False
+
         can_claim_first_admin = (
             self._config.admin_mode == "first"
             and not is_host_client
@@ -262,19 +277,13 @@ class ClientAccessManager:
         muted_by_policy = False
         if not already_admitted and not is_host_client and not can_claim_first_admin and not trusted:
             if self.join_policy == "reject":
+                if newly_locked:
+                    self.authorized_ip = None
                 return False, False, False, False, False, None, "", False, False
             if self.join_policy == "muted":
                 self._muted_ips.add(client_ip)
                 self._unmuted_ips.discard(client_ip)
                 muted_by_policy = True
-
-        newly_locked = False
-        if self._config.lock_ip and not is_host_client:
-            if self.authorized_ip is None:
-                self.authorized_ip = client_ip
-                newly_locked = True
-            if client_ip != self.authorized_ip:
-                return False, False, False, False, False, None, "", False, False
 
         self._admitted_ips[client_ip] = None
         self._admitted_ips.move_to_end(client_ip)
@@ -288,15 +297,9 @@ class ClientAccessManager:
             assigned_admin = True
 
         if not is_host_client:
-            bound_tok = self._bind_client_cookie_locked(client_ip, existing_cookie=matched_cookie)
-            if self.authorized_ip == client_ip:
-                self._authorized_client_cookie = bound_tok
-                if candidate_mac:
-                    self._authorized_mac = candidate_mac
-            if self._config.admin_mode == "first" and self._admin_policy.admin_ip == client_ip:
-                self._admin_client_cookie = bound_tok
-                if candidate_mac:
-                    self._admin_mac = candidate_mac
+            self._bind_admitted_session_locked(
+                client_ip, matched_cookie=matched_cookie, candidate_mac=candidate_mac
+            )
 
         return (
             True,
@@ -338,11 +341,18 @@ class ClientAccessManager:
                 return False
             already_admitted = client_ip in self._admitted_ips
             policy = self.join_policy
+            needs_mac_probe = (
+                not already_admitted
+                or (self.authorized_ip == client_ip and not self._authorized_mac)
+                or (
+                    self._config.admin_mode == "first"
+                    and self._admin_policy.admin_ip == client_ip
+                    and not self._admin_mac
+                )
+            )
 
         candidate_mac = ""
-        if not is_host_client and (
-            not already_admitted or not self._authorized_mac or not self._admin_mac
-        ):
+        if not is_host_client and needs_mac_probe:
             candidate_mac = self._normalize_roam_mac(self._client_resolver.resolve_mac_quick(client_ip))
 
         trusted = (
@@ -490,13 +500,21 @@ class ClientAccessManager:
                 revoked_cookie = self._ip_to_cookie.pop(ip, None)
                 if revoked_cookie:
                     self._client_cookies.pop(revoked_cookie, None)
-                    self._banned_client_cookies.add(revoked_cookie)
+                    self._banned_client_cookies[revoked_cookie] = ip
+                    self._banned_client_cookies.move_to_end(revoked_cookie)
+                    while len(self._banned_client_cookies) > MAX_ADMITTED_IPS:
+                        self._banned_client_cookies.popitem(last=False)
                 if self.authorized_ip == ip:
                     self.authorized_ip = None
                     self._authorized_client_cookie = None
                     self._authorized_mac = ""
             else:
                 self._banned_ips.discard(ip)
+                stale_cookies = [
+                    tok for tok, owner_ip in self._banned_client_cookies.items() if owner_ip == ip
+                ]
+                for tok in stale_cookies:
+                    self._banned_client_cookies.pop(tok, None)
         if banned:
             self._presence.drop_ws_for_ip(ip)
             self._presence.drop_sse_for_ip(ip)
@@ -548,13 +566,34 @@ class ClientAccessManager:
         self._on_notify()
         return cleaned
 
+    def is_ip_lock_allowed(self, client_ip: str) -> bool:
+        """Return True when *client_ip* is allowed under the current IP-lock state."""
+        if self._is_local_host(client_ip):
+            return True
+        with self._ip_lock:
+            if client_ip in self._banned_ips:
+                return False
+            if not self._config.lock_ip or self.authorized_ip is None:
+                return True
+            return client_ip == self.authorized_ip
+
     def set_lock_ip(self, locked: bool) -> bool:
+        evict_ips: list[str] = []
         with self._ip_lock:
             self._config.lock_ip = bool(locked)
             if not locked:
                 self.authorized_ip = None
                 self._authorized_client_cookie = None
                 self._authorized_mac = ""
+            elif self.authorized_ip is not None:
+                evict_ips = [
+                    ip
+                    for ip in self._admitted_ips
+                    if ip != self.authorized_ip and not self._is_local_host(ip)
+                ]
+        for ip in evict_ips:
+            self._presence.drop_ws_for_ip(ip)
+            self._presence.drop_sse_for_ip(ip)
         logger.info("IP lock %s by admin", "enabled" if locked else "disabled (multi-device)")
         self._on_notify()
         return bool(locked)
@@ -658,6 +697,10 @@ class ClientAccessManager:
             self._admin_mac = target_mac
         logger.info("Admin role transferred from %s to %s", prev or "none", ip)
         self._on_notify()
+
+    def has_muted_clients(self) -> bool:
+        with self._ip_lock:
+            return bool(self.clients_muted or self._muted_ips)
 
     def snapshot_moderation(
         self,

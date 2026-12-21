@@ -88,6 +88,24 @@ class _WsPreviewSender:
             self._cond.notify_all()
 
 
+class _InlinePreviewTarget:
+    """Adapter wrapping a caller-owned single-threaded preview enqueue callback (e.g. TLS WS)."""
+
+    __slots__ = ("_closed", "_enqueue")
+
+    def __init__(self, enqueue: Callable[[bytes], bool]) -> None:
+        self._enqueue = enqueue
+        self._closed = False
+
+    def enqueue(self, packet: bytes) -> bool:
+        if self._closed:
+            return False
+        return self._enqueue(packet)
+
+    def close(self) -> None:
+        self._closed = True
+
+
 class PresenceHub:
     """Thread-safe registry for WebSocket sockets, SSE streams, and recent HTTP presence."""
 
@@ -101,7 +119,7 @@ class PresenceHub:
         self._on_client_offline = on_client_offline
         self._ws_lock = threading.Lock()
         self._ws_sockets: dict[socket.socket, str] = {}
-        self._ws_frame_senders: dict[socket.socket, _WsPreviewSender] = {}
+        self._ws_frame_senders: dict[socket.socket, _WsPreviewSender | _InlinePreviewTarget] = {}
         self._sse_clients: dict[int, str] = {}
         self._sse_entries: dict[int, tuple[Subscription, socket.socket | None]] = {}
         self._stream_started_seq: dict[int, int] = {}
@@ -161,6 +179,12 @@ class PresenceHub:
                 self._mark_left_locked(ip)
         return socket_live | http_live
 
+    def is_online(self, ip: str) -> bool:
+        if not ip:
+            return False
+        with self._ws_lock:
+            return ip in self.live_ips_locked()
+
     def is_ip_left_or_unknown(self, ip: str) -> tuple[bool, bool]:
         with self._ws_lock:
             live_ips = self.live_ips_locked()
@@ -211,13 +235,17 @@ class PresenceHub:
         sock: socket.socket,
         client_ip: str = "",
         send_frame: Callable[[int, bytes], None] | None = None,
+        enqueue_preview: Callable[[bytes], bool] | None = None,
     ) -> None:
-        prev_sender: _WsPreviewSender | None = None
+        prev_sender: _WsPreviewSender | _InlinePreviewTarget | None = None
         with self._ws_lock:
             self._ws_sockets[sock] = client_ip
             self._presence_seq += 1
             self._stream_started_seq[id(sock)] = self._presence_seq
-            if send_frame is not None:
+            if enqueue_preview is not None:
+                prev_sender = self._ws_frame_senders.get(sock)
+                self._ws_frame_senders[sock] = _InlinePreviewTarget(enqueue_preview)
+            elif send_frame is not None:
                 prev_sender = self._ws_frame_senders.get(sock)
                 self._ws_frame_senders[sock] = _WsPreviewSender(send_frame)
             if client_ip:
@@ -280,10 +308,9 @@ class PresenceHub:
         with self._ws_lock:
             victims = [sock for sock, s_ip in self._ws_sockets.items() if s_ip == target_ip]
         for sock in victims:
+            # Shutdown only (do not close from another thread); the owning WS handler closes it.
             with contextlib.suppress(OSError):
                 sock.shutdown(socket.SHUT_RDWR)
-            with contextlib.suppress(OSError):
-                sock.close()
         return len(victims)
 
     def drop_sse_for_ip(self, target_ip: str) -> int:
@@ -298,8 +325,6 @@ class PresenceHub:
             if sock is not None:
                 with contextlib.suppress(OSError):
                     sock.shutdown(socket.SHUT_RDWR)
-                with contextlib.suppress(OSError):
-                    sock.close()
         return len(victims)
 
     def close(self) -> None:
@@ -321,10 +346,6 @@ class PresenceHub:
             if sock is not None:
                 with contextlib.suppress(OSError):
                     sock.shutdown(socket.SHUT_RDWR)
-                with contextlib.suppress(OSError):
-                    sock.close()
         for sock in sockets:
             with contextlib.suppress(OSError):
                 sock.shutdown(socket.SHUT_RDWR)
-            with contextlib.suppress(OSError):
-                sock.close()

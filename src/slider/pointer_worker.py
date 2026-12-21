@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 import contextlib
 import logging
+import math
 import threading
 
 from ._security import MAX_MOUSE_DELTA, MAX_SCROLL_DELTA
@@ -146,52 +147,62 @@ class PointerCoalescer:
         with self._input_lock:
             self._flush_pending_locked()
             self._backend.mouse_down(button)
-        with self._held_lock:
-            self._held_buttons.setdefault(client_ip, set()).add(button)
+            with self._held_lock:
+                self._held_buttons.setdefault(client_ip, set()).add(button)
         self._on_activity()
         self._client_resolver.observe(client_ip, user_agent=user_agent, action_id=f"mouse:down:{button}")
 
-    def mouse_up(self, button: str, *, client_ip: str = "unknown", user_agent: str = "") -> None:
+    def mouse_up(
+        self,
+        button: str,
+        *,
+        client_ip: str = "unknown",
+        user_agent: str = "",
+        require_held: bool = False,
+    ) -> None:
         with self._input_lock:
+            with self._held_lock:
+                held = self._held_buttons.get(client_ip)
+                was_held = bool(held is not None and button in held)
+                if require_held and not was_held:
+                    return
+                if held is not None:
+                    held.discard(button)
+                    if not held:
+                        self._held_buttons.pop(client_ip, None)
             self._flush_pending_locked()
             self._backend.mouse_up(button)
-        with self._held_lock:
-            held = self._held_buttons.get(client_ip)
-            if held is not None:
-                held.discard(button)
-                if not held:
-                    self._held_buttons.pop(client_ip, None)
         self._on_activity()
         self._client_resolver.touch_fast(client_ip, action_id=f"mouse:up:{button}")
         self._on_delayed_preview()
 
     def release_held_buttons(self, client_ip: str | None = None) -> int:
         """Release any mouse buttons or active pinch gestures held by *client_ip* (or all)."""
-        to_release: list[str] = []
-        end_pinch = False
-        with self._held_lock:
-            if client_ip is None:
-                for btns in self._held_buttons.values():
-                    to_release.extend(btns)
-                self._held_buttons.clear()
-                if self._pinch_owner is not None:
-                    self._pinch_owner = None
-                    end_pinch = True
-            else:
-                btns = self._held_buttons.pop(client_ip, set())
-                to_release.extend(btns)
-                if self._pinch_owner == client_ip:
-                    self._pinch_owner = None
-                    end_pinch = True
         released = 0
-        for btn in to_release:
-            with contextlib.suppress(BackendError, OSError):
-                with self._input_lock:
+        with self._input_lock:
+            to_release: list[str] = []
+            end_pinch = False
+            with self._held_lock:
+                if client_ip is None:
+                    for btns in self._held_buttons.values():
+                        to_release.extend(btns)
+                    self._held_buttons.clear()
+                    if self._pinch_owner is not None:
+                        self._pinch_owner = None
+                        end_pinch = True
+                else:
+                    btns = self._held_buttons.pop(client_ip, set())
+                    to_release.extend(btns)
+                    if self._pinch_owner == client_ip:
+                        self._pinch_owner = None
+                        end_pinch = True
+            for btn in to_release:
+                with contextlib.suppress(BackendError, OSError):
                     self._backend.mouse_up(btn)
-                released += 1
-        if end_pinch:
-            with contextlib.suppress(BackendError, OSError), self._input_lock:
-                self._backend.pinch_zoom("end", 1.0)
+                    released += 1
+            if end_pinch:
+                with contextlib.suppress(BackendError, OSError):
+                    self._backend.pinch_zoom("end", 1.0)
         return released
 
     def scroll(self, dy: int, dx: int = 0, *, client_ip: str = "unknown") -> None:
@@ -212,20 +223,31 @@ class PointerCoalescer:
         self._on_delayed_preview()
 
     def pinch_zoom(
-        self, phase: str, scale: float = 1.0, *, client_ip: str = "unknown", user_agent: str = ""
+        self,
+        phase: str,
+        scale: float = 1.0,
+        *,
+        client_ip: str = "unknown",
+        user_agent: str = "",
+        require_owner: bool = False,
     ) -> None:
         if phase not in ("begin", "update", "end"):
             raise BackendError(f"Unsupported pinch phase: {phase!r}")
-        clamped = min(5.0, max(0.2, float(scale)))
+        raw_f = float(scale)
+        if not math.isfinite(raw_f):
+            raise BackendError(f"Pinch scale must be finite, got {scale!r}")
+        clamped = min(5.0, max(0.2, raw_f))
         with self._input_lock:
+            with self._held_lock:
+                if require_owner and self._pinch_owner != client_ip:
+                    return
+                if phase == "end":
+                    if self._pinch_owner == client_ip:
+                        self._pinch_owner = None
+                else:
+                    self._pinch_owner = client_ip
             self._flush_pending_locked()
             self._backend.pinch_zoom(phase, clamped)
-        with self._held_lock:
-            if phase == "end":
-                if self._pinch_owner == client_ip:
-                    self._pinch_owner = None
-            else:
-                self._pinch_owner = client_ip
         self._on_activity()
         self._client_resolver.touch_fast(client_ip, action_id="mouse:pinch")
         if phase == "end":

@@ -17,7 +17,7 @@ from . import format_version
 from ._security import format_host_for_url, mask_token_in_text
 from .backends import BackendError, create_backend
 from .cli_args import build_parser
-from .cli_doctor import collect_doctor_report, create_debug_bundle, debug_bundle_main, run_doctor
+from .cli_doctor import create_debug_bundle, debug_bundle_main, run_doctor
 from .config import DEFAULT_HOST, DEFAULT_PORT, ConfigError, RemoteConfig, build_config
 from .ctl import CONTROL_SUBCOMMANDS, ctl_main, launch_background_server
 from .firewall import TemporaryFirewallPort, configure_server_firewall
@@ -41,7 +41,6 @@ from .window_info import WindowInspector
 
 __all__ = [
     "build_parser",
-    "collect_doctor_report",
     "create_debug_bundle",
     "main",
     "run_doctor",
@@ -136,7 +135,7 @@ def _setup_optional_hotspot(
     }
     next_ip = hs_res.ap_ip or display_ip
     fw_iface = hs_res.ap_iface or None
-    if not use_tui:
+    if not use_tui and not getattr(args, "daemon_child", False):
         print(f"Hotspot active SSID: {hs_res.ssid!r} | Password: {hs_res.password!r} | AP IP: {next_ip}")
         if not args.no_qr and hs_res.ssid:
             wifi_qr = render_terminal_qr(format_wifi_qr_payload(hs_res.ssid, hs_res.password))
@@ -193,16 +192,17 @@ def _run_foreground_interface(
             server_thread.join(timeout=2.0)
         return
 
-    _print_plain_banner(
-        config=config,
-        backend_name=backend_name,
-        url=url,
-        mdns_url=server.state.mdns_url,
-        display_ip=display_ip,
-        tls_session=tls_session,
-        hotspot_active=hotspot_active,
-        no_qr=bool(args.no_qr),
-    )
+    if not getattr(args, "daemon_child", False):
+        _print_plain_banner(
+            config=config,
+            backend_name=backend_name,
+            url=url,
+            mdns_url=server.state.mdns_url,
+            display_ip=display_ip,
+            tls_session=tls_session,
+            hotspot_active=hotspot_active,
+            no_qr=bool(args.no_qr),
+        )
     if args.tray:
         run_server_with_tray(server, remote_url=url)
     else:
@@ -375,6 +375,8 @@ def _main_with_parsed_args(
         backend = create_backend(config.backend, auto_ydotoold=config.auto_ydotoold)
         backend.start()
     except BackendError as exc:
+        if deck is not None:
+            deck.close()
         logger.error("Backend error: %s", exc)
         print(f"Backend error: {exc}", file=sys.stderr)
         return 1

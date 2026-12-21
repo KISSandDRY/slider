@@ -100,7 +100,10 @@ class ScreenOverlayController:
         self._backend_name = "disabled" if not self._enabled else "idle"
         self._failed = False
         self._started = False
+        self._last_pushed_strokes_ver: int = -1
+        self._last_snapshot_strokes: list[dict[str, Any]] = []
         self._pending_snapshot: dict[str, Any] | None = None
+        self._pending_laser: tuple[dict[str, Any], int] | None = None
         self._worker: threading.Thread | None = None
 
     @property
@@ -108,9 +111,9 @@ class ScreenOverlayController:
         return self._enabled
 
     @property
-    def active(self) -> bool:
+    def can_render(self) -> bool:
         with self._lock:
-            return self._backend is not None and not self._stop_event.is_set()
+            return self._enabled and not self._failed and not self._stop_event.is_set()
 
     def status_dict(self) -> dict[str, Any]:
         with self._lock:
@@ -126,27 +129,48 @@ class ScreenOverlayController:
         laser = snapshot.get("laser") or {}
         return bool(laser.get("active") or snapshot.get("strokes"))
 
+    def _start_worker_if_needed_locked(self) -> threading.Thread | None:
+        if self._started:
+            return None
+        self._started = True
+        worker = threading.Thread(
+            target=self._run_worker,
+            name="slider-overlay-worker",
+            daemon=True,
+        )
+        self._worker = worker
+        return worker
+
     def push_snapshot(self, snapshot: dict[str, Any]) -> None:
         """Schedule a coalesced render update; starts the native overlay lazily on first ink/laser."""
         if not self._enabled or self._stop_event.is_set():
             return
+        worker: threading.Thread | None = None
         with self._lock:
             if self._failed:
                 return
             if not self._started and not self._snapshot_has_content(snapshot):
                 return
             self._pending_snapshot = snapshot
-            start_worker = False
-            if not self._started:
-                self._started = True
-                start_worker = True
-        if start_worker:
-            worker = threading.Thread(
-                target=self._run_worker,
-                name="slider-overlay-worker",
-                daemon=True,
-            )
-            self._worker = worker
+            self._pending_laser = None
+            worker = self._start_worker_if_needed_locked()
+        if worker is not None:
+            worker.start()
+        self._wakeup.set()
+
+    def push_laser(self, laser: dict[str, Any], *, strokes_version: int = 0) -> None:
+        """Schedule a lightweight 60 Hz laser-only update without deep-copying stroke lists."""
+        if not self._enabled or self._stop_event.is_set():
+            return
+        worker: threading.Thread | None = None
+        with self._lock:
+            if self._failed:
+                return
+            if not self._started and not laser.get("active"):
+                return
+            self._pending_laser = (dict(laser), strokes_version)
+            worker = self._start_worker_if_needed_locked()
+        if worker is not None:
             worker.start()
         self._wakeup.set()
 
@@ -191,8 +215,10 @@ class ScreenOverlayController:
                     break
                 with self._lock:
                     snap = self._pending_snapshot
+                    laser_req = self._pending_laser
                     self._pending_snapshot = None
-                if snap is None:
+                    self._pending_laser = None
+                if snap is None and laser_req is None:
                     continue
                 backend = self._ensure_backend_started()
                 if backend is None:
@@ -205,8 +231,28 @@ class ScreenOverlayController:
                     if self._pending_snapshot is not None:
                         snap = self._pending_snapshot
                         self._pending_snapshot = None
+                    if self._pending_laser is not None:
+                        laser_req = self._pending_laser
+                        self._pending_laser = None
                 try:
-                    backend.push_state(snap)
+                    if snap is not None:
+                        if laser_req is not None:
+                            snap = {**snap, "laser": laser_req[0]}
+                        self._last_snapshot_strokes = list(snap.get("strokes") or [])
+                        self._last_pushed_strokes_ver = int(snap.get("strokes_version", -1))
+                        backend.push_state(snap)
+                    elif laser_req is not None:
+                        laser_data, s_ver = laser_req
+                        push_laser_fn = getattr(backend, "push_laser", None)
+                        if callable(push_laser_fn) and (
+                            self._last_pushed_strokes_ver == s_ver
+                            or (self._last_pushed_strokes_ver == -1 and s_ver == 0)
+                        ):
+                            push_laser_fn(laser_data)
+                        else:
+                            backend.push_state(
+                                {"strokes": self._last_snapshot_strokes, "laser": laser_data}
+                            )
                     last_push = time.monotonic()
                 except Exception as exc:
                     logger.debug("Desktop overlay frame push failed: %s", exc)

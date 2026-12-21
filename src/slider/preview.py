@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+import ctypes
 from dataclasses import dataclass
 import functools
 import io
@@ -151,6 +152,63 @@ def _configure_win32_gdi_apis(user32: Any, gdi32: Any) -> None:
     gdi32.DeleteDC.restype = wintypes.BOOL
 
 
+class _WinPoint(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_int32), ("y", ctypes.c_int32)]
+
+
+class _WinRect(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_int32),
+        ("top", ctypes.c_int32),
+        ("right", ctypes.c_int32),
+        ("bottom", ctypes.c_int32),
+    ]
+
+
+class _WinMonitorInfo(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_uint32),
+        ("rcMonitor", _WinRect),
+        ("rcWork", _WinRect),
+        ("dwFlags", ctypes.c_uint32),
+    ]
+
+
+class _WinCursorInfo(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("hCursor", ctypes.c_void_p),
+        ("ptScreenPos", _WinPoint),
+    ]
+
+
+class _WinIconInfo(ctypes.Structure):
+    _fields_ = [
+        ("fIcon", ctypes.c_int32),
+        ("xHotspot", ctypes.c_uint32),
+        ("yHotspot", ctypes.c_uint32),
+        ("hbmMask", ctypes.c_void_p),
+        ("hbmColor", ctypes.c_void_p),
+    ]
+
+
+class _WinBitmapInfoHeader(ctypes.Structure):
+    _fields_ = [
+        ("biSize", ctypes.c_uint32),
+        ("biWidth", ctypes.c_int32),
+        ("biHeight", ctypes.c_int32),
+        ("biPlanes", ctypes.c_uint16),
+        ("biBitCount", ctypes.c_uint16),
+        ("biCompression", ctypes.c_uint32),
+        ("biSizeImage", ctypes.c_uint32),
+        ("biXPelsPerMeter", ctypes.c_int32),
+        ("biYPelsPerMeter", ctypes.c_int32),
+        ("biClrUsed", ctypes.c_uint32),
+        ("biClrImportant", ctypes.c_uint32),
+    ]
+
+
 def _resolve_win32_capture_rect(
     user32: Any,
     window: WindowInfo,
@@ -158,41 +216,20 @@ def _resolve_win32_capture_rect(
     full_screen: bool,
 ) -> tuple[int, int, int, int] | None:
     """Resolve ``(left, top, width, height)`` for either the full active monitor or foreground window."""
-    import ctypes
     from ctypes import wintypes
 
     if full_screen:
-
-        class _WPoint(ctypes.Structure):
-            _fields_ = [("x", ctypes.c_int32), ("y", ctypes.c_int32)]
-
-        class _WRect(ctypes.Structure):
-            _fields_ = [
-                ("left", ctypes.c_int32),
-                ("top", ctypes.c_int32),
-                ("right", ctypes.c_int32),
-                ("bottom", ctypes.c_int32),
-            ]
-
-        class _MonitorInfo(ctypes.Structure):
-            _fields_ = [
-                ("cbSize", ctypes.c_uint32),
-                ("rcMonitor", _WRect),
-                ("rcWork", _WRect),
-                ("dwFlags", ctypes.c_uint32),
-            ]
-
         hmon = None
         if hasattr(user32, "GetCursorPos") and hasattr(user32, "MonitorFromRect"):
-            pt = _WPoint()
+            pt = _WinPoint()
             if user32.GetCursorPos(ctypes.byref(pt)):
-                probe = _WRect(pt.x, pt.y, pt.x + 1, pt.y + 1)
+                probe = _WinRect(pt.x, pt.y, pt.x + 1, pt.y + 1)
                 hmon = user32.MonitorFromRect(ctypes.byref(probe), 2)  # MONITOR_DEFAULTTONEAREST
         if not hmon and hasattr(user32, "MonitorFromWindow"):
             hwnd = window.wid or user32.GetForegroundWindow()
             hmon = user32.MonitorFromWindow(hwnd, 2 if hwnd else 1)
         if hmon and hasattr(user32, "GetMonitorInfoW"):
-            mi = _MonitorInfo(cbSize=ctypes.sizeof(_MonitorInfo))
+            mi = _WinMonitorInfo(cbSize=ctypes.sizeof(_WinMonitorInfo))
             if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
                 w = int(mi.rcMonitor.right - mi.rcMonitor.left)
                 h = int(mi.rcMonitor.bottom - mi.rcMonitor.top)
@@ -227,32 +264,10 @@ def _draw_win32_cursor(
     scale: float,
 ) -> None:
     """Composite the live Windows system cursor onto *mem_dc* when visible."""
-    import ctypes
-
     if not (hasattr(user32, "GetCursorInfo") and hasattr(user32, "DrawIconEx")):
         return
 
-    class _WPoint(ctypes.Structure):
-        _fields_ = [("x", ctypes.c_int32), ("y", ctypes.c_int32)]
-
-    class _CursorInfo(ctypes.Structure):
-        _fields_ = [
-            ("cbSize", ctypes.c_uint32),
-            ("flags", ctypes.c_uint32),
-            ("hCursor", ctypes.c_void_p),
-            ("ptScreenPos", _WPoint),
-        ]
-
-    class _IconInfo(ctypes.Structure):
-        _fields_ = [
-            ("fIcon", ctypes.c_int32),
-            ("xHotspot", ctypes.c_uint32),
-            ("yHotspot", ctypes.c_uint32),
-            ("hbmMask", ctypes.c_void_p),
-            ("hbmColor", ctypes.c_void_p),
-        ]
-
-    ci = _CursorInfo(cbSize=ctypes.sizeof(_CursorInfo))
+    ci = _WinCursorInfo(cbSize=ctypes.sizeof(_WinCursorInfo))
     if not user32.GetCursorInfo(ctypes.byref(ci)):
         return
     if not (ci.flags & 0x00000001) or not ci.hCursor:  # CURSOR_SHOWING
@@ -260,7 +275,7 @@ def _draw_win32_cursor(
     hot_x = 0
     hot_y = 0
     if hasattr(user32, "GetIconInfo"):
-        ii = _IconInfo()
+        ii = _WinIconInfo()
         if user32.GetIconInfo(ci.hCursor, ctypes.byref(ii)):
             try:
                 hot_x = int(ii.xHotspot)
@@ -290,8 +305,6 @@ def _capture_windows_foreground_raw(
     if plat != "win32":
         return None
     try:
-        import ctypes
-
         if user32 is None:
             if sys.platform != "win32":
                 return None
@@ -320,23 +333,8 @@ def _capture_windows_foreground_raw(
             user32.ReleaseDC(0, screen_dc)
             return None
 
-        class _BITMAPINFOHEADER(ctypes.Structure):
-            _fields_ = [
-                ("biSize", ctypes.c_uint32),
-                ("biWidth", ctypes.c_int32),
-                ("biHeight", ctypes.c_int32),
-                ("biPlanes", ctypes.c_uint16),
-                ("biBitCount", ctypes.c_uint16),
-                ("biCompression", ctypes.c_uint32),
-                ("biSizeImage", ctypes.c_uint32),
-                ("biXPelsPerMeter", ctypes.c_int32),
-                ("biYPelsPerMeter", ctypes.c_int32),
-                ("biClrUsed", ctypes.c_uint32),
-                ("biClrImportant", ctypes.c_uint32),
-            ]
-
-        bmi = _BITMAPINFOHEADER(
-            biSize=ctypes.sizeof(_BITMAPINFOHEADER),
+        bmi = _WinBitmapInfoHeader(
+            biSize=ctypes.sizeof(_WinBitmapInfoHeader),
             biWidth=dst_w,
             biHeight=dst_h,
             biPlanes=1,
@@ -345,7 +343,9 @@ def _capture_windows_foreground_raw(
         )
         bits_ptr = ctypes.c_void_p()
         hbmp = gdi32.CreateDIBSection(mem_dc, ctypes.byref(bmi), 0, ctypes.byref(bits_ptr), None, 0)
-        if not hbmp:
+        if not hbmp or not bits_ptr.value:
+            if hbmp:
+                gdi32.DeleteObject(hbmp)
             gdi32.DeleteDC(mem_dc)
             user32.ReleaseDC(0, screen_dc)
             return None
@@ -934,9 +934,11 @@ class PreviewCache:
         *,
         enabled: bool = True,
         min_interval_seconds: float = 0.25,
+        force_cooldown_seconds: float = 0.25,
         capturer: Callable[[WindowInfo], tuple[bytes, str] | None] | None = None,
     ) -> None:
         self._min_interval = min_interval_seconds
+        self._force_cooldown = max(0.0, force_cooldown_seconds)
         self.enabled = enabled
         self._custom_capturer = capturer
         self._lock = threading.Lock()
@@ -944,6 +946,7 @@ class PreviewCache:
         self._version = 1
         self._dirty = True
         self._latest: PreviewFrame | None = None
+        self._last_forced_at = 0.0
 
     def _capture(
         self,
@@ -995,8 +998,15 @@ class PreviewCache:
         with self._lock:
             cached = self._latest
             dirty = self._dirty
+            force_throttled = (
+                force
+                and self._force_cooldown > 0.0
+                and self._last_forced_at > 0.0
+                and (now - self._last_forced_at) < self._force_cooldown
+            )
+            effective_force = force and not force_throttled
             recently_captured = cached is not None and (now - cached.captured_at) < self._min_interval
-            if not force and cached is not None and (not dirty or recently_captured):
+            if not effective_force and cached is not None and (not dirty or recently_captured):
                 if if_none_match and cached.etag in if_none_match:
                     return None, True, cached.etag
                 return cached, False, cached.etag
@@ -1007,10 +1017,17 @@ class PreviewCache:
                 cached = self._latest
                 dirty = self._dirty
                 target_version = self._version
+                force_throttled = (
+                    force
+                    and self._force_cooldown > 0.0
+                    and self._last_forced_at > 0.0
+                    and (now - self._last_forced_at) < self._force_cooldown
+                )
+                effective_force = force and not force_throttled
                 recently_captured = (
                     cached is not None and (now - cached.captured_at) < self._min_interval
                 )
-                if not force and cached is not None and (not dirty or recently_captured):
+                if not effective_force and cached is not None and (not dirty or recently_captured):
                     if if_none_match and cached.etag in if_none_match:
                         return None, True, cached.etag
                     return cached, False, cached.etag
@@ -1019,13 +1036,19 @@ class PreviewCache:
             if captured is None:
                 return None, False, ""
 
-            frame = PreviewFrame(
-                data=captured[0],
-                content_type=captured[1],
-                captured_at=time.monotonic(),
-                version=target_version,
-            )
+            captured_at = time.monotonic()
             with self._lock:
+                if effective_force:
+                    self._last_forced_at = captured_at
+                    if self._latest is not None and captured[0] != self._latest.data:
+                        self._version += 1
+                        target_version = self._version
+                frame = PreviewFrame(
+                    data=captured[0],
+                    content_type=captured[1],
+                    captured_at=captured_at,
+                    version=target_version,
+                )
                 if self._version == target_version:
                     self._dirty = False
                 if self._latest is None or frame.version >= self._latest.version:
@@ -1053,6 +1076,78 @@ class PreviewCache:
         )
         return frame, not_modified
 
+    def store_if_changed_with_sigs(
+        self,
+        window: WindowInfo,
+        *,
+        prev_grid: Sequence[float] | None = None,
+        full_screen: bool = False,
+        include_cursor: bool = False,
+        skip_visual_dedup: bool = False,
+        compute_sigs: bool = False,
+        blocking: bool = True,
+    ) -> tuple[PreviewFrame | None, bool, tuple[float, ...] | None, CaptureSignatures | None]:
+        """Capture one frame serialized under ``_capture_lock`` and optionally return signatures."""
+        fallback_grid = tuple(prev_grid) if prev_grid is not None else None
+        if not self.enabled:
+            return None, False, fallback_grid, None
+
+        if not self._capture_lock.acquire(blocking=blocking):
+            return None, False, fallback_grid, None
+        try:
+            captured = self._capture(window, full_screen=full_screen, include_cursor=include_cursor)
+            if captured is None:
+                return None, False, fallback_grid, None
+            raw_bytes, ctype = captured
+
+            with self._lock:
+                latest = self._latest
+            if (
+                latest is not None
+                and raw_bytes == latest.data
+                and (skip_visual_dedup or prev_grid is not None)
+                and not compute_sigs
+            ):
+                return latest, False, fallback_grid, None
+
+            new_grid: tuple[float, ...] | None = None
+            cap_sigs: CaptureSignatures | None = None
+            if compute_sigs:
+                cap_sigs = compute_capture_signatures(raw_bytes, ctype)
+                new_grid = cap_sigs.raw_grid if cap_sigs is not None else None
+            elif not skip_visual_dedup:
+                decoded = decode_grayscale_grid(raw_bytes, ctype)
+                new_grid = (
+                    _compute_cell_means(decoded[2], decoded[0], decoded[1])
+                    if decoded is not None
+                    else None
+                )
+
+            if not skip_visual_dedup:
+                if latest is not None and raw_bytes == latest.data:
+                    return latest, False, new_grid, cap_sigs
+                if (
+                    latest is not None
+                    and prev_grid is not None
+                    and new_grid is not None
+                    and frames_visually_similar(prev_grid, new_grid)
+                ):
+                    return latest, False, new_grid, cap_sigs
+
+            with self._lock:
+                self._version += 1
+                frame = PreviewFrame(
+                    data=raw_bytes,
+                    content_type=ctype,
+                    captured_at=time.monotonic(),
+                    version=self._version,
+                )
+                self._latest = frame
+                self._dirty = False
+            return frame, True, new_grid, cap_sigs
+        finally:
+            self._capture_lock.release()
+
     def store_if_changed(
         self,
         window: WindowInfo,
@@ -1061,50 +1156,16 @@ class PreviewCache:
         full_screen: bool = False,
         include_cursor: bool = False,
         skip_visual_dedup: bool = False,
+        blocking: bool = True,
     ) -> tuple[PreviewFrame | None, bool, tuple[float, ...] | None]:
         """Capture one frame and update the cached version only if screen pixels changed."""
-        if not self.enabled:
-            return None, False, tuple(prev_grid) if prev_grid is not None else None
-
-        captured = self._capture(window, full_screen=full_screen, include_cursor=include_cursor)
-        if captured is None:
-            return None, False, tuple(prev_grid) if prev_grid is not None else None
-        raw_bytes, ctype = captured
-
-        with self._lock:
-            latest = self._latest
-        if (
-            latest is not None
-            and raw_bytes == latest.data
-            and (skip_visual_dedup or prev_grid is not None)
-        ):
-            return latest, False, (tuple(prev_grid) if prev_grid is not None else None)
-
-        new_grid: tuple[float, ...] | None = None
-        if not skip_visual_dedup:
-            decoded = decode_grayscale_grid(raw_bytes, ctype)
-            new_grid = (
-                _compute_cell_means(decoded[2], decoded[0], decoded[1]) if decoded is not None else None
-            )
-
-            if latest is not None and raw_bytes == latest.data:
-                return latest, False, new_grid
-            if (
-                latest is not None
-                and prev_grid is not None
-                and new_grid is not None
-                and frames_visually_similar(prev_grid, new_grid)
-            ):
-                return latest, False, new_grid
-
-        with self._lock:
-            self._version += 1
-            frame = PreviewFrame(
-                data=raw_bytes,
-                content_type=ctype,
-                captured_at=time.monotonic(),
-                version=self._version,
-            )
-            self._latest = frame
-            self._dirty = False
-        return frame, True, new_grid
+        frame, changed, new_grid, _sigs = self.store_if_changed_with_sigs(
+            window,
+            prev_grid=prev_grid,
+            full_screen=full_screen,
+            include_cursor=include_cursor,
+            skip_visual_dedup=skip_visual_dedup,
+            compute_sigs=False,
+            blocking=blocking,
+        )
+        return frame, changed, new_grid

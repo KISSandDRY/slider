@@ -15,7 +15,6 @@ from .log_buffer import LOG_LEVELS
 from .network import render_terminal_qr, supports_unicode_blocks
 from .tray import copy_text_to_clipboard
 from .tui_console import (
-    _ANSI_RE,
     _BG_ACCENT,
     _BG_BADGE_GREEN,
     _BG_TAB,
@@ -23,21 +22,15 @@ from .tui_console import (
     _CYAN,
     _DIM,
     _RESET,
-    _SGR_TOKEN_RE,
     _YELLOW,
     _ansi_len,
-    _box_card,
-    _char_display_width,
     _clip_line,
     _ConsoleIO,
     _display_width,
-    _pad_ansi,
     _SilencedStreamHandlers,
-    _slice_cells,
     _strip_ansi,
-    _wrap_cells,
 )
-from .tui_logs import TUI_LOG_PAGE_SIZE, TUI_LOG_WINDOW_SIZE, _PagedLogWindow
+from .tui_logs import _PagedLogWindow
 from .tui_source import DirectStateSource, TuiDataSource
 from .tui_views import (
     _TAB_HOTKEYS,
@@ -53,10 +46,6 @@ from .tui_views import (
 )
 
 __all__ = [
-    "TUI_LOG_PAGE_SIZE",
-    "TUI_LOG_WINDOW_SIZE",
-    "_ANSI_RE",
-    "_SGR_TOKEN_RE",
     "DirectStateSource",
     "SliderTUI",
     "TuiDataSource",
@@ -64,14 +53,9 @@ __all__ = [
     "_PagedLogWindow",
     "_SilencedStreamHandlers",
     "_ansi_len",
-    "_box_card",
-    "_char_display_width",
     "_clip_line",
     "_display_width",
-    "_pad_ansi",
-    "_slice_cells",
     "_strip_ansi",
-    "_wrap_cells",
     "run_tui_loop",
 ]
 

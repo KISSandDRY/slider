@@ -6,10 +6,12 @@ from collections.abc import Callable, Iterable
 import contextlib
 import errno
 import gzip
+import hashlib
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
+import math
 import queue
 import secrets
 import socket
@@ -198,15 +200,13 @@ class SliderHTTPServer(ThreadingHTTPServer):
             self._conn_sem.release()
 
     def close_active_connections(self) -> None:
-        """Forcibly close all open keep-alive client sockets during shutdown."""
+        """Forcibly unblock all open keep-alive client sockets during shutdown."""
         with self._ip_conn_lock:
             sockets = list(self._active_sockets)
             self._active_sockets.clear()
         for sock in sockets:
             with contextlib.suppress(OSError):
                 sock.shutdown(socket.SHUT_RDWR)
-            with contextlib.suppress(OSError):
-                sock.close()
 
     def finish_request(
         self, request: socket.socket | tuple[bytes, socket.socket], client_address: Any
@@ -551,7 +551,10 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self._send_security_headers()
             self.end_headers()
 
-            initial = self.server.state.get_presentation_snapshot(client_ip=client_ip)
+            is_muted = self.server.state.is_client_muted(client_ip, self.headers.get("Cookie", ""))
+            initial = self.server.state.get_presentation_snapshot(
+                client_ip=client_ip, include_notes=not is_muted
+            )
             self.wfile.write(f"event: state\ndata: {json.dumps(initial)}\n\n".encode())
             self.wfile.flush()
 
@@ -578,7 +581,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             cookie_hdr = self.headers.get("Cookie", "")
             client_ip = self.client_address[0]
             is_admin = self.server.state.is_admin_request(client_ip, cookie_hdr)
-            payload = self.server.state.config.to_public_dict(
+            payload = self.server.state.get_public_config(
                 client_ip=client_ip,
                 is_admin=is_admin,
             )
@@ -598,9 +601,12 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         if subpath == ["api", "state"]:
             cookie_hdr = self.headers.get("Cookie", "")
             client_ip = self.client_address[0]
-            snap = self.server.state.get_presentation_snapshot(client_ip=client_ip)
+            is_muted = self.server.state.is_client_muted(client_ip, cookie_hdr)
+            snap = self.server.state.get_presentation_snapshot(
+                client_ip=client_ip, include_notes=not is_muted
+            )
             snap["client_ip"] = client_ip
-            snap["client_muted"] = self.server.state.is_client_muted(client_ip, cookie_hdr)
+            snap["client_muted"] = is_muted
             snap["is_admin"] = self.server.state.is_admin_request(client_ip, cookie_hdr)
             snap["admin_ip"] = self.server.state.get_admin_ip()
             self._send_json(HTTPStatus.OK, snap, send_body=send_body)
@@ -630,21 +636,20 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
             qs = parse_qs(query)
-            force = qs.get("force", ["0"])[0] in ("1", "true")
+            client_ip = self.client_address[0]
+            cookie_hdr = self.headers.get("Cookie", "")
+            is_muted = self.server.state.is_client_muted(client_ip, cookie_hdr)
+            force = (not is_muted) and qs.get("force", ["0"])[0] in ("1", "true")
             window = self.server.state.window_inspector.get_active_window()
             pres = self.server.state.presentation
-            if (
-                not self.server.state.config.pointer_mode
-                and pres is not None
-                and not pres.is_active_presentation(window)
-            ):
+            is_remote = bool(self.server.state.mode_snapshot.pointer_mode)
+            if not is_remote and pres is not None and not pres.is_active_presentation(window):
                 self._send_json(
                     HTTPStatus.NOT_FOUND,
                     {"ok": False, "error": "No presentation in focus"},
                     send_body=send_body,
                 )
                 return
-            is_remote = bool(self.server.state.config.pointer_mode)
             frame, not_modified, matched_etag = cache.get_preview_with_etag(
                 window,
                 force=force,
@@ -909,6 +914,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                     phase not in ("begin", "update", "end")
                     or isinstance(raw_scale, bool)
                     or not isinstance(raw_scale, int | float)
+                    or not math.isfinite(float(raw_scale))
                 ):
                     self._send_json(
                         HTTPStatus.BAD_REQUEST,
@@ -981,7 +987,10 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Unknown keyboard endpoint"})
 
     def _handle_jump_post(self, client_ip: str, user_agent: str) -> None:
-        if not self.server.state.config.presentation_hud or self.server.state.presentation is None:
+        if (
+            not self.server.state.mode_snapshot.presentation_hud
+            or self.server.state.presentation is None
+        ):
             self._send_json(
                 HTTPStatus.BAD_REQUEST,
                 {"ok": False, "error": "Slide jump is only available in presentation mode"},
@@ -1020,7 +1029,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_state_post(self, client_ip: str) -> None:
         pres = self.server.state.presentation
-        if not self.server.state.config.presentation_hud or pres is None:
+        if not self.server.state.mode_snapshot.presentation_hud or pres is None:
             self._send_json(
                 HTTPStatus.BAD_REQUEST,
                 {"ok": False, "error": "Slide settings are only available in presentation mode"},
@@ -1065,8 +1074,12 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.OK, snap)
 
     def _qa_client_id(self) -> str:
-        cookie_id = extract_cookie_value(self.headers.get("Cookie", ""), "slider_client")
-        return cookie_id or self.client_address[0]
+        # Derive Q&A client identity strictly from server-bound cookie (never raw forged Cookie header).
+        client_ip = self.client_address[0]
+        bound_cookie = self.server.state.get_client_cookie_for_ip(client_ip)
+        if bound_cookie:
+            return hashlib.sha256(bound_cookie.encode("utf-8")).hexdigest()[:16]
+        return client_ip
 
     def _handle_rehearsal_or_qa_get(self, subpath: list[str], query: str, *, send_body: bool) -> None:
         if subpath == ["api", "rehearsal"]:
@@ -1213,7 +1226,10 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             return
 
         response_payload: dict[str, Any] = {"ok": True, "action": action_id}
-        if self.server.state.config.presentation_hud and self.server.state.presentation is not None:
+        if (
+            self.server.state.mode_snapshot.presentation_hud
+            and self.server.state.presentation is not None
+        ):
             response_payload["current_slide"] = self.server.state.presentation.current_slide
             response_payload["total_slides"] = self.server.state.presentation.total_slides
             response_payload["is_blacked"] = self.server.state.presentation.is_blacked

@@ -129,14 +129,12 @@ class TkQrWindow:
 
             tk_mod = tk
 
-        self._tk = tk_mod
         self.remote_url = remote_url
         self.admin_url = admin_url
         self._get_status_text = get_status_text
         self._on_open_url = on_open_url
         self._on_quit = on_quit
         self._hide_on_close = hide_on_close
-        self._visible = True
         self._closed = False
 
         bg = "#0f1115"
@@ -269,7 +267,6 @@ class TkQrWindow:
     def show(self) -> None:
         if self._closed:
             return
-        self._visible = True
         with contextlib.suppress(Exception):
             self.root.deiconify()
             self.root.lift()
@@ -279,7 +276,6 @@ class TkQrWindow:
     def hide(self) -> None:
         if self._closed:
             return
-        self._visible = False
         with contextlib.suppress(Exception):
             self.root.withdraw()
 

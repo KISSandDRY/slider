@@ -80,7 +80,13 @@ def find_linux_overlay_python() -> tuple[str, str] | None:
         return None
 
     candidates: list[str] = []
-    for raw in (str(sys.executable or ""), "/usr/bin/python3", shutil.which("python3") or ""):
+    # Never self-execute a PyInstaller frozen binary as a Python interpreter.
+    raw_candidates = (
+        ("/usr/bin/python3", shutil.which("python3") or "")
+        if getattr(sys, "frozen", False)
+        else (str(sys.executable or ""), "/usr/bin/python3", shutil.which("python3") or "")
+    )
+    for raw in raw_candidates:
         if raw and raw not in candidates and Path(raw).is_file():
             candidates.append(raw)
 
@@ -132,29 +138,46 @@ class LinuxOverlayProcess:
         if not ready_line.startswith("ready:") or proc.poll() is not None:
             err = ""
             if proc.stderr is not None:
-                with contextlib.suppress(OSError):
-                    err = proc.stderr.read(240).strip()
+                with contextlib.suppress(OSError, ValueError, TypeError):
+                    if proc.poll() is not None:
+                        err = proc.stderr.read(240).strip()
+                    else:
+                        try:
+                            err_fds, _, _ = select.select([proc.stderr], [], [], 0.1)
+                        except (OSError, ValueError, TypeError):
+                            err_fds = [proc.stderr]
+                        if err_fds:
+                            err = proc.stderr.readline().strip()[:240]
             self.stop()
             raise RuntimeError(err or "Linux overlay process failed to start")
 
         self.backend_mode = ready_line.split(":", 1)[1] or "gtk3"
-        threading.Thread(
-            target=self._drain_pipes,
-            args=(proc,),
-            name="slider-overlay-linux-drain",
-            daemon=True,
-        ).start()
+        for label, pipe in (("stdout", proc.stdout), ("stderr", proc.stderr)):
+            if pipe is not None:
+                threading.Thread(
+                    target=self._drain_pipe,
+                    args=(pipe,),
+                    name=f"slider-overlay-linux-{label}",
+                    daemon=True,
+                ).start()
 
     @staticmethod
-    def _drain_pipes(proc: subprocess.Popen[str]) -> None:
-        for pipe in (proc.stdout, proc.stderr):
-            if pipe is None:
-                continue
-            try:
-                while pipe.read(4096):
-                    pass
-            except (OSError, ValueError):
+    def _drain_pipe(pipe: Any) -> None:
+        try:
+            while pipe.read(4096):
                 pass
+        except (OSError, ValueError):
+            pass
+
+    def push_laser(self, laser: dict[str, Any]) -> None:
+        """Send a lightweight laser-only update over stdin without re-serializing strokes."""
+        proc = self._proc
+        if self._stopped or proc is None or proc.poll() is not None or proc.stdin is None:
+            return
+        payload = json.dumps({"cmd": "laser", "laser": laser}, separators=(",", ":"))
+        with self._write_lock, contextlib.suppress(OSError, ValueError):
+            proc.stdin.write(payload + "\n")
+            proc.stdin.flush()
 
     def push_state(self, snapshot: dict[str, Any]) -> None:
         """Send the latest normalized strokes and laser state over stdin as JSON."""
@@ -340,6 +363,28 @@ def _configure_overlay_window(
     return mode
 
 
+def _apply_overlay_command(state: dict[str, Any], line: str) -> tuple[bool, bool]:
+    """Apply one JSON stdin line to *state*; return ``(should_quit, should_redraw)``."""
+    if not line.strip():
+        return False, False
+    try:
+        msg = json.loads(line)
+    except ValueError:
+        return False, False
+    cmd = msg.get("cmd")
+    if cmd == "quit":
+        return True, False
+    if cmd == "state":
+        state["strokes"] = msg.get("strokes", [])
+    elif cmd != "laser":
+        return False, False
+    laser = msg.get("laser", {"active": False})
+    state["laser"] = laser
+    if laser.get("active"):
+        state["laser_ts"] = time.monotonic()
+    return False, True
+
+
 def _run_overlay_process(argv: list[str]) -> int:  # pragma: no cover - runs under system GTK3
     """Subprocess entrypoint executed via ``python -I overlay_linux.py``."""
     loaded = _load_gtk_overlay_modules()
@@ -390,23 +435,11 @@ def _run_overlay_process(argv: list[str]) -> int:  # pragma: no cover - runs und
         redraw = False
         while "\n" in buf:
             line, buf = buf.split("\n", 1)
-            if not line.strip():
-                continue
-            try:
-                msg = json.loads(line)
-            except ValueError:
-                continue
-            cmd = msg.get("cmd")
-            if cmd == "quit":
+            should_quit, did_redraw = _apply_overlay_command(state, line)
+            if should_quit:
                 gtk.main_quit()
                 return False
-            if cmd == "state":
-                state["strokes"] = msg.get("strokes", [])
-                laser = msg.get("laser", {"active": False})
-                state["laser"] = laser
-                if laser.get("active"):
-                    state["laser_ts"] = time.monotonic()
-                redraw = True
+            redraw = redraw or did_redraw
         if redraw:
             drawing.queue_draw()
         return True

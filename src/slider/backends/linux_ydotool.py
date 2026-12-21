@@ -112,8 +112,13 @@ LINUX_KEYCODES: dict[str, int] = {
 
 
 def is_unix_socket_alive(path: Path) -> bool:
-    """Return True if a Unix domain socket exists and accepts a connection."""
-    if not path.exists():
+    """Return True if a trusted Unix domain socket exists and accepts a connection."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    # Reject symlinked or untrusted-user sockets (especially in world-writable /tmp).
+    if path.parent == Path("/tmp") and hasattr(os, "getuid") and st.st_uid not in (0, os.getuid()):
         return False
     for sock_type in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
         try:

@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import sys
 from typing import IO, Any
@@ -231,13 +232,47 @@ def run_doctor(
     return 0
 
 
+_URL_TOKEN_RE = re.compile(r"(https?://[^\s/]+/)[A-Za-z0-9._~-]{4,}(/|\b)")
+_HOTSPOT_PW_RE = re.compile(r"(Password:\s*)(?:'[^']*'|\"[^\"]*\"|\S+)")
+_QR_BLOCK_LINE_RE = re.compile(r"^[\s█▀▄░▒▓#]{16,}$")
+
+
+def _scrub_debug_log_text(raw: str, token: str = "") -> str:
+    """Scrub URL secret tokens, hotspot passwords, and QR blocks even when server is stopped."""
+    masked = mask_token_in_text(raw, token) if token else raw
+    masked = _URL_TOKEN_RE.sub(r"\1<token>\2", masked)
+    masked = _HOTSPOT_PW_RE.sub(r"\1<redacted>", masked)
+    out_lines: list[str] = []
+    qr_skipped = False
+    for line in masked.splitlines():
+        if _QR_BLOCK_LINE_RE.match(line):
+            if not qr_skipped:
+                out_lines.append("<qr-redacted>")
+                qr_skipped = True
+            continue
+        qr_skipped = False
+        out_lines.append(line)
+    return sanitize_terminal_text("\n".join(out_lines))
+
+
 def _sanitize_debug_state(snapshot: dict[str, Any], token: str) -> dict[str, Any]:
     """Strip secret URL tokens and sensitive fields from an Admin state snapshot."""
     clean = dict(snapshot)
     for key in ("invite_url", "mdns_url"):
-        if isinstance(clean.get(key), str) and token:
-            clean[key] = mask_token_in_text(clean[key], token)
+        if isinstance(clean.get(key), str):
+            val = mask_token_in_text(clean[key], token) if token else clean[key]
+            clean[key] = _URL_TOKEN_RE.sub(r"\1<token>\2", val)
     clean.pop("ctl_secret", None)
+    raw_qa = clean.get("qa")
+    if isinstance(raw_qa, dict):
+        qa_copy = dict(raw_qa)
+        raw_items = qa_copy.get("items")
+        if isinstance(raw_items, list):
+            qa_copy["items"] = [
+                {k: v for k, v in item.items() if k != "client_id"} if isinstance(item, dict) else item
+                for item in raw_items
+            ]
+        clean["qa"] = qa_copy
     return clean
 
 
@@ -285,7 +320,7 @@ def create_debug_bundle(
     if daemon_log.is_file():
         with contextlib.suppress(OSError):
             raw_tail = daemon_log.read_text(encoding="utf-8", errors="replace")[-65536:]
-            daemon_log_tail = sanitize_terminal_text(mask_token_in_text(raw_tail, session_token))
+            daemon_log_tail = _scrub_debug_log_text(raw_tail, session_token)
 
     with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("doctor.json", json.dumps(doctor, indent=2) + "\n")

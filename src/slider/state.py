@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 import gzip
@@ -20,7 +19,6 @@ from typing import Any
 from . import __commit__, __version__, format_version
 from ._security import TokenRedactingFilter, const_eq
 from .admin_policy import (
-    ADMIN_SESSION_TTL_S,
     MAX_ADMIN_FAILURES,
     AdminAuthPolicy,
     PendingAdminTransfer,
@@ -29,7 +27,7 @@ from .admin_policy import (
 )
 from .annotations import AnnotationState, make_slide_key
 from .backends.base import BackendError, InputBackend
-from .client_access import MAX_ADMITTED_IPS, ClientAccessManager
+from .client_access import ClientAccessManager
 from .client_info import ClientResolver
 from .config import (
     MODE_ALIASES,
@@ -39,17 +37,13 @@ from .config import (
     RemoteConfig,
     get_mode,
 )
-from .desktop_watcher import (
-    POINTER_BOOST_WINDOW_S,
-    POINTER_STREAM_INTERVAL_S,
-    DesktopWatcher,
-)
+from .desktop_watcher import DesktopWatcher
 from .events import EventBus, Subscription
 from .log_buffer import LogBufferHandler
 from .network import is_local_host_ip
 from .overlay import ScreenOverlayController
 from .pointer_worker import PointerCoalescer
-from .presence import HTTP_PRESENCE_TTL_S, PresenceHub, encode_binary_preview_packet
+from .presence import HTTP_PRESENCE_TTL_S, PresenceHub
 from .presentation import PresentationState
 from .preview import PreviewCache, PreviewFrame
 from .qa import QaInbox
@@ -58,18 +52,13 @@ from .trust_store import TrustStore
 from .window_info import WindowInfo, WindowInspector
 
 __all__ = [
-    "ADMIN_SESSION_TTL_S",
     "HTTP_PRESENCE_TTL_S",
     "MAX_ADMIN_FAILURES",
-    "MAX_ADMITTED_IPS",
-    "POINTER_BOOST_WINDOW_S",
-    "POINTER_STREAM_INTERVAL_S",
     "WEB_ASSET_FILES",
     "PendingAdminTransfer",
     "ServerState",
     "TransferRateLimitError",
     "_record_window_failure",
-    "encode_binary_preview_packet",
 ]
 
 logger = logging.getLogger(__name__)
@@ -166,11 +155,12 @@ class ServerState:
     _started_monotonic: float = field(default_factory=time.monotonic)
     log_buffer: LogBufferHandler = field(default_factory=LogBufferHandler)
     _input_lock: threading.Lock = field(default_factory=threading.Lock)
+    _mode_lock: threading.Lock = field(default_factory=threading.Lock)
     _stop_event: threading.Event = field(default_factory=threading.Event)
-    _actions_by_id: dict[str, ActionConfig] = field(init=False)
     _mode_snapshot: _ModeSnapshot = field(init=False)
     _token_filter: TokenRedactingFilter = field(init=False)
     _filtered_targets: list[logging.Filterer] = field(default_factory=list, init=False)
+    _laser_lock: threading.Lock = field(default_factory=threading.Lock, init=False)
     _laser_owner_ip: str | None = field(default=None, init=False)
     _assets: dict[str, bytes] = field(init=False)
     _assets_gz: dict[str, bytes] = field(init=False)
@@ -184,7 +174,6 @@ class ServerState:
         if not self.ctl_secret:
             self.ctl_secret = secrets.token_urlsafe(32)
         self._mode_snapshot = _ModeSnapshot.from_config(self.config)
-        self._actions_by_id = self._mode_snapshot.actions_by_id
         if self.presentation is None:
             self.presentation = PresentationState(
                 total_slides=self.config.total_slides,
@@ -238,6 +227,7 @@ class ServerState:
             get_stop_event=lambda: self._stop_event,
             get_admin_ip=self.admin_policy.get_admin_ip,
             get_clients_muted=lambda: self.access.clients_muted,
+            get_has_muted_clients=self.access.has_muted_clients,
             get_pending_transfer=self.get_pending_transfer_public,
             on_slide_observed=self._on_slide_observed,
         )
@@ -264,7 +254,10 @@ class ServerState:
             target.addFilter(self._token_filter)
         self._filtered_targets = filter_targets
 
-    # Compatibility properties preserving direct internal accessors used by tests/subcomponents.
+    @property
+    def mode_snapshot(self) -> _ModeSnapshot:
+        return self._mode_snapshot
+
     @property
     def stop_event(self) -> threading.Event:
         return self._stop_event
@@ -286,32 +279,8 @@ class ServerState:
         return self.access._authorized_client_cookie
 
     @property
-    def _banned_ips(self) -> set[str]:
-        return self.access._banned_ips
-
-    @property
     def _muted_ips(self) -> set[str]:
         return self.access._muted_ips
-
-    @property
-    def _unmuted_ips(self) -> set[str]:
-        return self.access._unmuted_ips
-
-    @property
-    def clients_muted(self) -> bool:
-        return self.access.clients_muted
-
-    @clients_muted.setter
-    def clients_muted(self, value: bool) -> None:
-        self.access.clients_muted = value
-
-    @property
-    def join_policy(self) -> str:
-        return self.access.join_policy
-
-    @join_policy.setter
-    def join_policy(self, value: str) -> None:
-        self.access.join_policy = value
 
     @property
     def _ws_lock(self) -> threading.Lock:
@@ -326,10 +295,6 @@ class ServerState:
         return self.presence._http_last_seen
 
     @property
-    def _left_ips(self) -> OrderedDict[str, None]:
-        return self.presence._left_ips
-
-    @property
     def _admin_lock(self) -> threading.Lock:
         return self.admin_policy._admin_lock
 
@@ -337,17 +302,9 @@ class ServerState:
     def admin_ip(self) -> str | None:
         return self.admin_policy.admin_ip
 
-    @admin_ip.setter
-    def admin_ip(self, value: str | None) -> None:
-        self.admin_policy.admin_ip = value
-
     @property
     def _pending_transfer(self) -> PendingAdminTransfer | None:
         return self.admin_policy._pending_transfer
-
-    @_pending_transfer.setter
-    def _pending_transfer(self, value: PendingAdminTransfer | None) -> None:
-        self.admin_policy._pending_transfer = value
 
     @property
     def _admin_failures(self) -> dict[str, list[float]]:
@@ -373,6 +330,18 @@ class ServerState:
     def get_web_asset(self, filename: str) -> tuple[bytes, bytes]:
         return self._assets[filename], self._assets_gz[filename]
 
+    def get_public_config(self, *, client_ip: str = "", is_admin: bool | None = None) -> dict[str, Any]:
+        """Serialize UI-facing configuration atomically from the active ``_ModeSnapshot``."""
+        snap = self._mode_snapshot
+        payload = self.config.to_public_dict(client_ip=client_ip, is_admin=is_admin)
+        payload["title"] = snap.title
+        payload["mode"] = snap.mode
+        payload["presentation_hud"] = snap.presentation_hud
+        payload["pointer_mode"] = snap.pointer_mode
+        payload["actions"] = [action.to_public_dict() for action in snap.actions]
+        payload["swipe"] = {"left": snap.swipe_left_action, "right": snap.swipe_right_action}
+        return payload
+
     def can_visual_sync(
         self, win: WindowInfo, *, require_match: bool = True, allow_blacked: bool = False
     ) -> bool:
@@ -382,9 +351,6 @@ class ServerState:
 
     def ensure_desktop_watcher(self) -> None:
         self.watcher.ensure_started()
-
-    def record_pointer_activity(self) -> None:
-        self.watcher.record_pointer_activity()
 
     def _on_presentation_async_update(self) -> None:
         self.watcher.on_presentation_async_update()
@@ -429,16 +395,16 @@ class ServerState:
         if self.presentation is not None:
             self.presentation.close()
 
-    def record_client_activity(self, client_ip: str) -> None:
-        self.presence.record_client_activity(client_ip)
-
     def register_ws(
         self,
         sock: socket.socket,
         client_ip: str = "",
         send_frame: Callable[[int, bytes], None] | None = None,
+        enqueue_preview: Callable[[bytes], bool] | None = None,
     ) -> None:
-        self.presence.register_ws(sock, client_ip, send_frame=send_frame)
+        self.presence.register_ws(
+            sock, client_ip, send_frame=send_frame, enqueue_preview=enqueue_preview
+        )
 
     def broadcast_ws_preview(self, frame: PreviewFrame) -> int:
         return self.presence.broadcast_ws_preview(frame)
@@ -478,8 +444,8 @@ class ServerState:
     def is_mac_trusted(self, mac: str | None) -> bool:
         return self.access.is_mac_trusted(mac)
 
-    def is_ip_trusted(self, client_ip: str) -> bool:
-        return self.access.is_ip_trusted(client_ip)
+    def is_ip_lock_allowed(self, client_ip: str) -> bool:
+        return self.access.is_ip_lock_allowed(client_ip)
 
     def get_client_cookie_for_ip(self, client_ip: str) -> str:
         return self.access.get_client_cookie_for_ip(client_ip)
@@ -636,7 +602,7 @@ class ServerState:
     def set_all_clients_muted(self, muted: bool) -> None:
         if muted:
             self.pointer.release_held_buttons()
-            self.set_visual_laser(active=False)
+            self.set_visual_laser(active=False, force_clear=True)
         self.access.set_all_clients_muted(muted)
 
     def set_mode(self, mode_name: str) -> str:
@@ -647,33 +613,33 @@ class ServerState:
         except ConfigError as exc:
             raise ValueError(str(exc)) from exc
         canonical = MODE_ALIASES.get(cleaned, cleaned)
-        prev_mode = self.config.mode
-        prev_def = MODES.get(prev_mode)
+        with self._mode_lock:
+            prev_mode = self.config.mode
+            prev_def = MODES.get(prev_mode)
 
-        self.watcher.reset_for_mode_switch()
-        if self.preview_cache is not None:
-            self.preview_cache.clear()
-        self.config.mode = canonical
-        if prev_def is None or self.config.title == prev_def.title:
-            self.config.title = mode_def.title
-        self.config.actions = mode_def.actions
-        self.config.swipe_left_action = mode_def.swipe_left_action
-        self.config.swipe_right_action = mode_def.swipe_right_action
-        self.config.presentation_hud = canonical == "presentation"
-        self.config.pointer_mode = canonical == "remote"
-        next_snapshot = _ModeSnapshot.from_config(self.config)
-        self._mode_snapshot = next_snapshot
-        self._actions_by_id = next_snapshot.actions_by_id
+            self.watcher.reset_for_mode_switch()
+            if self.preview_cache is not None:
+                self.preview_cache.clear()
+            self.config.mode = canonical
+            if prev_def is None or self.config.title == prev_def.title:
+                self.config.title = mode_def.title
+            self.config.actions = mode_def.actions
+            self.config.swipe_left_action = mode_def.swipe_left_action
+            self.config.swipe_right_action = mode_def.swipe_right_action
+            self.config.presentation_hud = canonical == "presentation"
+            self.config.pointer_mode = canonical == "remote"
+            next_snapshot = _ModeSnapshot.from_config(self.config)
+            self._mode_snapshot = next_snapshot
 
-        if not next_snapshot.presentation_hud and self.presentation is not None:
-            self.presentation.is_blacked = False
-        if next_snapshot.pointer_mode:
-            self.ensure_mouse_worker()
-        if self.watcher.wants_desktop_watcher():
-            self.ensure_desktop_watcher()
-        if next_snapshot.presentation_hud and self.presentation is not None:
-            win = self.window_inspector.get_active_window(force_refresh=True)
-            self.presentation.sync_from_window(win)
+            if not next_snapshot.presentation_hud and self.presentation is not None:
+                self.presentation.is_blacked = False
+            if next_snapshot.pointer_mode:
+                self.ensure_mouse_worker()
+            if self.watcher.wants_desktop_watcher():
+                self.ensure_desktop_watcher()
+            if next_snapshot.presentation_hud and self.presentation is not None:
+                win = self.window_inspector.get_active_window(force_refresh=True)
+                self.presentation.sync_from_window(win)
 
         logger.info(
             "Mode switched live from %r to %r (hud=%s, pointer=%s)",
@@ -812,7 +778,9 @@ class ServerState:
                 self.event_bus.publish("annotation", snap)
 
     def clear_laser_if_owner(self, client_ip: str) -> None:
-        if client_ip and self._laser_owner_ip == client_ip:
+        with self._laser_lock:
+            is_owner = bool(client_ip and self._laser_owner_ip == client_ip)
+        if is_owner:
             self.set_visual_laser(active=False, client_ip=client_ip)
 
     def set_visual_laser(
@@ -823,12 +791,24 @@ class ServerState:
         y: float | None = None,
         color: str | None = None,
         client_ip: str = "unknown",
+        force_clear: bool = False,
     ) -> dict[str, Any]:
+        with self._laser_lock:
+            if not active and not force_clear:
+                if (
+                    self._laser_owner_ip is not None
+                    and client_ip != "unknown"
+                    and client_ip != self._laser_owner_ip
+                ):
+                    return dict(self.annotations.snapshot()["laser"])
+                self._laser_owner_ip = None
+            elif active:
+                self._laser_owner_ip = client_ip
+            else:
+                self._laser_owner_ip = None
         laser = self.annotations.set_laser(active=active, x=x, y=y, color=color)
-        self._laser_owner_ip = client_ip if active else None
-        snap = self.annotations.snapshot()
-        if self.overlay is not None:
-            self.overlay.push_snapshot(snap)
+        if self.overlay is not None and self.overlay.can_render:
+            self.overlay.push_laser(laser, strokes_version=self.annotations.strokes_version)
         return laser
 
     def handle_annotation_action(
@@ -837,9 +817,10 @@ class ServerState:
         *,
         client_ip: str = "unknown",
         broadcast: bool = True,
+        need_snapshot: bool = True,
     ) -> dict[str, Any]:
         if self._stop_event.is_set():
-            return self.annotations.snapshot()
+            return self.annotations.snapshot() if need_snapshot else {}
         op = str(payload.get("op", "")).strip().lower()
         slide_key = payload.get("slide_key")
         key_str = str(slide_key) if isinstance(slide_key, str) and slide_key.strip() else None
@@ -853,7 +834,7 @@ class ServerState:
                 color=payload.get("color") if isinstance(payload.get("color"), str) else None,
                 client_ip=client_ip,
             )
-            return self.annotations.snapshot(key_str)
+            return self.annotations.snapshot(key_str) if need_snapshot else {}
         if op == "begin":
             self.annotations.begin_stroke(
                 slide_key=key_str,
@@ -881,9 +862,19 @@ class ServerState:
         else:
             raise ValueError(f"Unsupported annotation op: {op!r}")
 
-        snap = self.annotations.snapshot(key_str)
-        if self.overlay is not None:
-            self.overlay.push_snapshot(self.annotations.snapshot())
+        active_key = self.annotations.active_slide_key
+        targets_active = key_str is None or key_str == active_key
+        wants_overlay = bool(
+            self.overlay is not None
+            and self.overlay.can_render
+            and (targets_active or op == "clear_all")
+        )
+        snap: dict[str, Any] = {}
+        if need_snapshot or should_broadcast or (wants_overlay and targets_active):
+            snap = self.annotations.snapshot(key_str)
+        if wants_overlay and self.overlay is not None:
+            overlay_snap = snap if targets_active else self.annotations.snapshot()
+            self.overlay.push_snapshot(overlay_snap)
         if should_broadcast:
             self.event_bus.publish("annotation", snap)
         return snap
@@ -970,7 +961,11 @@ class ServerState:
         return {"removed": removed, "qa": snap}
 
     def get_presentation_snapshot(
-        self, *, force_window_refresh: bool = False, client_ip: str = ""
+        self,
+        *,
+        force_window_refresh: bool = False,
+        client_ip: str = "",
+        include_notes: bool = True,
     ) -> dict[str, Any]:
         window = self.window_inspector.get_active_window(force_refresh=force_window_refresh)
         snap = self._mode_snapshot
@@ -981,6 +976,7 @@ class ServerState:
                 preview_available=bool(self.preview_cache and self.preview_cache.enabled),
                 always_preview=snap.pointer_mode,
                 prefer_live_preview=self.watcher.should_prefer_live_preview(window),
+                include_notes=include_notes,
             )
         else:
             payload = {

@@ -76,6 +76,7 @@ class PresentationState:
     _pending_probe_window: WindowInfo | None = None
     _pending_probe_plat: str = ""
     _unmatched_win_key: tuple[str, str] | None = None
+    _miss_probe_cache: dict[tuple[str, int | None], float] = field(default_factory=dict)
     _probing: bool = False
     _reloading_deck: bool = False
     _closed: bool = False
@@ -203,15 +204,22 @@ class PresentationState:
             )
             if self.auto_discover and not explicit_deck:
                 now = time.monotonic()
+                recent_miss = (
+                    not is_win_ppt
+                    and win_key in self._miss_probe_cache
+                    and (now - self._miss_probe_cache[win_key]) < 10.0
+                )
                 window_switched = win_key != self._last_probe_win_key or (
-                    is_presenting and not deck_matches
+                    is_presenting and not deck_matches and not recent_miss
                 )
                 if self._probing:
                     if win_key != self._last_probe_win_key:
                         self._pending_probe_window = window
                         self._pending_probe_plat = plat
-                elif (window_switched or (now - self._last_probe_at) >= 0.8) and (
-                    is_presenting or window_switched
+                elif (
+                    not recent_miss
+                    and (window_switched or (now - self._last_probe_at) >= 0.8)
+                    and (is_presenting or window_switched)
                 ):
                     self._probing = True
                     self._last_probe_at = now
@@ -293,7 +301,14 @@ class PresentationState:
                     probe = AppSlideProbe(deck_path=found)
 
             if probe is not None:
+                with self._lock:
+                    self._miss_probe_cache.pop((window.title, window.pid), None)
                 self._apply_probe(probe)
+            elif not (plat == "win32" and window.icon_key == "powerpoint"):
+                with self._lock:
+                    if len(self._miss_probe_cache) >= 64:
+                        self._miss_probe_cache.clear()
+                    self._miss_probe_cache[(window.title, window.pid)] = time.monotonic()
         finally:
             with self._lock:
                 self._probing = False
@@ -435,11 +450,15 @@ class PresentationState:
         self, *, current_slide: int | None = None, total_slides: int | None = None
     ) -> None:
         """Allow manual slide count / current slide resync from the remote UI."""
+        if total_slides is not None and (total_slides < 1 or total_slides > 9999):
+            raise DeckError(f"total_slides out of range (1..9999): {total_slides}")
+        if current_slide is not None and (current_slide < 1 or current_slide > 9999):
+            raise DeckError(f"current_slide out of range (1..9999): {current_slide}")
         with self._lock:
-            if total_slides is not None and total_slides >= 1:
-                self.total_slides = min(total_slides, 9999)
+            if total_slides is not None:
+                self.total_slides = total_slides
                 self._locked_total = True
-            if current_slide is not None and current_slide >= 1:
+            if current_slide is not None:
                 self.current_slide = (
                     min(current_slide, self.total_slides) if self.total_slides else current_slide
                 )
@@ -611,7 +630,13 @@ class PresentationState:
             ncc_similarity(cap.presenter_left, slide_full),
         )
 
-    def looks_like_current_slide(self, data: bytes, content_type: str = "") -> bool:
+    def looks_like_current_slide(
+        self,
+        data: bytes,
+        content_type: str = "",
+        *,
+        capture_sigs: CaptureSignatures | None = None,
+    ) -> bool:
         """Return True when *data* reasonably resembles ``current_slide`` (or deck sigs are absent)."""
         with self._lock:
             deck = self.deck
@@ -621,7 +646,9 @@ class PresentationState:
         sigs = deck.get_signatures()
         if not (1 <= cur <= len(sigs)) or sigs[cur - 1] is None:
             return True
-        cap = compute_capture_signatures(data, content_type)
+        cap = (
+            capture_sigs if capture_sigs is not None else compute_capture_signatures(data, content_type)
+        )
         if cap is None:
             return True
         slide_pair = sigs[cur - 1]
@@ -629,14 +656,22 @@ class PresentationState:
             return True
         return self._score_slide_pair(cap, slide_pair) >= 0.58
 
-    def identify_slide_from_image(self, data: bytes, content_type: str = "") -> int | None:
+    def identify_slide_from_image(
+        self,
+        data: bytes,
+        content_type: str = "",
+        *,
+        capture_sigs: CaptureSignatures | None = None,
+    ) -> int | None:
         """Visually match a live window capture against deck thumbnails to restore current_slide."""
         with self._lock:
             deck = self.deck
         if deck is None or not deck.thumbs_ready:
             return None
         sigs = deck.get_signatures()
-        cap = compute_capture_signatures(data, content_type)
+        cap = (
+            capture_sigs if capture_sigs is not None else compute_capture_signatures(data, content_type)
+        )
         if cap is None:
             return None
 
@@ -673,6 +708,7 @@ class PresentationState:
         preview_available: bool = False,
         always_preview: bool = False,
         prefer_live_preview: bool = False,
+        include_notes: bool = True,
     ) -> dict[str, Any]:
         is_presenting = self.is_active_presentation(window)
         preview_source = (
@@ -703,18 +739,21 @@ class PresentationState:
                     else self.total_slides
                 )
             elif self.deck is not None and deck_matches_win:
-                slides = [s.to_public_dict() for s in self.deck.slides]
+                thumbs_ready = self.deck.thumbs_ready
+                slides = [
+                    s.to_public_dict(thumbs_ready=thumbs_ready, include_notes=include_notes)
+                    for s in self.deck.slides
+                ]
                 deck_id = self.deck.deck_id
                 deck_name = self.deck.source_path.name
-                thumbs_ready = self.deck.thumbs_ready
                 thumbs_loading = self.deck.thumbs_loading
                 known_total = self.deck.total_slides
-                if 1 <= self.current_slide <= len(self.deck.slides):
+                if include_notes and 1 <= self.current_slide <= len(self.deck.slides):
                     current_notes = self.deck.slides[self.current_slide - 1].notes
             elif self.total_slides is not None:
                 slides = [
                     {"number": i, "title": f"Slide {i}", "has_thumbnail": False, "notes": ""}
-                    for i in range(1, self.total_slides + 1)
+                    for i in range(1, min(self.total_slides, 9999) + 1)
                 ]
                 deck_id = 0
                 deck_name = None
@@ -722,7 +761,7 @@ class PresentationState:
                 thumbs_loading = False
                 known_total = self.total_slides
             else:
-                display_count = max(12, self.current_slide + 4)
+                display_count = min(9999, max(12, self.current_slide + 4))
                 slides = [
                     {"number": i, "title": f"Slide {i}", "has_thumbnail": False, "notes": ""}
                     for i in range(1, display_count + 1)

@@ -184,6 +184,7 @@ def build_mdns_response(
     txt_entries: Sequence[str] = (),
     ttl: int = DEFAULT_TTL,
     include_ptr: bool = True,
+    include_srv_txt: bool = True,
     include_meta_ptr: bool = False,
     include_nsec: bool = True,
     txid: int = 0,
@@ -196,8 +197,6 @@ def build_mdns_response(
     svc_type = service_type if service_type.endswith(".") else f"{service_type}."
     instance_fqdn = f"{instance_name}.{svc_type}"
     ipv4_bytes = socket.inet_aton(ipv4)
-    srv_rdata = struct.pack("!HHH", 0, 0, int(port)) + encode_dns_name(fqdn)
-    txt_rdata = encode_txt_rdata(txt_entries)
     unique_class = CLASS_IN if legacy_unicast else CLASS_IN_FLUSH
     effective_ttl = min(ttl, LEGACY_UNICAST_TTL) if legacy_unicast else ttl
 
@@ -212,8 +211,11 @@ def build_mdns_response(
         records.append(
             _pack_rr(svc_type, TYPE_PTR, CLASS_IN, effective_ttl, encode_dns_name(instance_fqdn))
         )
-    records.append(_pack_rr(instance_fqdn, TYPE_SRV, unique_class, effective_ttl, srv_rdata))
-    records.append(_pack_rr(instance_fqdn, TYPE_TXT, unique_class, effective_ttl, txt_rdata))
+    if include_srv_txt:
+        srv_rdata = struct.pack("!HHH", 0, 0, int(port)) + encode_dns_name(fqdn)
+        txt_rdata = encode_txt_rdata(txt_entries)
+        records.append(_pack_rr(instance_fqdn, TYPE_SRV, unique_class, effective_ttl, srv_rdata))
+        records.append(_pack_rr(instance_fqdn, TYPE_TXT, unique_class, effective_ttl, txt_rdata))
 
     qd_cnt = question_count if (legacy_unicast and question_section) else 0
     qd_bytes = question_section if qd_cnt > 0 else b""
@@ -228,6 +230,18 @@ def is_mdns_eligible_ip(ip: str) -> bool:
     except ValueError:
         return False
     return not (addr.is_loopback or addr.is_unspecified or addr.is_multicast)
+
+
+def _is_local_mdns_source(addr: Any) -> bool:
+    """Accept queries only from LAN-private, link-local, or loopback source addresses."""
+    if not isinstance(addr, tuple) or not addr:
+        return True
+    raw_ip = str(addr[0]).split("%", 1)[0]
+    try:
+        parsed = ipaddress.ip_address(raw_ip)
+    except ValueError:
+        return False
+    return bool(parsed.is_private or parsed.is_link_local or parsed.is_loopback)
 
 
 class MdnsResponder:
@@ -268,15 +282,16 @@ class MdnsResponder:
         self._stop_event = threading.Event()
         self._threads: list[threading.Thread] = []
         self._active = False
-
-    @property
-    def active(self) -> bool:
-        return self._active
+        self._rate_lock = threading.Lock()
+        self._last_mcast_reply_at = 0.0
+        self._unicast_window: dict[str, tuple[float, int]] = {}
 
     def build_announcement(
         self,
         *,
         ttl: int = DEFAULT_TTL,
+        include_ptr: bool = True,
+        include_srv_txt: bool = True,
         include_meta: bool = False,
         txid: int = 0,
         question_count: int = 0,
@@ -291,7 +306,8 @@ class MdnsResponder:
             port=self.port,
             txt_entries=self.txt_entries,
             ttl=ttl,
-            include_ptr=True,
+            include_ptr=include_ptr,
+            include_srv_txt=include_srv_txt,
             include_meta_ptr=include_meta,
             include_nsec=ttl > 0,
             txid=txid,
@@ -307,32 +323,39 @@ class MdnsResponder:
         txid, questions, raw_q = parse_mdns_query_packet(packet)
         if not questions:
             return None
+        is_legacy = src_port != MDNS_PORT
+        if is_legacy and len(questions) != 1:
+            return None
         fqdn = f"{self.name}.local."
         instance_fqdn = f"{self.instance_name}.{self.service_type}".lower()
         svc_lower = self.service_type.lower()
-        matched = False
+        matched_host = False
+        matched_service = False
         include_meta = False
         unicast = False
 
         for qname, qtype, qu in questions:
-            if (
-                (qname == fqdn and qtype in (TYPE_A, TYPE_AAAA, TYPE_ANY))
-                or (qname == svc_lower and qtype in (TYPE_PTR, TYPE_ANY))
-                or (qname == instance_fqdn and qtype in (TYPE_SRV, TYPE_TXT, TYPE_ANY))
+            if qname == fqdn and qtype in (TYPE_A, TYPE_AAAA, TYPE_ANY):
+                matched_host = True
+                unicast = unicast or qu
+            elif (qname == svc_lower and qtype in (TYPE_PTR, TYPE_ANY)) or (
+                qname == instance_fqdn and qtype in (TYPE_SRV, TYPE_TXT, TYPE_ANY)
             ):
-                matched = True
+                matched_service = True
                 unicast = unicast or qu
             elif qname == DNS_SD_META_SERVICE and qtype in (TYPE_PTR, TYPE_ANY):
-                matched = True
+                matched_service = True
                 include_meta = True
                 unicast = unicast or qu
 
-        if not matched:
+        if not (matched_host or matched_service):
             return None
-        is_legacy = src_port != MDNS_PORT
+        only_host_legacy = is_legacy and matched_host and not matched_service
         return (
             self.build_announcement(
                 ttl=DEFAULT_TTL,
+                include_ptr=not only_host_legacy,
+                include_srv_txt=not only_host_legacy,
                 include_meta=include_meta,
                 txid=txid if is_legacy else 0,
                 question_count=len(questions) if is_legacy else 0,
@@ -341,6 +364,32 @@ class MdnsResponder:
             ),
             unicast or is_legacy,
         )
+
+    def _allow_multicast_reply(self, now: float) -> bool:
+        """Enforce RFC 6762 §6 minimum 1-second spacing between multicast responses."""
+        with self._rate_lock:
+            if (now - self._last_mcast_reply_at) < 1.0:
+                return False
+            self._last_mcast_reply_at = now
+            return True
+
+    def _allow_unicast_reply(self, src_ip: str, now: float) -> bool:
+        """Bound per-source unicast responses to mitigate LAN reflection/amplification floods."""
+        with self._rate_lock:
+            if len(self._unicast_window) >= 128 and src_ip not in self._unicast_window:
+                self._unicast_window = {
+                    k: v for k, v in self._unicast_window.items() if (now - v[0]) < 1.0
+                }
+                if len(self._unicast_window) >= 128:
+                    return False
+            win_start, count = self._unicast_window.get(src_ip, (now, 0))
+            if (now - win_start) >= 1.0:
+                self._unicast_window[src_ip] = (now, 1)
+                return True
+            if count >= 5:
+                return False
+            self._unicast_window[src_ip] = (win_start, count + 1)
+            return True
 
     def _open_multicast_socket(self) -> Any:
         sock = self._socket_factory(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
@@ -467,24 +516,35 @@ class MdnsResponder:
                 continue
             except OSError:
                 break
+            if not _is_local_mdns_source(addr):
+                continue
+            src_ip = str(addr[0]) if isinstance(addr, tuple) and addr else ""
             src_port = int(addr[1]) if isinstance(addr, tuple) and len(addr) >= 2 else MDNS_PORT
             reply = self.response_for_packet(data, src_port=src_port)
             if reply is None:
                 continue
             resp_bytes, unicast = reply
+            now = time.monotonic()
             with contextlib.suppress(OSError):
                 if src_port != MDNS_PORT and addr:
-                    sock.sendto(resp_bytes, addr)
+                    if self._allow_unicast_reply(src_ip, now):
+                        sock.sendto(resp_bytes, addr)
                 else:
-                    sock.sendto(resp_bytes, mcast_dest)
-                    if unicast and addr:
+                    if self._allow_multicast_reply(now):
+                        sock.sendto(resp_bytes, mcast_dest)
+                    if unicast and addr and self._allow_unicast_reply(src_ip, now):
                         sock.sendto(resp_bytes, addr)
 
     def stop(self) -> None:
-        """Send TTL=0 mDNS goodbye packets, stop Avahi helper, and close sockets cleanly."""
+        """Send TTL=0 mDNS goodbye packets, stop Avahi helper, join threads, and close sockets."""
         was_active = self._active
         self._active = False
         self._stop_event.set()
+        threads = list(self._threads)
+        self._threads.clear()
+        for thread in threads:
+            if thread.is_alive():
+                thread.join(timeout=1.5)
         goodbye = self.build_announcement(ttl=0) if was_active else b""
         for sock, dest in (
             (self._sock, (MDNS_GROUP, MDNS_PORT)),
@@ -504,10 +564,10 @@ class MdnsResponder:
         if proc is not None:
             with contextlib.suppress(OSError):
                 proc.terminate()
-            with contextlib.suppress(OSError, subprocess.SubprocessError):
+            try:
                 proc.wait(timeout=1.0)
-        threads = list(self._threads)
-        self._threads.clear()
-        for thread in threads:
-            if thread.is_alive():
-                thread.join(timeout=1.5)
+            except (OSError, subprocess.SubprocessError):
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    proc.wait(timeout=1.0)

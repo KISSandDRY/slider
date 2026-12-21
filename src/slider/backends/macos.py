@@ -253,14 +253,19 @@ class MacOSBackend(InputBackend):
                 ctypes.POINTER(ctypes.c_uint16),
             )
             cg.CGEventKeyboardSetUnicodeString.restype = None
-        self._cg_scroll2 = ctypes.CFUNCTYPE(
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.c_uint32,
-            ctypes.c_int32,
-            ctypes.c_int32,
-        )(("CGEventCreateScrollWheelEvent", cg))
+        if hasattr(cg, "CGEventCreateScrollWheelEvent2"):
+            cg.CGEventCreateScrollWheelEvent2.argtypes = (
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+            )
+            cg.CGEventCreateScrollWheelEvent2.restype = ctypes.c_void_p
+            self._cg_scroll2 = cg.CGEventCreateScrollWheelEvent2
+        else:
+            self._cg_scroll2 = None
         self._cg = cg
 
     def _require_cg(self) -> Any:
@@ -331,10 +336,11 @@ class MacOSBackend(InputBackend):
         if dy == 0 and dx == 0:
             return
         cg = self._require_cg()
-        if dx != 0:
-            scroll2 = self._cg_scroll2 or cg.CGEventCreateScrollWheelEvent
+        if dx != 0 and self._cg_scroll2 is not None:
             # CoreGraphics wheel2 positive scrolls left; negate dx so positive = right.
-            ev = scroll2(None, _K_CG_SCROLL_EVENT_UNIT_LINE, 2, dy, -dx)
+            ev = self._cg_scroll2(None, _K_CG_SCROLL_EVENT_UNIT_LINE, 2, dy, -dx, 0)
+        elif dx != 0:
+            ev = cg.CGEventCreateScrollWheelEvent(None, _K_CG_SCROLL_EVENT_UNIT_LINE, 2, dy, -dx)
         else:
             ev = cg.CGEventCreateScrollWheelEvent(None, _K_CG_SCROLL_EVENT_UNIT_LINE, 1, dy)
         if not ev:
@@ -408,4 +414,4 @@ class MacOSBackend(InputBackend):
                         self._cg.CFRelease(ev)
             return
         script = 'on run argv\ntell application "System Events" to keystroke (item 1 of argv)\nend run'
-        run_input_command(["osascript", "-e", script, text], tool_name="osascript")
+        run_input_command(["osascript", "-e", script, "--", text], tool_name="osascript")

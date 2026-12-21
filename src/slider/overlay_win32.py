@@ -168,6 +168,26 @@ def bind_win32_overlay_apis(
         ctypes.c_ssize_t,
     )
     user32.DefWindowProcW.restype = ctypes.c_ssize_t
+    if hasattr(user32, "RegisterClassExW"):
+        user32.RegisterClassExW.argtypes = (ctypes.c_void_p,)
+        user32.RegisterClassExW.restype = ctypes.c_uint16
+    if hasattr(user32, "UnregisterClassW"):
+        user32.UnregisterClassW.argtypes = (ctypes.c_wchar_p, ctypes.c_void_p)
+        user32.UnregisterClassW.restype = ctypes.c_int
+    if hasattr(user32, "GetMessageW"):
+        user32.GetMessageW.argtypes = (
+            ctypes.POINTER(_MSG),
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+        )
+        user32.GetMessageW.restype = ctypes.c_int
+    if hasattr(user32, "TranslateMessage"):
+        user32.TranslateMessage.argtypes = (ctypes.POINTER(_MSG),)
+        user32.TranslateMessage.restype = ctypes.c_int
+    if hasattr(user32, "DispatchMessageW"):
+        user32.DispatchMessageW.argtypes = (ctypes.POINTER(_MSG),)
+        user32.DispatchMessageW.restype = ctypes.c_ssize_t
     user32.UpdateLayeredWindow.argtypes = (
         ctypes.c_void_p,
         ctypes.c_void_p,
@@ -345,7 +365,11 @@ class Win32OverlayWindow:  # pragma: no cover - Win32 runtime
         self._user32: Any = None
         self._gdi32: Any = None
         self._gdiplus: Any = None
-        self._kernel32: Any = None
+        self._buf_dc: Any = None
+        self._buf_bmp: Any = None
+        self._buf_old: Any = None
+        self._buf_graphics: ctypes.c_void_p | None = None
+        self._buf_size: tuple[int, int] = (0, 0)
         if sys.platform != "win32":
             raise RuntimeError("Win32OverlayWindow is only supported on Windows")
 
@@ -378,6 +402,18 @@ class Win32OverlayWindow:  # pragma: no cover - Win32 runtime
             with contextlib.suppress(Exception):
                 user32.PostMessageW(hwnd, WM_APP_RENDER, 0, 0)
 
+    def push_laser(self, laser: dict[str, Any]) -> None:
+        with self._lock:
+            self._latest_snapshot = {
+                "strokes": self._latest_snapshot.get("strokes", []),
+                "laser": dict(laser),
+            }
+            hwnd = self._hwnd
+            user32 = self._user32
+        if hwnd and user32 is not None:
+            with contextlib.suppress(Exception):
+                user32.PostMessageW(hwnd, WM_APP_RENDER, 0, 0)
+
     def stop(self) -> None:
         with self._lock:
             hwnd = self._hwnd
@@ -389,17 +425,33 @@ class Win32OverlayWindow:  # pragma: no cover - Win32 runtime
             self._thread.join(timeout=2.0)
             self._thread = None
 
-    def _present_frame(self, hwnd: int, width: int, height: int) -> None:
-        with self._lock:
-            snap = dict(self._latest_snapshot)
-        screen_dc = self._user32.GetDC(None)
-        if not screen_dc:
-            return
+    def _release_frame_buffer(self) -> None:
+        if self._buf_graphics is not None and self._buf_graphics.value and self._gdiplus is not None:
+            self._gdiplus.GdipDeleteGraphics(self._buf_graphics)
+        self._buf_graphics = None
+        if self._buf_dc and self._buf_old and self._gdi32 is not None:
+            self._gdi32.SelectObject(self._buf_dc, self._buf_old)
+        self._buf_old = None
+        if self._buf_bmp and self._gdi32 is not None:
+            self._gdi32.DeleteObject(self._buf_bmp)
+        self._buf_bmp = None
+        if self._buf_dc and self._gdi32 is not None:
+            self._gdi32.DeleteDC(self._buf_dc)
+        self._buf_dc = None
+        self._buf_size = (0, 0)
+
+    def _ensure_frame_buffer(self, screen_dc: Any, width: int, height: int) -> bool:
+        if (
+            self._buf_size == (width, height)
+            and self._buf_dc
+            and self._buf_graphics is not None
+            and self._buf_graphics.value
+        ):
+            return True
+        self._release_frame_buffer()
         mem_dc = self._gdi32.CreateCompatibleDC(screen_dc)
         if not mem_dc:
-            self._user32.ReleaseDC(None, screen_dc)
-            return
-
+            return False
         bmi = _BITMAPINFO()
         bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
         bmi.bmiHeader.biWidth = width
@@ -411,26 +463,43 @@ class Win32OverlayWindow:  # pragma: no cover - Win32 runtime
         hbmp = self._gdi32.CreateDIBSection(
             mem_dc, ctypes.byref(bmi), DIB_RGB_COLORS, ctypes.byref(bits_ptr), None, 0
         )
-        if not hbmp:
+        if not hbmp or not bits_ptr.value:
+            if hbmp:
+                self._gdi32.DeleteObject(hbmp)
             self._gdi32.DeleteDC(mem_dc)
-            self._user32.ReleaseDC(None, screen_dc)
-            return
-
+            return False
         old_obj = self._gdi32.SelectObject(mem_dc, hbmp)
         graphics = ctypes.c_void_p()
+        if self._gdiplus.GdipCreateFromHDC(mem_dc, ctypes.byref(graphics)) != 0 or not graphics.value:
+            if old_obj:
+                self._gdi32.SelectObject(mem_dc, old_obj)
+            self._gdi32.DeleteObject(hbmp)
+            self._gdi32.DeleteDC(mem_dc)
+            return False
+        self._buf_dc = mem_dc
+        self._buf_bmp = hbmp
+        self._buf_old = old_obj
+        self._buf_graphics = graphics
+        self._buf_size = (width, height)
+        return True
+
+    def _present_frame(self, hwnd: int, width: int, height: int) -> None:
+        with self._lock:
+            snap = dict(self._latest_snapshot)
+        screen_dc = self._user32.GetDC(None)
+        if not screen_dc:
+            return
         try:
-            if self._gdiplus.GdipCreateFromHDC(mem_dc, ctypes.byref(graphics)) == 0 and graphics.value:
-                try:
-                    render_overlay_to_graphics(
-                        self._gdiplus,
-                        graphics,
-                        width,
-                        height,
-                        snap.get("strokes", []),
-                        snap.get("laser", {"active": False}),
-                    )
-                finally:
-                    self._gdiplus.GdipDeleteGraphics(graphics)
+            if not self._ensure_frame_buffer(screen_dc, width, height):
+                return
+            render_overlay_to_graphics(
+                self._gdiplus,
+                self._buf_graphics,
+                width,
+                height,
+                snap.get("strokes", []),
+                snap.get("laser", {"active": False}),
+            )
             dst_pt = _POINT(0, 0)
             src_pt = _POINT(0, 0)
             size = _SIZE(width, height)
@@ -440,17 +509,13 @@ class Win32OverlayWindow:  # pragma: no cover - Win32 runtime
                 screen_dc,
                 ctypes.byref(dst_pt),
                 ctypes.byref(size),
-                mem_dc,
+                self._buf_dc,
                 ctypes.byref(src_pt),
                 0,
                 ctypes.byref(blend),
                 ULW_ALPHA,
             )
         finally:
-            if old_obj:
-                self._gdi32.SelectObject(mem_dc, old_obj)
-            self._gdi32.DeleteObject(hbmp)
-            self._gdi32.DeleteDC(mem_dc)
             self._user32.ReleaseDC(None, screen_dc)
 
     def _run_message_loop(self) -> None:
@@ -465,7 +530,6 @@ class Win32OverlayWindow:  # pragma: no cover - Win32 runtime
         self._user32 = user32
         self._gdi32 = gdi32
         self._gdiplus = gdiplus
-        self._kernel32 = kernel32
 
         gdip_token = ctypes.c_void_p()
         startup = _GdiplusStartupInput(1, None, 0, 0)
@@ -518,41 +582,44 @@ class Win32OverlayWindow:  # pragma: no cover - Win32 runtime
         wc.lpfnWndProc = wndproc_cb
         wc.hInstance = hinstance
         wc.lpszClassName = class_name
-        user32.RegisterClassExW(ctypes.byref(wc))
+        registered = bool(user32.RegisterClassExW(ctypes.byref(wc)))
 
         ex_style = (
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
         )
-        hwnd = user32.CreateWindowExW(
-            ex_style,
-            class_name,
-            "Slider Overlay",
-            WS_POPUP | WS_VISIBLE,
-            0,
-            0,
-            width,
-            height,
-            None,
-            None,
-            hinstance,
-            None,
-        )
-        if not hwnd:
-            self._start_error = f"CreateWindowExW failed (err={ctypes.get_last_error()})"
-            gdiplus.GdiplusShutdown(gdip_token)
+        try:
+            hwnd = user32.CreateWindowExW(
+                ex_style,
+                class_name,
+                "Slider Overlay",
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                width,
+                height,
+                None,
+                None,
+                hinstance,
+                None,
+            )
+            if not hwnd:
+                self._start_error = f"CreateWindowExW failed (err={ctypes.get_last_error()})"
+                self._ready.set()
+                return
+
+            with self._lock:
+                self._hwnd = int(hwnd)
+            self._present_frame(int(hwnd), width, height)
             self._ready.set()
-            return
 
-        with self._lock:
-            self._hwnd = int(hwnd)
-        self._present_frame(int(hwnd), width, height)
-        self._ready.set()
-
-        msg = _MSG()
-        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-            user32.TranslateMessage(ctypes.byref(msg))
-            user32.DispatchMessageW(ctypes.byref(msg))
-
-        with self._lock:
-            self._hwnd = 0
-        gdiplus.GdiplusShutdown(gdip_token)
+            msg = _MSG()
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+        finally:
+            with self._lock:
+                self._hwnd = 0
+            self._release_frame_buffer()
+            if registered and hasattr(user32, "UnregisterClassW"):
+                user32.UnregisterClassW(class_name, hinstance)
+            gdiplus.GdiplusShutdown(gdip_token)

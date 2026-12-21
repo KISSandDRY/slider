@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import struct
+import time
 from typing import Protocol
 
 
@@ -53,20 +54,41 @@ def encode_ws_frame(opcode: int, payload: bytes = b"") -> bytes:
     return bytes(header) + payload
 
 
-def _read_exact(rfile: _ReadableStream, count: int) -> bytes | None:
+def _read_exact(
+    rfile: _ReadableStream,
+    count: int,
+    *,
+    allow_initial_timeout: bool = False,
+    mid_frame_deadline_s: float = 10.0,
+) -> bytes | None:
     if count == 0:
         return b""
     buf = bytearray()
+    started: float | None = None
     while len(buf) < count:
-        chunk = rfile.read(count - len(buf))
+        try:
+            chunk = rfile.read(count - len(buf))
+        except TimeoutError:
+            if not buf and allow_initial_timeout:
+                raise
+            if started is None or (time.monotonic() - started) >= mid_frame_deadline_s:
+                raise
+            continue
         if not chunk:
             return None
+        if started is None:
+            started = time.monotonic()
         buf.extend(chunk)
     return bytes(buf)
 
 
-def _read_raw_frame(rfile: _ReadableStream, *, max_payload: int) -> tuple[bool, int, bytes] | None:
-    head = _read_exact(rfile, 2)
+def _read_raw_frame(
+    rfile: _ReadableStream,
+    *,
+    max_payload: int,
+    allow_initial_timeout: bool = False,
+) -> tuple[bool, int, bytes] | None:
+    head = _read_exact(rfile, 2, allow_initial_timeout=allow_initial_timeout)
     if head is None:
         return None
     b1, b2 = head
@@ -99,7 +121,13 @@ def _read_raw_frame(rfile: _ReadableStream, *, max_payload: int) -> tuple[bool, 
     raw = _read_exact(rfile, length)
     if raw is None:
         return None
-    unmasked = bytes(raw[i] ^ mask[i & 3] for i in range(length))
+    if length:
+        full_mask = (mask * ((length + 3) // 4))[:length]
+        unmasked = (int.from_bytes(raw, "big") ^ int.from_bytes(full_mask, "big")).to_bytes(
+            length, "big"
+        )
+    else:
+        unmasked = b""
     return fin, opcode, unmasked
 
 
@@ -109,7 +137,7 @@ def read_ws_frame(
     max_payload: int = 8192,
 ) -> tuple[int, bytes] | None:
     """Read a complete WebSocket message (reassembling continuations up to *max_payload*)."""
-    first = _read_raw_frame(rfile, max_payload=max_payload)
+    first = _read_raw_frame(rfile, max_payload=max_payload, allow_initial_timeout=True)
     if first is None:
         return None
     fin, opcode, payload = first

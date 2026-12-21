@@ -19,7 +19,6 @@ import unicodedata
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _SGR_TOKEN_RE = re.compile(r"(\x1b\[[0-9;]*m)")
 
-_CSI = "\x1b["
 _RESET = "\x1b[0m"
 _BOLD = "\x1b[1m"
 _DIM = "\x1b[2m"
@@ -27,7 +26,6 @@ _RED = "\x1b[31m"
 _GREEN = "\x1b[32m"
 _YELLOW = "\x1b[33m"
 _BLUE = "\x1b[34m"
-_MAGENTA = "\x1b[35m"
 _CYAN = "\x1b[36m"
 _BRIGHT_GREEN = "\x1b[92m"
 _BRIGHT_CYAN = "\x1b[96m"

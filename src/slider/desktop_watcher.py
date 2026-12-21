@@ -44,6 +44,7 @@ class DesktopWatcher:
         get_stop_event: Callable[[], threading.Event],
         get_admin_ip: Callable[[], str | None],
         get_clients_muted: Callable[[], bool],
+        get_has_muted_clients: Callable[[], bool] | None = None,
         get_pending_transfer: Callable[[], dict[str, Any] | None],
         on_slide_observed: Callable[[int, int, str, bool], None] | None = None,
     ) -> None:
@@ -57,6 +58,7 @@ class DesktopWatcher:
         self._get_stop_event = get_stop_event
         self._get_admin_ip = get_admin_ip
         self._get_clients_muted = get_clients_muted
+        self._get_has_muted_clients = get_has_muted_clients or get_clients_muted
         self._get_pending_transfer = get_pending_transfer
         self._on_slide_observed = on_slide_observed
 
@@ -211,6 +213,7 @@ class DesktopWatcher:
                         full_screen=True,
                         include_cursor=True,
                         skip_visual_dedup=True,
+                        blocking=False,
                     )
                     if new_grid is not None:
                         with self._watcher_lock:
@@ -238,26 +241,39 @@ class DesktopWatcher:
             or not self.can_visual_sync(win, allow_blacked=True)
         ):
             return False
-        frame, _changed, new_grid = self._preview_cache.store_if_changed(win, prev_grid=None)
+        frame, _changed, new_grid, cap_sigs = self._preview_cache.store_if_changed_with_sigs(
+            win, prev_grid=None, compute_sigs=True
+        )
         if new_grid is not None:
             with self._watcher_lock:
                 self._last_watcher_grid = new_grid
         if frame is None:
             return False
-        return self._presentation.identify_slide_from_image(frame.data, frame.content_type) is not None
+        return (
+            self._presentation.identify_slide_from_image(
+                frame.data, frame.content_type, capture_sigs=cap_sigs
+            )
+            is not None
+        )
 
     def poll_host_visual_update(self, win: WindowInfo, *, now_presenting: bool) -> None:
         if self._preview_cache is None or not self._preview_cache.enabled:
             return
         is_remote = self._get_mode_snapshot().pointer_mode
+        can_sync = bool(
+            now_presenting
+            and self._presentation is not None
+            and self.can_visual_sync(win, allow_blacked=True)
+        )
         with self._watcher_lock:
             prev_grid = self._last_watcher_grid
-        frame, changed, new_grid = self._preview_cache.store_if_changed(
+        frame, changed, new_grid, cap_sigs = self._preview_cache.store_if_changed_with_sigs(
             win,
             prev_grid=prev_grid,
             full_screen=is_remote,
             include_cursor=is_remote,
             skip_visual_dedup=is_remote,
+            compute_sigs=can_sync,
         )
         if new_grid is not None:
             with self._watcher_lock:
@@ -268,21 +284,19 @@ class DesktopWatcher:
         slide_changed = False
         sync_changed = False
         now_matched = False
-        if (
-            now_presenting
-            and self._presentation is not None
-            and self.can_visual_sync(win, allow_blacked=True)
-        ):
+        if can_sync and self._presentation is not None:
             now_matched = True
             if changed or self._presentation.needs_visual_sync:
                 prev_slide = self._presentation.current_slide
                 prev_needed = self._presentation.needs_visual_sync
-                matched = self._presentation.identify_slide_from_image(frame.data, frame.content_type)
+                matched = self._presentation.identify_slide_from_image(
+                    frame.data, frame.content_type, capture_sigs=cap_sigs
+                )
                 if matched is not None:
                     slide_changed = matched != prev_slide
                     sync_changed = prev_needed
                 elif changed and not self._presentation.looks_like_current_slide(
-                    frame.data, frame.content_type
+                    frame.data, frame.content_type, capture_sigs=cap_sigs
                 ):
                     self._presentation.mark_visual_sync_needed()
                     sync_changed = not prev_needed
@@ -418,7 +432,11 @@ class DesktopWatcher:
             "preview_source": preview_source,
             "deck_id": deck_id,
             "deck_name": matched_deck.source_path.name if matched_deck is not None else None,
-            "current_notes": (pres.get_current_notes(win) if (hud and pres is not None) else ""),
+            "current_notes": (
+                ""
+                if self._get_has_muted_clients()
+                else (pres.get_current_notes(win) if (hud and pres is not None) else "")
+            ),
             "thumbs_ready": bool(matched_deck and matched_deck.thumbs_ready),
             "thumbs_loading": bool(matched_deck and matched_deck.thumbs_loading),
             "current_slide": cur_slide,
@@ -456,7 +474,9 @@ class DesktopWatcher:
             and self._presentation is not None
             and self.can_visual_sync(latest_win)
         ):
-            frame, changed, new_grid = self._preview_cache.store_if_changed(latest_win, prev_grid=None)
+            frame, changed, new_grid, cap_sigs = self._preview_cache.store_if_changed_with_sigs(
+                latest_win, prev_grid=None, compute_sigs=True
+            )
             if new_grid is not None:
                 with self._watcher_lock:
                     self._last_watcher_grid = new_grid
@@ -464,7 +484,9 @@ class DesktopWatcher:
             if frame is not None:
                 prev_slide = self._presentation.current_slide
                 prev_needed = self._presentation.needs_visual_sync
-                matched = self._presentation.identify_slide_from_image(frame.data, frame.content_type)
+                matched = self._presentation.identify_slide_from_image(
+                    frame.data, frame.content_type, capture_sigs=cap_sigs
+                )
                 if matched is not None:
                     slide_changed = matched != prev_slide or prev_needed
             if invalidate_preview or slide_changed or (changed and self._presentation.needs_visual_sync):

@@ -36,6 +36,7 @@ class ClientIdentity:
     _resolved_at: float = 0.0
     _local_probed_at: float = 0.0
     _resolving: bool = False
+    _ua_seen: str = ""
 
     def format_log_tag(self) -> str:
         """Format a concise log identifier such as ``10.0.0.5 (host=..., mac=..., device=...)``."""
@@ -228,7 +229,7 @@ class ClientResolver:
                 return False
             if (cur - entry._resolved_at) >= self._ttl:
                 return False
-            return not (user_agent and not entry.device_hint)
+            return not (user_agent and not entry.device_hint and entry._ua_seen != user_agent)
 
     @staticmethod
     def _default_dns_lookup(ip: str) -> str | None:
@@ -258,10 +259,18 @@ class ClientResolver:
             if entry is None:
                 while len(self._clients) >= self._max_clients:
                     self._clients.popitem(last=False)
-                entry = ClientIdentity(ip=ip, device_hint=device_hint, first_seen=now, last_seen=now)
+                entry = ClientIdentity(
+                    ip=ip,
+                    device_hint=device_hint,
+                    first_seen=now,
+                    last_seen=now,
+                    _ua_seen=user_agent,
+                )
                 self._clients[ip] = entry
             else:
                 entry.last_seen = now
+                if user_agent:
+                    entry._ua_seen = user_agent
                 if device_hint:
                     entry.device_hint = device_hint
                 self._clients.move_to_end(ip)

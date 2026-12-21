@@ -12,7 +12,8 @@ import uuid
 
 MAX_STROKES_PER_SLIDE = 200
 MAX_POINTS_PER_STROKE = 600
-MAX_SLIDES_STORED = 200
+MAX_SLIDES_STORED = 80
+MAX_TOTAL_POINTS = 50_000
 MAX_BATCH_POINTS = 128
 LASER_IDLE_TIMEOUT_S = 1.5
 VALID_TOOLS = frozenset({"pen", "highlighter"})
@@ -95,6 +96,8 @@ class AnnotationState:
             "updated_at": 0.0,
         }
         self._version = 0
+        self._strokes_version = 0
+        self._total_points = 0
 
     @property
     def active_slide_key(self) -> str:
@@ -106,20 +109,46 @@ class AnnotationState:
         with self._lock:
             return self._version
 
+    @property
+    def strokes_version(self) -> int:
+        with self._lock:
+            return self._strokes_version
+
     def _resolve_slide_key(self, slide_key: str | None) -> str:
         if isinstance(slide_key, str) and slide_key.strip():
             return slide_key.strip()[:64]
         return self._active_slide_key
 
+    def _drop_slide_locked(self, key: str) -> bool:
+        removed = self._slides.pop(key, None)
+        if not removed:
+            return False
+        dropped_pts = sum(len(s["points"]) for s in removed)
+        self._total_points = max(0, self._total_points - dropped_pts)
+        return True
+
     def _evict_oldest_slide_if_needed(self) -> None:
         while len(self._slides) >= MAX_SLIDES_STORED:
             oldest = next(iter(self._slides))
             if oldest == self._active_slide_key and len(self._slides) > 1:
-                # Keep active slide; remove the next oldest slide instead.
                 it = iter(self._slides)
                 next(it)
                 oldest = next(it)
-            self._slides.pop(oldest, None)
+            self._drop_slide_locked(oldest)
+
+    def _enforce_point_budget_locked(self, needed: int, protect_key: str) -> None:
+        while self._total_points + needed > MAX_TOTAL_POINTS and self._slides:
+            victim = next((k for k in self._slides if k != protect_key), None)
+            if victim is not None:
+                self._drop_slide_locked(victim)
+                continue
+            cur_strokes = self._slides.get(protect_key)
+            if not cur_strokes:
+                break
+            removed_stroke = cur_strokes.pop(0)
+            self._total_points = max(0, self._total_points - len(removed_stroke["points"]))
+            if not cur_strokes:
+                self._slides.pop(protect_key, None)
 
     def _laser_public_locked(self) -> dict[str, Any]:
         now = float(self._clock())
@@ -142,6 +171,7 @@ class AnnotationState:
                 return False
             self._active_slide_key = normalized
             self._version += 1
+            self._strokes_version += 1
             return True
 
     def begin_stroke(
@@ -159,7 +189,7 @@ class AnnotationState:
         default_col = DEFAULT_HIGHLIGHTER_COLOR if clean_tool == "highlighter" else DEFAULT_PEN_COLOR
         clean_color = normalize_color(color, default=default_col)
         clean_width = normalize_width(width, clean_tool)
-        clean_points = sanitize_points(list(points), limit=MAX_POINTS_PER_STROKE)
+        clean_points = sanitize_points(points, limit=MAX_POINTS_PER_STROKE)
         if isinstance(stroke_id, str) and VALID_STROKE_ID_RE.fullmatch(stroke_id):
             sid = stroke_id
         else:
@@ -172,9 +202,18 @@ class AnnotationState:
                 self._slides[key] = []
             strokes = self._slides[key]
             # Replace existing stroke if same id is re-sent.
-            strokes[:] = [s for s in strokes if s["id"] != sid]
+            kept: list[dict[str, Any]] = []
+            for s in strokes:
+                if s["id"] == sid:
+                    self._total_points = max(0, self._total_points - len(s["points"]))
+                else:
+                    kept.append(s)
+            strokes[:] = kept
             if len(strokes) >= MAX_STROKES_PER_SLIDE:
-                del strokes[0]
+                evicted = strokes.pop(0)
+                self._total_points = max(0, self._total_points - len(evicted["points"]))
+            self._enforce_point_budget_locked(len(clean_points), key)
+            strokes = self._slides.setdefault(key, [])
             stroke: dict[str, Any] = {
                 "id": sid,
                 "tool": clean_tool,
@@ -183,7 +222,9 @@ class AnnotationState:
                 "points": clean_points,
             }
             strokes.append(stroke)
+            self._total_points += len(clean_points)
             self._version += 1
+            self._strokes_version += 1
             return {
                 "id": sid,
                 "tool": clean_tool,
@@ -200,7 +241,7 @@ class AnnotationState:
         slide_key: str | None = None,
     ) -> bool:
         """Append normalized points to an existing stroke up to ``MAX_POINTS_PER_STROKE``."""
-        clean_points = sanitize_points(list(points), limit=MAX_BATCH_POINTS)
+        clean_points = sanitize_points(points, limit=MAX_BATCH_POINTS)
         if not clean_points or not stroke_id:
             return False
         with self._lock:
@@ -214,8 +255,12 @@ class AnnotationState:
                     room = MAX_POINTS_PER_STROKE - len(pts)
                     if room <= 0:
                         return False
-                    pts.extend(clean_points[:room])
+                    to_add = clean_points[:room]
+                    self._enforce_point_budget_locked(len(to_add), key)
+                    pts.extend(to_add)
+                    self._total_points += len(to_add)
                     self._version += 1
+                    self._strokes_version += 1
                     return True
             return False
 
@@ -226,19 +271,22 @@ class AnnotationState:
             strokes = self._slides.get(key)
             if not strokes:
                 return False
-            strokes.pop()
+            removed = strokes.pop()
+            self._total_points = max(0, self._total_points - len(removed["points"]))
             if not strokes:
                 self._slides.pop(key, None)
             self._version += 1
+            self._strokes_version += 1
             return True
 
     def clear_slide(self, slide_key: str | None = None) -> bool:
         """Clear all strokes on *slide_key* while preserving other slides' ink."""
         with self._lock:
             key = self._resolve_slide_key(slide_key)
-            existed = bool(self._slides.pop(key, None))
+            existed = self._drop_slide_locked(key)
             if existed:
                 self._version += 1
+                self._strokes_version += 1
             return existed
 
     def clear_all(self) -> bool:
@@ -246,9 +294,11 @@ class AnnotationState:
         with self._lock:
             had_anything = bool(self._slides) or bool(self._laser["active"])
             self._slides.clear()
+            self._total_points = 0
             self._laser["active"] = False
             if had_anything:
                 self._version += 1
+                self._strokes_version += 1
             return had_anything
 
     def set_laser(
@@ -297,6 +347,7 @@ class AnnotationState:
                 "slide_key": key,
                 "active_slide_key": self._active_slide_key,
                 "version": self._version,
+                "strokes_version": self._strokes_version,
                 "strokes": strokes,
                 "laser": self._laser_public_locked(),
                 "annotated_slides": len(self._slides),

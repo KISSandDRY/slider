@@ -39,15 +39,6 @@ DEFAULT_SPOOL_MAX_BYTES = 8 * 1024 * 1024  # 8 MiB max total across two 4 MiB se
 _REVERSE_CHUNK_BYTES = 65536
 
 
-class LogEntry(TypedDict):
-    seq: int
-    ts: str
-    level: str
-    levelno: int
-    logger: str
-    message: str
-
-
 class LogPage(TypedDict):
     entries: list[dict[str, Any]]
     latest_seq: int

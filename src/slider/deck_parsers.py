@@ -57,13 +57,6 @@ def _next_deck_id() -> int:
         return next(_DECK_ID_COUNTER)
 
 
-def _deck_mtime_ns(path: Path) -> int:
-    try:
-        return path.stat().st_mtime_ns
-    except OSError:
-        return 0
-
-
 def _deck_file_stamp(path: Path) -> tuple[int, int]:
     """Return a cheap ``(mtime_ns, size)`` freshness stamp for *path*."""
     try:
@@ -131,12 +124,22 @@ class SlideInfo:
     thumbnail_path: Path | None = None
     notes: str = ""
 
-    def to_public_dict(self) -> dict[str, Any]:
+    def to_public_dict(
+        self,
+        *,
+        thumbs_ready: bool | None = None,
+        include_notes: bool = True,
+    ) -> dict[str, Any]:
+        has_thumb = (
+            bool(thumbs_ready and self.thumbnail_path is not None)
+            if thumbs_ready is not None
+            else (self.thumbnail_path is not None and self.thumbnail_path.is_file())
+        )
         return {
             "number": self.number,
             "title": self.title or f"Slide {self.number}",
-            "has_thumbnail": self.thumbnail_path is not None and self.thumbnail_path.is_file(),
-            "notes": self.notes,
+            "has_thumbnail": has_thumb,
+            "notes": self.notes if include_notes else "",
         }
 
 
@@ -497,6 +500,7 @@ def _extract_pptx_slide_notes(
     available: set[str],
     *,
     budget: list[int] | None = None,
+    notes_cache: dict[str, str] | None = None,
 ) -> str:
     rels_member = f"{posixpath.dirname(slide_member)}/_rels/{posixpath.basename(slide_member)}.rels"
     if rels_member not in available:
@@ -519,11 +523,16 @@ def _extract_pptx_slide_notes(
         )
         if resolved.startswith("..") or resolved not in available:
             continue
+        if notes_cache is not None and resolved in notes_cache:
+            return notes_cache[resolved]
         try:
-            notes_bytes = _read_zip_xml_limited(zf, resolved, path)
+            notes_bytes = _read_zip_xml_limited(zf, resolved, path, budget=budget)
         except DeckError:
             return ""
-        return _extract_pptx_notes_text(notes_bytes)
+        extracted = _extract_pptx_notes_text(notes_bytes)
+        if notes_cache is not None:
+            notes_cache[resolved] = extracted
+        return extracted
     return ""
 
 
@@ -600,6 +609,7 @@ def _extract_pptx_slides(path: Path) -> list[SlideInfo]:
                 raise DeckError(f"PPTX archive exceeds slide limit ({_MAX_DECK_SLIDES}): {path}")
 
             budget = [0]
+            notes_cache: dict[str, str] = {}
             slides: list[SlideInfo] = []
             for idx, (_, member) in enumerate(numbered, start=1):
                 title = ""
@@ -615,7 +625,9 @@ def _extract_pptx_slides(path: Path) -> list[SlideInfo]:
                         title = " ".join(texts[:2])[:80]
                 except ET.ParseError:
                     pass
-                notes = _extract_pptx_slide_notes(zf, member, path, available, budget=budget)
+                notes = _extract_pptx_slide_notes(
+                    zf, member, path, available, budget=budget, notes_cache=notes_cache
+                )
                 slides.append(SlideInfo(number=idx, title=title, notes=notes))
             return slides
     except (zipfile.BadZipFile, OSError) as exc:
@@ -1191,7 +1203,8 @@ def load_deck(
             logger.debug("Loaded %d cached thumbnails for %s", len(slides), deck_path.name)
             return cached_deck
 
-    thumb_dir = tempfile.TemporaryDirectory(prefix="slider-thumbs-") if render_thumbnails else None
+    can_render = render_thumbnails and _can_render_thumbnails(suffix, which=which, platform=plat)
+    thumb_dir = tempfile.TemporaryDirectory(prefix="slider-thumbs-") if can_render else None
     deck = PresentationDeck(
         source_path=deck_path,
         deck_type=suffix.lstrip("."),
@@ -1201,7 +1214,7 @@ def load_deck(
         _thumb_dir=thumb_dir,
     )
 
-    if render_thumbnails and _can_render_thumbnails(suffix, which=which, platform=plat):
+    if can_render:
         deck.thumbs_loading = True
         if async_thumbnails:
             threading.Thread(

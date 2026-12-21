@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
-import ctypes.util
+import functools
 import io
 import ipaddress
 from pathlib import Path
@@ -43,13 +43,11 @@ _IfAddrs._fields_ = [
 ]
 
 
-def _enumerate_posix_interface_ips() -> set[str]:
-    """Enumerate local kernel interface IPs via libc ``getifaddrs`` + ``getnameinfo``."""
-    libc_name = ctypes.util.find_library("c")
-    if not libc_name:
-        return set()
+@functools.lru_cache(maxsize=1)
+def _load_posix_libc() -> ctypes.CDLL | None:
+    """Load the process libc handle once without spawning ``ldconfig`` via ``find_library``."""
     try:
-        libc = ctypes.CDLL(libc_name)
+        libc = ctypes.CDLL(None)
         libc.getifaddrs.argtypes = [ctypes.POINTER(ctypes.POINTER(_IfAddrs))]
         libc.getifaddrs.restype = ctypes.c_int
         libc.freeifaddrs.argtypes = [ctypes.POINTER(_IfAddrs)]
@@ -64,7 +62,15 @@ def _enumerate_posix_interface_ips() -> set[str]:
             ctypes.c_int,
         ]
         libc.getnameinfo.restype = ctypes.c_int
+        return libc
     except (OSError, AttributeError):
+        return None
+
+
+def _enumerate_posix_interface_ips() -> set[str]:
+    """Enumerate local kernel interface IPs via libc ``getifaddrs`` + ``getnameinfo``."""
+    libc = _load_posix_libc()
+    if libc is None:
         return set()
 
     head = ctypes.POINTER(_IfAddrs)()
@@ -151,15 +157,13 @@ def is_local_host_ip(host: str) -> bool:
         return True
 
     canonical = str(addr)
-    now = time.monotonic()
     with _local_ip_lock:
+        now = time.monotonic()
         if _local_ips_cache is not None and (now - _local_ips_cache[1]) < _LOCAL_IP_TTL_S:
             return canonical in _local_ips_cache[0]
-
-    local_ips = _enumerate_local_interface_ips()
-    with _local_ip_lock:
-        globals()["_local_ips_cache"] = (local_ips, now)
-    return canonical in local_ips
+        local_ips = _enumerate_local_interface_ips()
+        globals()["_local_ips_cache"] = (local_ips, time.monotonic())
+        return canonical in local_ips
 
 
 def detect_linux_default_interface() -> str | None:

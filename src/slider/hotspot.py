@@ -266,6 +266,7 @@ def detect_hotspot_capability(
     which: Callable[[str], str | None] = shutil.which,
     run: CommandRunner = subprocess.run,
     default_iface: str | None = None,
+    wifi_iface: str | None = None,
 ) -> HotspotCapability:
     """Inspect whether this host can create a Wi-Fi hotspot with internet passthrough."""
     plat = platform if platform is not None else sys.platform
@@ -310,8 +311,9 @@ def detect_hotspot_capability(
             summary="NetworkManager ('nmcli') not found.",
         )
 
-    wifi_iface, wifi_connected = _detect_linux_wifi_device(nmcli=nmcli, run=run)
-    if not wifi_iface:
+    detected_wifi, wifi_connected = _detect_linux_wifi_device(nmcli=nmcli, run=run)
+    resolved_wifi = wifi_iface or detected_wifi
+    if not resolved_wifi:
         return HotspotCapability(
             platform="linux",
             supported=False,
@@ -320,15 +322,17 @@ def detect_hotspot_capability(
         )
 
     uplink = default_iface if default_iface is not None else detect_linux_default_interface()
-    if uplink and uplink != wifi_iface:
+    if uplink and uplink != resolved_wifi:
         return HotspotCapability(
             platform="linux",
             supported=True,
             mode="ethernet_to_wifi",
-            wifi_iface=wifi_iface,
+            wifi_iface=resolved_wifi,
             uplink_iface=uplink,
-            summary=f"Ethernet/uplink ({uplink}) -> Wi-Fi AP ({wifi_iface}) supported via NetworkManager.",
+            summary=f"Ethernet/uplink ({uplink}) -> Wi-Fi AP ({resolved_wifi}) supported via NetworkManager.",
         )
+
+    wifi_iface = resolved_wifi
 
     iw = which("iw")
     ap_sta = False
@@ -498,6 +502,7 @@ class HotspotSession:
             platform="linux",
             which=self._which,
             run=self._run,
+            wifi_iface=self._ifname_override,
         )
         wifi_iface = self._ifname_override or cap.wifi_iface
         if not wifi_iface or not VALID_IFACE_RE.match(wifi_iface):

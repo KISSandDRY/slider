@@ -850,7 +850,8 @@ assert.equal(listEl.childNodes[0].dataset.clientIp, "192.168.1.20");
             self.assertFalse(state.is_admin_request("198.51.100.10"))
             self.assertEqual(state.get_client_cookie_for_ip("198.51.100.25"), cookie_a)
 
-            # 4. MAC fallback: even without cookie, matching valid ARP MAC migrates IP lock & admin
+            # 4. MAC-only fallback is rejected while previous authorized IP is still online,
+            #    and once offline it migrates IP lock ONLY (never hijacking admin_ip or cookie).
             with patch.object(resolver, "resolve_mac_quick", return_value="aa:bb:cc:dd:ee:42"):
                 self.assertTrue(
                     state.authorize(
@@ -859,9 +860,16 @@ assert.equal(listEl.childNodes[0].dataset.clientIp, "192.168.1.20");
                         cookie_header=f"slider_client={cookie_a}",
                     )
                 )
+                # Still online -> MAC-only spoof cannot steal lock
+                self.assertFalse(state.authorize("roam-tok", "198.51.100.30"))
+                self.assertEqual(state.authorized_ip, "198.51.100.25")
+
+                # Simulate old IP going offline -> MAC fallback migrates IP lock, not admin role
+                state._http_last_seen.clear()
                 self.assertTrue(state.authorize("roam-tok", "198.51.100.30"))
             self.assertEqual(state.authorized_ip, "198.51.100.30")
-            self.assertEqual(state.get_admin_ip(), "198.51.100.30")
+            self.assertEqual(state.get_admin_ip(), "198.51.100.25")
+            self.assertNotEqual(state.get_client_cookie_for_ip("198.51.100.30"), cookie_a)
 
             # 5. Releasing IP lock clears bound cookie so a new phone can claim lock cleanly
             state.release_ip_lock()

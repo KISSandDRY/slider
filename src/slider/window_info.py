@@ -373,6 +373,7 @@ class WindowInspector:
         self._run = run
         self._which_cache: dict[str, str | None] = {}
         self._lock = threading.Lock()
+        self._probe_lock = threading.Lock()
         self._cached: WindowInfo = WindowInfo()
         self._cached_at: float = 0.0
 
@@ -426,11 +427,16 @@ class WindowInspector:
             if not force_refresh and (now - self._cached_at) < self._cache_ttl:
                 return self._cached
 
-        info = self._probe_uncached() or WindowInfo()
-        with self._lock:
-            self._cached = info
-            self._cached_at = time.monotonic()
-        return info
+        with self._probe_lock:
+            now = time.monotonic()
+            with self._lock:
+                if not force_refresh and (now - self._cached_at) < self._cache_ttl:
+                    return self._cached
+            info = self._probe_uncached() or WindowInfo()
+            with self._lock:
+                self._cached = info
+                self._cached_at = time.monotonic()
+            return info
 
     def _run_quiet(self, cmd: list[str], *, timeout: float = 1.0) -> str | None:
         try:
@@ -453,7 +459,7 @@ class WindowInspector:
             return _query_windows_foreground()
 
         if self._platform == "darwin":
-            osascript = self._which("osascript")
+            osascript = self._find_tool("osascript")
             if not osascript:
                 return None
             script = (

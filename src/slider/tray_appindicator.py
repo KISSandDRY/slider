@@ -60,7 +60,8 @@ def _has_x11_systray() -> bool:
 
 def _find_system_gi_python() -> str | None:
     """Return a Linux system Python path with ``gi`` + ``AppIndicator3``/``AyatanaAppIndicator3``."""
-    if not sys.platform.startswith("linux") or sys.prefix == sys.base_prefix:
+    is_frozen = bool(getattr(sys, "frozen", False))
+    if not sys.platform.startswith("linux") or (sys.prefix == sys.base_prefix and not is_frozen):
         return None
     bridge_script = _resolve_bridge_script_path()
     if bridge_script is None:
@@ -92,6 +93,21 @@ def _find_system_gi_python() -> str | None:
 
 class _SystemAppIndicatorTray:
     """Bridge StatusNotifierItem/AppIndicator tray via system Python when venv lacks PyGObject."""
+
+    @staticmethod
+    def _read_startup_stderr(proc: subprocess.Popen[str]) -> str:
+        if proc.stderr is None:
+            return ""
+        with contextlib.suppress(OSError, ValueError, TypeError):
+            if proc.poll() is not None:
+                return proc.stderr.read(200).strip()
+            try:
+                err_fds, _, _ = select.select([proc.stderr], [], [], 0.1)
+            except (OSError, ValueError, TypeError):
+                err_fds = [proc.stderr]
+            if err_fds:
+                return proc.stderr.readline().strip()[:200]
+        return ""
 
     def __init__(
         self,
@@ -143,10 +159,7 @@ class _SystemAppIndicatorTray:
             if can_read:
                 ready_line = self._proc.stdout.readline().strip()
         if ready_line != "ready" or self._proc.poll() is not None:
-            err = ""
-            if self._proc.stderr is not None:
-                with contextlib.suppress(OSError):
-                    err = self._proc.stderr.read(200).strip()
+            err = self._read_startup_stderr(self._proc)
             self.stop()
             raise RuntimeError(err or "AppIndicator bridge failed to start")
 
