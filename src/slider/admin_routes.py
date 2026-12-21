@@ -15,6 +15,32 @@ if TYPE_CHECKING:
     from .server import RemoteRequestHandler
 
 
+def _get_admin_report_export(handler: RemoteRequestHandler, query: str, *, send_body: bool) -> None:
+    qs = parse_qs(query)
+    fmt = qs.get("format", ["md"])[0].strip().lower()
+    scope = qs.get("scope", ["combined"])[0].strip().lower()
+    redact_raw = qs.get("redact", ["1"])[0].strip().lower()
+    redact_pii = redact_raw not in ("0", "false", "no", "off")
+    try:
+        raw_bytes, mime, ext = handler.server.state.export_session_report(
+            fmt=fmt, scope=scope, redact_pii=redact_pii
+        )
+    except ValueError as exc:
+        handler._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}, send_body=send_body)
+        return
+    stamp = datetime.now().strftime("%Y-%m-%d-%H%M")
+    suffix = f"-{scope}" if scope != "combined" else ""
+    handler._send_bytes(
+        HTTPStatus.OK,
+        raw_bytes,
+        mime,
+        send_body=send_body,
+        extra_headers={
+            "Content-Disposition": f'attachment; filename="slider-report{suffix}-{stamp}.{ext}"'
+        },
+    )
+
+
 def _get_admin_invite(handler: RemoteRequestHandler, query: str, *, send_body: bool) -> None:
     state = handler.server.state
     invite_url = state.invite_url
@@ -90,6 +116,34 @@ def _get_admin_logs(handler: RemoteRequestHandler, query: str, *, send_body: boo
     handler._send_json(HTTPStatus.OK, {"ok": True, **page}, send_body=send_body)
 
 
+def _get_admin_logs_export(handler: RemoteRequestHandler, query: str, *, send_body: bool) -> None:
+    state = handler.server.state
+    qs = parse_qs(query)
+    level = qs.get("level", ["ALL"])[0]
+    query_text = qs.get("q", [""])[0]
+    stamp = datetime.now().strftime("%Y-%m-%d-%H%M")
+
+    def _stream_log_chunks() -> Iterator[bytes]:
+        batch: list[str] = []
+        for entry in state.log_buffer.iter_entries(min_level=level, query=query_text):
+            mod = entry.get("logger")
+            batch.append(
+                f"{entry.get('ts', '')} [{entry.get('level', 'INFO')}] "
+                f"{f'{mod}: ' if mod else ''}{entry.get('message', '')}\n"
+            )
+            if len(batch) >= 400:
+                yield "".join(batch).encode("utf-8")
+                batch.clear()
+        if batch:
+            yield "".join(batch).encode("utf-8")
+
+    handler._send_chunked_text_stream(
+        _stream_log_chunks(),
+        content_disposition=f'attachment; filename="slider-{stamp}.log"',
+        send_body=send_body,
+    )
+
+
 def handle_admin_get(
     handler: RemoteRequestHandler,
     subpath: list[str],
@@ -99,75 +153,44 @@ def handle_admin_get(
 ) -> bool:
     """Handle ``/api/admin/*`` GET endpoints; return True when matched."""
     state = handler.server.state
+    if len(subpath) < 3 or subpath[0] != "api" or subpath[1] != "admin":
+        return False
 
-    if subpath == ["api", "admin", "state"]:
-        if not handler._require_admin(send_body=send_body):
-            return True
+    if not handler._require_admin(send_body=send_body):
+        return True
+
+    tail = tuple(subpath[2:])
+    if tail == ("state",):
         handler._send_json(HTTPStatus.OK, state.get_admin_snapshot(), send_body=send_body)
-        return True
-
-    if subpath == ["api", "admin", "logs"]:
-        if not handler._require_admin(send_body=send_body):
-            return True
+    elif tail == ("logs",):
         _get_admin_logs(handler, query, send_body=send_body)
-        return True
-
-    if subpath == ["api", "admin", "logs", "export"]:
-        if not handler._require_admin(send_body=send_body):
-            return True
-        qs = parse_qs(query)
-        level = qs.get("level", ["ALL"])[0]
-        query_text = qs.get("q", [""])[0]
-        stamp = datetime.now().strftime("%Y-%m-%d-%H%M")
-
-        def _stream_log_chunks() -> Iterator[bytes]:
-            batch: list[str] = []
-            for entry in state.log_buffer.iter_entries(min_level=level, query=query_text):
-                mod = entry.get("logger")
-                batch.append(
-                    f"{entry.get('ts', '')} [{entry.get('level', 'INFO')}] "
-                    f"{f'{mod}: ' if mod else ''}{entry.get('message', '')}\n"
-                )
-                if len(batch) >= 400:
-                    yield "".join(batch).encode("utf-8")
-                    batch.clear()
-            if batch:
-                yield "".join(batch).encode("utf-8")
-
-        handler._send_chunked_text_stream(
-            _stream_log_chunks(),
-            content_disposition=f'attachment; filename="slider-{stamp}.log"',
-            send_body=send_body,
-        )
-        return True
-
-    if subpath == ["api", "admin", "telemetry"]:
-        if not handler._require_admin(send_body=send_body):
-            return True
+    elif tail == ("logs", "export"):
+        _get_admin_logs_export(handler, query, send_body=send_body)
+    elif tail == ("telemetry",):
         handler._send_json(
             HTTPStatus.OK,
             {"ok": True, "telemetry": state.get_telemetry_snapshot()},
             send_body=send_body,
         )
-        return True
-
-    if subpath == ["api", "admin", "privacy"]:
-        if not handler._require_admin(send_body=send_body):
-            return True
+    elif tail == ("privacy",):
         handler._send_json(
             HTTPStatus.OK,
             {"ok": True, "privacy_guard": state.privacy_guard.status_dict()},
             send_body=send_body,
         )
-        return True
-
-    if subpath == ["api", "admin", "invite"]:
-        if not handler._require_admin(send_body=send_body):
-            return True
+    elif tail == ("invite",):
         _get_admin_invite(handler, query, send_body=send_body)
-        return True
-
-    return False
+    elif tail == ("invites",):
+        handler._send_json(
+            HTTPStatus.OK,
+            {"ok": True, "invites": state.join_security.list_invites()},
+            send_body=send_body,
+        )
+    elif tail == ("reports", "export"):
+        _get_admin_report_export(handler, query, send_body=send_body)
+    else:
+        return False
+    return True
 
 
 def _parse_json_fields(
@@ -778,6 +801,103 @@ def _try_moderator_admin_post(
     return False
 
 
+def _post_security_or_invites_admin(handler: RemoteRequestHandler, key: tuple[str, ...]) -> bool:
+    state = handler.server.state
+    if key == ("security", "pin"):
+        body = _parse_json_fields(
+            handler,
+            {"enabled": bool},
+            optional={"pin": str},
+            error_hint='Expected JSON {"enabled": bool, "pin"?: str}',
+        )
+        if body is not None:
+            enabled = bool(body["enabled"])
+            raw_pin = body.get("pin")
+            _send_admin_mutation(
+                handler,
+                lambda: {
+                    "pin": state.set_join_pin(
+                        enabled=enabled, pin=str(raw_pin) if raw_pin is not None else None
+                    )
+                },
+            )
+        return True
+
+    if key == ("security", "rotate-token"):
+        body = handler._read_json_body() or {}
+        raw_grace = body.get("grace_seconds", 60)
+        if isinstance(raw_grace, bool) or not isinstance(raw_grace, int | float):
+            handler._send_json(
+                HTTPStatus.BAD_REQUEST, {"ok": False, "error": "'grace_seconds' must be numeric"}
+            )
+            return True
+        grace_s = float(raw_grace)
+        _send_admin_mutation(handler, lambda: state.rotate_session_token(grace_seconds=grace_s))
+        return True
+
+    if key == ("invites",):
+        body = handler._read_json_body() or {}
+        ttl = body.get("ttl_seconds", 120)
+        max_uses = body.get("max_uses", 1)
+        role = str(body.get("role") or "presenter")
+        view = str(body.get("view") or "presenter")
+        label = str(body.get("label") or "")
+        bypass_pin = bool(body.get("bypass_pin", True))
+        try:
+            inv = state.create_short_lived_invite(
+                ttl_seconds=ttl,
+                max_uses=max_uses,
+                role=role,
+                view=view,
+                label=label,
+                bypass_pin=bypass_pin,
+            )
+        except ValueError as exc:
+            handler._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            return True
+        scheme = "https" if handler.server.is_tls else "http"
+        host_hdr = (handler.headers.get("Host") or "").strip() or (
+            f"127.0.0.1:{handler.server.server_address[1]}"
+        )
+        if state.invite_url:
+            origin = state.invite_url.split(f"/{state.config.token}", 1)[0].rstrip("/")
+        else:
+            origin = f"{scheme}://{host_hdr}"
+        invite_url = f"{origin}/invite/{inv.token}"
+        qr_svg = ""
+        try:
+            qr_svg = format_qr_svg(encode_qr_matrix(invite_url))
+        except ValueError:
+            qr_svg = ""
+        handler._send_json(
+            HTTPStatus.OK,
+            {
+                "ok": True,
+                "invite": inv.to_public_dict(now_mono=state.join_security._clock(), include_token=False),
+                "url": invite_url,
+                "qr_svg": qr_svg,
+                "state": state.get_admin_snapshot(),
+            },
+        )
+        return True
+
+    if key == ("invites", "revoke"):
+        body = handler._read_json_body() or {}
+        revoke_all = bool(body.get("all", False))
+        invite_id = str(body.get("id") or "")
+        try:
+            revoked = state.revoke_short_lived_invite(invite_id, revoke_all=revoke_all)
+        except KeyError as exc:
+            handler._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": str(exc)})
+            return True
+        handler._send_json(
+            HTTPStatus.OK, {"ok": True, "revoked": revoked, "state": state.get_admin_snapshot()}
+        )
+        return True
+
+    return False
+
+
 def handle_admin_post(handler: RemoteRequestHandler, tail: list[str], client_ip: str) -> None:
     """Handle ``/api/admin/*`` POST endpoints."""
     key = tuple(tail)
@@ -793,6 +913,8 @@ def handle_admin_post(handler: RemoteRequestHandler, tail: list[str], client_ip:
         return
 
     if _post_simple_admin_route(handler, key, client_ip):
+        return
+    if _post_security_or_invites_admin(handler, key):
         return
     state = handler.server.state
     if key == ("annotations", "clear-client"):

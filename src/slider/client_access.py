@@ -59,6 +59,7 @@ class ClientAccessManager:
         is_local_host_fn: Callable[[str], bool] = is_local_host_ip,
         initial_authorized_ip: str | None = None,
         clock: Callable[[], float] = time.monotonic,
+        token_validator: Callable[[str], tuple[str, int]] | None = None,
     ) -> None:
         self._config = config
         self._admin_policy = admin_policy
@@ -70,6 +71,7 @@ class ClientAccessManager:
         self._on_notify = on_notify
         self._is_local_host = is_local_host_fn
         self._clock = clock
+        self._token_validator = token_validator
 
         self._ip_lock = threading.Lock()
         self.authorized_ip: str | None = initial_authorized_ip
@@ -455,7 +457,13 @@ class ClientAccessManager:
         role_invite_code: str = "",
     ) -> bool:
         """Verify URL token, ban list, join policy, IP lock, roaming session, and first-admin role."""
-        if not token_segment or not const_eq(token_segment, self._config.token):
+        if not token_segment:
+            return False
+        if self._token_validator is not None:
+            status, _rem = self._token_validator(token_segment)
+            if status == "invalid":
+                return False
+        elif not const_eq(token_segment, self._config.token):
             return False
 
         if (
@@ -589,6 +597,28 @@ class ClientAccessManager:
                 self._on_client_locked(identity_tag)
         if assigned_admin:
             logger.info("Admin role assigned to first connected device: %s", identity_tag)
+
+    def admit_from_short_lived_invite(self, client_ip: str, *, role: str, user_agent: str = "") -> str:
+        """Admit *client_ip* directly via a validated short-lived/single-use QR invite."""
+        is_host_client = self._is_local_host(client_ip)
+        with self._ip_lock, self._admin_policy._admin_lock:
+            self._prune_expired_locked()
+            if client_ip in self._banned_ips:
+                raise PermissionError("This device is banned.")
+            self._admitted_ips[client_ip] = None
+            self._admitted_ips.move_to_end(client_ip)
+            while len(self._admitted_ips) > MAX_ADMITTED_IPS:
+                self._admitted_ips.popitem(last=False)
+            if not is_host_client:
+                if role in VALID_ASSIGNABLE_ROLES and self._admin_policy.admin_ip != client_ip:
+                    self._apply_role_locked(client_ip, role)
+                bound_cookie = self._bind_client_cookie_locked(client_ip)
+            else:
+                bound_cookie = ""
+        self._client_resolver.observe(client_ip, user_agent=user_agent)
+        self._presence.record_client_activity(client_ip)
+        self._on_notify()
+        return bound_cookie
 
     def is_admin_request(self, client_ip: str, cookie_header: str = "", ctl_header: str = "") -> bool:
         with self._ip_lock:

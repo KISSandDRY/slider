@@ -45,6 +45,11 @@ from .config import (
 )
 from .desktop_watcher import DesktopWatcher
 from .events import EventBus, Subscription
+from .join_security import (
+    JoinSecurityManager,
+    ShortLivedInvite,
+    generate_join_pin,
+)
 from .log_buffer import LogBufferHandler
 from .network import is_local_host_ip
 from .overlay import ScreenOverlayController
@@ -56,6 +61,12 @@ from .privacy_guard import PrivacyGuardController
 from .qa import QaInbox
 from .reactions import ReactionHub
 from .rehearsal import RehearsalTracker
+from .reports import (
+    build_session_report,
+    export_report_csv,
+    export_report_json,
+    export_report_markdown,
+)
 from .stage_handoff import StageHandoffManager
 from .telemetry import TelemetryTracker
 from .trust_store import TrustStore
@@ -162,6 +173,7 @@ class ServerState:
     reactions: ReactionHub = field(init=False)
     stage_handoff: StageHandoffManager = field(init=False)
     telemetry: TelemetryTracker = field(init=False)
+    join_security: JoinSecurityManager = field(init=False)
     privacy_guard: PrivacyGuardController = field(default_factory=PrivacyGuardController)
     _mdns_responder: Any = field(default=None, init=False, repr=False)
     invite_url: str = ""
@@ -227,6 +239,10 @@ class ServerState:
         self.reactions = ReactionHub(enabled=True)
         self.stage_handoff = StageHandoffManager()
         self.telemetry = TelemetryTracker()
+        self.join_security = JoinSecurityManager(
+            initial_token=self.config.token,
+            initial_pin=self.config.join_pin,
+        )
         self.client_paint_enabled = bool(self.config.client_paint_enabled)
         self.clipboard_enabled = bool(self.config.clipboard_enabled)
         self._assets = {name: _load_web_asset(name) for name in WEB_ASSET_FILES}
@@ -257,6 +273,7 @@ class ServerState:
             on_notify=lambda: self.notify_state_changed(invalidate_preview=False),
             is_local_host_fn=lambda ip: is_local_host_ip(ip),
             initial_authorized_ip=self._initial_authorized_ip,
+            token_validator=self.join_security.validate_url_token,
         )
         self.watcher = DesktopWatcher(
             get_mode_snapshot=lambda: self._mode_snapshot,
@@ -493,7 +510,161 @@ class ServerState:
         self.pointer.ensure_worker()
 
     def has_valid_token(self, candidate: str) -> bool:
-        return bool(candidate and const_eq(candidate, self.config.token))
+        status, _rem = self.join_security.validate_url_token(candidate)
+        return status != "invalid"
+
+    def validate_url_token(self, candidate: str) -> tuple[str, int]:
+        return self.join_security.validate_url_token(candidate)
+
+    def is_pin_verified(self, client_ip: str, cookie_header: str = "", ctl_header: str = "") -> bool:
+        is_host = is_local_host_ip(client_ip)
+        is_ctl = bool(
+            ctl_header and self.ctl_secret and is_host and const_eq(ctl_header.strip(), self.ctl_secret)
+        )
+        return self.join_security.is_pin_verified(
+            client_ip, cookie_header, is_host=is_host, is_ctl=is_ctl
+        )
+
+    def verify_join_pin(self, client_ip: str, candidate: str) -> tuple[bool, str, int]:
+        ok, val, rem = self.join_security.verify_pin(client_ip, candidate)
+        if ok:
+            logger.info("Client %s verified Join PIN", client_ip)
+        return ok, val, rem
+
+    def set_join_pin(self, *, enabled: bool, pin: str | None = None) -> dict[str, Any]:
+        if not enabled:
+            self.join_security.set_pin(None)
+            self.config.join_pin = None
+            logger.info("Join PIN gating disabled by admin")
+        else:
+            target_pin = pin.strip() if (isinstance(pin, str) and pin.strip()) else generate_join_pin()
+            applied = self.join_security.set_pin(target_pin)
+            self.config.join_pin = applied
+            logger.info("Join PIN gating enabled by admin (length=%d)", len(applied or ""))
+        self.notify_state_changed(invalidate_preview=False)
+        return self.join_security.pin_status()
+
+    def rotate_session_token(self, *, grace_seconds: float = 60.0) -> dict[str, Any]:
+        """Rotate the active URL token with a grace window and update log redaction & URLs."""
+        old_tok, new_tok, grace = self.join_security.rotate_token(grace_seconds=grace_seconds)
+        self.config.token = new_tok
+        self.log_buffer.set_redacted_token(new_tok)
+        self._token_filter.set_token(new_tok)
+        if self.invite_url and old_tok in self.invite_url:
+            self.invite_url = self.invite_url.replace(f"/{old_tok}", f"/{new_tok}")
+        if self.mdns_url and old_tok in self.mdns_url:
+            self.mdns_url = self.mdns_url.replace(f"/{old_tok}", f"/{new_tok}")
+        logger.info("Session URL token rotated (grace=%.0fs)", grace)
+        self.event_bus.publish(
+            "token_rotated",
+            {
+                "new_base_path": f"/{new_tok}",
+                "grace_seconds": int(grace),
+                "rotation_count": self.join_security.token_status()["rotation_count"],
+            },
+        )
+        self.notify_state_changed(invalidate_preview=False)
+        return {
+            "new_base_path": f"/{new_tok}",
+            "invite_url": self.invite_url,
+            "mdns_url": self.mdns_url,
+            "grace_seconds": int(grace),
+            "token_status": self.join_security.token_status(),
+        }
+
+    def create_short_lived_invite(
+        self,
+        *,
+        ttl_seconds: float = 120.0,
+        max_uses: int = 1,
+        role: str = "presenter",
+        view: str = "presenter",
+        label: str = "",
+        bypass_pin: bool = True,
+    ) -> ShortLivedInvite:
+        inv = self.join_security.create_invite(
+            ttl_seconds=ttl_seconds,
+            max_uses=max_uses,
+            role=role,
+            view=view,
+            label=label,
+            bypass_pin=bypass_pin,
+        )
+        logger.info(
+            "Created short-lived QR invite id=%s role=%s view=%s max_uses=%d ttl=%.0fs",
+            inv.id,
+            inv.role,
+            inv.view,
+            inv.max_uses,
+            ttl_seconds,
+        )
+        self.notify_state_changed(invalidate_preview=False)
+        return inv
+
+    def redeem_short_lived_invite(
+        self, invite_token: str, client_ip: str, *, user_agent: str = ""
+    ) -> tuple[ShortLivedInvite, str, str]:
+        inv, pin_cookie = self.join_security.redeem_invite(invite_token, client_ip)
+        client_cookie = self.access.admit_from_short_lived_invite(
+            client_ip, role=inv.role, user_agent=user_agent
+        )
+        logger.info(
+            "Client %s redeemed QR invite id=%s (role=%s, uses=%d/%d)",
+            client_ip,
+            inv.id,
+            inv.role,
+            inv.uses,
+            inv.max_uses,
+        )
+        return inv, client_cookie, pin_cookie
+
+    def revoke_short_lived_invite(self, invite_id: str = "", *, revoke_all: bool = False) -> int:
+        count = self.join_security.revoke_invite(invite_id, revoke_all=revoke_all)
+        self.notify_state_changed(invalidate_preview=False)
+        return count
+
+    def export_session_report(
+        self,
+        *,
+        fmt: str = "md",
+        scope: str = "combined",
+        redact_pii: bool = True,
+    ) -> tuple[bytes, str, str]:
+        """Build an exportable Q&A + Rehearsal report (``md``, ``json``, or ``csv``)."""
+        admin_snap = self.get_admin_snapshot()
+        pres = admin_snap.get("presentation") or {}
+        report = build_session_report(
+            qa_snapshot=self.qa.snapshot(include_client_ids=True, include_pending=True, is_admin=True),
+            rehearsal_snapshot=self.get_rehearsal_snapshot(),
+            clients=list(admin_snap.get("clients") or []),
+            redact_pii=redact_pii,
+            session_meta={
+                "title": self._mode_snapshot.title or "Slider Session",
+                "mode": self._mode_snapshot.mode,
+                "deck": pres.get("deck") or "",
+                "version": __version__,
+            },
+        )
+        norm_fmt = fmt.strip().lower()
+        if norm_fmt in ("md", "markdown"):
+            return (
+                export_report_markdown(report).encode("utf-8"),
+                "text/markdown; charset=utf-8",
+                "md",
+            )
+        if norm_fmt == "json":
+            return (
+                export_report_json(report).encode("utf-8"),
+                "application/json; charset=utf-8",
+                "json",
+            )
+        if norm_fmt == "csv":
+            return (
+                export_report_csv(report, scope=scope).encode("utf-8"),
+                "text/csv; charset=utf-8",
+                "csv",
+            )
+        raise ValueError(f"Unsupported report format {fmt!r}; expected md, json, or csv.")
 
     def get_admin_ip(self) -> str | None:
         return self.admin_policy.get_admin_ip()
@@ -1566,6 +1737,11 @@ class ServerState:
             "privacy_guard": self.privacy_guard.status_dict(),
             "stage_handoff": self.stage_handoff.snapshot(),
             "telemetry": self.get_telemetry_snapshot(),
+            "security": {
+                "pin": self.join_security.pin_status(),
+                "token_rotation": self.join_security.token_status(),
+                "invites": self.join_security.list_invites(),
+            },
             "trust_store_enabled": self.trust_store is not None,
             "trusted_devices": trusted_devices,
             "trusted_count": len(trusted_devices),

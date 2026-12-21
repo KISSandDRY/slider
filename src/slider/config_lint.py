@@ -43,6 +43,7 @@ KNOWN_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
         "lock_ip",
         "admin_mode",
         "admin_password",
+        "join_pin",
         "join_policy",
         "auto_viewer_on_connect",
         "max_clients",

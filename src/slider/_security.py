@@ -76,6 +76,9 @@ class TokenRedactingFilter(logging.Filter):
         super().__init__()
         self._token = token
 
+    def set_token(self, token: str) -> None:
+        self._token = token
+
     def filter(self, record: logging.LogRecord) -> bool:
         token = self._token
         if not token:

@@ -35,6 +35,7 @@ from .admin_routes import handle_admin_get, handle_admin_post
 from .backends.base import BackendError, InputBackend
 from .client_info import ClientResolver
 from .config import RANDOM_PORT_MAX, RANDOM_PORT_MIN, RemoteConfig
+from .join_security import InviteTokenError, PinRateLimitError
 from .log_buffer import LogBufferHandler
 from .presentation import DeckError, PresentationState
 from .preview import PreviewCache
@@ -301,12 +302,15 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self._send_forbidden(send_body=send_body)
             return None
         self._pending_client_cookie = ""
+        self._pending_pin_cookie = ""
+        self._token_grace_remaining = 0
         cookie_hdr = self.headers.get("Cookie", "")
         role_invite_code = ""
         if len(segments) == 3 and segments[1] == "join":
             role_invite_code = segments[2]
         elif parsed_url.query:
             role_invite_code = parse_qs(parsed_url.query).get("role_key", [""])[0]
+        tok_status, grace_rem = self.server.state.validate_url_token(segments[0])
         if not self.server.state.authorize(
             segments[0],
             client_ip,
@@ -323,6 +327,8 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             logger.warning("Rejected unauthorized %s %s from %s", self.command, safe_path, client_ip)
             self._send_forbidden(send_body=send_body)
             return None
+        if tok_status == "grace" and grace_rem > 0:
+            self._token_grace_remaining = grace_rem
         bound_cookie = self.server.state.get_client_cookie_for_ip(client_ip)
         if bound_cookie:
             incoming_cookie = extract_cookie_value(cookie_hdr, "slider_client")
@@ -359,14 +365,28 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             parts.append("Secure")
         return "; ".join(parts)
 
+    def _pin_cookie_header(self, cookie_value: str) -> str:
+        parts = [f"slider_pin={cookie_value}", "HttpOnly", "SameSite=Strict", "Path=/"]
+        if self.server.is_tls:
+            parts.append("Secure")
+        return "; ".join(parts)
+
     def _send_security_headers(self) -> None:
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy", _CSP_HEADER)
+        grace_rem = getattr(self, "_token_grace_remaining", 0)
+        if grace_rem > 0:
+            self._token_grace_remaining = 0
+            self.send_header("X-Slider-Token-Grace", str(grace_rem))
         pending_cookie = getattr(self, "_pending_client_cookie", "")
         if pending_cookie:
             self._pending_client_cookie = ""
             self.send_header("Set-Cookie", self._client_cookie_header(pending_cookie))
+        pending_pin = getattr(self, "_pending_pin_cookie", "")
+        if pending_pin:
+            self._pending_pin_cookie = ""
+            self.send_header("Set-Cookie", self._pin_cookie_header(pending_pin))
 
     def _send_bytes(
         self,
@@ -672,33 +692,117 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             return True
         return False
 
+    def _handle_config_get(self, *, send_body: bool) -> None:
+        cookie_hdr = self.headers.get("Cookie", "")
+        ctl_hdr = self.headers.get("X-Slider-Ctl", "")
+        client_ip = self.client_address[0]
+        pin_required = self.server.state.join_security.pin_required
+        pin_verified = self.server.state.is_pin_verified(client_ip, cookie_hdr, ctl_hdr)
+        if pin_required and not pin_verified:
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "title": self.server.state.mode_snapshot.title or "Slider",
+                    "mode": self.server.state.mode_snapshot.mode,
+                    "pin_required": True,
+                    "pin_verified": False,
+                    "actions": [],
+                    "protocol_version": 2,
+                    "epoch": self.server.state.boot_epoch,
+                },
+                send_body=send_body,
+            )
+            return
+        is_admin = self.server.state.is_admin_request(client_ip, cookie_hdr)
+        payload = self.server.state.get_public_config(client_ip=client_ip, is_admin=is_admin)
+        payload["pin_required"] = pin_required
+        payload["pin_verified"] = pin_verified
+        payload["client_ip"] = client_ip
+        payload["client_name"] = self.server.state.get_client_display_name(client_ip)
+        payload["client_role"] = self.server.state.get_client_role(client_ip, cookie_hdr)
+        payload["client_capabilities"] = self.server.state.get_client_capabilities(client_ip, cookie_hdr)
+        payload["client_muted"] = self.server.state.is_client_muted(client_ip, cookie_hdr)
+        payload["can_paint"] = self.server.state.can_client_paint(client_ip, cookie_hdr)
+        payload["client_paint_enabled"] = self.server.state.client_paint_enabled
+        payload["clipboard_enabled"] = self.server.state.clipboard_enabled
+        payload["reactions_enabled"] = self.server.state.reactions.enabled
+        self._send_json(HTTPStatus.OK, payload, send_body=send_body)
+
+    def _handle_preview_get(self, query: str, *, send_body: bool) -> None:
+        cache = self.server.state.preview_cache
+        if cache is None or not cache.enabled:
+            self._send_json(
+                HTTPStatus.NOT_FOUND, {"ok": False, "error": "Preview disabled"}, send_body=send_body
+            )
+            return
+        qs = parse_qs(query)
+        client_ip = self.client_address[0]
+        cookie_hdr = self.headers.get("Cookie", "")
+        is_muted = self.server.state.is_client_muted(client_ip, cookie_hdr)
+        force = (not is_muted) and qs.get("force", ["0"])[0] in ("1", "true")
+        window = self.server.state.window_inspector.get_active_window()
+        pres = self.server.state.presentation
+        is_remote = bool(self.server.state.mode_snapshot.pointer_mode)
+        if not is_remote and pres is not None and not pres.is_active_presentation(window):
+            self._send_json(
+                HTTPStatus.NOT_FOUND,
+                {"ok": False, "error": "No presentation in focus"},
+                send_body=send_body,
+            )
+            return
+        frame, not_modified, matched_etag = cache.get_preview_with_etag(
+            window,
+            force=force,
+            if_none_match=self.headers.get("If-None-Match"),
+            full_screen=is_remote,
+            include_cursor=is_remote,
+        )
+        if not_modified:
+            self._send_not_modified(matched_etag)
+            return
+        if frame is None:
+            self._send_json(
+                HTTPStatus.NOT_FOUND,
+                {"ok": False, "error": "Preview unavailable"},
+                send_body=send_body,
+            )
+            return
+        if (
+            force
+            and self.server.state.can_visual_sync(window)
+            and self.server.state.presentation is not None
+            and self.server.state.presentation.identify_slide_from_image(frame.data, frame.content_type)
+        ):
+            self.server.state.notify_state_changed(invalidate_preview=False)
+        self._send_bytes(
+            HTTPStatus.OK,
+            frame.data,
+            frame.content_type,
+            send_body=send_body,
+            etag=frame.etag,
+        )
+
     def _handle_api_get(self, subpath: list[str], query: str, *, send_body: bool) -> None:
         if subpath == ["api", "config"]:
-            cookie_hdr = self.headers.get("Cookie", "")
-            client_ip = self.client_address[0]
-            is_admin = self.server.state.is_admin_request(client_ip, cookie_hdr)
-            payload = self.server.state.get_public_config(
-                client_ip=client_ip,
-                is_admin=is_admin,
-            )
-            payload["client_ip"] = client_ip
-            payload["client_name"] = self.server.state.get_client_display_name(client_ip)
-            payload["client_role"] = self.server.state.get_client_role(client_ip, cookie_hdr)
-            payload["client_capabilities"] = self.server.state.get_client_capabilities(
-                client_ip, cookie_hdr
-            )
-            payload["client_muted"] = self.server.state.is_client_muted(client_ip, cookie_hdr)
-            payload["can_paint"] = self.server.state.can_client_paint(client_ip, cookie_hdr)
-            payload["client_paint_enabled"] = self.server.state.client_paint_enabled
-            payload["clipboard_enabled"] = self.server.state.clipboard_enabled
-            payload["reactions_enabled"] = self.server.state.reactions.enabled
-            self._send_json(HTTPStatus.OK, payload, send_body=send_body)
+            self._handle_config_get(send_body=send_body)
             return
 
         if subpath == ["api", "health"]:
             self._send_json(
                 HTTPStatus.OK,
                 {"ok": True, "backend": self.server.state.backend.name},
+                send_body=send_body,
+            )
+            return
+
+        if not self.server.state.is_pin_verified(
+            self.client_address[0],
+            self.headers.get("Cookie", ""),
+            self.headers.get("X-Slider-Ctl", ""),
+        ):
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "pin_required": True, "error": "Join PIN required."},
                 send_body=send_body,
             )
             return
@@ -734,60 +838,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             return
 
         if subpath == ["api", "preview"]:
-            cache = self.server.state.preview_cache
-            if cache is None or not cache.enabled:
-                self._send_json(
-                    HTTPStatus.NOT_FOUND, {"ok": False, "error": "Preview disabled"}, send_body=send_body
-                )
-                return
-            qs = parse_qs(query)
-            client_ip = self.client_address[0]
-            cookie_hdr = self.headers.get("Cookie", "")
-            is_muted = self.server.state.is_client_muted(client_ip, cookie_hdr)
-            force = (not is_muted) and qs.get("force", ["0"])[0] in ("1", "true")
-            window = self.server.state.window_inspector.get_active_window()
-            pres = self.server.state.presentation
-            is_remote = bool(self.server.state.mode_snapshot.pointer_mode)
-            if not is_remote and pres is not None and not pres.is_active_presentation(window):
-                self._send_json(
-                    HTTPStatus.NOT_FOUND,
-                    {"ok": False, "error": "No presentation in focus"},
-                    send_body=send_body,
-                )
-                return
-            frame, not_modified, matched_etag = cache.get_preview_with_etag(
-                window,
-                force=force,
-                if_none_match=self.headers.get("If-None-Match"),
-                full_screen=is_remote,
-                include_cursor=is_remote,
-            )
-            if not_modified:
-                self._send_not_modified(matched_etag)
-                return
-            if frame is None:
-                self._send_json(
-                    HTTPStatus.NOT_FOUND,
-                    {"ok": False, "error": "Preview unavailable"},
-                    send_body=send_body,
-                )
-                return
-            if (
-                force
-                and self.server.state.can_visual_sync(window)
-                and self.server.state.presentation is not None
-                and self.server.state.presentation.identify_slide_from_image(
-                    frame.data, frame.content_type
-                )
-            ):
-                self.server.state.notify_state_changed(invalidate_preview=False)
-            self._send_bytes(
-                HTTPStatus.OK,
-                frame.data,
-                frame.content_type,
-                send_body=send_body,
-                etag=frame.etag,
-            )
+            self._handle_preview_get(query, send_body=send_body)
             return
 
         if handle_admin_get(self, subpath, query, send_body=send_body):
@@ -859,11 +910,26 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self._send_no_content()
             return
 
+        raw_segments = [seg for seg in raw_path.split("/") if seg]
+        if len(raw_segments) == 2 and raw_segments[0] == "invite":
+            self._handle_short_lived_invite_redeem(raw_segments[1], send_body=send_body)
+            return
+
         subpath = self._authorize_request(send_body=send_body)
         if subpath is None:
             return
 
         if subpath == ["ws"] and send_body:
+            if not self.server.state.is_pin_verified(
+                self.client_address[0],
+                self.headers.get("Cookie", ""),
+                self.headers.get("X-Slider-Ctl", ""),
+            ):
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"ok": False, "pin_required": True, "error": "Join PIN required."},
+                )
+                return
             self._handle_websocket()
             return
 
@@ -1599,6 +1665,73 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         else:
             self._handle_trigger_post(subpath, client_ip, user_agent)
 
+    def _handle_short_lived_invite_redeem(self, invite_token: str, *, send_body: bool) -> None:
+        client_ip = self.client_address[0]
+        user_agent = self.headers.get("User-Agent", "")
+        if self.server.state.is_token_rate_limited(client_ip):
+            self._send_json(
+                HTTPStatus.TOO_MANY_REQUESTS,
+                {"ok": False, "error": "Too many failed authorization attempts."},
+                send_body=send_body,
+            )
+            return
+        try:
+            inv, client_cookie, pin_cookie = self.server.state.redeem_short_lived_invite(
+                invite_token, client_ip, user_agent=user_agent
+            )
+        except InviteTokenError as exc:
+            if not exc.expired:
+                self.server.state.record_token_failure(client_ip)
+            status = HTTPStatus.GONE if exc.expired else HTTPStatus.FORBIDDEN
+            self._send_bytes(
+                status,
+                str(exc).encode("utf-8"),
+                "text/plain; charset=utf-8",
+                send_body=send_body,
+            )
+            return
+        except PermissionError as exc:
+            self._send_bytes(
+                HTTPStatus.FORBIDDEN,
+                str(exc).encode("utf-8"),
+                "text/plain; charset=utf-8",
+                send_body=send_body,
+            )
+            return
+        self._pending_client_cookie = client_cookie
+        self._pending_pin_cookie = pin_cookie
+        view_suffix = "" if inv.view == "presenter" else inv.view
+        dest = f"/{self.server.state.config.token}/{view_suffix}"
+        self.send_response(HTTPStatus.FOUND)
+        self.send_header("Location", dest)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self._send_security_headers()
+        self.end_headers()
+
+    def _handle_pin_verify_post(self, client_ip: str) -> None:
+        body = self._read_json_body()
+        if body is None or not isinstance(body.get("pin"), str):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": 'Expected JSON {"pin": str}'})
+            return
+        try:
+            ok, val, rem_attempts = self.server.state.verify_join_pin(client_ip, body["pin"])
+        except PinRateLimitError as exc:
+            self._send_json(
+                HTTPStatus.TOO_MANY_REQUESTS,
+                {"ok": False, "error": str(exc), "retry_after_s": exc.retry_after_s},
+                extra_headers={"Retry-After": str(exc.retry_after_s)},
+            )
+            return
+        if not ok:
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "error": val, "remaining_attempts": rem_attempts},
+            )
+            return
+        self._pending_pin_cookie = val
+        self._send_json(HTTPStatus.OK, {"ok": True, "pin_verified": True})
+
     def do_POST(self) -> None:
         if self.server.state.is_stopping():
             self.close_connection = True
@@ -1616,6 +1749,19 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
 
         client_ip = self.client_address[0]
         user_agent = self.headers.get("User-Agent", "")
+
+        if subpath == ["api", "pin", "verify"]:
+            self._handle_pin_verify_post(client_ip)
+            return
+
+        if not self.server.state.is_pin_verified(
+            client_ip, self.headers.get("Cookie", ""), self.headers.get("X-Slider-Ctl", "")
+        ):
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "pin_required": True, "error": "Join PIN required."},
+            )
+            return
 
         if len(subpath) >= 2 and subpath[0] == "api" and subpath[1] == "admin":
             self._handle_admin_post(subpath[2:], client_ip)

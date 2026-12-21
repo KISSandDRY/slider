@@ -194,6 +194,7 @@ class RemoteConfig:
     pointer_mode: bool | None = None
     admin_mode: str = "first"
     admin_password: str | None = None
+    join_pin: str | None = None
     transfer_password: str | None = None
     transfer_timeout: int = 20
     tls: bool = False
@@ -257,6 +258,11 @@ class RemoteConfig:
     def _validate_security_options(self) -> None:
         if self.admin_password is not None and not self.admin_password.strip():
             raise ConfigError("admin_password must be a non-empty string.")
+        if self.join_pin is not None:
+            cleaned_pin = self.join_pin.strip()
+            if not re.fullmatch(r"[A-Za-z0-9]{4,8}", cleaned_pin):
+                raise ConfigError("join_pin must be 4-8 letters or digits.")
+            self.join_pin = cleaned_pin
         if self.admin_password and self.admin_mode == "first":
             self.admin_mode = "password"
         if self.admin_mode not in VALID_ADMIN_MODES:
@@ -450,6 +456,7 @@ def build_config(
     deck_path: str | None = None,
     admin_mode: str | None = None,
     admin_password: str | None = None,
+    join_pin: str | None = None,
     transfer_password: str | None = None,
     transfer_timeout: int | None = None,
     tls: bool | None = None,
@@ -545,6 +552,7 @@ def build_config(
             else str(raw.get("admin_mode", "password" if admin_password else "first"))
         ),
         admin_password=(admin_password if admin_password is not None else raw.get("admin_password")),
+        join_pin=(join_pin if join_pin is not None else raw.get("join_pin")),
         transfer_password=(
             transfer_password if transfer_password is not None else raw.get("transfer_password")
         ),
