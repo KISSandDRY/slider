@@ -236,20 +236,48 @@ export class FakeNode {
   }
   setSelectionRange() {}
 
+  _matchesSingle(part) {
+    let rem = part.trim();
+    if (!rem) return false;
+    while (rem.includes(":not(")) {
+      const m = /:not\(([^)]+)\)/.exec(rem);
+      if (!m) break;
+      if (this._matchesSingle(m[1])) return false;
+      rem = (rem.slice(0, m.index) + rem.slice(m.index + m[0].length)).trim();
+    }
+    const tokens = rem.match(/([.#]?[a-zA-Z0-9_-]+|\[[^\]]+\])/g) || [];
+    if (tokens.length === 0) return false;
+    for (const tok of tokens) {
+      if (tok.startsWith(".")) {
+        if (!this.classList.contains(tok.slice(1))) return false;
+      } else if (tok.startsWith("#")) {
+        if (this.id !== tok.slice(1)) return false;
+      } else if (tok.startsWith("[")) {
+        const eq = /^\[([^=\]]+)="([^"]*)"\]$/.exec(tok);
+        if (eq) {
+          const val = eq[1] === "type" ? this.type : this.getAttribute(eq[1]);
+          if (val !== eq[2]) return false;
+        } else {
+          const name = tok.slice(1, -1);
+          const present =
+            (name === "hidden" && this.hidden) ||
+            (name === "disabled" && this.disabled) ||
+            (name === "inert" && this.inert) ||
+            (name === "href" && Boolean(this.href)) ||
+            this.getAttribute(name) !== null;
+          if (!present) return false;
+        }
+      } else if (this.tagName.toLowerCase() !== tok.toLowerCase()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   _matches(selector) {
-    const sel = selector.trim();
-    if (sel.startsWith(".")) {
-      return this.classList.contains(sel.slice(1));
-    }
-    const attrEq = /^\[([^=\]]+)="([^"]*)"\]$/.exec(sel);
-    if (attrEq) {
-      return this.getAttribute(attrEq[1]) === attrEq[2];
-    }
-    const attrPresence = /^\[([^=\]]+)\]$/.exec(sel);
-    if (attrPresence) {
-      return this.getAttribute(attrPresence[1]) !== null;
-    }
-    return this.tagName.toLowerCase() === sel.toLowerCase();
+    return String(selector)
+      .split(",")
+      .some((part) => this._matchesSingle(part));
   }
 
   querySelectorAll(selector) {

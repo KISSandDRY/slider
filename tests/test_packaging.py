@@ -76,9 +76,23 @@ class PackagingTests(unittest.TestCase):
             find_spec=fake_find,
             has_dist_metadata=False,
         )
-        self.assertIn(f"{ROOT_DIR / 'src' / 'slider' / 'web'}:slider/web", lin_minimal)
+        self.assertIn(f"{ROOT_DIR / 'src' / 'slider' / 'web' / 'index.html'}:slider/web", lin_minimal)
+        self.assertNotIn("__pycache__", " ".join(lin_minimal))
         self.assertNotIn("pystray", lin_minimal)
         self.assertNotIn("--copy-metadata", lin_minimal)
+
+    def test_web_assets_on_disk_match_registry_and_mime_table(self) -> None:
+        from slider.server import STATIC_MIME_TYPES
+
+        web_dir = ROOT_DIR / "src" / "slider" / "web"
+        on_disk = {
+            p.name
+            for p in web_dir.iterdir()
+            if p.is_file() and p.name != "__init__.py" and not p.name.endswith(".pyc")
+        }
+        registered = set(state_mod.WEB_ASSET_FILES)
+        self.assertEqual(on_disk, registered)
+        self.assertEqual(set(STATIC_MIME_TYPES.keys()), registered - {"index.html"})
 
     def test_dry_run_and_missing_pyinstaller_message(self) -> None:
         buf = io.StringIO()

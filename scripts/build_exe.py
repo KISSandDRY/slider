@@ -122,6 +122,11 @@ def build_pyinstaller_args(
     resolved_work = work_dir or (repo_root / "build" / "pyinstaller")
     resolved_spec = spec_dir or resolved_work
 
+    if str(repo_root / "src") not in sys.path:
+        sys.path.insert(0, str(repo_root / "src"))
+    from slider.state import WEB_ASSET_FILES
+
+    web_dir = repo_root / "src" / "slider" / "web"
     args: list[str] = [
         "--noconfirm",
         "--clean",
@@ -138,10 +143,10 @@ def build_pyinstaller_args(
         "--paths",
         str(repo_root / "src"),
         "--add-data",
-        f"{repo_root / 'src' / 'slider' / 'web'}{data_sep}slider/web",
-        "--add-data",
         f"{repo_root / 'pyproject.toml'}{data_sep}.",
     ]
+    for asset_name in WEB_ASSET_FILES:
+        args.extend(["--add-data", f"{web_dir / asset_name}{data_sep}slider/web"])
     if os_tag == "linux":
         args.extend(
             [

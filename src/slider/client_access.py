@@ -579,18 +579,27 @@ class ClientAccessManager:
 
     def set_lock_ip(self, locked: bool) -> bool:
         evict_ips: list[str] = []
-        with self._ip_lock:
+        with self._ip_lock, self._admin_policy._admin_lock:
             self._config.lock_ip = bool(locked)
             if not locked:
                 self.authorized_ip = None
                 self._authorized_client_cookie = None
                 self._authorized_mac = ""
-            elif self.authorized_ip is not None:
-                evict_ips = [
-                    ip
-                    for ip in self._admitted_ips
-                    if ip != self.authorized_ip and not self._is_local_host(ip)
-                ]
+            else:
+                if (
+                    self.authorized_ip is None
+                    and self._admin_policy.admin_ip
+                    and not self._is_local_host(self._admin_policy.admin_ip)
+                ):
+                    self.authorized_ip = self._admin_policy.admin_ip
+                    self._authorized_client_cookie = self._ip_to_cookie.get(self.authorized_ip)
+                    self._authorized_mac = self._admin_mac
+                if self.authorized_ip is not None:
+                    evict_ips = [
+                        ip
+                        for ip in self._admitted_ips
+                        if ip != self.authorized_ip and not self._is_local_host(ip)
+                    ]
         for ip in evict_ips:
             self._presence.drop_ws_for_ip(ip)
             self._presence.drop_sse_for_ip(ip)

@@ -53,7 +53,7 @@ slider = "slider.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-slider = ["web/*"]
+"slider.web" = ["*.html", "*.css", "*.js", "*.svg"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

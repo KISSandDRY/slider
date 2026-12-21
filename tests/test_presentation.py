@@ -116,7 +116,10 @@ class PresentationTests(unittest.TestCase):
             self.assertEqual(found, deck)
 
             (proc_dir / "cmdline").write_bytes(b"soffice.bin\x00")
-            (proc_dir / "fd" / "15").symlink_to(deck)
+            try:
+                (proc_dir / "fd" / "15").symlink_to(deck)
+            except OSError:
+                self.skipTest("Symlink creation requires elevated privileges on Windows")
             self.assertEqual(find_open_deck_in_linux_proc(4321, proc_root=root), deck)
 
         probe = probe_windows_powerpoint(
@@ -332,9 +335,12 @@ class PresentationTests(unittest.TestCase):
                 p.write_bytes(b"zip")
             proc_fd = root / "proc" / "4242" / "fd"
             proc_fd.mkdir(parents=True)
-            os.symlink(str(alpha), proc_fd / "10")
-            os.symlink(str(beta), proc_fd / "11")
-            os.symlink(str(decks / ".~lock.Gamma.odp#"), proc_fd / "12")
+            try:
+                os.symlink(str(alpha), proc_fd / "10")
+                os.symlink(str(beta), proc_fd / "11")
+                os.symlink(str(decks / ".~lock.Gamma.odp#"), proc_fd / "12")
+            except OSError:
+                self.skipTest("Symlink creation requires elevated privileges on Windows")
 
             self.assertEqual(
                 find_open_deck_in_linux_proc(

@@ -10,7 +10,7 @@ import {
   formatDuration,
   formatPaceSummary,
 } from "../../src/slider/web/presenter_qa_rehearsal.js";
-import { FakeNode, installDomEnv } from "./_dom_mock.mjs";
+import { installDomEnv } from "./_dom_mock.mjs";
 
 describe("presenter_annotate.js", () => {
   beforeEach(() => {
@@ -190,6 +190,5 @@ describe("presenter_qa_rehearsal.js", () => {
     assert.ok(qaList.children[0].textContent.includes("How does mDNS work?"));
     // Admin sees 1 upvote + 3 moderation buttons (star, answer, dismiss) = 4 buttons
     assert.equal(qaList.children[0].querySelectorAll("button").length, 4);
-    assert.ok(new FakeNode("div"));
   });
 });

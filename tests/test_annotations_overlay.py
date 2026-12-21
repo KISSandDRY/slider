@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from _server_helpers import ServerTestBase
+from _server_helpers import ServerTestBase, wait_until
 from slider.annotations import (
     MAX_POINTS_PER_STROKE,
     MAX_STROKES_PER_SLIDE,
@@ -251,12 +251,7 @@ class CrossPlatformOverlayTests(unittest.TestCase):
                 {"strokes": [{"id": "s1", "points": [[0.1, 0.1]]}], "laser": {"active": False}}
             )
             self.assertTrue(started.wait(timeout=1.5))
-            # Allow worker push to land
-            for _ in range(50):
-                if pushed:
-                    break
-                threading.Event().wait(0.01)
-            self.assertGreaterEqual(len(pushed), 1)
+            self.assertTrue(wait_until(lambda: len(pushed) >= 1, timeout=1.5))
             self.assertTrue(ctrl.status_dict()["active"])
         finally:
             ctrl.stop()

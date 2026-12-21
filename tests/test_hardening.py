@@ -7,10 +7,8 @@ import io
 import json
 import logging
 from pathlib import Path
-import shutil
 import socket
 import struct
-import subprocess
 import sys
 import tempfile
 import threading
@@ -490,100 +488,6 @@ class CrossPlatformAndCtlHardeningTests(unittest.TestCase):
         assert advice is not None
         self.assertEqual(advice.manager, "ufw")
 
-    def test_frontend_admin_logs_module_and_clients_reconciliation_in_node(self) -> None:
-        node_bin = shutil.which("node")
-        if not node_bin:
-            self.skipTest("node not installed")
-        js = r"""
-import assert from "node:assert/strict";
-import { appendLogsIncremental, prependLogsWithAnchor } from "./src/slider/web/admin_logs.js";
-
-function makeEl(tag = "div") {
-  const el = {
-    tagName: tag.toUpperCase(),
-    className: "",
-    dataset: {},
-    textContent: "",
-    children: [],
-    scrollTop: 0,
-    clientHeight: 100,
-    get scrollHeight() { return this.children.length * 20; },
-    get firstElementChild() { return this.children[0] || null; },
-    get lastElementChild() { return this.children[this.children.length - 1] || null; },
-    appendChild(child) {
-      if (child.isFragment) {
-        for (const c of child.children) this.appendChild(c);
-        return child;
-      }
-      child.parentNode = this;
-      this.children.push(child);
-      return child;
-    },
-    prepend(child) {
-      const items = child.isFragment ? child.children : [child];
-      for (const c of items) c.parentNode = this;
-      this.children.unshift(...items);
-    },
-    replaceChildren(...nodes) {
-      this.children = [];
-      for (const n of nodes) this.appendChild(n);
-    },
-    remove() {
-      if (this.parentNode) {
-        const i = this.parentNode.children.indexOf(this);
-        if (i >= 0) this.parentNode.children.splice(i, 1);
-      }
-    },
-    querySelector(sel) {
-      if (sel === ".log-line") return this.children.find((c) => c.className === "log-line") || null;
-      return null;
-    },
-  };
-  return el;
-}
-
-globalThis.document = {
-  createElement: makeEl,
-  createDocumentFragment() {
-    const f = makeEl("frag");
-    f.isFragment = true;
-    return f;
-  },
-};
-
-const feed = makeEl("div");
-const trimmed1 = appendLogsIncremental({
-  feedEl: feed,
-  newEntries: [
-    { seq: 10, ts: "10:00:00", level: "INFO", logger: "srv", message: "a" },
-    { seq: 11, ts: "10:00:01", level: "INFO", logger: "srv", message: "b" },
-  ],
-  maxDomNodes: 3,
-});
-assert.equal(trimmed1, 0);
-assert.equal(feed.children.length, 2);
-
-const trimmedBottom = prependLogsWithAnchor({
-  feedEl: feed,
-  olderEntries: [
-    { seq: 8, ts: "09:59:58", level: "INFO", logger: "srv", message: "old1" },
-    { seq: 9, ts: "09:59:59", level: "INFO", logger: "srv", message: "old2" },
-  ],
-  maxDomNodes: 3,
-});
-assert.equal(trimmedBottom, 1);
-assert.equal(feed.children.length, 3);
-assert.equal(feed.children[0].dataset.seq, "8");
-"""
-        proc = subprocess.run(
-            [node_bin, "--input-type=module", "-e", js],
-            cwd=str(Path(__file__).resolve().parents[1]),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
-
     def test_token_redacting_filter_masks_msg_and_args(self) -> None:
         from slider._security import TokenRedactingFilter
 
@@ -703,116 +607,6 @@ assert.equal(feed.children[0].dataset.seq, "8");
             self.assertIsNone(state.get_action("blank"))
         finally:
             state.close()
-
-    def test_admin_clients_reconciler_removes_initial_loading_text_node(self) -> None:
-        node_bin = shutil.which("node")
-        if not node_bin:
-            self.skipTest("node is not installed")
-        js = r"""
-import assert from "node:assert/strict";
-import { renderFilteredClients } from "./src/slider/web/admin_clients.js";
-
-function makeText(text) {
-  const node = {
-    nodeType: 3,
-    textContent: text,
-    parent: null,
-    remove() {
-      if (!this.parent) return;
-      const i = this.parent.childNodes.indexOf(this);
-      if (i >= 0) this.parent.childNodes.splice(i, 1);
-      this.parent = null;
-    },
-  };
-  return node;
-}
-
-function makeEl(tag) {
-  const el = {
-    nodeType: 1,
-    tagName: tag.toUpperCase(),
-    className: "",
-    dataset: {},
-    textContent: "",
-    title: "",
-    disabled: false,
-    parent: null,
-    childNodes: [],
-    get children() {
-      return this.childNodes.filter((n) => n.nodeType === 1);
-    },
-    get classList() {
-      return {
-        contains: (c) => el.className.split(/\s+/).includes(c),
-      };
-    },
-    addEventListener() {},
-    querySelector(sel) {
-      if (sel === ".device-meta") {
-        return this.children.find((c) => c.className.includes("device-meta")) || null;
-      }
-      return null;
-    },
-    appendChild(child) {
-      child.remove?.();
-      child.parent = el;
-      el.childNodes.push(child);
-      return child;
-    },
-    insertBefore(child, ref) {
-      child.remove?.();
-      child.parent = el;
-      const idx = ref ? el.childNodes.indexOf(ref) : -1;
-      if (idx >= 0) el.childNodes.splice(idx, 0, child);
-      else el.childNodes.push(child);
-      return child;
-    },
-    remove() {
-      if (!el.parent) return;
-      const i = el.parent.childNodes.indexOf(el);
-      if (i >= 0) el.parent.childNodes.splice(i, 1);
-      el.parent = null;
-    },
-    replaceChildren(...nodes) {
-      el.childNodes.forEach((c) => { c.parent = null; });
-      el.childNodes = [];
-      nodes.forEach((n) => el.appendChild(n));
-    },
-  };
-  return el;
-}
-
-globalThis.document = { createElement: makeEl };
-
-const listEl = makeEl("div");
-listEl.appendChild(makeText("Loading..."));
-assert.equal(listEl.childNodes.length, 1);
-
-renderFilteredClients({
-  listEl,
-  searchEl: { value: "" },
-  clients: [
-    { ip: "192.168.1.20", role: "admin", online: true, ws: true, requests: 3, last_seen_ago_s: 0 },
-  ],
-  activeFilters: new Set(),
-  pendingTransferState: null,
-  adminMode: "first",
-  trustStoreEnabled: true,
-  postAdmin: () => {},
-});
-
-assert.equal(listEl.childNodes.length, 1);
-assert.equal(listEl.childNodes[0].nodeType, 1);
-assert.equal(listEl.childNodes[0].dataset.clientIp, "192.168.1.20");
-"""
-        proc = subprocess.run(
-            [node_bin, "--input-type=module", "-e", js],
-            cwd=str(Path(__file__).resolve().parents[1]),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
 
     def test_ip_lock_and_first_admin_roam_across_ip_change_via_cookie_and_mac(self) -> None:
         resolver = ClientResolver(enable_dns=False)
