@@ -1,15 +1,15 @@
-// Pointer touchpad controller, multi-touch gestures (2D scroll, pinch-zoom, drag), and IME keyboard
+// Pointer touchpad controller (remote mode: move/click/drag/2D-scroll/optical-pinch/keyboard)
+// and dedicated visual-only Laser Pointer pad (presentation mode)
 
 const SCROLL_PREF_KEY = "slider_scroll_mode";
 const SPEED_PREF_KEY = "slider_pointer_speed";
+const MOUSE_BTNS_PREF_KEY = "slider_mouse_btns_visible";
 const MAX_HTTP_IN_FLIGHT = 3;
 const HTTP_PUMP_INTERVAL_MS = 20;
 const DOUBLE_TAP_WINDOW_MS = 280;
 const DOUBLE_TAP_MAX_DIST_PX = 36;
 const TWO_FINGER_PINCH_THRESHOLD_PX = 14;
 const TWO_FINGER_PAN_THRESHOLD_PX = 12;
-const PINCH_PIXELS_PER_STEP = 24;
-const MAX_ZOOM_STEP = 12;
 
 export function classifyTwoFingerGesture(panAccum, pinchAccum) {
   if (pinchAccum < TWO_FINGER_PINCH_THRESHOLD_PX && panAccum < TWO_FINGER_PAN_THRESHOLD_PX) {
@@ -54,15 +54,17 @@ export function createPointerController({
   const pointerSurface = document.getElementById("pointer-surface");
   const laserModal = document.getElementById("laser-modal");
   const laserSurface = document.getElementById("laser-surface");
+  const laserReticle = document.getElementById("laser-reticle");
   const laserSpeedInput = document.getElementById("laser-speed");
   const laserSpeedVal = document.getElementById("laser-speed-val");
-  const laserDragBtn = document.getElementById("laser-drag-btn");
   const kbdToggleBtn = document.getElementById("kbd-toggle-btn");
   const kbdDrawer = document.getElementById("kbd-drawer");
   const kbdInput = document.getElementById("kbd-input");
   const kbdBkspBtn = document.getElementById("kbd-bksp-btn");
   const kbdEnterBtn = document.getElementById("kbd-enter-btn");
   const kbdCloseBtn = document.getElementById("kbd-close-btn");
+  const mouseButtonsRow = document.getElementById("mouse-buttons");
+  const mouseBtnsToggleBtn = document.getElementById("mouse-btns-toggle-btn");
   const mouseLeftBtn = document.getElementById("mouse-left-btn");
   const mouseDragBtn = document.getElementById("mouse-drag-btn");
   const mouseMidBtn = document.getElementById("mouse-mid-btn");
@@ -75,9 +77,18 @@ export function createPointerController({
   let pointerMode = false;
   let scrollMode = "natural";
   let currentSpeed = 1.5;
+  let mouseBtnsVisible = true;
   let dragLocked = false;
   let tapDragging = false;
   let mouseDownSent = false;
+  let visualLaserActive = false;
+  let laserX = 0.5;
+  let laserY = 0.5;
+  let lastLaserSentAt = 0;
+  let pinchActive = false;
+  let pinchBaseDist = 0;
+  let lastPinchScale = 1.0;
+  let pendingPinchScale = null;
   const canUseTouchPointer = () => Boolean(pointerMode && isTouchDevice());
 
   function setScrollMode(mode, { persist = true } = {}) {
@@ -111,18 +122,31 @@ export function createPointerController({
     }
   }
 
+  function setMouseButtonsVisible(visible, { persist = true } = {}) {
+    mouseBtnsVisible = Boolean(visible);
+    if (mouseButtonsRow) {
+      mouseButtonsRow.hidden = !mouseBtnsVisible;
+    }
+    if (mouseBtnsToggleBtn) {
+      mouseBtnsToggleBtn.classList.toggle("active", mouseBtnsVisible);
+      mouseBtnsToggleBtn.setAttribute("aria-pressed", String(mouseBtnsVisible));
+      mouseBtnsToggleBtn.textContent = mouseBtnsVisible ? "Buttons" : "Show Btns";
+    }
+    if (persist) {
+      try {
+        localStorage.setItem(MOUSE_BTNS_PREF_KEY, mouseBtnsVisible ? "1" : "0");
+      } catch (_) {}
+    }
+  }
+
   function syncDragVisuals() {
     const dragging = dragLocked || tapDragging;
-    for (const surface of [pointerSurface, laserSurface]) {
-      if (surface && surface.classList) {
-        surface.classList.toggle("is-dragging", dragging);
-      }
+    if (pointerSurface && pointerSurface.classList) {
+      pointerSurface.classList.toggle("is-dragging", dragging);
     }
-    for (const btn of [mouseDragBtn, laserDragBtn]) {
-      if (btn && btn.classList) {
-        btn.classList.toggle("active", dragLocked);
-        btn.setAttribute("aria-pressed", String(dragLocked));
-      }
+    if (mouseDragBtn && mouseDragBtn.classList) {
+      mouseDragBtn.classList.toggle("active", dragLocked);
+      mouseDragBtn.setAttribute("aria-pressed", String(dragLocked));
     }
   }
 
@@ -139,14 +163,15 @@ export function createPointerController({
       setStatus("connected");
       return;
     }
-    if (endpoint === "zoom") {
-      const delta = payload.delta || 0;
-      if (sendWs({ t: "z", delta })) {
+    if (endpoint === "pinch") {
+      const phase = payload.phase || "update";
+      const scale = payload.scale !== undefined ? payload.scale : 1.0;
+      if (sendWs({ t: "zp", phase, scale })) {
         setStatus("connected");
         return;
       }
       if (postFastMouse) {
-        await postFastMouse("zoom", { delta });
+        await postFastMouse("pinch", { phase, scale, fast: true });
         return;
       }
     }
@@ -173,6 +198,47 @@ export function createPointerController({
     await postJson(`/api/mouse/${endpoint}`, payload);
   }
 
+  function sendVisualLaser(active, { force = false } = {}) {
+    const nextActive = Boolean(active);
+    visualLaserActive = nextActive;
+    if (laserReticle) {
+      laserReticle.hidden = !nextActive;
+      if (nextActive) {
+        laserReticle.style.left = `${(laserX * 100).toFixed(2)}%`;
+        laserReticle.style.top = `${(laserY * 100).toFixed(2)}%`;
+      }
+    }
+    const now = performance.now();
+    if (!force && nextActive && now - lastLaserSentAt < 16) {
+      return;
+    }
+    lastLaserSentAt = now;
+    const msg = {
+      t: "lz",
+      active: nextActive,
+      x: Number(laserX.toFixed(5)),
+      y: Number(laserY.toFixed(5)),
+      color: "#ef4444",
+    };
+    if (isWsOpen() && sendWs(msg)) {
+      return;
+    }
+    postJson("/api/annotate", {
+      op: "laser",
+      active: msg.active,
+      x: msg.x,
+      y: msg.y,
+      color: msg.color,
+      fast: true,
+    });
+  }
+
+  function stopVisualLaser() {
+    if (visualLaserActive) {
+      sendVisualLaser(false, { force: true });
+    }
+  }
+
   function ensureButtonHeld() {
     if (!mouseDownSent) {
       mouseDownSent = true;
@@ -180,7 +246,19 @@ export function createPointerController({
     }
   }
 
+  function endPinchIfActive() {
+    if (!pinchActive) {
+      return;
+    }
+    pinchActive = false;
+    pendingPinchScale = null;
+    postMouse("pinch", { phase: "end", scale: lastPinchScale });
+    lastPinchScale = 1.0;
+  }
+
   function releaseDragState({ releaseLock = true } = {}) {
+    endPinchIfActive();
+    stopVisualLaser();
     if (releaseLock) {
       dragLocked = false;
     }
@@ -215,7 +293,6 @@ export function createPointerController({
     let accumDy = 0;
     let scrollAccumX = 0;
     let scrollAccumY = 0;
-    let zoomAccum = 0;
     let twoFingerActive = false;
     let lastCentroidX = 0;
     let lastCentroidY = 0;
@@ -229,15 +306,17 @@ export function createPointerController({
     let lastFlushAt = 0;
     let httpMoveInFlight = 0;
     let httpScrollInFlight = 0;
-    let httpZoomInFlight = 0;
+    let httpPinchInFlight = 0;
     let httpPumpTimer = null;
 
     function resetTwoFingerState() {
+      endPinchIfActive();
       twoFingerActive = false;
       twoFingerPanAccum = 0;
       twoFingerPinchAccum = 0;
       twoFingerMode = null;
       lastPinchDist = 0;
+      pinchBaseDist = 0;
     }
 
     function initTwoFingerState(touches) {
@@ -246,6 +325,7 @@ export function createPointerController({
       lastCentroidX = (t0.clientX + t1.clientX) / 2;
       lastCentroidY = (t0.clientY + t1.clientY) / 2;
       lastPinchDist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+      pinchBaseDist = Math.max(20, lastPinchDist);
       twoFingerPanAccum = 0;
       twoFingerPinchAccum = 0;
       twoFingerMode = null;
@@ -261,7 +341,6 @@ export function createPointerController({
       accumDy = 0;
       scrollAccumX = 0;
       scrollAccumY = 0;
-      zoomAccum = 0;
       tapDragArmed = false;
       resetTwoFingerState();
       releaseDragState({ releaseLock: true });
@@ -321,15 +400,14 @@ export function createPointerController({
         }
       }
 
-      const rawZoom = Math.trunc(zoomAccum);
-      if (rawZoom !== 0) {
-        const clampedZoom = Math.max(-MAX_ZOOM_STEP, Math.min(MAX_ZOOM_STEP, rawZoom));
-        if (httpZoomInFlight < MAX_HTTP_IN_FLIGHT) {
-          zoomAccum -= clampedZoom;
-          httpZoomInFlight += 1;
-          postMouse("zoom", { delta: clampedZoom }).finally(() => {
-            httpZoomInFlight = Math.max(0, httpZoomInFlight - 1);
-            if (!isWsOpen() && Math.trunc(zoomAccum) !== 0) {
+      if (pendingPinchScale !== null) {
+        if (httpPinchInFlight < 1) {
+          const nextScale = pendingPinchScale;
+          pendingPinchScale = null;
+          httpPinchInFlight += 1;
+          postMouse("pinch", { phase: "update", scale: nextScale }).finally(() => {
+            httpPinchInFlight = Math.max(0, httpPinchInFlight - 1);
+            if (!isWsOpen() && pendingPinchScale !== null) {
               pumpHttpMouse();
             }
           });
@@ -366,11 +444,10 @@ export function createPointerController({
           }
         }
 
-        const rawZoom = Math.trunc(zoomAccum);
-        if (rawZoom !== 0) {
-          const clampedZoom = Math.max(-MAX_ZOOM_STEP, Math.min(MAX_ZOOM_STEP, rawZoom));
-          if (sendWs({ t: "z", delta: clampedZoom })) {
-            zoomAccum -= clampedZoom;
+        if (pendingPinchScale !== null) {
+          const nextScale = pendingPinchScale;
+          if (sendWs({ t: "zp", phase: "update", scale: nextScale })) {
+            pendingPinchScale = null;
           } else {
             scheduleFlush();
           }
@@ -382,12 +459,12 @@ export function createPointerController({
 
     function scheduleFlush() {
       const elapsed = performance.now() - lastFlushAt;
-      if (elapsed >= 10) {
+      if (elapsed >= 12) {
         flushDeltas();
         return;
       }
       if (flushTimer === null) {
-        flushTimer = setTimeout(flushDeltas, Math.max(4, 10 - elapsed));
+        flushTimer = setTimeout(flushDeltas, Math.max(4, 12 - elapsed));
       }
     }
 
@@ -415,10 +492,20 @@ export function createPointerController({
         twoFingerPanAccum += panDist;
         twoFingerPinchAccum += Math.abs(pinchDelta);
         twoFingerMode = classifyTwoFingerGesture(twoFingerPanAccum, twoFingerPinchAccum);
+        if (twoFingerMode === "zoom" && !pinchActive) {
+          pinchBaseDist = Math.max(20, dist - pinchDelta);
+          pinchActive = true;
+          lastPinchScale = 1.0;
+          postMouse("pinch", { phase: "begin", scale: 1.0 });
+        }
       }
 
-      if (twoFingerMode === "zoom") {
-        zoomAccum += pinchDelta / PINCH_PIXELS_PER_STEP;
+      if (twoFingerMode === "zoom" && pinchActive) {
+        const scale = Number(
+          Math.min(5.0, Math.max(0.2, dist / Math.max(20, pinchBaseDist))).toFixed(3)
+        );
+        lastPinchScale = scale;
+        pendingPinchScale = scale;
       } else if (twoFingerMode === "scroll") {
         const delta = computeScrollDelta(panDx, panDy, scrollMode, currentSpeed);
         scrollAccumX += delta.dx;
@@ -557,8 +644,80 @@ export function createPointerController({
       surfaceEl.addEventListener("touchcancel", resetTouchState);
     }
 
+    function attachLaserOnlySurface(surfaceEl) {
+      if (!surfaceEl) {
+        return;
+      }
+      let laserTouchId = null;
+      let prevLx = 0;
+      let prevLy = 0;
+
+      surfaceEl.addEventListener(
+        "touchstart",
+        (e) => {
+          e.preventDefault();
+          if (onTouchEnsureWs) {
+            onTouchEnsureWs();
+          }
+          if (e.touches.length === 0) {
+            return;
+          }
+          const t = e.touches[0];
+          laserTouchId = t.identifier;
+          prevLx = t.clientX;
+          prevLy = t.clientY;
+          sendVisualLaser(true, { force: true });
+        },
+        { passive: false }
+      );
+
+      surfaceEl.addEventListener(
+        "touchmove",
+        (e) => {
+          e.preventDefault();
+          if (e.touches.length === 0) {
+            return;
+          }
+          const t =
+            Array.from(e.touches).find((item) => item.identifier === laserTouchId) || e.touches[0];
+          if (t.identifier !== laserTouchId) {
+            laserTouchId = t.identifier;
+            prevLx = t.clientX;
+            prevLy = t.clientY;
+            return;
+          }
+          const dx = t.clientX - prevLx;
+          const dy = t.clientY - prevLy;
+          prevLx = t.clientX;
+          prevLy = t.clientY;
+          const rect =
+            typeof surfaceEl.getBoundingClientRect === "function"
+              ? surfaceEl.getBoundingClientRect()
+              : { width: 320, height: 320 };
+          const w = Math.max(120, rect.width || 320);
+          const h = Math.max(120, rect.height || 320);
+          laserX = Math.min(1, Math.max(0, laserX + (dx / w) * currentSpeed));
+          laserY = Math.min(1, Math.max(0, laserY + (dy / h) * currentSpeed));
+          sendVisualLaser(true);
+        },
+        { passive: false }
+      );
+
+      const finishLaser = (e) => {
+        if (e && typeof e.preventDefault === "function") {
+          e.preventDefault();
+        }
+        if (!e || !e.touches || e.touches.length === 0) {
+          laserTouchId = null;
+          stopVisualLaser();
+        }
+      };
+      surfaceEl.addEventListener("touchend", finishLaser, { passive: false });
+      surfaceEl.addEventListener("touchcancel", finishLaser);
+    }
+
     attachTouchSurface(pointerSurface);
-    attachTouchSurface(laserSurface);
+    attachLaserOnlySurface(laserSurface);
     window.addEventListener("blur", resetTouchState);
 
     if (laserModal) {
@@ -632,7 +791,7 @@ export function createPointerController({
             sheetStartY = null;
             allowLaserSwipeUp = false;
             haptic();
-            releaseDragState({ releaseLock: true });
+            stopVisualLaser();
             closeModal(laserModal, { fromDrag: true });
           } else {
             resetLaserSheetDrag();
@@ -644,6 +803,12 @@ export function createPointerController({
       laserModal.addEventListener("touchcancel", resetLaserSheetDrag);
     }
 
+    if (mouseBtnsToggleBtn) {
+      mouseBtnsToggleBtn.addEventListener("click", () => {
+        haptic();
+        setMouseButtonsVisible(!mouseBtnsVisible, { persist: true });
+      });
+    }
     mouseLeftBtn.addEventListener("click", () => {
       haptic();
       if (dragLocked) {
@@ -654,9 +819,6 @@ export function createPointerController({
     });
     if (mouseDragBtn) {
       mouseDragBtn.addEventListener("click", toggleDragLock);
-    }
-    if (laserDragBtn) {
-      laserDragBtn.addEventListener("click", toggleDragLock);
     }
     mouseMidBtn.addEventListener("click", () => {
       haptic();
@@ -823,12 +985,15 @@ export function createPointerController({
       const canShowTouchpad = canUseTouchPointer();
       let savedScroll = null;
       let savedSpeed = null;
+      let savedBtns = null;
       try {
         savedScroll = localStorage.getItem(SCROLL_PREF_KEY);
         savedSpeed = localStorage.getItem(SPEED_PREF_KEY);
+        savedBtns = localStorage.getItem(MOUSE_BTNS_PREF_KEY);
       } catch (_) {}
       setScrollMode(savedScroll || config.scroll_mode || "natural", { persist: false });
       setPointerSpeed(savedSpeed || "1.5", { persist: false });
+      setMouseButtonsVisible(savedBtns !== "0", { persist: false });
 
       kbdToggleBtn.hidden = !canShowTouchpad;
       if (!canShowTouchpad) {
@@ -845,6 +1010,8 @@ export function createPointerController({
       if (pointerMode || !laserModal || !isTouchDevice()) {
         return;
       }
+      laserX = 0.5;
+      laserY = 0.5;
       openModal(laserModal, triggerEl);
       if (onLaserOpen) {
         onLaserOpen();
@@ -853,6 +1020,8 @@ export function createPointerController({
     releaseDrag() {
       releaseDragState({ releaseLock: true });
     },
+    setMouseButtonsVisible,
+    isMouseButtonsVisible: () => mouseBtnsVisible,
     isDragging: () => dragLocked || tapDragging,
     isEnabled: () =>
       canUseTouchPointer() ||

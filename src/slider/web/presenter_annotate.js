@@ -40,7 +40,8 @@ export function createAnnotateController({
   const slideLabelEl = document.getElementById("annotate-slide-label");
   const prevBtn = document.getElementById("annotate-prev-btn");
   const nextBtn = document.getElementById("annotate-next-btn");
-  const sizeBtn = document.getElementById("annotate-size-btn");
+  const sizeGroup = document.getElementById("annotate-sizes");
+  const dragHandle = document.getElementById("annotate-drag-handle");
   const undoBtn = document.getElementById("annotate-undo-btn");
   const clearSlideBtn = document.getElementById("annotate-clear-slide-btn");
   const clearAllBtn = document.getElementById("annotate-clear-all-btn");
@@ -223,9 +224,22 @@ export function createAnnotateController({
         btn.setAttribute("aria-pressed", String(match));
       });
     }
-    if (sizeBtn) {
-      sizeBtn.textContent = SIZE_LEVELS[sizeIdx].label;
+    if (sizeGroup) {
+      sizeGroup.querySelectorAll("[data-annotate-size]").forEach((btn) => {
+        const match = Number.parseInt(btn.getAttribute("data-annotate-size") || "-1", 10) === sizeIdx;
+        btn.classList.toggle("active", match);
+        btn.setAttribute("aria-pressed", String(match));
+      });
     }
+  }
+
+  function setSize(idx) {
+    const parsed = Number.parseInt(String(idx), 10);
+    if (!Number.isFinite(parsed) || parsed < 0 || parsed >= SIZE_LEVELS.length) {
+      return;
+    }
+    sizeIdx = parsed;
+    syncToolbarUi();
   }
 
   function setTool(tool) {
@@ -462,11 +476,101 @@ export function createAnnotateController({
       });
     });
   }
-  if (sizeBtn) {
-    sizeBtn.addEventListener("click", () => {
-      haptic();
-      cycleSize();
+  if (sizeGroup) {
+    sizeGroup.querySelectorAll("[data-annotate-size]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        haptic();
+        setSize(btn.getAttribute("data-annotate-size"));
+      });
     });
+  }
+  if (modal) {
+    const annotateSheet = modal.querySelector(".modal-sheet");
+    const annotateHeader = modal.querySelector(".annotate-header");
+    let dragStartX = null;
+    let dragStartY = null;
+    let allowSwipeDown = false;
+
+    const resetAnnotateDrag = () => {
+      dragStartX = null;
+      dragStartY = null;
+      allowSwipeDown = false;
+      if (annotateSheet) {
+        annotateSheet.style.transform = "";
+        annotateSheet.style.transition = "";
+      }
+    };
+
+    const bindSwipeCloseZone = (zoneEl) => {
+      if (!zoneEl) {
+        return;
+      }
+      zoneEl.addEventListener(
+        "touchstart",
+        (e) => {
+          if (e.touches.length !== 1) {
+            return;
+          }
+          const target = e.target;
+          if (
+            target instanceof HTMLElement &&
+            typeof target.closest === "function" &&
+            target.closest("button, input, select")
+          ) {
+            allowSwipeDown = false;
+            return;
+          }
+          dragStartX = e.touches[0].clientX;
+          dragStartY = e.touches[0].clientY;
+          allowSwipeDown = true;
+        },
+        { passive: true }
+      );
+      zoneEl.addEventListener(
+        "touchmove",
+        (e) => {
+          if (!allowSwipeDown || dragStartX === null || dragStartY === null || e.touches.length !== 1) {
+            return;
+          }
+          const dx = e.touches[0].clientX - dragStartX;
+          const dy = e.touches[0].clientY - dragStartY;
+          if (dy > 8 && dy > Math.abs(dx) * 1.1) {
+            e.preventDefault();
+            if (annotateSheet) {
+              annotateSheet.style.transition = "none";
+              annotateSheet.style.transform = `translateY(${Math.min(dy * 0.65, 220)}px)`;
+            }
+          }
+        },
+        { passive: false }
+      );
+      zoneEl.addEventListener(
+        "touchend",
+        (e) => {
+          if (dragStartX === null || dragStartY === null || e.changedTouches.length !== 1) {
+            resetAnnotateDrag();
+            return;
+          }
+          const dx = e.changedTouches[0].clientX - dragStartX;
+          const dy = e.changedTouches[0].clientY - dragStartY;
+          const shouldClose = allowSwipeDown && dy > 55 && dy > Math.abs(dx) * 1.15;
+          if (shouldClose) {
+            dragStartX = null;
+            dragStartY = null;
+            allowSwipeDown = false;
+            haptic();
+            closeModal(modal, { fromDrag: true });
+          } else {
+            resetAnnotateDrag();
+          }
+        },
+        { passive: true }
+      );
+      zoneEl.addEventListener("touchcancel", resetAnnotateDrag);
+    };
+
+    bindSwipeCloseZone(dragHandle);
+    bindSwipeCloseZone(annotateHeader);
   }
   if (undoBtn) {
     undoBtn.addEventListener("click", undo);
@@ -511,6 +615,11 @@ export function createAnnotateController({
       syncFromPresenterState(latestState);
       fetchAnnotations();
       requestAnimationFrame(() => drawCanvas());
+      setTimeout(() => {
+        if (isOpen()) {
+          drawCanvas();
+        }
+      }, 300);
     },
     close() {
       finishPointer();
@@ -531,6 +640,7 @@ export function createAnnotateController({
     applySnapshot,
     setTool,
     setColor,
+    setSize,
     cycleSize,
     undo,
     clearSlide,

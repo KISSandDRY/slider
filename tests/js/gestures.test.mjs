@@ -99,7 +99,7 @@ describe("remote_pad.js multi-touch gestures", () => {
     assert.ok(scrollMsg.dx > 0, "dragging left in natural mode scrolls right (+dx)");
     assert.ok(scrollMsg.dy > 0, "dragging down in natural mode scrolls up (+dy)");
 
-    // 4) 2-finger pinch-out emits positive zoom delta
+    // 4) 2-finger pinch-out emits continuous optical pinch begin -> update(scale>1) -> end
     wsSent.length = 0;
     surface.dispatchEvent("touchstart", {
       touches: [makeTouch(20, 100, 100), makeTouch(21, 140, 100)],
@@ -108,7 +108,60 @@ describe("remote_pad.js multi-touch gestures", () => {
       touches: [makeTouch(20, 60, 100), makeTouch(21, 180, 100)],
     });
     surface.dispatchEvent("touchend", { touches: [], changedTouches: [] });
-    const zoomMsg = wsSent.find((m) => m.t === "z");
-    assert.ok(zoomMsg && zoomMsg.delta > 0, "expected positive pinch-out zoom delta");
+    const pinchMsgs = wsSent.filter((m) => m.t === "zp");
+    assert.ok(pinchMsgs.some((m) => m.phase === "begin"), "expected pinch begin");
+    assert.ok(
+      pinchMsgs.some((m) => m.phase === "update" && m.scale > 1.0),
+      "expected pinch update with scale > 1"
+    );
+    assert.ok(pinchMsgs.some((m) => m.phase === "end"), "expected pinch end");
+
+    // 5) Toggle button hides/shows physical mouse buttons and persists choice
+    const mouseRow = doc.getElementById("mouse-buttons");
+    const toggleBtn = doc.getElementById("mouse-btns-toggle-btn");
+    assert.equal(mouseRow.hidden, false);
+    toggleBtn.click();
+    assert.equal(mouseRow.hidden, true);
+    assert.equal(ctrl.isMouseButtonsVisible(), false);
+    toggleBtn.click();
+    assert.equal(mouseRow.hidden, false);
+  });
+
+  it("presentation laser surface emits only visual laser frames (no OS mouse/click/scroll)", () => {
+    const { doc } = installDomEnv();
+    const wsSent = [];
+    const ctrl = createPointerController({
+      sendWs: (msg) => {
+        wsSent.push(msg);
+        return true;
+      },
+      isWsOpen: () => true,
+      postJson: async () => ({}),
+      postFastMouse: async () => true,
+      setStatus() {},
+      haptic() {},
+      openModal: (m) => {
+        m.hidden = false;
+      },
+      closeModal: (m) => {
+        m.hidden = true;
+      },
+      isTouchDevice: () => true,
+    });
+    ctrl.applyConfig({ pointer_mode: false, scroll_mode: "natural" });
+    ctrl.openLaserModal(null);
+
+    const laserSurface = doc.getElementById("laser-surface");
+    laserSurface.dispatchEvent("touchstart", { touches: [makeTouch(1, 100, 100)] });
+    laserSurface.dispatchEvent("touchmove", { touches: [makeTouch(1, 140, 120)] });
+    laserSurface.dispatchEvent("touchend", { touches: [], changedTouches: [makeTouch(1, 140, 120)] });
+
+    assert.ok(wsSent.length >= 2);
+    assert.ok(
+      wsSent.every((m) => m.t === "lz"),
+      `expected only visual laser frames, got ${JSON.stringify(wsSent)}`
+    );
+    assert.equal(wsSent[0].active, true);
+    assert.equal(wsSent.at(-1).active, false);
   });
 });

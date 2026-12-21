@@ -52,6 +52,7 @@
     </button>
   </section>
 
+  <div id="workspace-shell" class="workspace-shell">
   <section id="presenter-stage" class="presenter-stage" hidden>
     <section id="preview-card" class="preview-card" hidden>
       <div id="preview-empty" class="preview-empty" hidden>Preview unavailable for current window</div>
@@ -116,7 +117,7 @@
         <button class="kbd-chip" type="button" data-kbd-keys="delete">Del</button>
       </div>
     </div>
-    <div class="mouse-buttons">
+    <div id="mouse-buttons" class="mouse-buttons">
       <button id="mouse-left-btn" class="mouse-btn" type="button">Left</button>
       <button id="mouse-drag-btn" class="mouse-btn drag-btn" type="button" aria-pressed="false" title="Toggle left-button drag lock">Drag</button>
       <button id="mouse-mid-btn" class="mouse-btn mid" type="button">Mid</button>
@@ -128,12 +129,14 @@
         <input id="pointer-speed" type="range" min="0.5" max="3.0" step="0.25" value="1.5">
         <span id="pointer-speed-val">1.5x</span>
       </label>
+      <button id="mouse-btns-toggle-btn" class="mini-btn mouse-btns-toggle active" type="button" aria-pressed="true" title="Show or hide physical mouse buttons">Buttons</button>
       <div class="segmented" role="group" aria-label="Scroll direction">
         <button id="scroll-natural-btn" class="seg-btn active" type="button" aria-pressed="true" data-scroll-mode="natural">Natural</button>
         <button id="scroll-regular-btn" class="seg-btn" type="button" aria-pressed="false" data-scroll-mode="regular">Regular</button>
       </div>
     </div>
   </section>
+  </div>
 
   <main id="controls" class="controls"></main>
 
@@ -201,12 +204,12 @@
           <input id="laser-speed" type="range" min="0.5" max="3.0" step="0.25" value="1.5">
           <span id="laser-speed-val">1.5x</span>
         </label>
-        <button id="laser-drag-btn" class="mini-btn drag-pill" type="button" aria-pressed="false" title="Toggle drag hold">Drag</button>
       </div>
       <div id="laser-surface" class="pointer-surface laser-surface">
+        <span id="laser-reticle" class="laser-reticle" aria-hidden="true" hidden></span>
         <div class="pointer-hint">
-          <span class="laser-hint-title"><span class="laser-dot" aria-hidden="true"></span>Drag to point • Double-tap &amp; drag to move items</span>
-          <span>Tap: Click • 2-finger: Pan / Pinch zoom • Swipe up below to close</span>
+          <span class="laser-hint-title"><span class="laser-dot" aria-hidden="true"></span>Touch &amp; slide to aim visual laser dot on screen</span>
+          <span>Release finger to hide laser • Swipe up at bottom to close</span>
         </div>
       </div>
       <div id="laser-drag-handle" class="drawer-handle">
@@ -219,6 +222,9 @@
   <div id="annotate-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="annotate-modal-title" hidden>
     <div class="modal-backdrop" data-close="annotate-modal"></div>
     <div class="modal-sheet annotate-sheet">
+      <div id="annotate-drag-handle" class="drawer-handle drawer-handle-top">
+        <span class="drawer-handle-pill" aria-hidden="true"></span>
+      </div>
       <div class="modal-header annotate-header">
         <div class="annotate-title-group">
           <h2 id="annotate-modal-title">Slide Paint</h2>
@@ -250,7 +256,11 @@
           <button class="color-swatch" type="button" aria-pressed="false" aria-label="White" data-annotate-color="#ffffff"></button>
         </div>
         <div class="annotate-actions">
-          <button id="annotate-size-btn" class="mini-btn" type="button" title="Cycle stroke width" aria-label="Stroke size">M</button>
+          <div id="annotate-sizes" class="segmented annotate-sizes" role="group" aria-label="Stroke size">
+            <button class="seg-btn size-dot-btn" type="button" aria-pressed="false" aria-label="Small stroke" data-annotate-size="0"><span class="size-dot size-dot-sm" aria-hidden="true"></span></button>
+            <button class="seg-btn size-dot-btn active" type="button" aria-pressed="true" aria-label="Medium stroke" data-annotate-size="1"><span class="size-dot size-dot-md" aria-hidden="true"></span></button>
+            <button class="seg-btn size-dot-btn" type="button" aria-pressed="false" aria-label="Large stroke" data-annotate-size="2"><span class="size-dot size-dot-lg" aria-hidden="true"></span></button>
+          </div>
           <button id="annotate-undo-btn" class="mini-btn" type="button" title="Undo last stroke">↶ Undo</button>
           <button id="annotate-clear-slide-btn" class="mini-btn" type="button" title="Clear current slide">Clear Slide</button>
           <button id="annotate-clear-all-btn" class="mini-btn danger-outline" type="button" title="Clear all slides">Clear All</button>

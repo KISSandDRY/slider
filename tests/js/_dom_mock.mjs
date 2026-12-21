@@ -267,6 +267,21 @@ export class FakeNode {
   querySelector(selector) {
     return this.querySelectorAll(selector)[0] || null;
   }
+
+  closest(selectorList) {
+    const selectors = String(selectorList)
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    let cur = this;
+    while (cur) {
+      if (selectors.some((sel) => cur._matches(sel))) {
+        return cur;
+      }
+      cur = cur.parentNode;
+    }
+    return null;
+  }
 }
 
 export function installDomEnv() {
