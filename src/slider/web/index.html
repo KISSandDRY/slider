@@ -4,6 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#0f1115">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <title>Slider</title>
   <link rel="stylesheet" href="tokens.css">
@@ -27,9 +30,16 @@
         <span>💬 Q&amp;A</span>
         <span id="qa-badge" class="qa-badge" hidden>0</span>
       </button>
-      <span id="swipe-hint" class="swipe-hint" hidden>Swipe ◀ / ▶</span>
       <button id="preview-toggle-btn" class="text-pill" type="button" aria-pressed="false" hidden>Preview</button>
       <button id="kbd-toggle-btn" class="text-pill" type="button" aria-pressed="false" hidden>⌨ Keys</button>
+      <button id="fullscreen-btn" class="icon-pill fullscreen-btn" type="button" title="Enter fullscreen" aria-label="Enter fullscreen" aria-pressed="false" hidden>
+        <svg class="fs-icon fs-icon-enter" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 7.5V3h4.5M12.5 3H17v4.5M17 12.5V17h-4.5M7.5 17H3v-4.5"/>
+        </svg>
+        <svg class="fs-icon fs-icon-exit" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M7.5 3v4.5H3M17 7.5h-4.5V3M12.5 17v-4.5H17M3 12.5h4.5V17"/>
+        </svg>
+      </button>
       <a id="admin-btn" class="icon-pill" href="admin" title="Admin Console" aria-label="Admin Console" hidden>🛡</a>
     </div>
   </header>

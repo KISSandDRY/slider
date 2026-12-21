@@ -1,4 +1,5 @@
 import { createAdminController } from "./admin.js";
+import { createFullscreenController } from "./fullscreen.js";
 import { createPresenterController } from "./presenter.js";
 import { createAnnotateController } from "./presenter_annotate.js";
 import { createQaRehearsalController } from "./presenter_qa_rehearsal.js";
@@ -12,7 +13,6 @@ const titleEl = document.getElementById("remote-title");
 const statusDot = document.getElementById("status-dot");
 const statusTextEl = document.getElementById("status-text");
 const mutedBannerEl = document.getElementById("muted-banner");
-const swipeHintEl = document.getElementById("swipe-hint");
 const toastEl = document.getElementById("toast");
 const slidesModal = document.getElementById("slides-modal");
 
@@ -450,6 +450,11 @@ const pointerCtrl = createPointerController({
   isTouchDevice: isMobileTouchDevice,
 });
 
+const fullscreenCtrl = createFullscreenController({
+  autoEnter: !isAdminRoute,
+  haptic,
+});
+
 adminCtrl = createAdminController({
   basePath,
   isAdminRoute,
@@ -459,7 +464,6 @@ adminCtrl = createAdminController({
   titleEl,
   controlsEl,
   hideRemoteUi() {
-    swipeHintEl.hidden = true;
     presenterCtrl.hideAll();
     pointerCtrl.hideAll();
     if (annotateCtrl) {
@@ -689,7 +693,6 @@ function renderControls(config) {
   titleEl.textContent = config.title || "Remote";
   document.title = titleEl.textContent;
   swipeConfig = config.swipe || { left: null, right: null };
-  swipeHintEl.hidden = !(swipeConfig.left || swipeConfig.right);
   setMutedState(Boolean(config.client_muted));
 
   presenterCtrl.applyConfig(config);
@@ -986,6 +989,7 @@ async function init() {
     } else {
       renderControls(config);
       setStatus("connected");
+      fullscreenCtrl.armAutoEnter();
       presenterCtrl.connectEvents();
       connectControlSocket();
     }

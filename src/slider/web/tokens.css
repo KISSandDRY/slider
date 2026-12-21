@@ -96,6 +96,6 @@ select:disabled {
 body {
   display: flex;
   flex-direction: column;
-  padding: env(safe-area-inset-top, 10px) 12px env(safe-area-inset-bottom, 12px);
+  padding: max(6px, env(safe-area-inset-top, 6px)) 12px max(10px, env(safe-area-inset-bottom, 10px));
   gap: 10px;
 }
