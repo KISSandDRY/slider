@@ -932,6 +932,133 @@ class BackendTests(unittest.TestCase):
         ):
             y_ops.type_text("Привіт")
 
+    def test_cross_platform_drag_2d_scroll_and_zoom(self) -> None:
+        from slider.backends.windows import (
+            MOUSEEVENTF_HWHEEL,
+            MOUSEEVENTF_LEFTUP,
+            build_mouse_button_event,
+            build_mouse_scroll_events,
+            build_zoom_events,
+        )
+
+        # Windows: button hold/release, 2D wheel, and atomic Ctrl+Wheel zoom
+        down_ev = build_mouse_button_event("left", is_down=True)
+        up_ev = build_mouse_button_event("left", is_down=False)
+        self.assertEqual(down_ev.mi.dwFlags, MOUSEEVENTF_LEFTDOWN)
+        self.assertEqual(up_ev.mi.dwFlags, MOUSEEVENTF_LEFTUP)
+
+        scroll_evs = build_mouse_scroll_events(2, -3)
+        self.assertEqual(len(scroll_evs), 2)
+        self.assertEqual(scroll_evs[0].mi.dwFlags, MOUSEEVENTF_WHEEL)
+        self.assertEqual(scroll_evs[1].mi.dwFlags, MOUSEEVENTF_HWHEEL)
+
+        zoom_evs = build_zoom_events(1)
+        self.assertEqual(len(zoom_evs), 3)
+        self.assertEqual(zoom_evs[0].type, INPUT_KEYBOARD)
+        self.assertEqual(zoom_evs[1].mi.dwFlags, MOUSEEVENTF_WHEEL)
+        self.assertEqual(zoom_evs[2].ki.dwFlags, KEYEVENTF_KEYUP)
+
+        fake_win = _FakeUser32()
+        win_backend = WindowsSendInputBackend(user32=fake_win)
+        win_backend.mouse_down("left")
+        win_backend.mouse_up("left")
+        win_backend.scroll_mouse(1, 2)
+        win_backend.zoom(2)
+        self.assertEqual(len(fake_win.calls), 4)
+
+        # Linux xdotool: mousedown/mouseup, vertical+horizontal wheel, Ctrl+wheel zoom
+        x_backend = XdotoolBackend()
+        with (
+            patch.object(x_backend, "_ensure_ready", return_value="/usr/bin/xdotool"),
+            patch("slider.backends.linux_xdotool.run_input_command") as x_run,
+        ):
+            x_backend.mouse_down("left")
+            x_backend.mouse_up("left")
+            x_backend.scroll_mouse(1, -2)
+            x_backend.zoom(1)
+            cmds = [c.args[0] for c in x_run.call_args_list]
+            self.assertIn(["/usr/bin/xdotool", "mousedown", "1"], cmds)
+            self.assertIn(["/usr/bin/xdotool", "mouseup", "1"], cmds)
+            self.assertIn(["/usr/bin/xdotool", "click", "--repeat", "2", "6"], cmds)
+            self.assertIn(["/usr/bin/xdotool", "keydown", "ctrl"], cmds)
+            self.assertIn(["/usr/bin/xdotool", "keyup", "ctrl"], cmds)
+
+        # Linux ydotool CLI fallback: down/up masks, 2D mousemove -w, zoom
+        y_backend = YdotoolBackend()
+        with (
+            patch.object(y_backend, "_ensure_ready", return_value="/usr/bin/ydotool"),
+            patch.object(y_backend, "_get_uinput_mouse", return_value=None),
+            patch("slider.backends.linux_ydotool.run_input_command") as y_run,
+        ):
+            y_backend.mouse_down("left")
+            y_backend.mouse_up("left")
+            y_backend.scroll_mouse(2, -1)
+            y_backend.zoom(-1)
+            y_cmds = [c.args[0] for c in y_run.call_args_list]
+            self.assertIn(["/usr/bin/ydotool", "click", "0x40"], y_cmds)
+            self.assertIn(["/usr/bin/ydotool", "click", "0x80"], y_cmds)
+            self.assertIn(["/usr/bin/ydotool", "mousemove", "-w", "-x", "-1", "-y", "2"], y_cmds)
+            self.assertIn(["/usr/bin/ydotool", "key", "29:1"], y_cmds)
+            self.assertIn(["/usr/bin/ydotool", "key", "29:0"], y_cmds)
+
+        # macOS: dragged move when button held, 2-axis scroll (negated dx), Cmd+=/- zoom
+        class _FakeMacCG:
+            def __init__(self) -> None:
+                self.mouse_events: list[int] = []
+                self.scroll_calls: list[tuple[int, ...]] = []
+                self.key_calls: list[tuple[int, bool]] = []
+
+            def CGEventCreate(self, _src: object) -> int:
+                return 1
+
+            def CGEventGetLocation(self, _ev: int) -> object:
+                from slider.backends.macos import _CGPoint
+
+                return _CGPoint(100.0, 200.0)
+
+            def CGEventCreateMouseEvent(self, _src: object, ev_type: int, _pt: object, _btn: int) -> int:
+                self.mouse_events.append(ev_type)
+                return 2
+
+            def CGEventCreateScrollWheelEvent(self, _src: object, *args: int) -> int:
+                self.scroll_calls.append(args)
+                return 3
+
+            def CGEventCreateKeyboardEvent(self, _src: object, keycode: int, is_down: bool) -> int:
+                self.key_calls.append((keycode, is_down))
+                return 4
+
+            def CGEventSetFlags(self, _ev: int, _flags: int) -> None:
+                pass
+
+            def CGEventPost(self, _tap: int, _ev: int) -> None:
+                pass
+
+            def CFRelease(self, _ev: int) -> None:
+                pass
+
+        mac_cg = _FakeMacCG()
+        mac_backend = MacOSBackend(cg=mac_cg, check_accessibility=False)
+        mac_backend.mouse_down("left")
+        mac_backend.move_mouse(10, 5)
+        mac_backend.mouse_up("left")
+        mac_backend.scroll_mouse(2, 3)
+        mac_backend.zoom(1)
+        self.assertIn(6, mac_cg.mouse_events)  # kCGEventLeftMouseDragged
+        self.assertIn((1, 2, 2, -3), mac_cg.scroll_calls)  # wheel2 negated so +dx scrolls right
+        self.assertIn((0x18, True), mac_cg.key_calls)  # Cmd + '='
+
+        # MockBackend records all new primitives
+        mock = MockBackend()
+        mock.mouse_down("left")
+        mock.mouse_up("left")
+        mock.scroll_mouse(2, -1)
+        mock.zoom(3)
+        self.assertEqual(mock.mouse_downs, ["left"])
+        self.assertEqual(mock.mouse_ups, ["left"])
+        self.assertEqual(mock.mouse_scrolls_2d, [(-1, 2)])
+        self.assertEqual(mock.zoom_deltas, [3])
+
 
 if __name__ == "__main__":
     unittest.main()

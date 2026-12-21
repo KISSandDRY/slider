@@ -317,6 +317,87 @@ class WebSocketTests(unittest.TestCase):
             server.server_close()
             thread.join(timeout=2)
 
+    def test_ws_drag_auto_release_2d_scroll_zoom_and_annotations(self) -> None:
+        token = "ws-gestures-tok"
+        backend = MockBackend()
+        cfg = RemoteConfig(
+            host="127.0.0.1",
+            port=0,
+            token=token,
+            mode="remote",
+            lock_ip=False,
+            enable_overlay=False,
+        )
+        server = create_server(cfg, backend)
+        port = server.server_address[1]
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
+        thread.start()
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=3) as ws:
+                ws.sendall(
+                    (
+                        f"GET /{token}/ws HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{port}\r\n"
+                        "Upgrade: websocket\r\n"
+                        "Connection: Upgrade\r\n"
+                        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                        "Sec-WebSocket-Version: 13\r\n\r\n"
+                    ).encode("ascii")
+                )
+                resp = b""
+                while b"\r\n\r\n" not in resp:
+                    resp += ws.recv(4096)
+                self.assertIn(b"101 Switching Protocols", resp)
+
+                # Send drag down (without explicit mu!), 2D diagonal scroll, zoom, laser, and stroke
+                for frame in (
+                    {"t": "md", "button": "left"},
+                    {"t": "s", "dx": -2, "dy": 3},
+                    {"t": "z", "delta": 2},
+                    {"t": "lz", "active": True, "x": 0.4, "y": 0.6, "color": "#ef4444"},
+                    {
+                        "t": "an",
+                        "op": "begin",
+                        "id": "st1",
+                        "tool": "pen",
+                        "color": "#38bdf8",
+                        "points": [[0.1, 0.2], [0.3, 0.4]],
+                    },
+                ):
+                    ws.sendall(_client_ws_frame(OP_TEXT, json.dumps(frame).encode()))
+                ws.sendall(_client_ws_frame(OP_CLOSE, b""))
+
+            # Wait until WS handler cleanup auto-releases the held button and deactivates laser
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if (
+                    "left" in backend.mouse_downs
+                    and "left" in backend.mouse_ups
+                    and backend.zoom_deltas == [2]
+                    and sum(dx for dx, _ in backend.mouse_scrolls_2d) == -2
+                    and sum(dy for _, dy in backend.mouse_scrolls_2d) == 3
+                    and not server.state.annotations.snapshot()["laser"]["active"]
+                ):
+                    break
+                time.sleep(0.01)
+
+            self.assertEqual(backend.mouse_downs, ["left"])
+            self.assertEqual(backend.mouse_ups, ["left"])
+            self.assertEqual(backend.zoom_deltas, [2])
+            self.assertEqual(sum(dx for dx, _ in backend.mouse_scrolls_2d), -2)
+            self.assertEqual(sum(dy for _, dy in backend.mouse_scrolls_2d), 3)
+            snap = server.state.annotations.snapshot()
+            self.assertFalse(snap["laser"]["active"])
+            self.assertEqual(len(snap["strokes"]), 1)
+            self.assertEqual(snap["strokes"][0]["id"], "st1")
+        finally:
+            server.state.close()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()
