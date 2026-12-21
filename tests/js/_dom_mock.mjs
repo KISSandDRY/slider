@@ -123,6 +123,36 @@ export class FakeNode {
     if (name === "src") this.src = "";
   }
 
+  append(...nodes) {
+    for (const node of nodes) {
+      if (typeof node === "string") {
+        const t = new FakeNode("#text");
+        t.textContent = node;
+        this.appendChild(t);
+      } else if (node) {
+        this.appendChild(node);
+      }
+    }
+  }
+
+  removeChild(node) {
+    if (node && node.parentNode === this) {
+      node.remove();
+    }
+    return node;
+  }
+
+  getBoundingClientRect() {
+    return {
+      top: 40,
+      left: 20,
+      right: 20 + this.offsetWidth,
+      bottom: 40 + 36,
+      width: this.offsetWidth,
+      height: 36,
+    };
+  }
+
   appendChild(node) {
     if (node.tagName === "#fragment") {
       for (const child of [...node.childNodes]) {
@@ -211,13 +241,23 @@ export class FakeNode {
     this._listeners.get(type).push(fn);
   }
 
-  dispatchEvent(type, event = {}) {
-    const ev = {
-      type,
-      target: this,
-      preventDefault() {},
-      ...event,
-    };
+  dispatchEvent(typeOrEvent, event = {}) {
+    const isObj = typeof typeOrEvent === "object" && typeOrEvent !== null;
+    const type = isObj ? typeOrEvent.type : typeOrEvent;
+    const ev = isObj
+      ? {
+          target: this,
+          preventDefault() {},
+          stopPropagation() {},
+          ...typeOrEvent,
+        }
+      : {
+          type,
+          target: this,
+          preventDefault() {},
+          stopPropagation() {},
+          ...event,
+        };
     for (const fn of this._listeners.get(type) || []) {
       fn(ev);
     }
@@ -345,12 +385,17 @@ export function installDomEnv() {
       return node;
     },
     _byId: byId,
+    addEventListener() {},
+    removeEventListener() {},
   };
 
   globalThis.document = doc;
   globalThis.HTMLElement = FakeNode;
   globalThis.window = {
+    innerWidth: 390,
+    innerHeight: 844,
     addEventListener() {},
+    removeEventListener() {},
     matchMedia: () => ({ matches: false, addEventListener() {} }),
   };
   globalThis.localStorage = {
