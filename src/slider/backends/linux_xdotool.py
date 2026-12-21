@@ -105,12 +105,49 @@ class XdotoolBackend(InputBackend):
             raise BackendError(f"Unsupported mouse button {button!r}.") from exc
         run_input_command([xdotool_bin, "click", btn], tool_name="xdotool")
 
-    def scroll_mouse(self, dy: int) -> None:
-        if dy == 0:
+    def mouse_down(self, button: str = "left") -> None:
+        xdotool_bin = self._ensure_ready()
+        try:
+            btn = _XDOTOOL_MOUSE_BUTTONS[button]
+        except KeyError as exc:
+            raise BackendError(f"Unsupported mouse button {button!r}.") from exc
+        run_input_command([xdotool_bin, "mousedown", btn], tool_name="xdotool")
+
+    def mouse_up(self, button: str = "left") -> None:
+        xdotool_bin = self._ensure_ready()
+        try:
+            btn = _XDOTOOL_MOUSE_BUTTONS[button]
+        except KeyError as exc:
+            raise BackendError(f"Unsupported mouse button {button!r}.") from exc
+        run_input_command([xdotool_bin, "mouseup", btn], tool_name="xdotool")
+
+    def scroll_mouse(self, dy: int, dx: int = 0) -> None:
+        if dy == 0 and dx == 0:
             return
         xdotool_bin = self._ensure_ready()
-        btn = "4" if dy > 0 else "5"
-        run_input_command(
-            [xdotool_bin, "click", "--repeat", str(abs(dy)), btn],
-            tool_name="xdotool",
-        )
+        if dy:
+            v_btn = "4" if dy > 0 else "5"
+            run_input_command(
+                [xdotool_bin, "click", "--repeat", str(abs(dy)), v_btn],
+                tool_name="xdotool",
+            )
+        if dx:
+            h_btn = "7" if dx > 0 else "6"
+            run_input_command(
+                [xdotool_bin, "click", "--repeat", str(abs(dx)), h_btn],
+                tool_name="xdotool",
+            )
+
+    def zoom(self, delta: int) -> None:
+        if delta == 0:
+            return
+        xdotool_bin = self._ensure_ready()
+        btn = "4" if delta > 0 else "5"
+        run_input_command([xdotool_bin, "keydown", "ctrl"], tool_name="xdotool")
+        try:
+            run_input_command(
+                [xdotool_bin, "click", "--repeat", str(abs(delta)), btn],
+                tool_name="xdotool",
+            )
+        finally:
+            run_input_command([xdotool_bin, "keyup", "ctrl"], tool_name="xdotool")

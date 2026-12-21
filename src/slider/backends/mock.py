@@ -19,7 +19,11 @@ class MockBackend(InputBackend):
         self.history: list[list[str]] = []
         self.mouse_moves: list[tuple[int, int]] = []
         self.mouse_clicks: list[str] = []
+        self.mouse_downs: list[str] = []
+        self.mouse_ups: list[str] = []
         self.mouse_scrolls: list[int] = []
+        self.mouse_scrolls_2d: list[tuple[int, int]] = []
+        self.zoom_deltas: list[int] = []
         self.typed_texts: list[str] = []
 
     def press_keys(self, keys: Sequence[str]) -> None:
@@ -34,8 +38,22 @@ class MockBackend(InputBackend):
         self.mouse_clicks.append(button)
         logger.info("[mock] mouse click: %s", button)
 
-    def scroll_mouse(self, dy: int) -> None:
-        self.mouse_scrolls.append(dy)
+    def mouse_down(self, button: str = "left") -> None:
+        self.mouse_downs.append(button)
+        logger.info("[mock] mouse down: %s", button)
+
+    def mouse_up(self, button: str = "left") -> None:
+        self.mouse_ups.append(button)
+        logger.info("[mock] mouse up: %s", button)
+
+    def scroll_mouse(self, dy: int, dx: int = 0) -> None:
+        if dy:
+            self.mouse_scrolls.append(dy)
+        self.mouse_scrolls_2d.append((dx, dy))
+
+    def zoom(self, delta: int) -> None:
+        self.zoom_deltas.append(delta)
+        logger.info("[mock] zoom: %+d", delta)
 
     def type_text(self, text: str) -> None:
         self.typed_texts.append(text)

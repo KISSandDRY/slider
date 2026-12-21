@@ -27,6 +27,7 @@ MOUSEEVENTF_RIGHTUP = 0x0010
 MOUSEEVENTF_MIDDLEDOWN = 0x0020
 MOUSEEVENTF_MIDDLEUP = 0x0040
 MOUSEEVENTF_WHEEL = 0x0800
+MOUSEEVENTF_HWHEEL = 0x01000
 WHEEL_DELTA = 120
 
 _MOUSE_BUTTON_FLAGS: dict[str, tuple[int, int]] = {
@@ -83,6 +84,8 @@ WIN32_VK_CODES: dict[str, int] = {
     "media_next": 0xB0,
     "media_prev": 0xB1,
     "media_play_pause": 0xB3,
+    "equal": 0xBB,
+    "minus": 0xBD,
     **{f"f{i}": 0x6F + i for i in range(1, 13)},
     **{chr(c): c for c in range(ord("0"), ord("9") + 1)},
     **{chr(c).lower(): c for c in range(ord("A"), ord("Z") + 1)},
@@ -196,21 +199,30 @@ def build_mouse_move_event(dx: int, dy: int) -> INPUT:
     )
 
 
-def build_mouse_click_events(button: str) -> list[INPUT]:
-    """Build Win32 ``INPUT_MOUSE`` down+up events for *button*."""
+def build_mouse_button_event(button: str, *, is_down: bool) -> INPUT:
+    """Build a single Win32 ``INPUT_MOUSE`` button press or release event."""
     try:
         down_flag, up_flag = _MOUSE_BUTTON_FLAGS[button]
     except KeyError as exc:
         raise BackendError(f"Unsupported mouse button {button!r}.") from exc
+    return INPUT(
+        type=INPUT_MOUSE,
+        mi=MOUSEINPUT(
+            dx=0,
+            dy=0,
+            mouseData=0,
+            dwFlags=down_flag if is_down else up_flag,
+            time=0,
+            dwExtraInfo=0,
+        ),
+    )
+
+
+def build_mouse_click_events(button: str) -> list[INPUT]:
+    """Build Win32 ``INPUT_MOUSE`` down+up events for *button*."""
     return [
-        INPUT(
-            type=INPUT_MOUSE,
-            mi=MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=down_flag, time=0, dwExtraInfo=0),
-        ),
-        INPUT(
-            type=INPUT_MOUSE,
-            mi=MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=up_flag, time=0, dwExtraInfo=0),
-        ),
+        build_mouse_button_event(button, is_down=True),
+        build_mouse_button_event(button, is_down=False),
     ]
 
 
@@ -223,6 +235,51 @@ def build_mouse_scroll_event(dy: int) -> INPUT:
             dx=0, dy=0, mouseData=wheel_data, dwFlags=MOUSEEVENTF_WHEEL, time=0, dwExtraInfo=0
         ),
     )
+
+
+def build_mouse_scroll_events(dy: int, dx: int = 0) -> list[INPUT]:
+    """Build vertical and/or horizontal Win32 wheel events."""
+    events: list[INPUT] = []
+    if dy:
+        events.append(build_mouse_scroll_event(dy))
+    if dx:
+        # Win32 MOUSEEVENTF_HWHEEL: positive tilts/scrolls right, negative left.
+        hwheel_data = ctypes.c_uint32(dx * WHEEL_DELTA).value
+        events.append(
+            INPUT(
+                type=INPUT_MOUSE,
+                mi=MOUSEINPUT(
+                    dx=0,
+                    dy=0,
+                    mouseData=hwheel_data,
+                    dwFlags=MOUSEEVENTF_HWHEEL,
+                    time=0,
+                    dwExtraInfo=0,
+                ),
+            )
+        )
+    return events
+
+
+def build_zoom_events(
+    delta: int,
+    *,
+    scancode_lookup: Callable[[int], int] | None = None,
+) -> list[INPUT]:
+    """Build an atomic ``Ctrl + Wheel`` Win32 zoom sequence."""
+    ctrl_vk = WIN32_VK_CODES["ctrl"]
+    scan = scancode_lookup(ctrl_vk) if scancode_lookup is not None else 0
+    return [
+        INPUT(
+            type=INPUT_KEYBOARD,
+            ki=KEYBDINPUT(wVk=ctrl_vk, wScan=scan, dwFlags=0, time=0, dwExtraInfo=0),
+        ),
+        build_mouse_scroll_event(delta),
+        INPUT(
+            type=INPUT_KEYBOARD,
+            ki=KEYBDINPUT(wVk=ctrl_vk, wScan=scan, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0),
+        ),
+    ]
 
 
 class WindowsSendInputBackend(InputBackend):
@@ -288,7 +345,20 @@ class WindowsSendInputBackend(InputBackend):
     def click_mouse(self, button: str = "left") -> None:
         self._dispatch_inputs(build_mouse_click_events(button))
 
-    def scroll_mouse(self, dy: int) -> None:
-        if dy == 0:
+    def mouse_down(self, button: str = "left") -> None:
+        self._dispatch_inputs([build_mouse_button_event(button, is_down=True)])
+
+    def mouse_up(self, button: str = "left") -> None:
+        self._dispatch_inputs([build_mouse_button_event(button, is_down=False)])
+
+    def scroll_mouse(self, dy: int, dx: int = 0) -> None:
+        events = build_mouse_scroll_events(dy, dx)
+        if events:
+            self._dispatch_inputs(events)
+
+    def zoom(self, delta: int) -> None:
+        if delta == 0:
             return
-        self._dispatch_inputs([build_mouse_scroll_event(dy)])
+        if self._user32 is None:
+            self.start()
+        self._dispatch_inputs(build_zoom_events(delta, scancode_lookup=self._lookup_scancode))

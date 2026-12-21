@@ -42,6 +42,8 @@ MACOS_KEYCODES: dict[str, int] = {
     "7": 0x1A,
     "8": 0x1C,
     "0": 0x1D,
+    "equal": 0x18,
+    "minus": 0x1B,
     "o": 0x1F,
     "u": 0x20,
     "i": 0x22,
@@ -129,14 +131,27 @@ _K_CG_EVENT_LEFT_MOUSE_UP = 2
 _K_CG_EVENT_RIGHT_MOUSE_DOWN = 3
 _K_CG_EVENT_RIGHT_MOUSE_UP = 4
 _K_CG_EVENT_MOUSE_MOVED = 5
+_K_CG_EVENT_LEFT_MOUSE_DRAGGED = 6
+_K_CG_EVENT_RIGHT_MOUSE_DRAGGED = 7
 _K_CG_EVENT_OTHER_MOUSE_DOWN = 25
 _K_CG_EVENT_OTHER_MOUSE_UP = 26
+_K_CG_EVENT_OTHER_MOUSE_DRAGGED = 27
 _K_CG_SCROLL_EVENT_UNIT_LINE = 1
 
-_MACOS_MOUSE_BUTTONS: dict[str, tuple[int, int, int]] = {
-    "left": (_K_CG_EVENT_LEFT_MOUSE_DOWN, _K_CG_EVENT_LEFT_MOUSE_UP, 0),
-    "right": (_K_CG_EVENT_RIGHT_MOUSE_DOWN, _K_CG_EVENT_RIGHT_MOUSE_UP, 1),
-    "middle": (_K_CG_EVENT_OTHER_MOUSE_DOWN, _K_CG_EVENT_OTHER_MOUSE_UP, 2),
+_MACOS_MOUSE_BUTTONS: dict[str, tuple[int, int, int, int]] = {
+    "left": (_K_CG_EVENT_LEFT_MOUSE_DOWN, _K_CG_EVENT_LEFT_MOUSE_UP, _K_CG_EVENT_LEFT_MOUSE_DRAGGED, 0),
+    "right": (
+        _K_CG_EVENT_RIGHT_MOUSE_DOWN,
+        _K_CG_EVENT_RIGHT_MOUSE_UP,
+        _K_CG_EVENT_RIGHT_MOUSE_DRAGGED,
+        1,
+    ),
+    "middle": (
+        _K_CG_EVENT_OTHER_MOUSE_DOWN,
+        _K_CG_EVENT_OTHER_MOUSE_UP,
+        _K_CG_EVENT_OTHER_MOUSE_DRAGGED,
+        2,
+    ),
 }
 
 
@@ -188,6 +203,8 @@ class MacOSBackend(InputBackend):
 
     def __init__(self, cg: Any | None = None, *, check_accessibility: bool = True) -> None:
         self._cg = cg
+        self._cg_scroll2: Any | None = None
+        self._pressed_button: str | None = None
         self._check_accessibility = check_accessibility
 
     def start(self) -> None:
@@ -236,6 +253,14 @@ class MacOSBackend(InputBackend):
                 ctypes.POINTER(ctypes.c_uint16),
             )
             cg.CGEventKeyboardSetUnicodeString.restype = None
+        self._cg_scroll2 = ctypes.CFUNCTYPE(
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+        )(("CGEventCreateScrollWheelEvent", cg))
         self._cg = cg
 
     def _require_cg(self) -> Any:
@@ -261,7 +286,11 @@ class MacOSBackend(InputBackend):
         cg = self._require_cg()
         cur = self._current_mouse_location()
         target = _CGPoint(cur.x + dx, cur.y + dy)
-        ev = cg.CGEventCreateMouseEvent(None, _K_CG_EVENT_MOUSE_MOVED, target, 0)
+        if self._pressed_button is not None and self._pressed_button in _MACOS_MOUSE_BUTTONS:
+            _, _, drag_type, btn_idx = _MACOS_MOUSE_BUTTONS[self._pressed_button]
+            ev = cg.CGEventCreateMouseEvent(None, drag_type, target, btn_idx)
+        else:
+            ev = cg.CGEventCreateMouseEvent(None, _K_CG_EVENT_MOUSE_MOVED, target, 0)
         if not ev:
             raise BackendError("CGEventCreateMouseEvent failed for move.")
         try:
@@ -269,33 +298,58 @@ class MacOSBackend(InputBackend):
         finally:
             cg.CFRelease(ev)
 
-    def click_mouse(self, button: str = "left") -> None:
+    def _emit_mouse_button(self, button: str, *, is_down: bool) -> None:
         try:
-            down_type, up_type, btn_idx = _MACOS_MOUSE_BUTTONS[button]
+            down_type, up_type, _drag_type, btn_idx = _MACOS_MOUSE_BUTTONS[button]
         except KeyError as exc:
             raise BackendError(f"Unsupported mouse button {button!r}.") from exc
         cg = self._require_cg()
         loc = self._current_mouse_location()
-        for ev_type in (down_type, up_type):
-            ev = cg.CGEventCreateMouseEvent(None, ev_type, loc, btn_idx)
-            if not ev:
-                raise BackendError("CGEventCreateMouseEvent failed for click.")
-            try:
-                cg.CGEventPost(_K_CG_HID_EVENT_TAP, ev)
-            finally:
-                cg.CFRelease(ev)
+        ev_type = down_type if is_down else up_type
+        ev = cg.CGEventCreateMouseEvent(None, ev_type, loc, btn_idx)
+        if not ev:
+            raise BackendError("CGEventCreateMouseEvent failed for mouse button.")
+        try:
+            cg.CGEventPost(_K_CG_HID_EVENT_TAP, ev)
+        finally:
+            cg.CFRelease(ev)
 
-    def scroll_mouse(self, dy: int) -> None:
-        if dy == 0:
+    def click_mouse(self, button: str = "left") -> None:
+        self._emit_mouse_button(button, is_down=True)
+        self._emit_mouse_button(button, is_down=False)
+
+    def mouse_down(self, button: str = "left") -> None:
+        self._emit_mouse_button(button, is_down=True)
+        self._pressed_button = button
+
+    def mouse_up(self, button: str = "left") -> None:
+        self._emit_mouse_button(button, is_down=False)
+        if self._pressed_button == button:
+            self._pressed_button = None
+
+    def scroll_mouse(self, dy: int, dx: int = 0) -> None:
+        if dy == 0 and dx == 0:
             return
         cg = self._require_cg()
-        ev = cg.CGEventCreateScrollWheelEvent(None, _K_CG_SCROLL_EVENT_UNIT_LINE, 1, dy)
+        if dx != 0:
+            scroll2 = self._cg_scroll2 or cg.CGEventCreateScrollWheelEvent
+            # CoreGraphics wheel2 positive scrolls left; negate dx so positive = right.
+            ev = scroll2(None, _K_CG_SCROLL_EVENT_UNIT_LINE, 2, dy, -dx)
+        else:
+            ev = cg.CGEventCreateScrollWheelEvent(None, _K_CG_SCROLL_EVENT_UNIT_LINE, 1, dy)
         if not ev:
             raise BackendError("CGEventCreateScrollWheelEvent failed.")
         try:
             cg.CGEventPost(_K_CG_HID_EVENT_TAP, ev)
         finally:
             cg.CFRelease(ev)
+
+    def zoom(self, delta: int) -> None:
+        if delta == 0:
+            return
+        key = "equal" if delta > 0 else "minus"
+        for _ in range(min(abs(delta), 6)):
+            self.press_keys(["super", key])
 
     def press_keys(self, keys: Sequence[str]) -> None:
         steps, media_scripts = resolve_macos_events(keys)

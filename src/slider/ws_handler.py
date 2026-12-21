@@ -67,12 +67,23 @@ def dispatch_ws_message(
                 state.queue_mouse_move(dx, dy, client_ip=client_ip, user_agent=user_agent)
             return
         if kind == "s":
-            dy = msg.get("dy", 0)
-            if is_strict_int(dy):
-                state.queue_mouse_scroll(dy, client_ip=client_ip, user_agent=user_agent)
+            dy, dx = msg.get("dy", 0), msg.get("dx", 0)
+            if is_strict_int(dy) and is_strict_int(dx):
+                state.queue_mouse_scroll(dy, dx, client_ip=client_ip, user_agent=user_agent)
             return
         if kind == "c":
             state.click_mouse(str(msg.get("button", "left")), client_ip=client_ip, user_agent=user_agent)
+            return
+        if kind == "md":
+            state.mouse_down(str(msg.get("button", "left")), client_ip=client_ip, user_agent=user_agent)
+            return
+        if kind == "mu":
+            state.mouse_up(str(msg.get("button", "left")), client_ip=client_ip, user_agent=user_agent)
+            return
+        if kind == "z":
+            delta = msg.get("delta", 0)
+            if is_strict_int(delta):
+                state.zoom_view(delta, client_ip=client_ip, user_agent=user_agent)
             return
         if kind == "kt":
             raw_text = msg.get("text")
@@ -155,9 +166,11 @@ def _process_ws_text_payload(
             sanitize_terminal_text(str(kind or "")),
             len(payload),
         )
-    if kind in ("m", "s", "c", "kt", "kk") and state.is_client_muted(client_ip, cookie_header):
+    if kind in ("m", "s", "c", "md", "z", "kt", "kk") and state.is_client_muted(
+        client_ip, cookie_header
+    ):
         now = time.monotonic()
-        if now - last_mute_warn > 2.0 or kind in ("c", "kt", "kk"):
+        if now - last_mute_warn > 2.0 or kind in ("c", "md", "z", "kt", "kk"):
             last_mute_warn = now
             send_json({"t": "err", "error": "Input muted by admin"})
         return last_mute_warn
@@ -255,4 +268,5 @@ def handle_websocket(handler: RemoteRequestHandler) -> None:
     ):
         logger.debug("WebSocket disconnected (%s)", client_ip)
     finally:
+        state.release_held_buttons(client_ip)
         state.unregister_ws(handler.connection)

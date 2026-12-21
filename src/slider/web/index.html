@@ -76,8 +76,8 @@
   <section id="pointer-panel" class="pointer-panel" hidden>
     <div id="pointer-surface" class="pointer-surface">
       <div class="pointer-hint">
-        <span>Drag: Move cursor</span>
-        <span>Tap: Left click • 2-finger tap: Right • 2-finger drag: Scroll</span>
+        <span>1 finger: Move • Tap: Click • Double-tap &amp; drag: Drag</span>
+        <span>2 fingers: Scroll 2D / Pinch zoom • 2-finger tap: Right click</span>
       </div>
     </div>
     <div id="kbd-drawer" class="kbd-drawer" hidden>
@@ -109,9 +109,10 @@
       </div>
     </div>
     <div class="mouse-buttons">
-      <button id="mouse-left-btn" class="mouse-btn" type="button">Left Click</button>
+      <button id="mouse-left-btn" class="mouse-btn" type="button">Left</button>
+      <button id="mouse-drag-btn" class="mouse-btn drag-btn" type="button" aria-pressed="false" title="Toggle left-button drag lock">Drag</button>
       <button id="mouse-mid-btn" class="mouse-btn mid" type="button">Mid</button>
-      <button id="mouse-right-btn" class="mouse-btn" type="button">Right Click</button>
+      <button id="mouse-right-btn" class="mouse-btn" type="button">Right</button>
     </div>
     <div class="pointer-settings">
       <label class="speed-bar">
@@ -192,11 +193,12 @@
           <input id="laser-speed" type="range" min="0.5" max="3.0" step="0.25" value="1.5">
           <span id="laser-speed-val">1.5x</span>
         </label>
+        <button id="laser-drag-btn" class="mini-btn drag-pill" type="button" aria-pressed="false" title="Toggle drag hold">Drag</button>
       </div>
       <div id="laser-surface" class="pointer-surface laser-surface">
         <div class="pointer-hint">
-          <span class="laser-hint-title"><span class="laser-dot" aria-hidden="true"></span>Drag to point on slide</span>
-          <span>Tap: Click • Swipe up below pad to close</span>
+          <span class="laser-hint-title"><span class="laser-dot" aria-hidden="true"></span>Drag to point • Double-tap &amp; drag to move items</span>
+          <span>Tap: Click • 2-finger: Pan / Pinch zoom • Swipe up below to close</span>
         </div>
       </div>
       <div id="laser-drag-handle" class="drawer-handle">

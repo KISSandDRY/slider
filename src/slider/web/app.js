@@ -251,6 +251,9 @@ function closeModal(modalEl, { fromDrag = false, fromPopstate = false } = {}) {
     history.back();
   }
   const isLaserModal = Boolean(pointerCtrl && modalEl === pointerCtrl.modalElement);
+  if (isLaserModal && pointerCtrl && typeof pointerCtrl.releaseDrag === "function") {
+    pointerCtrl.releaseDrag();
+  }
   const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const sheet = modalEl.querySelector(".modal-sheet");
   if (reduced) {
@@ -699,6 +702,9 @@ function reconnectAfterNetworkOrResume() {
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden") {
     releaseWakeLock();
+    if (pointerCtrl && typeof pointerCtrl.releaseDrag === "function") {
+      pointerCtrl.releaseDrag();
+    }
     return;
   }
   if (document.visibilityState === "visible") {

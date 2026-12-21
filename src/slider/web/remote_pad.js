@@ -1,9 +1,41 @@
-// Pointer touchpad controller, scroll settings persistence, and pop-out IME keyboard drawer
+// Pointer touchpad controller, multi-touch gestures (2D scroll, pinch-zoom, drag), and IME keyboard
 
 const SCROLL_PREF_KEY = "slider_scroll_mode";
 const SPEED_PREF_KEY = "slider_pointer_speed";
 const MAX_HTTP_IN_FLIGHT = 3;
 const HTTP_PUMP_INTERVAL_MS = 20;
+const DOUBLE_TAP_WINDOW_MS = 280;
+const DOUBLE_TAP_MAX_DIST_PX = 36;
+const TWO_FINGER_PINCH_THRESHOLD_PX = 14;
+const TWO_FINGER_PAN_THRESHOLD_PX = 12;
+const PINCH_PIXELS_PER_STEP = 24;
+const MAX_ZOOM_STEP = 12;
+
+export function classifyTwoFingerGesture(panAccum, pinchAccum) {
+  if (pinchAccum < TWO_FINGER_PINCH_THRESHOLD_PX && panAccum < TWO_FINGER_PAN_THRESHOLD_PX) {
+    return null;
+  }
+  return pinchAccum > panAccum * 1.15 ? "zoom" : "scroll";
+}
+
+export function computeScrollDelta(panDx, panDy, scrollMode, speed) {
+  const dir = scrollMode === "regular" ? -1 : 1;
+  return {
+    dx: ((-panDx * dir) / 14) * speed,
+    dy: ((panDy * dir) / 14) * speed,
+  };
+}
+
+export function isDoubleTapCandidate(lastTap, x, y, nowMs) {
+  if (!lastTap || !lastTap.at) {
+    return false;
+  }
+  const dt = nowMs - lastTap.at;
+  if (dt < 0 || dt > DOUBLE_TAP_WINDOW_MS) {
+    return false;
+  }
+  return Math.hypot(x - lastTap.x, y - lastTap.y) <= DOUBLE_TAP_MAX_DIST_PX;
+}
 
 export function createPointerController({
   sendWs,
@@ -24,6 +56,7 @@ export function createPointerController({
   const laserSurface = document.getElementById("laser-surface");
   const laserSpeedInput = document.getElementById("laser-speed");
   const laserSpeedVal = document.getElementById("laser-speed-val");
+  const laserDragBtn = document.getElementById("laser-drag-btn");
   const kbdToggleBtn = document.getElementById("kbd-toggle-btn");
   const kbdDrawer = document.getElementById("kbd-drawer");
   const kbdInput = document.getElementById("kbd-input");
@@ -31,6 +64,7 @@ export function createPointerController({
   const kbdEnterBtn = document.getElementById("kbd-enter-btn");
   const kbdCloseBtn = document.getElementById("kbd-close-btn");
   const mouseLeftBtn = document.getElementById("mouse-left-btn");
+  const mouseDragBtn = document.getElementById("mouse-drag-btn");
   const mouseMidBtn = document.getElementById("mouse-mid-btn");
   const mouseRightBtn = document.getElementById("mouse-right-btn");
   const pointerSpeedInput = document.getElementById("pointer-speed");
@@ -41,6 +75,9 @@ export function createPointerController({
   let pointerMode = false;
   let scrollMode = "natural";
   let currentSpeed = 1.5;
+  let dragLocked = false;
+  let tapDragging = false;
+  let mouseDownSent = false;
   const canUseTouchPointer = () => Boolean(pointerMode && isTouchDevice());
 
   function setScrollMode(mode, { persist = true } = {}) {
@@ -74,10 +111,44 @@ export function createPointerController({
     }
   }
 
+  function syncDragVisuals() {
+    const dragging = dragLocked || tapDragging;
+    for (const surface of [pointerSurface, laserSurface]) {
+      if (surface && surface.classList) {
+        surface.classList.toggle("is-dragging", dragging);
+      }
+    }
+    for (const btn of [mouseDragBtn, laserDragBtn]) {
+      if (btn && btn.classList) {
+        btn.classList.toggle("active", dragLocked);
+        btn.setAttribute("aria-pressed", String(dragLocked));
+      }
+    }
+  }
+
   async function postMouse(endpoint, payload) {
     if (endpoint === "click" && sendWs({ t: "c", button: payload.button || "left" })) {
       setStatus("connected");
       return;
+    }
+    if (endpoint === "down" && sendWs({ t: "md", button: payload.button || "left" })) {
+      setStatus("connected");
+      return;
+    }
+    if (endpoint === "up" && sendWs({ t: "mu", button: payload.button || "left" })) {
+      setStatus("connected");
+      return;
+    }
+    if (endpoint === "zoom") {
+      const delta = payload.delta || 0;
+      if (sendWs({ t: "z", delta })) {
+        setStatus("connected");
+        return;
+      }
+      if (postFastMouse) {
+        await postFastMouse("zoom", { delta });
+        return;
+      }
     }
     if (endpoint === "move") {
       if (sendWs({ t: "m", dx: payload.dx || 0, dy: payload.dy || 0 })) {
@@ -89,15 +160,47 @@ export function createPointerController({
       }
     }
     if (endpoint === "scroll") {
-      if (sendWs({ t: "s", dy: payload.dy || 0 })) {
+      const dx = payload.dx || 0;
+      const dy = payload.dy || 0;
+      if (sendWs({ t: "s", dx, dy })) {
         return;
       }
       if (postFastMouse) {
-        await postFastMouse("scroll", { ...payload, q: true, fast: true });
+        await postFastMouse("scroll", { ...payload, dx, dy, q: true, fast: true });
         return;
       }
     }
     await postJson(`/api/mouse/${endpoint}`, payload);
+  }
+
+  function ensureButtonHeld() {
+    if (!mouseDownSent) {
+      mouseDownSent = true;
+      postMouse("down", { button: "left" });
+    }
+  }
+
+  function releaseDragState({ releaseLock = true } = {}) {
+    if (releaseLock) {
+      dragLocked = false;
+    }
+    tapDragging = false;
+    if (mouseDownSent && !dragLocked) {
+      mouseDownSent = false;
+      postMouse("up", { button: "left" });
+    }
+    syncDragVisuals();
+  }
+
+  function toggleDragLock() {
+    haptic();
+    if (dragLocked) {
+      releaseDragState({ releaseLock: true });
+      return;
+    }
+    dragLocked = true;
+    ensureButtonHeld();
+    syncDragVisuals();
   }
 
   function setupPointerAndKeyboard() {
@@ -110,12 +213,44 @@ export function createPointerController({
     let lastY = 0;
     let accumDx = 0;
     let accumDy = 0;
-    let scrollAccum = 0;
+    let scrollAccumX = 0;
+    let scrollAccumY = 0;
+    let zoomAccum = 0;
+    let twoFingerActive = false;
+    let lastCentroidX = 0;
+    let lastCentroidY = 0;
+    let lastPinchDist = 0;
+    let twoFingerPanAccum = 0;
+    let twoFingerPinchAccum = 0;
+    let twoFingerMode = null;
+    let tapDragArmed = false;
+    let lastSingleTap = { at: 0, x: 0, y: 0 };
     let flushTimer = null;
     let lastFlushAt = 0;
     let httpMoveInFlight = 0;
     let httpScrollInFlight = 0;
+    let httpZoomInFlight = 0;
     let httpPumpTimer = null;
+
+    function resetTwoFingerState() {
+      twoFingerActive = false;
+      twoFingerPanAccum = 0;
+      twoFingerPinchAccum = 0;
+      twoFingerMode = null;
+      lastPinchDist = 0;
+    }
+
+    function initTwoFingerState(touches) {
+      const t0 = touches[0];
+      const t1 = touches[1];
+      lastCentroidX = (t0.clientX + t1.clientX) / 2;
+      lastCentroidY = (t0.clientY + t1.clientY) / 2;
+      lastPinchDist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+      twoFingerPanAccum = 0;
+      twoFingerPinchAccum = 0;
+      twoFingerMode = null;
+      twoFingerActive = true;
+    }
 
     function resetTouchState() {
       activeFingers = 0;
@@ -124,7 +259,12 @@ export function createPointerController({
       movedTotal = 0;
       accumDx = 0;
       accumDy = 0;
-      scrollAccum = 0;
+      scrollAccumX = 0;
+      scrollAccumY = 0;
+      zoomAccum = 0;
+      tapDragArmed = false;
+      resetTwoFingerState();
+      releaseDragState({ releaseLock: true });
       clearTimeout(flushTimer);
       flushTimer = null;
       clearTimeout(httpPumpTimer);
@@ -163,14 +303,33 @@ export function createPointerController({
         }
       }
 
-      const scrollSteps = Math.trunc(scrollAccum);
-      if (scrollSteps !== 0) {
+      const scrollX = Math.trunc(scrollAccumX);
+      const scrollY = Math.trunc(scrollAccumY);
+      if (scrollX !== 0 || scrollY !== 0) {
         if (httpScrollInFlight < MAX_HTTP_IN_FLIGHT) {
-          scrollAccum -= scrollSteps;
+          scrollAccumX -= scrollX;
+          scrollAccumY -= scrollY;
           httpScrollInFlight += 1;
-          postMouse("scroll", { dy: scrollSteps, q: true }).finally(() => {
+          postMouse("scroll", { dx: scrollX, dy: scrollY, q: true }).finally(() => {
             httpScrollInFlight = Math.max(0, httpScrollInFlight - 1);
-            if (!isWsOpen() && Math.trunc(scrollAccum) !== 0) {
+            if (!isWsOpen() && (Math.trunc(scrollAccumX) !== 0 || Math.trunc(scrollAccumY) !== 0)) {
+              pumpHttpMouse();
+            }
+          });
+        } else {
+          scheduleHttpPump();
+        }
+      }
+
+      const rawZoom = Math.trunc(zoomAccum);
+      if (rawZoom !== 0) {
+        const clampedZoom = Math.max(-MAX_ZOOM_STEP, Math.min(MAX_ZOOM_STEP, rawZoom));
+        if (httpZoomInFlight < MAX_HTTP_IN_FLIGHT) {
+          zoomAccum -= clampedZoom;
+          httpZoomInFlight += 1;
+          postMouse("zoom", { delta: clampedZoom }).finally(() => {
+            httpZoomInFlight = Math.max(0, httpZoomInFlight - 1);
+            if (!isWsOpen() && Math.trunc(zoomAccum) !== 0) {
               pumpHttpMouse();
             }
           });
@@ -196,10 +355,22 @@ export function createPointerController({
           }
         }
 
-        const scrollSteps = Math.trunc(scrollAccum);
-        if (scrollSteps !== 0) {
-          if (sendWs({ t: "s", dy: scrollSteps })) {
-            scrollAccum -= scrollSteps;
+        const scrollX = Math.trunc(scrollAccumX);
+        const scrollY = Math.trunc(scrollAccumY);
+        if (scrollX !== 0 || scrollY !== 0) {
+          if (sendWs({ t: "s", dx: scrollX, dy: scrollY })) {
+            scrollAccumX -= scrollX;
+            scrollAccumY -= scrollY;
+          } else {
+            scheduleFlush();
+          }
+        }
+
+        const rawZoom = Math.trunc(zoomAccum);
+        if (rawZoom !== 0) {
+          const clampedZoom = Math.max(-MAX_ZOOM_STEP, Math.min(MAX_ZOOM_STEP, rawZoom));
+          if (sendWs({ t: "z", delta: clampedZoom })) {
+            zoomAccum -= clampedZoom;
           } else {
             scheduleFlush();
           }
@@ -220,6 +391,42 @@ export function createPointerController({
       }
     }
 
+    function handleTwoFingerMove(touches) {
+      if (!twoFingerActive) {
+        initTwoFingerState(touches);
+        return;
+      }
+      const t0 = touches[0];
+      const t1 = touches[1];
+      const cx = (t0.clientX + t1.clientX) / 2;
+      const cy = (t0.clientY + t1.clientY) / 2;
+      const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+      const panDx = cx - lastCentroidX;
+      const panDy = cy - lastCentroidY;
+      const pinchDelta = dist - lastPinchDist;
+      lastCentroidX = cx;
+      lastCentroidY = cy;
+      lastPinchDist = dist;
+
+      const panDist = Math.hypot(panDx, panDy);
+      movedTotal += panDist + Math.abs(pinchDelta);
+
+      if (twoFingerMode === null) {
+        twoFingerPanAccum += panDist;
+        twoFingerPinchAccum += Math.abs(pinchDelta);
+        twoFingerMode = classifyTwoFingerGesture(twoFingerPanAccum, twoFingerPinchAccum);
+      }
+
+      if (twoFingerMode === "zoom") {
+        zoomAccum += pinchDelta / PINCH_PIXELS_PER_STEP;
+      } else if (twoFingerMode === "scroll") {
+        const delta = computeScrollDelta(panDx, panDy, scrollMode, currentSpeed);
+        scrollAccumX += delta.dx;
+        scrollAccumY += delta.dy;
+      }
+      scheduleFlush();
+    }
+
     function attachTouchSurface(surfaceEl) {
       if (!surfaceEl) {
         return;
@@ -234,8 +441,23 @@ export function createPointerController({
           activeFingers = e.touches.length;
           maxFingers = Math.max(maxFingers, activeFingers);
           if (activeFingers === 1) {
-            startTime = Date.now();
+            const now = Date.now();
+            const t0 = e.touches[0];
+            startTime = now;
             movedTotal = 0;
+            resetTwoFingerState();
+            if (!dragLocked && isDoubleTapCandidate(lastSingleTap, t0.clientX, t0.clientY, now)) {
+              tapDragArmed = true;
+              lastSingleTap = { at: 0, x: 0, y: 0 };
+            } else {
+              tapDragArmed = false;
+            }
+          } else if (activeFingers >= 2) {
+            tapDragArmed = false;
+            if (tapDragging) {
+              releaseDragState({ releaseLock: false });
+            }
+            initTwoFingerState(e.touches);
           }
           primaryTouchId = e.touches[0].identifier;
           lastX = e.touches[0].clientX;
@@ -250,6 +472,13 @@ export function createPointerController({
           e.preventDefault();
           if (e.touches.length === 0) {
             return;
+          }
+          if (e.touches.length >= 2) {
+            handleTwoFingerMove(e.touches);
+            return;
+          }
+          if (twoFingerActive) {
+            resetTwoFingerState();
           }
           const t =
             Array.from(e.touches).find((item) => item.identifier === primaryTouchId) || e.touches[0];
@@ -267,13 +496,16 @@ export function createPointerController({
           lastY = curY;
           movedTotal += Math.hypot(rawDx, rawDy);
 
-          if (e.touches.length >= 2) {
-            const dir = scrollMode === "natural" ? 1 : -1;
-            scrollAccum += ((rawDy * dir) / 14) * currentSpeed;
-          } else {
-            accumDx += rawDx * currentSpeed;
-            accumDy += rawDy * currentSpeed;
+          if (tapDragArmed && !tapDragging && movedTotal >= 5) {
+            tapDragArmed = false;
+            tapDragging = true;
+            haptic();
+            ensureButtonHeld();
+            syncDragVisuals();
           }
+
+          accumDx += rawDx * currentSpeed;
+          accumDy += rawDy * currentSpeed;
           scheduleFlush();
         },
         { passive: false }
@@ -286,14 +518,34 @@ export function createPointerController({
           flushDeltas();
           if (e.touches.length === 0) {
             const elapsed = Date.now() - startTime;
-            if (elapsed < 260 && movedTotal < 12) {
+            if (tapDragging) {
+              releaseDragState({ releaseLock: false });
+              lastSingleTap = { at: 0, x: 0, y: 0 };
+            } else if (elapsed < 260 && movedTotal < 12) {
               haptic();
-              postMouse("click", { button: maxFingers >= 2 ? "right" : "left" });
+              const isRight = maxFingers >= 2;
+              if (dragLocked && !isRight) {
+                releaseDragState({ releaseLock: true });
+              } else {
+                postMouse("click", { button: isRight ? "right" : "left" });
+              }
+              if (!isRight && !tapDragArmed) {
+                lastSingleTap = { at: Date.now(), x: lastX, y: lastY };
+              } else {
+                lastSingleTap = { at: 0, x: 0, y: 0 };
+              }
+            } else {
+              lastSingleTap = { at: 0, x: 0, y: 0 };
             }
+            tapDragArmed = false;
+            resetTwoFingerState();
             activeFingers = 0;
             maxFingers = 0;
             primaryTouchId = null;
           } else {
+            if (e.touches.length < 2) {
+              resetTwoFingerState();
+            }
             primaryTouchId = e.touches[0].identifier;
             lastX = e.touches[0].clientX;
             lastY = e.touches[0].clientY;
@@ -334,7 +586,7 @@ export function createPointerController({
           const target = e.target;
           if (
             target instanceof HTMLElement &&
-            (target.closest("#laser-surface") || target.closest("input, select"))
+            (target.closest("#laser-surface") || target.closest("input, select, button"))
           ) {
             allowLaserSwipeUp = false;
             return;
@@ -380,6 +632,7 @@ export function createPointerController({
             sheetStartY = null;
             allowLaserSwipeUp = false;
             haptic();
+            releaseDragState({ releaseLock: true });
             closeModal(laserModal, { fromDrag: true });
           } else {
             resetLaserSheetDrag();
@@ -393,8 +646,18 @@ export function createPointerController({
 
     mouseLeftBtn.addEventListener("click", () => {
       haptic();
+      if (dragLocked) {
+        releaseDragState({ releaseLock: true });
+        return;
+      }
       postMouse("click", { button: "left" });
     });
+    if (mouseDragBtn) {
+      mouseDragBtn.addEventListener("click", toggleDragLock);
+    }
+    if (laserDragBtn) {
+      laserDragBtn.addEventListener("click", toggleDragLock);
+    }
     mouseMidBtn.addEventListener("click", () => {
       haptic();
       postMouse("click", { button: "middle" });
@@ -571,6 +834,7 @@ export function createPointerController({
       if (!canShowTouchpad) {
         kbdDrawer.hidden = true;
         kbdToggleBtn.setAttribute("aria-pressed", "false");
+        releaseDragState({ releaseLock: true });
       }
       pointerPanel.hidden = !canShowTouchpad;
       if (pointerMode && laserModal && !laserModal.hidden) {
@@ -586,6 +850,10 @@ export function createPointerController({
         onLaserOpen();
       }
     },
+    releaseDrag() {
+      releaseDragState({ releaseLock: true });
+    },
+    isDragging: () => dragLocked || tapDragging,
     isEnabled: () =>
       canUseTouchPointer() ||
       Boolean(
@@ -609,6 +877,7 @@ export function createPointerController({
       ),
     modalElement: laserModal,
     hideAll() {
+      releaseDragState({ releaseLock: true });
       kbdToggleBtn.hidden = true;
       pointerPanel.hidden = true;
       if (laserModal && !laserModal.hidden) {

@@ -774,6 +774,25 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
     def _handle_admin_post(self, tail: list[str], client_ip: str) -> None:
         handle_admin_post(self, tail, client_ip)
 
+    def _handle_mouse_scroll_post(self, body: dict[str, Any], client_ip: str, user_agent: str) -> None:
+        raw_dy = body.get("dy", 0)
+        raw_dx = body.get("dx", 0)
+        if not is_strict_int(raw_dy) or not is_strict_int(raw_dx):
+            self._send_json(
+                HTTPStatus.BAD_REQUEST, {"ok": False, "error": "'dx' and 'dy' must be integers"}
+            )
+            return
+        dy = max(-MAX_SCROLL_DELTA, min(MAX_SCROLL_DELTA, raw_dy))
+        dx = max(-MAX_SCROLL_DELTA, min(MAX_SCROLL_DELTA, raw_dx))
+        if body.get("q") is True:
+            self.server.state.queue_mouse_scroll(dy, dx, client_ip=client_ip, user_agent=user_agent)
+            if body.get("fast") is True:
+                self._send_no_content()
+                return
+        else:
+            self.server.state.scroll_mouse(dy, dx, client_ip=client_ip, user_agent=user_agent)
+        self._send_json(HTTPStatus.OK, {"ok": True})
+
     def _handle_mouse_post(self, endpoint: str, client_ip: str, user_agent: str) -> None:
         body = self._read_json_body()
         if body is None:
@@ -792,53 +811,42 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 dy = max(-MAX_MOUSE_DELTA, min(MAX_MOUSE_DELTA, raw_dy))
                 if body.get("q") is True:
                     self.server.state.queue_mouse_move(
-                        dx,
-                        dy,
-                        client_ip=client_ip,
-                        user_agent=user_agent,
+                        dx, dy, client_ip=client_ip, user_agent=user_agent
                     )
                     if body.get("fast") is True:
                         self._send_no_content()
                         return
                 else:
-                    self.server.state.move_mouse(
-                        dx,
-                        dy,
-                        client_ip=client_ip,
-                        user_agent=user_agent,
-                    )
+                    self.server.state.move_mouse(dx, dy, client_ip=client_ip, user_agent=user_agent)
                 self._send_json(HTTPStatus.OK, {"ok": True})
                 return
 
-            if endpoint == "click":
+            if endpoint in ("click", "down", "up"):
                 button = str(body.get("button", "left"))
-                self.server.state.click_mouse(button, client_ip=client_ip, user_agent=user_agent)
+                if endpoint == "click":
+                    self.server.state.click_mouse(button, client_ip=client_ip, user_agent=user_agent)
+                elif endpoint == "down":
+                    self.server.state.mouse_down(button, client_ip=client_ip, user_agent=user_agent)
+                else:
+                    self.server.state.mouse_up(button, client_ip=client_ip, user_agent=user_agent)
                 self._send_json(HTTPStatus.OK, {"ok": True, "button": button})
                 return
 
             if endpoint == "scroll":
-                raw_dy = body.get("dy", 0)
-                if not is_strict_int(raw_dy):
+                self._handle_mouse_scroll_post(body, client_ip, user_agent)
+                return
+
+            if endpoint == "zoom":
+                raw_delta = body.get("delta", 0)
+                if not is_strict_int(raw_delta):
                     self._send_json(
-                        HTTPStatus.BAD_REQUEST, {"ok": False, "error": "'dy' must be an integer"}
+                        HTTPStatus.BAD_REQUEST, {"ok": False, "error": "'delta' must be an integer"}
                     )
                     return
-                dy = max(-MAX_SCROLL_DELTA, min(MAX_SCROLL_DELTA, raw_dy))
-                if body.get("q") is True:
-                    self.server.state.queue_mouse_scroll(
-                        dy,
-                        client_ip=client_ip,
-                        user_agent=user_agent,
-                    )
-                    if body.get("fast") is True:
-                        self._send_no_content()
-                        return
-                else:
-                    self.server.state.scroll_mouse(
-                        dy,
-                        client_ip=client_ip,
-                        user_agent=user_agent,
-                    )
+                self.server.state.zoom_view(raw_delta, client_ip=client_ip, user_agent=user_agent)
+                if body.get("fast") is True:
+                    self._send_no_content()
+                    return
                 self._send_json(HTTPStatus.OK, {"ok": True})
                 return
         except BackendError as exc:

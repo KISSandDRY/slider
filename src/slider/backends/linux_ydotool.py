@@ -43,6 +43,8 @@ LINUX_KEYCODES: dict[str, int] = {
     "8": 9,
     "9": 10,
     "0": 11,
+    "minus": 12,
+    "equal": 13,
     "backspace": 14,
     "tab": 15,
     "q": 16,
@@ -157,6 +159,16 @@ _YDOTOOL_MOUSE_BUTTONS: dict[str, str] = {
     "right": "0xC1",
     "middle": "0xC2",
 }
+_YDOTOOL_MOUSE_DOWN: dict[str, str] = {
+    "left": "0x40",
+    "right": "0x41",
+    "middle": "0x42",
+}
+_YDOTOOL_MOUSE_UP: dict[str, str] = {
+    "left": "0x80",
+    "right": "0x81",
+    "middle": "0x82",
+}
 
 _EV_SYN = 0x00
 _EV_KEY = 0x01
@@ -164,7 +176,9 @@ _EV_REL = 0x02
 _SYN_REPORT = 0x00
 _REL_X = 0x00
 _REL_Y = 0x01
+_REL_HWHEEL = 0x06
 _REL_WHEEL = 0x08
+_KEY_LEFTCTRL = 29
 _UINPUT_MOUSE_BTNS: dict[str, int] = {
     "left": 0x110,
     "right": 0x111,
@@ -221,9 +235,9 @@ class _UInputMouse:
             fd = os.open("/dev/uinput", os.O_WRONLY)
             for evbit in (_EV_SYN, _EV_KEY, _EV_REL):
                 fcntl.ioctl(fd, _UI_SET_EVBIT, evbit)
-            for btn in _UINPUT_MOUSE_BTNS.values():
+            for btn in (*_UINPUT_MOUSE_BTNS.values(), _KEY_LEFTCTRL):
                 fcntl.ioctl(fd, _UI_SET_KEYBIT, btn)
-            for relbit in (_REL_X, _REL_Y, _REL_WHEEL):
+            for relbit in (_REL_X, _REL_Y, _REL_WHEEL, _REL_HWHEEL):
                 fcntl.ioctl(fd, _UI_SET_RELBIT, relbit)
 
             dev = _UInputUserDev(
@@ -278,9 +292,29 @@ class _UInputMouse:
         self._emit([(_EV_KEY, code, 1)])
         self._emit([(_EV_KEY, code, 0)])
 
-    def scroll(self, dy: int) -> None:
+    def down(self, button: str) -> None:
+        self._emit([(_EV_KEY, _UINPUT_MOUSE_BTNS[button], 1)])
+
+    def up(self, button: str) -> None:
+        self._emit([(_EV_KEY, _UINPUT_MOUSE_BTNS[button], 0)])
+
+    def scroll(self, dy: int, dx: int = 0) -> None:
+        events: list[tuple[int, int, int]] = []
         if dy:
-            self._emit([(_EV_REL, _REL_WHEEL, dy)])
+            events.append((_EV_REL, _REL_WHEEL, dy))
+        if dx:
+            events.append((_EV_REL, _REL_HWHEEL, dx))
+        if events:
+            self._emit(events)
+
+    def zoom(self, delta: int) -> None:
+        if not delta:
+            return
+        self._emit([(_EV_KEY, _KEY_LEFTCTRL, 1)])
+        try:
+            self._emit([(_EV_REL, _REL_WHEEL, delta)])
+        finally:
+            self._emit([(_EV_KEY, _KEY_LEFTCTRL, 0)])
 
     def close(self) -> None:
         fd = self._fd
@@ -524,14 +558,62 @@ class YdotoolBackend(InputBackend):
             env=self._ydotool_env,
         )
 
-    def scroll_mouse(self, dy: int) -> None:
-        if dy == 0:
-            return
-        if self._run_uinput(lambda dev: dev.scroll(dy)):
+    def mouse_down(self, button: str = "left") -> None:
+        if button not in _YDOTOOL_MOUSE_DOWN:
+            raise BackendError(f"Unsupported mouse button {button!r}.")
+        if self._run_uinput(lambda dev: dev.down(button)):
             return
         ydotool_bin = self._ensure_ready()
         run_input_command(
-            [ydotool_bin, "mousemove", "-w", "-x", "0", "-y", str(dy)],
+            [ydotool_bin, "click", _YDOTOOL_MOUSE_DOWN[button]],
             tool_name="ydotool",
             env=self._ydotool_env,
         )
+
+    def mouse_up(self, button: str = "left") -> None:
+        if button not in _YDOTOOL_MOUSE_UP:
+            raise BackendError(f"Unsupported mouse button {button!r}.")
+        if self._run_uinput(lambda dev: dev.up(button)):
+            return
+        ydotool_bin = self._ensure_ready()
+        run_input_command(
+            [ydotool_bin, "click", _YDOTOOL_MOUSE_UP[button]],
+            tool_name="ydotool",
+            env=self._ydotool_env,
+        )
+
+    def scroll_mouse(self, dy: int, dx: int = 0) -> None:
+        if dy == 0 and dx == 0:
+            return
+        if self._run_uinput(lambda dev: dev.scroll(dy, dx)):
+            return
+        ydotool_bin = self._ensure_ready()
+        run_input_command(
+            [ydotool_bin, "mousemove", "-w", "-x", str(dx), "-y", str(dy)],
+            tool_name="ydotool",
+            env=self._ydotool_env,
+        )
+
+    def zoom(self, delta: int) -> None:
+        if delta == 0:
+            return
+        if self._run_uinput(lambda dev: dev.zoom(delta)):
+            return
+        ydotool_bin = self._ensure_ready()
+        run_input_command(
+            [ydotool_bin, "key", f"{_KEY_LEFTCTRL}:1"],
+            tool_name="ydotool",
+            env=self._ydotool_env,
+        )
+        try:
+            run_input_command(
+                [ydotool_bin, "mousemove", "-w", "-x", "0", "-y", str(delta)],
+                tool_name="ydotool",
+                env=self._ydotool_env,
+            )
+        finally:
+            run_input_command(
+                [ydotool_bin, "key", f"{_KEY_LEFTCTRL}:0"],
+                tool_name="ydotool",
+                env=self._ydotool_env,
+            )

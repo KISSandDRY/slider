@@ -33,6 +33,9 @@ KEY_ALIASES: dict[str, str] = {
     "vol_up": "volume_up",
     "vol_down": "volume_down",
     "volume_mute": "mute",
+    "plus": "equal",
+    "=": "equal",
+    "-": "minus",
 }
 
 MODIFIER_KEYS = frozenset({"ctrl", "shift", "alt", "super"})
@@ -54,6 +57,8 @@ X11_KEYSYMS: dict[str, str] = {
     "insert": "Insert",
     "page_up": "Prior",
     "page_down": "Next",
+    "minus": "minus",
+    "equal": "equal",
     "media_play_pause": "XF86AudioPlay",
     "media_next": "XF86AudioNext",
     "media_prev": "XF86AudioPrev",
@@ -343,9 +348,21 @@ class InputBackend(ABC):
         """Click a mouse button ('left', 'right', or 'middle')."""
         raise BackendError(f"Backend {self.name!r} does not support mouse clicks.")
 
-    def scroll_mouse(self, dy: int) -> None:
-        """Scroll vertically by *dy* wheel steps (positive = up, negative = down)."""
+    def mouse_down(self, button: str = "left") -> None:
+        """Press and hold a mouse button ('left', 'right', or 'middle') for dragging."""
+        raise BackendError(f"Backend {self.name!r} does not support mouse button hold.")
+
+    def mouse_up(self, button: str = "left") -> None:
+        """Release a previously held mouse button ('left', 'right', or 'middle')."""
+        raise BackendError(f"Backend {self.name!r} does not support mouse button release.")
+
+    def scroll_mouse(self, dy: int, dx: int = 0) -> None:
+        """Scroll vertically (*dy*) and/or horizontally (*dx*) in wheel steps."""
         raise BackendError(f"Backend {self.name!r} does not support mouse wheel scrolling.")
+
+    def zoom(self, delta: int) -> None:
+        """Zoom in (*delta > 0*) or out (*delta < 0*) in the focused application."""
+        raise BackendError(f"Backend {self.name!r} does not support zoom gestures.")
 
     def type_text(self, text: str) -> None:
         """Type raw UTF-8 text into the currently focused desktop window."""

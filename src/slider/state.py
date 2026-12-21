@@ -394,6 +394,7 @@ class ServerState:
             target.removeFilter(self._token_filter)
         self._filtered_targets.clear()
         self.log_buffer.close()
+        self.pointer.release_held_buttons()
         self.pointer.wake_all()
         self.presence.close()
         self.admin_policy.close()
@@ -588,12 +589,18 @@ class ServerState:
         self.admin_policy.revoke_admin_session(cookie_header)
 
     def set_client_banned(self, target_ip: str, banned: bool) -> None:
+        if banned:
+            self.pointer.release_held_buttons(target_ip.strip())
         self.access.set_client_banned(target_ip, banned)
 
     def set_client_muted(self, target_ip: str, muted: bool) -> None:
+        if muted:
+            self.pointer.release_held_buttons(target_ip.strip())
         self.access.set_client_muted(target_ip, muted)
 
     def set_all_clients_muted(self, muted: bool) -> None:
+        if muted:
+            self.pointer.release_held_buttons()
         self.access.set_all_clients_muted(muted)
 
     def set_mode(self, mode_name: str) -> str:
@@ -698,8 +705,10 @@ class ServerState:
     ) -> None:
         self.pointer.queue_move(dx, dy, client_ip=client_ip)
 
-    def queue_mouse_scroll(self, dy: int, *, client_ip: str = "unknown", user_agent: str = "") -> None:
-        self.pointer.queue_scroll(dy, client_ip=client_ip)
+    def queue_mouse_scroll(
+        self, dy: int, dx: int = 0, *, client_ip: str = "unknown", user_agent: str = ""
+    ) -> None:
+        self.pointer.queue_scroll(dy, dx, client_ip=client_ip)
 
     def move_mouse(self, dx: int, dy: int, *, client_ip: str = "unknown", user_agent: str = "") -> None:
         self.pointer.move(dx, dy, client_ip=client_ip)
@@ -707,8 +716,22 @@ class ServerState:
     def click_mouse(self, button: str, *, client_ip: str = "unknown", user_agent: str = "") -> None:
         self.pointer.click(button, client_ip=client_ip, user_agent=user_agent)
 
-    def scroll_mouse(self, dy: int, *, client_ip: str = "unknown", user_agent: str = "") -> None:
-        self.pointer.scroll(dy, client_ip=client_ip)
+    def mouse_down(self, button: str, *, client_ip: str = "unknown", user_agent: str = "") -> None:
+        self.pointer.mouse_down(button, client_ip=client_ip, user_agent=user_agent)
+
+    def mouse_up(self, button: str, *, client_ip: str = "unknown", user_agent: str = "") -> None:
+        self.pointer.mouse_up(button, client_ip=client_ip, user_agent=user_agent)
+
+    def release_held_buttons(self, client_ip: str | None = None) -> int:
+        return self.pointer.release_held_buttons(client_ip)
+
+    def scroll_mouse(
+        self, dy: int, dx: int = 0, *, client_ip: str = "unknown", user_agent: str = ""
+    ) -> None:
+        self.pointer.scroll(dy, dx, client_ip=client_ip)
+
+    def zoom_view(self, delta: int, *, client_ip: str = "unknown", user_agent: str = "") -> None:
+        self.pointer.zoom(delta, client_ip=client_ip, user_agent=user_agent)
 
     def type_text(self, text: str, *, client_ip: str = "unknown", user_agent: str = "") -> None:
         self.pointer.type_text(text, client_ip=client_ip, user_agent=user_agent)
