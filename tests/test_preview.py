@@ -299,6 +299,223 @@ class PreviewTests(unittest.TestCase):
             self.assertEqual(bmp_mime, "image/bmp")
             self.assertTrue(bmp_bytes.startswith(b"BM"))
 
+    def test_remote_fullscreen_and_cursor_capture_across_platforms(self) -> None:
+        from slider.window_info import parse_sway_tree_focused
+
+        sway_tree = (
+            '{"type":"root","nodes":[{"type":"output","name":"eDP-1","nodes":['
+            '{"type":"con","focused":true,"name":"Browser","app_id":"firefox",'
+            '"rect":{"x":0,"y":28,"width":1920,"height":1052}}]}]}'
+        )
+        sway_win = parse_sway_tree_focused(sway_tree)
+        self.assertIsNotNone(sway_win)
+        assert sway_win is not None
+        self.assertEqual(sway_win.output_name, "eDP-1")
+
+        # Wayland grim in remote mode uses -c and -o <output> without window -g crop.
+        wayland_cmds: list[list[str]] = []
+
+        def fake_grim(cmd: list[str], **_kw: object) -> SimpleNamespace:
+            wayland_cmds.append(cmd)
+            if "-o" in cmd and len(wayland_cmds) == 2:
+                return SimpleNamespace(returncode=1, stdout=b"", stderr=b"bad output")
+            return SimpleNamespace(returncode=0, stdout=b"\xff\xd8\xffFULL", stderr=b"")
+
+        with patch.dict("os.environ", {"WAYLAND_DISPLAY": "wayland-1"}, clear=False):
+            res_wl = capture_window_preview(
+                sway_win,
+                full_screen=True,
+                include_cursor=True,
+                platform="linux",
+                which=lambda n: "/usr/bin/grim" if n == "grim" else None,
+                run=fake_grim,
+            )
+            self.assertEqual(res_wl, (b"\xff\xd8\xffFULL", "image/jpeg"))
+            self.assertIn("-c", wayland_cmds[0])
+            self.assertIn("-o", wayland_cmds[0])
+            self.assertIn("eDP-1", wayland_cmds[0])
+            self.assertNotIn("-g", wayland_cmds[0])
+
+            # If -o fails (e.g. unplugged monitor), retries full capture without -o.
+            res_wl_fb = capture_window_preview(
+                sway_win,
+                full_screen=True,
+                include_cursor=True,
+                platform="linux",
+                which=lambda n: "/usr/bin/grim" if n == "grim" else None,
+                run=fake_grim,
+            )
+            self.assertEqual(res_wl_fb, (b"\xff\xd8\xffFULL", "image/jpeg"))
+            self.assertNotIn("-o", wayland_cmds[-1])
+            self.assertIn("-c", wayland_cmds[-1])
+
+        # X11 import in remote mode captures root instead of a single window id.
+        x11_cmds: list[list[str]] = []
+        with patch.dict("os.environ", {"DISPLAY": ":0", "WAYLAND_DISPLAY": ""}, clear=False):
+            res_x11 = capture_window_preview(
+                WindowInfo(title="App", wid=99999),
+                full_screen=True,
+                include_cursor=True,
+                platform="linux",
+                which=lambda n: "/usr/bin/import" if n == "import" else None,
+                run=lambda cmd, **_kw: (
+                    x11_cmds.append(cmd),
+                    SimpleNamespace(returncode=0, stdout=b"X11ROOT", stderr=b""),
+                )[1],
+            )
+        self.assertEqual(res_x11, (b"X11ROOT", "image/jpeg"))
+        self.assertEqual(x11_cmds[0][1:3], ["-window", "root"])
+
+        # macOS screencapture includes -C when include_cursor=True.
+        mac_cmds: list[list[str]] = []
+
+        def fake_mac(cmd: list[str], **_kw: object) -> SimpleNamespace:
+            mac_cmds.append(cmd)
+            Path(cmd[-1]).write_bytes(b"MACCUR")
+            return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+        res_mac = capture_window_preview(
+            WindowInfo(title="Desktop"),
+            full_screen=True,
+            include_cursor=True,
+            platform="darwin",
+            which=lambda n: "/usr/sbin/screencapture" if n == "screencapture" else None,
+            run=fake_mac,
+        )
+        self.assertEqual(res_mac, (b"MACCUR", "image/jpeg"))
+        self.assertIn("-C", mac_cmds[0])
+
+    def test_windows_fullscreen_monitor_and_cursor_drawing_mocked(self) -> None:
+        import ctypes
+
+        drawn: list[tuple[int, int, int, int]] = []
+        deleted: list[int] = []
+        stretch_args: list[tuple[int, ...]] = []
+        pixel_buf = ctypes.create_string_buffer(b"\x20\x30\x40" * (960 * 540))
+
+        class _FakeFn:
+            def __init__(self, impl: object) -> None:
+                self._impl = impl
+                self.argtypes: object = None
+                self.restype: object = None
+
+            def __call__(self, *args: object) -> object:
+                return self._impl(*args)  # type: ignore[operator]
+
+        def _get_cursor_pos(pt_ptr: object) -> int:
+            # Fill _WPoint(x=300, y=200)
+            ctypes.memmove(pt_ptr, struct.pack("<ii", 300, 200), 8)
+            return 1
+
+        def _get_monitor_info(_hmon: object, mi_ptr: object) -> int:
+            # cbSize(4) + rcMonitor(0, 0, 1920, 1080) + rcWork(0, 0, 1920, 1040) + dwFlags(1)
+            payload = struct.pack("<IiiiiiiiiI", 40, 0, 0, 1920, 1080, 0, 0, 1920, 1040, 1)
+            ctypes.memmove(mi_ptr, payload, len(payload))
+            return 1
+
+        def _get_cursor_info(ci_ptr: object) -> int:
+            # cbSize(4), flags=1(CURSOR_SHOWING), pad/hCursor(ptr), pt(300, 200)
+            ptr_fmt = "Q" if ctypes.sizeof(ctypes.c_void_p) == 8 else "I"
+            payload = struct.pack(f"<II{ptr_fmt}ii", 24 if ptr_fmt == "Q" else 20, 1, 0xCAFE, 300, 200)
+            ctypes.memmove(ci_ptr, payload, len(payload))
+            return 1
+
+        def _get_icon_info(_hcur: object, ii_ptr: object) -> int:
+            ptr_fmt = "Q" if ctypes.sizeof(ctypes.c_void_p) == 8 else "I"
+            if ptr_fmt == "Q":
+                payload = struct.pack("<iII4xQQ", 0, 4, 6, 0x111, 0x222)
+            else:
+                payload = struct.pack("<iIIII", 0, 4, 6, 0x111, 0x222)
+            ctypes.memmove(ii_ptr, payload, len(payload))
+            return 1
+
+        def _draw_icon_ex(
+            _dc: object, x: int, y: int, _hicon: object, cx: int, cy: int, *_rest: object
+        ) -> int:
+            drawn.append((x, y, cx, cy))
+            return 1
+
+        def _create_dib(
+            _dc: object, _bmi: object, _u: object, bits_ptr_ref: object, *_rest: object
+        ) -> int:
+            addr = ctypes.addressof(pixel_buf)
+            ptr_fmt = "<Q" if ctypes.sizeof(ctypes.c_void_p) == 8 else "<I"
+            ctypes.memmove(bits_ptr_ref, struct.pack(ptr_fmt, addr), ctypes.sizeof(ctypes.c_void_p))
+            return 0xB17
+
+        def _stretch_blt(*args: object) -> int:
+            stretch_args.append(tuple(int(a) for a in args[1:10]))  # type: ignore[arg-type]
+            return 1
+
+        user32 = SimpleNamespace(
+            GetForegroundWindow=_FakeFn(lambda: 100),
+            GetWindowRect=_FakeFn(lambda *_a: 0),
+            GetDC=_FakeFn(lambda _hwnd: 0xDC1),
+            ReleaseDC=_FakeFn(lambda *_a: 1),
+            GetSystemMetrics=_FakeFn(lambda idx: 1920 if idx == 0 else 1080),
+            GetCursorPos=_FakeFn(_get_cursor_pos),
+            MonitorFromRect=_FakeFn(lambda *_a: 0x701),
+            MonitorFromWindow=_FakeFn(lambda *_a: 0x701),
+            GetMonitorInfoW=_FakeFn(_get_monitor_info),
+            GetCursorInfo=_FakeFn(_get_cursor_info),
+            GetIconInfo=_FakeFn(_get_icon_info),
+            DrawIconEx=_FakeFn(_draw_icon_ex),
+        )
+        gdi32 = SimpleNamespace(
+            CreateCompatibleDC=_FakeFn(lambda _dc: 0xDC2),
+            CreateDIBSection=_FakeFn(_create_dib),
+            SelectObject=_FakeFn(lambda *_a: 0x999),
+            SetStretchBltMode=_FakeFn(lambda *_a: 4),
+            StretchBlt=_FakeFn(_stretch_blt),
+            DeleteObject=_FakeFn(lambda obj: (deleted.append(int(obj)), 1)[1]),
+            DeleteDC=_FakeFn(lambda _dc: 1),
+        )
+
+        raw = preview_mod._capture_windows_foreground_raw(
+            WindowInfo(title="Desktop"),
+            max_width=960,
+            full_screen=True,
+            include_cursor=True,
+            platform="win32",
+            user32=user32,
+            gdi32=gdi32,
+        )
+        self.assertIsNotNone(raw)
+        assert raw is not None
+        self.assertEqual(raw[:2], (960, 540))
+        # Source rect captured full monitor (0, 0, 1920, 1080) including taskbar.
+        self.assertEqual(stretch_args[0][5:], (0, 0, 1920, 1080))
+        # Cursor drawn at scaled position ((300-4)*0.5=148, (200-6)*0.5=97).
+        self.assertEqual(drawn, [(148, 97, 16, 16)])
+        # Cursor mask & color bitmaps freed cleanly without GDI leaks.
+        self.assertIn(0x111, deleted)
+        self.assertIn(0x222, deleted)
+
+    def test_store_if_changed_skip_visual_dedup_updates_on_small_cursor_delta(self) -> None:
+        frames = [b"\xff\xd8\xffFRAME_A", b"\xff\xd8\xffFRAME_A", b"\xff\xd8\xffFRAME_B"]
+        idx = 0
+
+        def fake_cap(_win: WindowInfo) -> tuple[bytes, str]:
+            nonlocal idx
+            out = frames[min(idx, len(frames) - 1)]
+            idx += 1
+            return out, "image/jpeg"
+
+        cache = PreviewCache(enabled=True, min_interval_seconds=0.0, capturer=fake_cap)
+        win = WindowInfo(title="Desktop")
+        f1, ch1, _ = cache.store_if_changed(win, skip_visual_dedup=True)
+        self.assertTrue(ch1)
+        assert f1 is not None
+        # Identical bytes still suppressed.
+        f2, ch2, _ = cache.store_if_changed(win, skip_visual_dedup=True)
+        self.assertFalse(ch2)
+        self.assertIs(f2, f1)
+        # Different bytes (e.g. cursor moved) immediately emitted.
+        f3, ch3, _ = cache.store_if_changed(win, skip_visual_dedup=True)
+        self.assertTrue(ch3)
+        assert f3 is not None
+        self.assertEqual(f3.data, b"\xff\xd8\xffFRAME_B")
+
 
 if __name__ == "__main__":
     unittest.main()

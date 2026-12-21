@@ -206,7 +206,11 @@ class DesktopWatcher:
                     with self._watcher_lock:
                         prev_grid = self._last_watcher_grid
                     frame, changed, new_grid = self._preview_cache.store_if_changed(
-                        win, prev_grid=prev_grid
+                        win,
+                        prev_grid=prev_grid,
+                        full_screen=True,
+                        include_cursor=True,
+                        skip_visual_dedup=True,
                     )
                     if new_grid is not None:
                         with self._watcher_lock:
@@ -245,9 +249,16 @@ class DesktopWatcher:
     def poll_host_visual_update(self, win: WindowInfo, *, now_presenting: bool) -> None:
         if self._preview_cache is None or not self._preview_cache.enabled:
             return
+        is_remote = self._get_mode_snapshot().pointer_mode
         with self._watcher_lock:
             prev_grid = self._last_watcher_grid
-        frame, changed, new_grid = self._preview_cache.store_if_changed(win, prev_grid=prev_grid)
+        frame, changed, new_grid = self._preview_cache.store_if_changed(
+            win,
+            prev_grid=prev_grid,
+            full_screen=is_remote,
+            include_cursor=is_remote,
+            skip_visual_dedup=is_remote,
+        )
         if new_grid is not None:
             with self._watcher_lock:
                 self._last_watcher_grid = new_grid

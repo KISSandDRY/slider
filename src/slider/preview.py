@@ -87,6 +87,35 @@ def _configure_win32_gdi_apis(user32: Any, gdi32: Any) -> None:
     user32.ReleaseDC.argtypes = (wintypes.HWND, wintypes.HDC)
     user32.ReleaseDC.restype = ctypes.c_int
 
+    for name, argtypes, restype in (
+        ("GetSystemMetrics", (ctypes.c_int,), ctypes.c_int),
+        ("GetCursorPos", (ctypes.c_void_p,), wintypes.BOOL),
+        ("MonitorFromRect", (ctypes.c_void_p, wintypes.DWORD), ctypes.c_void_p),
+        ("MonitorFromWindow", (wintypes.HWND, wintypes.DWORD), ctypes.c_void_p),
+        ("GetMonitorInfoW", (ctypes.c_void_p, ctypes.c_void_p), wintypes.BOOL),
+        ("GetCursorInfo", (ctypes.c_void_p,), wintypes.BOOL),
+        ("GetIconInfo", (ctypes.c_void_p, ctypes.c_void_p), wintypes.BOOL),
+        (
+            "DrawIconEx",
+            (
+                wintypes.HDC,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                wintypes.UINT,
+                ctypes.c_void_p,
+                wintypes.UINT,
+            ),
+            wintypes.BOOL,
+        ),
+    ):
+        fn = getattr(user32, name, None)
+        if fn is not None:
+            fn.argtypes = argtypes
+            fn.restype = restype
+
     gdi32.CreateCompatibleDC.argtypes = (wintypes.HDC,)
     gdi32.CreateCompatibleDC.restype = wintypes.HDC
     gdi32.CreateDIBSection.argtypes = (
@@ -122,10 +151,137 @@ def _configure_win32_gdi_apis(user32: Any, gdi32: Any) -> None:
     gdi32.DeleteDC.restype = wintypes.BOOL
 
 
+def _resolve_win32_capture_rect(
+    user32: Any,
+    window: WindowInfo,
+    *,
+    full_screen: bool,
+) -> tuple[int, int, int, int] | None:
+    """Resolve ``(left, top, width, height)`` for either the full active monitor or foreground window."""
+    import ctypes
+    from ctypes import wintypes
+
+    if full_screen:
+
+        class _WPoint(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_int32), ("y", ctypes.c_int32)]
+
+        class _WRect(ctypes.Structure):
+            _fields_ = [
+                ("left", ctypes.c_int32),
+                ("top", ctypes.c_int32),
+                ("right", ctypes.c_int32),
+                ("bottom", ctypes.c_int32),
+            ]
+
+        class _MonitorInfo(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", ctypes.c_uint32),
+                ("rcMonitor", _WRect),
+                ("rcWork", _WRect),
+                ("dwFlags", ctypes.c_uint32),
+            ]
+
+        hmon = None
+        if hasattr(user32, "GetCursorPos") and hasattr(user32, "MonitorFromRect"):
+            pt = _WPoint()
+            if user32.GetCursorPos(ctypes.byref(pt)):
+                probe = _WRect(pt.x, pt.y, pt.x + 1, pt.y + 1)
+                hmon = user32.MonitorFromRect(ctypes.byref(probe), 2)  # MONITOR_DEFAULTTONEAREST
+        if not hmon and hasattr(user32, "MonitorFromWindow"):
+            hwnd = window.wid or user32.GetForegroundWindow()
+            hmon = user32.MonitorFromWindow(hwnd, 2 if hwnd else 1)
+        if hmon and hasattr(user32, "GetMonitorInfoW"):
+            mi = _MonitorInfo(cbSize=ctypes.sizeof(_MonitorInfo))
+            if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                w = int(mi.rcMonitor.right - mi.rcMonitor.left)
+                h = int(mi.rcMonitor.bottom - mi.rcMonitor.top)
+                if w > 10 and h > 10:
+                    return int(mi.rcMonitor.left), int(mi.rcMonitor.top), w, h
+        if hasattr(user32, "GetSystemMetrics"):
+            sw = int(user32.GetSystemMetrics(0))
+            sh = int(user32.GetSystemMetrics(1))
+            if sw > 10 and sh > 10:
+                return 0, 0, sw, sh
+        return None
+
+    hwnd = window.wid or user32.GetForegroundWindow()
+    if not hwnd:
+        return None
+    wrect = wintypes.RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(wrect)):
+        return None
+    src_w = int(wrect.right - wrect.left)
+    src_h = int(wrect.bottom - wrect.top)
+    if src_w <= 10 or src_h <= 10:
+        return None
+    return int(wrect.left), int(wrect.top), src_w, src_h
+
+
+def _draw_win32_cursor(
+    user32: Any,
+    gdi32: Any,
+    mem_dc: Any,
+    src_left: int,
+    src_top: int,
+    scale: float,
+) -> None:
+    """Composite the live Windows system cursor onto *mem_dc* when visible."""
+    import ctypes
+
+    if not (hasattr(user32, "GetCursorInfo") and hasattr(user32, "DrawIconEx")):
+        return
+
+    class _WPoint(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_int32), ("y", ctypes.c_int32)]
+
+    class _CursorInfo(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", ctypes.c_uint32),
+            ("flags", ctypes.c_uint32),
+            ("hCursor", ctypes.c_void_p),
+            ("ptScreenPos", _WPoint),
+        ]
+
+    class _IconInfo(ctypes.Structure):
+        _fields_ = [
+            ("fIcon", ctypes.c_int32),
+            ("xHotspot", ctypes.c_uint32),
+            ("yHotspot", ctypes.c_uint32),
+            ("hbmMask", ctypes.c_void_p),
+            ("hbmColor", ctypes.c_void_p),
+        ]
+
+    ci = _CursorInfo(cbSize=ctypes.sizeof(_CursorInfo))
+    if not user32.GetCursorInfo(ctypes.byref(ci)):
+        return
+    if not (ci.flags & 0x00000001) or not ci.hCursor:  # CURSOR_SHOWING
+        return
+    hot_x = 0
+    hot_y = 0
+    if hasattr(user32, "GetIconInfo"):
+        ii = _IconInfo()
+        if user32.GetIconInfo(ci.hCursor, ctypes.byref(ii)):
+            try:
+                hot_x = int(ii.xHotspot)
+                hot_y = int(ii.yHotspot)
+            finally:
+                if ii.hbmMask:
+                    gdi32.DeleteObject(ii.hbmMask)
+                if ii.hbmColor:
+                    gdi32.DeleteObject(ii.hbmColor)
+    draw_x = int((int(ci.ptScreenPos.x) - src_left - hot_x) * scale)
+    draw_y = int((int(ci.ptScreenPos.y) - src_top - hot_y) * scale)
+    icon_sz = max(16, int(32 * scale))
+    user32.DrawIconEx(mem_dc, draw_x, draw_y, ci.hCursor, icon_sz, icon_sz, 0, None, 0x0003)
+
+
 def _capture_windows_foreground_raw(
     window: WindowInfo,
     *,
     max_width: int = 960,
+    full_screen: bool = False,
+    include_cursor: bool = False,
     platform: str | None = None,
     user32: Any | None = None,
     gdi32: Any | None = None,
@@ -135,7 +291,6 @@ def _capture_windows_foreground_raw(
         return None
     try:
         import ctypes
-        from ctypes import wintypes
 
         if user32 is None:
             if sys.platform != "win32":
@@ -148,17 +303,10 @@ def _capture_windows_foreground_raw(
         _enable_windows_dpi_awareness(user32)
         _configure_win32_gdi_apis(user32, gdi32)
 
-        hwnd = window.wid or user32.GetForegroundWindow()
-        if not hwnd:
+        rect = _resolve_win32_capture_rect(user32, window, full_screen=full_screen)
+        if rect is None:
             return None
-        wrect = wintypes.RECT()
-        if not user32.GetWindowRect(hwnd, ctypes.byref(wrect)):
-            return None
-
-        src_w = int(wrect.right - wrect.left)
-        src_h = int(wrect.bottom - wrect.top)
-        if src_w <= 10 or src_h <= 10:
-            return None
+        src_left, src_top, src_w, src_h = rect
 
         scale = min(1.0, max_width / float(src_w))
         dst_w = max(1, int(src_w * scale))
@@ -212,14 +360,16 @@ def _capture_windows_foreground_raw(
                 dst_w,
                 dst_h,
                 screen_dc,
-                int(wrect.left),
-                int(wrect.top),
+                src_left,
+                src_top,
                 src_w,
                 src_h,
                 0x00CC0020,  # SRCCOPY
             )
             if not ok:
                 return None
+            if include_cursor:
+                _draw_win32_cursor(user32, gdi32, mem_dc, src_left, src_top, scale)
             row_stride = (dst_w * 3 + 3) & ~3
             raw = ctypes.string_at(bits_ptr, row_stride * dst_h)
             return dst_w, dst_h, raw
@@ -283,19 +433,173 @@ def _capture_windows_foreground_bmp(
     return encode_rgb24_bmp(*raw)
 
 
+def _query_x11_normalized_cursor() -> tuple[float, float] | None:
+    """Return normalized ``(nx, ny)`` pointer coordinates on X11 via libX11, or ``None``."""
+    try:
+        import ctypes
+
+        x11 = ctypes.CDLL("libX11.so.6")
+        x11.XOpenDisplay.argtypes = (ctypes.c_char_p,)
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XCloseDisplay.argtypes = (ctypes.c_void_p,)
+        x11.XCloseDisplay.restype = ctypes.c_int
+        x11.XDefaultScreen.argtypes = (ctypes.c_void_p,)
+        x11.XDefaultScreen.restype = ctypes.c_int
+        x11.XDefaultRootWindow.argtypes = (ctypes.c_void_p,)
+        x11.XDefaultRootWindow.restype = ctypes.c_ulong
+        x11.XDisplayWidth.argtypes = (ctypes.c_void_p, ctypes.c_int)
+        x11.XDisplayWidth.restype = ctypes.c_int
+        x11.XDisplayHeight.argtypes = (ctypes.c_void_p, ctypes.c_int)
+        x11.XDisplayHeight.restype = ctypes.c_int
+        x11.XQueryPointer.argtypes = (
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_uint),
+        )
+        x11.XQueryPointer.restype = ctypes.c_int
+
+        dpy = x11.XOpenDisplay(None)
+        if not dpy:
+            return None
+        try:
+            screen = x11.XDefaultScreen(dpy)
+            sw = int(x11.XDisplayWidth(dpy, screen))
+            sh = int(x11.XDisplayHeight(dpy, screen))
+            if sw <= 0 or sh <= 0:
+                return None
+            root = x11.XDefaultRootWindow(dpy)
+            root_ret = ctypes.c_ulong()
+            child_ret = ctypes.c_ulong()
+            rx = ctypes.c_int()
+            ry = ctypes.c_int()
+            wx = ctypes.c_int()
+            wy = ctypes.c_int()
+            mask = ctypes.c_uint()
+            if not x11.XQueryPointer(
+                dpy,
+                root,
+                ctypes.byref(root_ret),
+                ctypes.byref(child_ret),
+                ctypes.byref(rx),
+                ctypes.byref(ry),
+                ctypes.byref(wx),
+                ctypes.byref(wy),
+                ctypes.byref(mask),
+            ):
+                return None
+            return max(0.0, min(1.0, rx.value / sw)), max(0.0, min(1.0, ry.value / sh))
+        finally:
+            x11.XCloseDisplay(dpy)
+    except Exception:
+        return None
+
+
+def _overlay_cursor_on_jpeg(jpeg_bytes: bytes, norm_x: float, norm_y: float) -> bytes:
+    """Composite a crisp pointer arrow onto *jpeg_bytes* when Pillow is installed."""
+    pil_image = _load_pil_image()
+    if pil_image is None:
+        return jpeg_bytes
+    try:
+        from PIL import ImageDraw
+
+        with pil_image.open(io.BytesIO(jpeg_bytes)) as img:
+            rgb = img.convert("RGB")
+            px = int(norm_x * rgb.width)
+            py = int(norm_y * rgb.height)
+            sz = max(14, int(min(rgb.width, rgb.height) * 0.032))
+            poly = [
+                (px, py),
+                (px, py + sz),
+                (px + int(sz * 0.28), py + int(sz * 0.72)),
+                (px + int(sz * 0.48), py + int(sz * 1.04)),
+                (px + int(sz * 0.62), py + int(sz * 0.96)),
+                (px + int(sz * 0.42), py + int(sz * 0.66)),
+                (px + int(sz * 0.74), py + int(sz * 0.64)),
+            ]
+            draw = ImageDraw.Draw(rgb)
+            draw.polygon(poly, fill=(15, 17, 21), outline=(255, 255, 255))
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=80)
+            out = buf.getvalue()
+            return out or jpeg_bytes
+    except Exception:
+        return jpeg_bytes
+
+
+def _capture_wayland_preview(
+    grim: str,
+    window: WindowInfo,
+    *,
+    full_screen: bool,
+    include_cursor: bool,
+    run: Callable[..., subprocess.CompletedProcess[bytes]],
+) -> tuple[bytes, str] | None:
+    def _build_cmd(*, with_output: bool) -> list[str]:
+        cmd = [grim, "-s", "0.65", "-t", "jpeg", "-q", "80"]
+        if include_cursor:
+            cmd.append("-c")
+        if full_screen:
+            if with_output and window.output_name:
+                cmd.extend(["-o", window.output_name])
+        elif window.rect is not None:
+            x, y, w, h = window.rect
+            if w > 20 and h > 20:
+                cmd.extend(["-g", f"{x},{y} {w}x{h}"])
+        cmd.append("-")
+        return cmd
+
+    try:
+        res = run(
+            _build_cmd(with_output=True),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=2.5,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout:
+            return res.stdout, "image/jpeg"
+        if full_screen and window.output_name:
+            fallback = run(
+                _build_cmd(with_output=False),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=2.5,
+                check=False,
+            )
+            if fallback.returncode == 0 and fallback.stdout:
+                return fallback.stdout, "image/jpeg"
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None
+
+
 def capture_window_preview(
     window: WindowInfo,
     *,
+    full_screen: bool = False,
+    include_cursor: bool = False,
     platform: str | None = None,
     which: Callable[[str], str | None] = shutil.which,
     run: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
 ) -> tuple[bytes, str] | None:
-    """Capture a scaled screenshot of the active presentation window in memory."""
+    """Capture a scaled screenshot of the active presentation window or full remote display."""
     plat = platform if platform is not None else sys.platform
 
     if plat == "win32":
         target_w = 960 if _load_pil_image() is not None else 640
-        raw_win = _capture_windows_foreground_raw(window, max_width=target_w, platform=plat)
+        raw_win = _capture_windows_foreground_raw(
+            window,
+            max_width=target_w,
+            full_screen=full_screen,
+            include_cursor=include_cursor,
+            platform=plat,
+        )
         return _encode_windows_dib_preview(*raw_win) if raw_win is not None else None
 
     if which is shutil.which:
@@ -311,7 +615,10 @@ def capture_window_preview(
         with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp:
             tmp_path = Path(tmp.name)
         try:
-            cmd = [screencap, "-x", "-t", "jpg", str(tmp_path)]
+            cmd = [screencap, "-x"]
+            if include_cursor:
+                cmd.append("-C")
+            cmd.extend(["-t", "jpg", str(tmp_path)])
             res = run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=2.5, check=False)
             if res.returncode == 0 and tmp_path.is_file():
                 data = tmp_path.read_bytes()
@@ -325,26 +632,26 @@ def capture_window_preview(
 
     if plat.startswith("linux"):
         if grim and os.environ.get("WAYLAND_DISPLAY"):
-            cmd = [grim, "-s", "0.65", "-t", "jpeg", "-q", "80"]
-            if window.rect is not None:
-                x, y, w, h = window.rect
-                if w > 20 and h > 20:
-                    cmd.extend(["-g", f"{x},{y} {w}x{h}"])
-            cmd.append("-")
-            try:
-                res = run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=2.5, check=False)
-                if res.returncode == 0 and res.stdout:
-                    return res.stdout, "image/jpeg"
-            except (OSError, subprocess.SubprocessError):
-                return None
+            return _capture_wayland_preview(
+                grim,
+                window,
+                full_screen=full_screen,
+                include_cursor=include_cursor,
+                run=run,
+            )
 
         if im_import and os.environ.get("DISPLAY"):
-            target = str(window.wid) if window.wid else "root"
+            target = "root" if (full_screen or not window.wid) else str(window.wid)
             cmd = [im_import, "-window", target, "-resize", "960x", "-quality", "80", "jpg:-"]
             try:
                 res = run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=2.5, check=False)
                 if res.returncode == 0 and res.stdout:
-                    return res.stdout, "image/jpeg"
+                    data = res.stdout
+                    if include_cursor and full_screen and run is subprocess.run:
+                        pos = _query_x11_normalized_cursor()
+                        if pos is not None:
+                            data = _overlay_cursor_on_jpeg(data, pos[0], pos[1])
+                    return data, "image/jpeg"
             except (OSError, subprocess.SubprocessError):
                 return None
 
@@ -631,12 +938,27 @@ class PreviewCache:
     ) -> None:
         self._min_interval = min_interval_seconds
         self.enabled = enabled
-        self._capturer = capturer or capture_window_preview
+        self._custom_capturer = capturer
         self._lock = threading.Lock()
         self._capture_lock = threading.Lock()
         self._version = 1
         self._dirty = True
         self._latest: PreviewFrame | None = None
+
+    def _capture(
+        self,
+        window: WindowInfo,
+        *,
+        full_screen: bool = False,
+        include_cursor: bool = False,
+    ) -> tuple[bytes, str] | None:
+        if self._custom_capturer is not None:
+            return self._custom_capturer(window)
+        return capture_window_preview(
+            window,
+            full_screen=full_screen,
+            include_cursor=include_cursor,
+        )
 
     @property
     def version(self) -> int:
@@ -662,6 +984,8 @@ class PreviewCache:
         *,
         force: bool = False,
         if_none_match: str | None = None,
+        full_screen: bool = False,
+        include_cursor: bool = False,
     ) -> tuple[PreviewFrame | None, bool, str]:
         """Return ``(frame, not_modified, etag)`` coalescing concurrent captures."""
         if not self.enabled:
@@ -691,7 +1015,7 @@ class PreviewCache:
                         return None, True, cached.etag
                     return cached, False, cached.etag
 
-            captured = self._capturer(window)
+            captured = self._capture(window, full_screen=full_screen, include_cursor=include_cursor)
             if captured is None:
                 return None, False, ""
 
@@ -716,10 +1040,16 @@ class PreviewCache:
         *,
         force: bool = False,
         if_none_match: str | None = None,
+        full_screen: bool = False,
+        include_cursor: bool = False,
     ) -> tuple[PreviewFrame | None, bool]:
         """Return ``(frame, not_modified)`` without re-capturing when state is unchanged."""
         frame, not_modified, _etag = self.get_preview_with_etag(
-            window, force=force, if_none_match=if_none_match
+            window,
+            force=force,
+            if_none_match=if_none_match,
+            full_screen=full_screen,
+            include_cursor=include_cursor,
         )
         return frame, not_modified
 
@@ -728,35 +1058,44 @@ class PreviewCache:
         window: WindowInfo,
         *,
         prev_grid: Sequence[float] | None = None,
+        full_screen: bool = False,
+        include_cursor: bool = False,
+        skip_visual_dedup: bool = False,
     ) -> tuple[PreviewFrame | None, bool, tuple[float, ...] | None]:
         """Capture one frame and update the cached version only if screen pixels changed."""
         if not self.enabled:
             return None, False, tuple(prev_grid) if prev_grid is not None else None
 
-        captured = self._capturer(window)
+        captured = self._capture(window, full_screen=full_screen, include_cursor=include_cursor)
         if captured is None:
             return None, False, tuple(prev_grid) if prev_grid is not None else None
         raw_bytes, ctype = captured
 
         with self._lock:
             latest = self._latest
-        if latest is not None and raw_bytes == latest.data and prev_grid is not None:
-            return latest, False, tuple(prev_grid)
-
-        decoded = decode_grayscale_grid(raw_bytes, ctype)
-        new_grid = (
-            _compute_cell_means(decoded[2], decoded[0], decoded[1]) if decoded is not None else None
-        )
-
-        if latest is not None and raw_bytes == latest.data:
-            return latest, False, new_grid
         if (
             latest is not None
-            and prev_grid is not None
-            and new_grid is not None
-            and frames_visually_similar(prev_grid, new_grid)
+            and raw_bytes == latest.data
+            and (skip_visual_dedup or prev_grid is not None)
         ):
-            return latest, False, new_grid
+            return latest, False, (tuple(prev_grid) if prev_grid is not None else None)
+
+        new_grid: tuple[float, ...] | None = None
+        if not skip_visual_dedup:
+            decoded = decode_grayscale_grid(raw_bytes, ctype)
+            new_grid = (
+                _compute_cell_means(decoded[2], decoded[0], decoded[1]) if decoded is not None else None
+            )
+
+            if latest is not None and raw_bytes == latest.data:
+                return latest, False, new_grid
+            if (
+                latest is not None
+                and prev_grid is not None
+                and new_grid is not None
+                and frames_visually_similar(prev_grid, new_grid)
+            ):
+                return latest, False, new_grid
 
         with self._lock:
             self._version += 1

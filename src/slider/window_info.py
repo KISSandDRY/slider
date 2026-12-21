@@ -38,6 +38,7 @@ class WindowInfo:
     pid: int | None = None
     wid: int | None = None
     rect: tuple[int, int, int, int] | None = None  # (x, y, width, height)
+    output_name: str | None = None
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
@@ -139,6 +140,7 @@ def _make_window_info(
     pid: int | None = None,
     wid: int | None = None,
     rect: tuple[int, int, int, int] | None = None,
+    output_name: str | None = None,
 ) -> WindowInfo:
     clean_title = title.strip()
     clean_app = app_id.strip()
@@ -153,6 +155,7 @@ def _make_window_info(
         pid=pid,
         wid=wid,
         rect=rect,
+        output_name=output_name,
     )
 
 
@@ -163,22 +166,28 @@ def parse_sway_tree_focused(tree_json: str) -> WindowInfo | None:
     except json.JSONDecodeError:
         return None
 
-    def _walk(node: dict[str, Any]) -> dict[str, Any] | None:
+    def _walk(node: dict[str, Any], output_name: str | None) -> tuple[dict[str, Any], str | None] | None:
+        next_output = output_name
+        if node.get("type") == "output":
+            raw_name = str(node.get("name") or "").strip()
+            if raw_name and not raw_name.startswith("__"):
+                next_output = raw_name
         if node.get("focused"):
-            return node
+            return node, next_output
         for key in ("nodes", "floating_nodes"):
             for child in node.get(key, ()) or ():
                 if isinstance(child, dict):
-                    found = _walk(child)
+                    found = _walk(child, next_output)
                     if found is not None:
                         return found
         return None
 
     if not isinstance(data, dict):
         return None
-    focused = _walk(data)
-    if focused is None:
+    found_pair = _walk(data, None)
+    if found_pair is None:
         return None
+    focused, output_name = found_pair
     title = str(focused.get("name") or "")
     app_id = str(focused.get("app_id") or "")
     if not app_id:
@@ -201,7 +210,7 @@ def parse_sway_tree_focused(tree_json: str) -> WindowInfo | None:
                 rect = (x, y, w, h)
         except (KeyError, TypeError, ValueError):
             rect = None
-    return _make_window_info(title, app_id, "sway", pid=pid, rect=rect)
+    return _make_window_info(title, app_id, "sway", pid=pid, rect=rect, output_name=output_name)
 
 
 def parse_hyprctl_activewindow(raw_json: str) -> WindowInfo | None:

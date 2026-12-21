@@ -57,6 +57,7 @@ STATIC_MIME_TYPES: dict[str, str] = {
     "presenter.css": "text/css; charset=utf-8",
     "admin.css": "text/css; charset=utf-8",
     "app.js": "application/javascript; charset=utf-8",
+    "fullscreen.js": "application/javascript; charset=utf-8",
     "remote_pad.js": "application/javascript; charset=utf-8",
     "presenter.js": "application/javascript; charset=utf-8",
     "presenter_stage.js": "application/javascript; charset=utf-8",
@@ -642,10 +643,13 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                     send_body=send_body,
                 )
                 return
+            is_remote = bool(self.server.state.config.pointer_mode)
             frame, not_modified, matched_etag = cache.get_preview_with_etag(
                 window,
                 force=force,
                 if_none_match=self.headers.get("If-None-Match"),
+                full_screen=is_remote,
+                include_cursor=is_remote,
             )
             if not_modified:
                 self._send_not_modified(matched_etag)

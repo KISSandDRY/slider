@@ -81,6 +81,7 @@ WEB_ASSET_FILES: tuple[str, ...] = (
     "presenter.css",
     "admin.css",
     "app.js",
+    "fullscreen.js",
     "remote_pad.js",
     "presenter.js",
     "presenter_stage.js",
@@ -649,6 +650,8 @@ class ServerState:
         prev_def = MODES.get(prev_mode)
 
         self.watcher.reset_for_mode_switch()
+        if self.preview_cache is not None:
+            self.preview_cache.clear()
         self.config.mode = canonical
         if prev_def is None or self.config.title == prev_def.title:
             self.config.title = mode_def.title
