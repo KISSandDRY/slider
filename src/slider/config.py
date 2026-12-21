@@ -189,6 +189,9 @@ class RemoteConfig:
     tls_key: str | None = None
     enable_preview: bool = True
     enable_overlay: bool = True
+    rehearsal_mode: bool = False
+    target_minutes: float | None = None
+    qa_enabled: bool = False
     join_policy: str = "allow"
     trust_store_path: str | None = None
     use_trust_store: bool = True
@@ -214,6 +217,16 @@ class RemoteConfig:
             raise ConfigError(
                 f"Invalid scroll_mode {self.scroll_mode!r}; expected one of {sorted(VALID_SCROLL_MODES)}."
             )
+        if self.target_minutes is not None:
+            if isinstance(self.target_minutes, bool) or not isinstance(self.target_minutes, int | float):
+                raise ConfigError(
+                    f"target_minutes must be a number between 0.5 and 360, got {self.target_minutes!r}."
+                )
+            if not (0.5 <= float(self.target_minutes) <= 360.0):
+                raise ConfigError(
+                    f"target_minutes must be between 0.5 and 360, got {self.target_minutes!r}."
+                )
+            self.target_minutes = round(float(self.target_minutes), 2)
 
     def _validate_security_options(self) -> None:
         if self.admin_password is not None and not self.admin_password.strip():
@@ -295,6 +308,9 @@ class RemoteConfig:
             "scroll_mode": self.scroll_mode,
             "enable_preview": bool(self.enable_preview),
             "enable_overlay": bool(self.enable_overlay),
+            "rehearsal_mode": bool(self.rehearsal_mode),
+            "target_minutes": self.target_minutes,
+            "qa_enabled": bool(self.qa_enabled),
             "admin_mode": self.admin_mode,
             "is_admin": resolved_admin,
             "requires_admin_login": bool(self.admin_mode == "password" and not resolved_admin),
@@ -397,6 +413,9 @@ def build_config(
     tls_key: str | None = None,
     enable_preview: bool | None = None,
     enable_overlay: bool | None = None,
+    rehearsal_mode: bool | None = None,
+    target_minutes: float | None = None,
+    qa_enabled: bool | None = None,
     join_policy: str | None = None,
     trust_store_path: str | None = None,
     use_trust_store: bool | None = None,
@@ -493,6 +512,11 @@ def build_config(
         enable_overlay=(
             enable_overlay if enable_overlay is not None else bool(raw.get("enable_overlay", True))
         ),
+        rehearsal_mode=(
+            rehearsal_mode if rehearsal_mode is not None else bool(raw.get("rehearsal_mode", False))
+        ),
+        target_minutes=(target_minutes if target_minutes is not None else raw.get("target_minutes")),
+        qa_enabled=(qa_enabled if qa_enabled is not None else bool(raw.get("qa_enabled", False))),
         join_policy=(join_policy if join_policy is not None else str(raw.get("join_policy", "allow"))),
         trust_store_path=(
             trust_store_path if trust_store_path is not None else raw.get("trust_store_path")

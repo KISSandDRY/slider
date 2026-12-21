@@ -94,6 +94,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable native click-through desktop laser/paint overlay window (web canvas remains active).",
     )
     parser.add_argument(
+        "--rehearsal",
+        action="store_true",
+        default=None,
+        help="Enable presentation rehearsal mode (per-slide timing and pacing analytics).",
+    )
+    parser.add_argument(
+        "--target-minutes",
+        type=float,
+        default=None,
+        help="Optional target presentation duration in minutes for rehearsal pacing (0.5..360).",
+    )
+    parser.add_argument(
+        "--qa",
+        action="store_true",
+        default=None,
+        help="Enable live audience Q&A inbox (allows even muted audience phones to submit & upvote questions).",
+    )
+    parser.add_argument(
         "--admin-mode",
         choices=sorted(VALID_ADMIN_MODES),
         default=None,

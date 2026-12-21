@@ -1,0 +1,556 @@
+// Opt-in Rehearsal pacing analytics modal and Live Audience Q&A inbox controller
+
+export function formatDuration(rawSeconds) {
+  const secs = Math.max(0, Math.floor(Number(rawSeconds) || 0));
+  const hrs = Math.floor(secs / 3600);
+  const mins = Math.floor((secs % 3600) / 60);
+  const rem = secs % 60;
+  const mm = String(mins).padStart(2, "0");
+  const ss = String(rem).padStart(2, "0");
+  return hrs > 0 ? `${hrs}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+export function formatPaceSummary(rehearsal) {
+  if (!rehearsal || !rehearsal.enabled) {
+    return { text: "Idle", status: "idle" };
+  }
+  const status = rehearsal.pace_status || "idle";
+  const delta = typeof rehearsal.pace_delta_s === "number" ? rehearsal.pace_delta_s : null;
+  if (delta === null) {
+    if (rehearsal.paused) {
+      return { text: "Paused", status: "idle" };
+    }
+    return { text: rehearsal.running ? "Tracking" : "Ready", status: "on_track" };
+  }
+  const absText = formatDuration(Math.abs(delta));
+  if (status === "behind") {
+    return { text: `+${absText} behind`, status: "behind" };
+  }
+  if (status === "ahead") {
+    return { text: `-${absText} ahead`, status: "ahead" };
+  }
+  return { text: "On pace", status: "on_track" };
+}
+
+export function createQaRehearsalController({
+  basePath,
+  openModal,
+  closeModal,
+  showToast,
+  haptic,
+}) {
+  const rehearsalPill = document.getElementById("rehearsal-pill");
+  const rehearsalPillText = document.getElementById("rehearsal-pill-text");
+  const rehearsalModal = document.getElementById("rehearsal-modal");
+  const rehearsalToggleBtn = document.getElementById("rehearsal-toggle-btn");
+  const rehearsalResetBtn = document.getElementById("rehearsal-reset-btn");
+  const rehearsalTargetInput = document.getElementById("rehearsal-target-input");
+  const rehearsalTargetBtn = document.getElementById("rehearsal-target-btn");
+  const rehearsalExportCsv = document.getElementById("rehearsal-export-csv");
+  const rehearsalExportJson = document.getElementById("rehearsal-export-json");
+  const rehearsalSummaryEl = document.getElementById("rehearsal-summary");
+  const rehearsalBarsEl = document.getElementById("rehearsal-bars");
+
+  const qaOpenBtn = document.getElementById("qa-open-btn");
+  const qaBadgeEl = document.getElementById("qa-badge");
+  const qaModal = document.getElementById("qa-modal");
+  const qaForm = document.getElementById("qa-form");
+  const qaTextInput = document.getElementById("qa-text-input");
+  const qaAuthorInput = document.getElementById("qa-author-input");
+  const qaSubmitBtn = document.getElementById("qa-submit-btn");
+  const qaListEl = document.getElementById("qa-list");
+  const qaAdminBar = document.getElementById("qa-admin-bar");
+  const qaClearAnsweredBtn = document.getElementById("qa-clear-answered-btn");
+
+  let rehearsalState = null;
+  let rehearsalSyncedAt = 0;
+  let qaState = { enabled: false, total: 0, open_count: 0, starred_count: 0, items: [] };
+  let isAdmin = false;
+  let presentationHud = false;
+  let tickTimer = null;
+
+  function isModalVisible(el) {
+    return Boolean(
+      el &&
+        !el.hidden &&
+        !(
+          el.classList &&
+          typeof el.classList.contains === "function" &&
+          el.classList.contains("is-closing")
+        )
+    );
+  }
+
+  function liveRehearsalElapsed() {
+    if (!rehearsalState) {
+      return { total: 0, slide: 0 };
+    }
+    const baseTotal = Number(rehearsalState.elapsed_s) || 0;
+    const baseSlide = Number(rehearsalState.current_slide_elapsed_s) || 0;
+    if (!rehearsalState.running || rehearsalState.paused) {
+      return { total: baseTotal, slide: baseSlide };
+    }
+    const extra = Math.max(0, (Date.now() - rehearsalSyncedAt) / 1000);
+    return { total: baseTotal + extra, slide: baseSlide + extra };
+  }
+
+  function updateRehearsalPill() {
+    if (!rehearsalPill) {
+      return;
+    }
+    const show = Boolean(presentationHud && rehearsalState && rehearsalState.enabled);
+    rehearsalPill.hidden = !show;
+    if (!show) {
+      return;
+    }
+    const elapsed = liveRehearsalElapsed();
+    const targetTxt = rehearsalState.target_s ? ` / ${formatDuration(rehearsalState.target_s)}` : "";
+    if (rehearsalPillText) {
+      rehearsalPillText.textContent = `${formatDuration(elapsed.total)}${targetTxt}`;
+    }
+    const pace = formatPaceSummary(rehearsalState);
+    rehearsalPill.classList.remove("pace-on_track", "pace-ahead", "pace-behind", "pace-idle");
+    rehearsalPill.classList.add(`pace-${pace.status}`);
+  }
+
+  function renderRehearsalModal() {
+    if (!rehearsalState || !rehearsalSummaryEl || !rehearsalBarsEl) {
+      return;
+    }
+    const elapsed = liveRehearsalElapsed();
+    const pace = formatPaceSummary(rehearsalState);
+    if (rehearsalToggleBtn) {
+      if (rehearsalState.running && !rehearsalState.paused) {
+        rehearsalToggleBtn.textContent = "Pause";
+      } else if (rehearsalState.paused) {
+        rehearsalToggleBtn.textContent = "Resume";
+      } else {
+        rehearsalToggleBtn.textContent = "Start";
+      }
+    }
+    if (rehearsalTargetInput && document.activeElement !== rehearsalTargetInput) {
+      rehearsalTargetInput.value =
+        rehearsalState.target_minutes !== null && rehearsalState.target_minutes !== undefined
+          ? String(rehearsalState.target_minutes)
+          : "";
+    }
+    if (rehearsalExportCsv) {
+      rehearsalExportCsv.href = `${basePath}/api/rehearsal/export?format=csv`;
+    }
+    if (rehearsalExportJson) {
+      rehearsalExportJson.href = `${basePath}/api/rehearsal/export?format=json`;
+    }
+
+    const slowest = rehearsalState.slowest_slide;
+    const cards = [
+      ["Elapsed", formatDuration(elapsed.total)],
+      ["This Slide", formatDuration(elapsed.slide)],
+      ["Pace", pace.text],
+      ["Avg / Slide", formatDuration(rehearsalState.avg_seconds_per_slide || 0)],
+      [
+        "Slowest",
+        slowest ? `#${slowest.slide} (${formatDuration(slowest.seconds)})` : "—",
+      ],
+    ];
+    const summaryFrag = document.createDocumentFragment();
+    cards.forEach(([label, val]) => {
+      const card = document.createElement("div");
+      card.className = "rehearsal-stat";
+      const k = document.createElement("span");
+      k.className = "rehearsal-stat-k";
+      k.textContent = label;
+      const v = document.createElement("strong");
+      v.className = "rehearsal-stat-v";
+      v.textContent = val;
+      card.appendChild(k);
+      card.appendChild(v);
+      summaryFrag.appendChild(card);
+    });
+    rehearsalSummaryEl.replaceChildren(summaryFrag);
+
+    const rows = Array.isArray(rehearsalState.slides) ? rehearsalState.slides : [];
+    const maxSec = rows.reduce((acc, r) => Math.max(acc, Number(r.seconds) || 0), 1);
+    if (rows.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "preview-empty";
+      empty.textContent = "Advance slides while running to collect per-slide timing.";
+      rehearsalBarsEl.replaceChildren(empty);
+      return;
+    }
+
+    const barsFrag = document.createDocumentFragment();
+    rows.forEach((row) => {
+      const item = document.createElement("div");
+      item.className = `rehearsal-row${row.slide === rehearsalState.current_slide ? " is-current" : ""}`;
+      const meta = document.createElement("div");
+      meta.className = "rehearsal-row-meta";
+      const left = document.createElement("span");
+      left.className = "rehearsal-row-label";
+      left.textContent = row.title ? `#${row.slide} ${row.title}` : `Slide #${row.slide}`;
+      const right = document.createElement("span");
+      right.className = "rehearsal-row-time";
+      right.textContent = `${formatDuration(row.seconds)} (${row.visits}x)`;
+      meta.appendChild(left);
+      meta.appendChild(right);
+
+      const bar = document.createElement("progress");
+      bar.className = "rehearsal-progress";
+      bar.max = 100;
+      bar.value = Math.min(100, Math.max(2, Math.round(((Number(row.seconds) || 0) / maxSec) * 100)));
+      item.appendChild(meta);
+      item.appendChild(bar);
+      barsFrag.appendChild(item);
+    });
+    rehearsalBarsEl.replaceChildren(barsFrag);
+  }
+
+  function syncTicker() {
+    const needsTick = Boolean(rehearsalState && rehearsalState.running && !rehearsalState.paused);
+    if (needsTick && tickTimer === null) {
+      tickTimer = setInterval(() => {
+        updateRehearsalPill();
+        if (isModalVisible(rehearsalModal)) {
+          renderRehearsalModal();
+        }
+      }, 1000);
+    } else if (!needsTick && tickTimer !== null) {
+      clearInterval(tickTimer);
+      tickTimer = null;
+    }
+  }
+
+  function applyRehearsalState(snap) {
+    if (!snap) {
+      return;
+    }
+    rehearsalState = snap;
+    rehearsalSyncedAt = Date.now();
+    updateRehearsalPill();
+    syncTicker();
+    if (isModalVisible(rehearsalModal)) {
+      renderRehearsalModal();
+    }
+  }
+
+  async function postRehearsalAction(payload) {
+    try {
+      const resp = await fetch(`${basePath}/api/rehearsal`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        showToast(data.error || `HTTP ${resp.status}`);
+        return;
+      }
+      applyRehearsalState(data);
+    } catch (_) {
+      showToast("Rehearsal update failed");
+    }
+  }
+
+  async function fetchRehearsal() {
+    try {
+      const resp = await fetch(`${basePath}/api/rehearsal`);
+      if (resp.ok) {
+        applyRehearsalState(await resp.json());
+      }
+    } catch (_) {}
+  }
+
+  function updateQaBadge() {
+    if (!qaOpenBtn) {
+      return;
+    }
+    const enabled = Boolean(qaState && qaState.enabled);
+    qaOpenBtn.hidden = !enabled;
+    if (qaBadgeEl) {
+      const count = qaState ? Number(qaState.open_count) || 0 : 0;
+      qaBadgeEl.textContent = String(count);
+      qaBadgeEl.hidden = count <= 0;
+    }
+    if (qaAdminBar) {
+      qaAdminBar.hidden = !isAdmin;
+    }
+  }
+
+  async function postQaRequest(path, payload) {
+    try {
+      const resp = await fetch(`${basePath}${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        showToast(data.error || `HTTP ${resp.status}`);
+        return null;
+      }
+      if (data.qa) {
+        applyQaState(data.qa);
+      }
+      return data;
+    } catch (_) {
+      showToast("Q&A request failed");
+      return null;
+    }
+  }
+
+  function renderQaList() {
+    if (!qaListEl) {
+      return;
+    }
+    const items = Array.isArray(qaState.items) ? qaState.items : [];
+    if (items.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "preview-empty";
+      empty.textContent = "No questions yet. Ask something below!";
+      qaListEl.replaceChildren(empty);
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    items.forEach((item) => {
+      const card = document.createElement("div");
+      card.className = `qa-card${item.starred ? " is-starred" : ""}${item.answered ? " is-answered" : ""}`;
+
+      const body = document.createElement("div");
+      body.className = "qa-card-body";
+      const textEl = document.createElement("div");
+      textEl.className = "qa-card-text";
+      textEl.textContent = item.text;
+      body.appendChild(textEl);
+
+      const meta = document.createElement("div");
+      meta.className = "qa-card-meta";
+      const author = item.author ? item.author : "Audience";
+      const tags = [author];
+      if (item.starred) tags.push("★ Featured");
+      if (item.answered) tags.push("✓ Answered");
+      meta.textContent = tags.join(" • ");
+      body.appendChild(meta);
+      card.appendChild(body);
+
+      const actions = document.createElement("div");
+      actions.className = "qa-card-actions";
+      const upBtn = document.createElement("button");
+      upBtn.type = "button";
+      upBtn.className = `mini-btn qa-upvote-btn${item.upvoted ? " active" : ""}`;
+      upBtn.setAttribute("aria-pressed", String(Boolean(item.upvoted)));
+      upBtn.textContent = `▲ ${item.upvotes || 0}`;
+      upBtn.addEventListener("click", () => {
+        haptic();
+        postQaRequest("/api/qa/upvote", { id: item.id });
+      });
+      actions.appendChild(upBtn);
+
+      if (isAdmin) {
+        const starBtn = document.createElement("button");
+        starBtn.type = "button";
+        starBtn.className = `mini-btn qa-mod-btn${item.starred ? " active" : ""}`;
+        starBtn.title = item.starred ? "Unstar" : "Star question";
+        starBtn.textContent = "★";
+        starBtn.addEventListener("click", () =>
+          postQaRequest("/api/admin/qa/update", {
+            id: item.id,
+            action: item.starred ? "unstar" : "star",
+          })
+        );
+        actions.appendChild(starBtn);
+
+        const ansBtn = document.createElement("button");
+        ansBtn.type = "button";
+        ansBtn.className = `mini-btn qa-mod-btn${item.answered ? " active" : ""}`;
+        ansBtn.title = item.answered ? "Reopen" : "Mark answered";
+        ansBtn.textContent = "✓";
+        ansBtn.addEventListener("click", () =>
+          postQaRequest("/api/admin/qa/update", {
+            id: item.id,
+            action: item.answered ? "reopen" : "answer",
+          })
+        );
+        actions.appendChild(ansBtn);
+
+        const dropBtn = document.createElement("button");
+        dropBtn.type = "button";
+        dropBtn.className = "mini-btn qa-mod-btn danger-outline";
+        dropBtn.title = "Dismiss question";
+        dropBtn.textContent = "✕";
+        dropBtn.addEventListener("click", () =>
+          postQaRequest("/api/admin/qa/update", { id: item.id, action: "dismiss" })
+        );
+        actions.appendChild(dropBtn);
+      }
+
+      card.appendChild(actions);
+      frag.appendChild(card);
+    });
+    qaListEl.replaceChildren(frag);
+  }
+
+  function applyQaState(snap) {
+    if (!snap) {
+      return;
+    }
+    qaState = snap;
+    updateQaBadge();
+    if (isModalVisible(qaModal)) {
+      renderQaList();
+    }
+  }
+
+  function applyQaSummary(summary) {
+    if (!summary) {
+      return;
+    }
+    qaState = {
+      ...qaState,
+      enabled: Boolean(summary.enabled),
+      open_count: Number(summary.open_count) || 0,
+      starred_count: Number(summary.starred_count) || 0,
+    };
+    updateQaBadge();
+  }
+
+  async function fetchQa() {
+    try {
+      const resp = await fetch(`${basePath}/api/qa`);
+      if (resp.ok) {
+        applyQaState(await resp.json());
+      }
+    } catch (_) {}
+  }
+
+  if (rehearsalPill) {
+    rehearsalPill.addEventListener("click", () => {
+      haptic();
+      openModal(rehearsalModal, rehearsalPill);
+      fetchRehearsal();
+      renderRehearsalModal();
+    });
+  }
+  if (rehearsalToggleBtn) {
+    rehearsalToggleBtn.addEventListener("click", () => {
+      haptic();
+      const act =
+        rehearsalState && rehearsalState.running && !rehearsalState.paused
+          ? "pause"
+          : rehearsalState && rehearsalState.paused
+            ? "resume"
+            : "start";
+      postRehearsalAction({ action: act });
+    });
+  }
+  if (rehearsalResetBtn) {
+    rehearsalResetBtn.addEventListener("click", () => {
+      haptic();
+      postRehearsalAction({ action: "reset" });
+    });
+  }
+  if (rehearsalTargetBtn && rehearsalTargetInput) {
+    rehearsalTargetBtn.addEventListener("click", () => {
+      const raw = rehearsalTargetInput.value.trim();
+      const val = raw === "" ? null : Number.parseFloat(raw);
+      if (raw !== "" && (!Number.isFinite(val) || val < 0.5 || val > 360)) {
+        showToast("Enter target minutes between 0.5 and 360");
+        return;
+      }
+      postRehearsalAction({ action: "configure", target_minutes: val });
+    });
+  }
+  if (qaOpenBtn) {
+    qaOpenBtn.addEventListener("click", () => {
+      haptic();
+      openModal(qaModal, qaOpenBtn);
+      fetchQa();
+      renderQaList();
+    });
+  }
+  if (qaForm && qaTextInput) {
+    qaForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const text = qaTextInput.value.trim();
+      if (!text) {
+        return;
+      }
+      if (qaSubmitBtn) {
+        qaSubmitBtn.disabled = true;
+      }
+      try {
+        const res = await postQaRequest("/api/qa/submit", {
+          text,
+          author: qaAuthorInput ? qaAuthorInput.value.trim() : "",
+        });
+        if (res) {
+          qaTextInput.value = "";
+          showToast("Question submitted");
+        }
+      } finally {
+        if (qaSubmitBtn) {
+          qaSubmitBtn.disabled = false;
+        }
+      }
+    });
+  }
+  if (qaClearAnsweredBtn) {
+    qaClearAnsweredBtn.addEventListener("click", () => {
+      postQaRequest("/api/admin/qa/clear", { answered_only: true });
+    });
+  }
+
+  return {
+    applyConfig(config) {
+      presentationHud = Boolean(config && config.presentation_hud);
+      isAdmin = Boolean(config && config.is_admin);
+      if (config && config.qa_enabled !== undefined) {
+        applyQaSummary({
+          enabled: Boolean(config.qa_enabled),
+          open_count: qaState.open_count,
+          starred_count: qaState.starred_count,
+        });
+      }
+      if (config && config.rehearsal_mode && !rehearsalState) {
+        fetchRehearsal();
+      } else {
+        updateRehearsalPill();
+      }
+      if (config && config.qa_enabled) {
+        fetchQa();
+      }
+    },
+    setAdminStatus(flag) {
+      isAdmin = Boolean(flag);
+      updateQaBadge();
+      if (isModalVisible(qaModal)) {
+        renderQaList();
+      }
+    },
+    syncFromPresenterState(state) {
+      if (!state) {
+        return;
+      }
+      if (state.is_admin !== undefined) {
+        isAdmin = Boolean(state.is_admin);
+      }
+      if (state.rehearsal) {
+        applyRehearsalState(state.rehearsal);
+      }
+      if (state.qa_summary) {
+        applyQaSummary(state.qa_summary);
+      }
+    },
+    applyRehearsalState,
+    applyQaState,
+    hideAll() {
+      if (rehearsalPill) rehearsalPill.hidden = true;
+      if (qaOpenBtn) qaOpenBtn.hidden = true;
+      if (rehearsalModal && !rehearsalModal.hidden) closeModal(rehearsalModal);
+      if (qaModal && !qaModal.hidden) closeModal(qaModal);
+      clearInterval(tickTimer);
+      tickTimer = null;
+    },
+    isModalOpen: () => isModalVisible(rehearsalModal) || isModalVisible(qaModal),
+    modalElements: [rehearsalModal, qaModal],
+  };
+}

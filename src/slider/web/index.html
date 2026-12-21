@@ -19,6 +19,14 @@
       <h1 id="remote-title">Remote</h1>
     </div>
     <div class="topbar-actions">
+      <button id="rehearsal-pill" class="text-pill rehearsal-pill" type="button" title="Rehearsal pacing analytics" hidden>
+        <span class="rehearsal-dot" aria-hidden="true"></span>
+        <span id="rehearsal-pill-text">00:00</span>
+      </button>
+      <button id="qa-open-btn" class="text-pill qa-pill" type="button" title="Live Q&A" hidden>
+        <span>💬 Q&amp;A</span>
+        <span id="qa-badge" class="qa-badge" hidden>0</span>
+      </button>
       <span id="swipe-hint" class="swipe-hint" hidden>Swipe ◀ / ▶</span>
       <button id="preview-toggle-btn" class="text-pill" type="button" aria-pressed="false" hidden>Preview</button>
       <button id="kbd-toggle-btn" class="text-pill" type="button" aria-pressed="false" hidden>⌨ Keys</button>
@@ -251,6 +259,52 @@
     </div>
   </div>
 
+  <div id="rehearsal-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="rehearsal-modal-title" hidden>
+    <div class="modal-backdrop" data-close="rehearsal-modal"></div>
+    <div class="modal-sheet rehearsal-sheet">
+      <div class="modal-header">
+        <h2 id="rehearsal-modal-title">Rehearsal Pacing</h2>
+        <button class="modal-close" type="button" data-close="rehearsal-modal" aria-label="Close">✕</button>
+      </div>
+      <div class="rehearsal-controls">
+        <button id="rehearsal-toggle-btn" class="mini-btn primary" type="button">Start</button>
+        <button id="rehearsal-reset-btn" class="mini-btn" type="button">Reset</button>
+        <label class="field-group">
+          <span>Target (min)</span>
+          <input id="rehearsal-target-input" type="number" min="0.5" max="360" step="0.5" placeholder="e.g. 15">
+        </label>
+        <button id="rehearsal-target-btn" class="mini-btn" type="button">Set</button>
+        <a id="rehearsal-export-csv" class="mini-btn admin-nav-link" href="api/rehearsal/export?format=csv" download="slider-rehearsal.csv">CSV</a>
+        <a id="rehearsal-export-json" class="mini-btn admin-nav-link" href="api/rehearsal/export?format=json" download="slider-rehearsal.json">JSON</a>
+      </div>
+      <div id="rehearsal-summary" class="rehearsal-summary"></div>
+      <div id="rehearsal-bars" class="rehearsal-bars"></div>
+    </div>
+  </div>
+
+  <div id="qa-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="qa-modal-title" hidden>
+    <div class="modal-backdrop" data-close="qa-modal"></div>
+    <div class="modal-sheet qa-sheet">
+      <div class="modal-header">
+        <h2 id="qa-modal-title">Live Audience Q&amp;A</h2>
+        <div class="annotate-nav-group">
+          <div id="qa-admin-bar" hidden>
+            <button id="qa-clear-answered-btn" class="mini-btn" type="button">Clear Answered</button>
+          </div>
+          <button class="modal-close" type="button" data-close="qa-modal" aria-label="Close">✕</button>
+        </div>
+      </div>
+      <form id="qa-form" class="qa-form">
+        <textarea id="qa-text-input" class="kbd-input qa-textarea" rows="2" maxlength="280" placeholder="Ask the presenter a question…" aria-label="Question text" required></textarea>
+        <div class="qa-form-row">
+          <input id="qa-author-input" class="kbd-input" type="text" maxlength="40" placeholder="Your name (optional)" aria-label="Your name">
+          <button id="qa-submit-btn" class="mini-btn primary" type="submit">Send</button>
+        </div>
+      </form>
+      <div id="qa-list" class="qa-list"></div>
+    </div>
+  </div>
+
   <section id="admin-page" class="admin-page" hidden>
     <div class="admin-page-bar">
       <a id="admin-back-link" class="mini-btn admin-nav-link" href="./">← Remote</a>
@@ -304,6 +358,13 @@
               <button class="seg-btn" type="button" aria-pressed="false" data-mode="media">Media</button>
               <button class="seg-btn" type="button" aria-pressed="false" data-mode="navigation">Nav</button>
               <button class="seg-btn" type="button" aria-pressed="false" data-mode="simple">Simple</button>
+            </div>
+          </div>
+          <div class="join-policy-row feature-toggle-row">
+            <span class="join-policy-label">Presenter tools</span>
+            <div class="admin-toolbar-actions">
+              <button id="admin-rehearsal-toggle" class="mini-btn" type="button" aria-pressed="false">Rehearsal: Off</button>
+              <button id="admin-qa-toggle" class="mini-btn" type="button" aria-pressed="false">Live Q&amp;A: Off</button>
             </div>
           </div>
           <div id="admin-status-cards" class="admin-cards">Loading...</div>

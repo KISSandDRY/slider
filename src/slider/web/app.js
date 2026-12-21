@@ -1,6 +1,7 @@
 import { createAdminController } from "./admin.js";
 import { createPresenterController } from "./presenter.js";
 import { createAnnotateController } from "./presenter_annotate.js";
+import { createQaRehearsalController } from "./presenter_qa_rehearsal.js";
 import { createPointerController } from "./remote_pad.js";
 
 const isAdminRoute = /\/admin\/?$/.test(window.location.pathname);
@@ -205,6 +206,7 @@ function getActiveModal() {
   const candidates = [
     slidesModal,
     annotateCtrl ? annotateCtrl.modalElement : null,
+    ...(qaRehearsalCtrl ? qaRehearsalCtrl.modalElements : []),
     pointerCtrl ? pointerCtrl.modalElement : null,
     adminCtrl ? adminCtrl.transferModalElement : null,
     adminCtrl ? adminCtrl.inviteModalElement : null,
@@ -340,6 +342,9 @@ const presenterCtrl = createPresenterController({
     if (adminCtrl) {
       adminCtrl.setAdminStatus(isAdmin);
     }
+    if (qaRehearsalCtrl) {
+      qaRehearsalCtrl.setAdminStatus(isAdmin);
+    }
   },
   onBlackChange(blacked) {
     setBlackScreenState(blacked);
@@ -366,11 +371,25 @@ const presenterCtrl = createPresenterController({
     if (annotateCtrl) {
       annotateCtrl.syncFromPresenterState(state);
     }
+    if (qaRehearsalCtrl) {
+      qaRehearsalCtrl.syncFromPresenterState(state);
+    }
+  },
+  onRehearsalUpdate(snap) {
+    if (qaRehearsalCtrl) {
+      qaRehearsalCtrl.applyRehearsalState(snap);
+    }
+  },
+  onQaUpdate(snap) {
+    if (qaRehearsalCtrl) {
+      qaRehearsalCtrl.applyQaState(snap);
+    }
   },
 });
 
 let lastRenderedConfig = null;
 let annotateCtrl = null;
+let qaRehearsalCtrl = null;
 
 function wantsControlSocket() {
   return Boolean(
@@ -400,6 +419,14 @@ annotateCtrl = createAnnotateController({
     wsRetryMs = 800;
     connectControlSocket();
   },
+});
+
+qaRehearsalCtrl = createQaRehearsalController({
+  basePath,
+  openModal,
+  closeModal,
+  showToast,
+  haptic,
 });
 
 const pointerCtrl = createPointerController({
@@ -437,6 +464,9 @@ adminCtrl = createAdminController({
     pointerCtrl.hideAll();
     if (annotateCtrl) {
       annotateCtrl.close();
+    }
+    if (qaRehearsalCtrl) {
+      qaRehearsalCtrl.hideAll();
     }
   },
   onAdminAuthChange(isAdmin) {
@@ -665,6 +695,9 @@ function renderControls(config) {
   presenterCtrl.applyConfig(config);
   pointerCtrl.applyConfig(config);
   adminCtrl.applyRemoteConfig(config);
+  if (qaRehearsalCtrl) {
+    qaRehearsalCtrl.applyConfig(config);
+  }
   controlsEl.classList.toggle("compact-footer", pointerCtrl.isEnabled());
 
   controlsEl.replaceChildren();

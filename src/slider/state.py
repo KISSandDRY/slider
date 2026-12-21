@@ -52,6 +52,8 @@ from .pointer_worker import PointerCoalescer
 from .presence import HTTP_PRESENCE_TTL_S, PresenceHub, encode_binary_preview_packet
 from .presentation import PresentationState
 from .preview import PreviewCache, PreviewFrame
+from .qa import QaInbox
+from .rehearsal import RehearsalTracker
 from .trust_store import TrustStore
 from .window_info import WindowInfo, WindowInspector
 
@@ -84,6 +86,7 @@ WEB_ASSET_FILES: tuple[str, ...] = (
     "presenter_stage.js",
     "presenter_drawer.js",
     "presenter_annotate.js",
+    "presenter_qa_rehearsal.js",
     "admin.js",
     "admin_status.js",
     "admin_clients.js",
@@ -148,6 +151,8 @@ class ServerState:
     trust_store: TrustStore | None = None
     annotations: AnnotationState = field(default_factory=AnnotationState)
     overlay: ScreenOverlayController | None = None
+    rehearsal: RehearsalTracker = field(init=False)
+    qa: QaInbox = field(init=False)
     invite_url: str = ""
     tls_sha256: str = ""
     ctl_secret: str = ""
@@ -188,6 +193,12 @@ class ServerState:
             self.preview_cache = PreviewCache(enabled=self.config.enable_preview)
         if self.overlay is None:
             self.overlay = ScreenOverlayController(enabled=self.config.enable_overlay)
+        self.rehearsal = RehearsalTracker(
+            enabled=bool(self.config.rehearsal_mode),
+            target_minutes=self.config.target_minutes,
+            initial_slide=self.config.initial_slide,
+        )
+        self.qa = QaInbox(enabled=bool(self.config.qa_enabled))
         self._assets = {name: _load_web_asset(name) for name in WEB_ASSET_FILES}
         self._assets_gz = {
             name: gzip.compress(raw, compresslevel=6) for name, raw in self._assets.items()
@@ -758,8 +769,10 @@ class ServerState:
         self.pointer.press_keyboard_combo(keys, client_ip=client_ip, user_agent=user_agent)
 
     def _on_slide_observed(
-        self, deck_id: int, current_slide: int, _slide_title: str, _is_presenting: bool
+        self, deck_id: int, current_slide: int, slide_title: str, is_presenting: bool
     ) -> None:
+        if is_presenting or self.rehearsal.running:
+            self.rehearsal.on_slide_change(current_slide, title=slide_title)
         key = make_slide_key(deck_id, current_slide)
         prev_had = self.annotations.has_active_content()
         if self.annotations.set_active_slide(key):
@@ -847,6 +860,84 @@ class ServerState:
     def get_annotations_snapshot(self, slide_key: str | None = None) -> dict[str, Any]:
         return self.annotations.snapshot(slide_key)
 
+    def _current_total_slides(self) -> int | None:
+        return self.presentation.total_slides if self.presentation is not None else None
+
+    def get_rehearsal_snapshot(self) -> dict[str, Any]:
+        return self.rehearsal.snapshot(total_slides=self._current_total_slides())
+
+    def export_rehearsal_csv(self) -> str:
+        return self.rehearsal.export_csv(total_slides=self._current_total_slides())
+
+    def control_rehearsal(
+        self,
+        action: str,
+        *,
+        target_minutes: float | None = None,
+        has_target: bool = False,
+    ) -> dict[str, Any]:
+        act = action.strip().lower()
+        cur_slide = self.presentation.current_slide if self.presentation is not None else 1
+        if act == "start":
+            self.rehearsal.start(
+                target_minutes=target_minutes if has_target else None,
+                current_slide=cur_slide,
+            )
+        elif act == "pause":
+            self.rehearsal.pause()
+        elif act == "resume":
+            self.rehearsal.resume()
+        elif act == "stop":
+            self.rehearsal.stop()
+        elif act == "disable":
+            self.rehearsal.set_enabled(False)
+        elif act == "enable":
+            self.rehearsal.set_enabled(True)
+        elif act == "reset":
+            self.rehearsal.reset(current_slide=cur_slide, restart=False)
+        elif act == "configure":
+            if has_target:
+                self.rehearsal.set_target_minutes(target_minutes)
+        else:
+            raise ValueError(f"Unsupported rehearsal action: {action!r}")
+        snap = self.get_rehearsal_snapshot()
+        self.event_bus.publish("rehearsal", snap)
+        return snap
+
+    def get_qa_snapshot(
+        self, *, client_id: str = "", include_client_ids: bool = False
+    ) -> dict[str, Any]:
+        return self.qa.snapshot(client_id=client_id, include_client_ids=include_client_ids)
+
+    def set_qa_enabled(self, enabled: bool) -> dict[str, Any]:
+        self.qa.set_enabled(enabled)
+        self.config.qa_enabled = bool(enabled)
+        snap = self.qa.snapshot()
+        self.event_bus.publish("qa", snap)
+        return snap
+
+    def submit_qa_question(self, text: str, *, client_id: str, author: str = "") -> dict[str, Any]:
+        item = self.qa.submit(text, client_id=client_id, author=author)
+        self.event_bus.publish("qa", self.qa.snapshot())
+        return item
+
+    def upvote_qa_question(self, question_id: str, *, client_id: str) -> dict[str, Any]:
+        item = self.qa.upvote(question_id, client_id=client_id)
+        self.event_bus.publish("qa", self.qa.snapshot())
+        return item
+
+    def moderate_qa_question(self, question_id: str, *, action: str) -> dict[str, Any]:
+        self.qa.moderate(question_id, action=action)
+        snap = self.qa.snapshot(include_client_ids=True)
+        self.event_bus.publish("qa", self.qa.snapshot())
+        return snap
+
+    def clear_qa_questions(self, *, answered_only: bool = False) -> dict[str, Any]:
+        removed = self.qa.clear(answered_only=answered_only)
+        snap = self.qa.snapshot(include_client_ids=True)
+        self.event_bus.publish("qa", self.qa.snapshot())
+        return {"removed": removed, "qa": snap}
+
     def get_presentation_snapshot(
         self, *, force_window_refresh: bool = False, client_ip: str = ""
     ) -> dict[str, Any]:
@@ -883,6 +974,13 @@ class ServerState:
         payload["state_version"] = self.event_bus.version
         payload["preview_version"] = self.preview_cache.version if self.preview_cache else 0
         payload["annotation_slide_key"] = self.annotations.active_slide_key
+        payload["rehearsal"] = self.get_rehearsal_snapshot()
+        qa_snap = self.qa.snapshot()
+        payload["qa_summary"] = {
+            "enabled": qa_snap["enabled"],
+            "open_count": qa_snap["open_count"],
+            "starred_count": qa_snap["starred_count"],
+        }
         payload["pending_transfer"] = self.get_pending_transfer_public(client_ip=client_ip)
         return payload
 
@@ -971,6 +1069,8 @@ class ServerState:
             )
         if self.overlay is not None:
             payload["overlay"] = self.overlay.status_dict()
+        payload["rehearsal"] = self.get_rehearsal_snapshot()
+        payload["qa"] = self.get_qa_snapshot(include_client_ids=True)
         if snap.pointer_mode:
             payload["pointer"] = {"scroll_mode": self.config.scroll_mode}
         if self.hotspot_info:

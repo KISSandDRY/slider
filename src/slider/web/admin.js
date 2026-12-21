@@ -51,6 +51,8 @@ export function createAdminController({
   const adminRawWrapEl = adminRawEl ? adminRawEl.closest("details") : null;
   const adminRefreshBtn = document.getElementById("admin-refresh-btn");
   const adminModeSwitchEl = document.getElementById("admin-mode-switch");
+  const adminRehearsalToggleBtn = document.getElementById("admin-rehearsal-toggle");
+  const adminQaToggleBtn = document.getElementById("admin-qa-toggle");
   const adminJoinPolicyEl = document.getElementById("admin-join-policy");
   const adminTrustedSection = document.getElementById("admin-trusted-section");
   const adminTrustedTitle = document.getElementById("admin-trusted-title");
@@ -71,6 +73,8 @@ export function createAdminController({
   let clientsMuted = false;
   let currentMode = "";
   let currentJoinPolicy = "allow";
+  let currentRehearsalEnabled = false;
+  let currentQaEnabled = false;
   let trustStoreEnabled = true;
   let cachedTrustedDevices = [];
   let pendingTransferState = null;
@@ -202,6 +206,23 @@ export function createAdminController({
     pendingTransferState = data.pending_transfer || null;
     syncModeSwitchUi(adminModeSwitchEl, data.available_modes, currentMode);
     syncJoinPolicyUi(adminJoinPolicyEl, currentJoinPolicy);
+    currentRehearsalEnabled = Boolean(data.rehearsal && data.rehearsal.enabled);
+    currentQaEnabled = Boolean(data.qa && data.qa.enabled);
+    if (adminRehearsalToggleBtn) {
+      adminRehearsalToggleBtn.textContent = currentRehearsalEnabled ? "Rehearsal: On" : "Rehearsal: Off";
+      adminRehearsalToggleBtn.classList.toggle("primary", currentRehearsalEnabled);
+      adminRehearsalToggleBtn.setAttribute("aria-pressed", String(currentRehearsalEnabled));
+    }
+    if (adminQaToggleBtn) {
+      const openQ = data.qa ? Number(data.qa.open_count) || 0 : 0;
+      adminQaToggleBtn.textContent = currentQaEnabled
+        ? openQ > 0
+          ? `Live Q&A: On (${openQ})`
+          : "Live Q&A: On"
+        : "Live Q&A: Off";
+      adminQaToggleBtn.classList.toggle("primary", currentQaEnabled);
+      adminQaToggleBtn.setAttribute("aria-pressed", String(currentQaEnabled));
+    }
 
     if (data.transfer_outcome) {
       const key = `${data.transfer_outcome.status}:${data.transfer_outcome.target_ip}`;
@@ -471,6 +492,30 @@ export function createAdminController({
         }
         postAdmin("mode", { mode: target }, `Switched mode to ${target}`, btn);
       });
+    });
+  }
+
+  if (adminRehearsalToggleBtn) {
+    adminRehearsalToggleBtn.addEventListener("click", () => {
+      const next = !currentRehearsalEnabled;
+      postAdmin(
+        "rehearsal",
+        { action: next ? "start" : "disable" },
+        next ? "Rehearsal mode started" : "Rehearsal mode stopped",
+        adminRehearsalToggleBtn
+      );
+    });
+  }
+
+  if (adminQaToggleBtn) {
+    adminQaToggleBtn.addEventListener("click", () => {
+      const next = !currentQaEnabled;
+      postAdmin(
+        "qa/toggle",
+        { enabled: next },
+        next ? "Live audience Q&A enabled" : "Live audience Q&A disabled",
+        adminQaToggleBtn
+      );
     });
   }
 

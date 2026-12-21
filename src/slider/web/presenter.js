@@ -20,6 +20,8 @@ export function createPresenterController({
   onConfigChanged,
   onAnnotationUpdate,
   onPresenterStateChange,
+  onRehearsalUpdate,
+  onQaUpdate,
 }) {
   const presenterBar = document.getElementById("presenter-bar");
   const windowTitleEl = document.getElementById("window-title");
@@ -320,6 +322,22 @@ export function createPresenterController({
           const data = JSON.parse(evt.data);
           if (onAnnotationUpdate) {
             onAnnotationUpdate(data);
+          }
+        } catch (_) {}
+      });
+      es.addEventListener("rehearsal", (evt) => {
+        try {
+          const data = JSON.parse(evt.data);
+          if (onRehearsalUpdate) {
+            onRehearsalUpdate(data);
+          }
+        } catch (_) {}
+      });
+      es.addEventListener("qa", (evt) => {
+        try {
+          const data = JSON.parse(evt.data);
+          if (onQaUpdate) {
+            onQaUpdate(data);
           }
         } catch (_) {}
       });

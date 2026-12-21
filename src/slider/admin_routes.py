@@ -312,6 +312,79 @@ def _post_bool_or_str_setting(
         _send_admin_mutation(handler, lambda: apply_fn(val))
 
 
+def _post_qa_admin(handler: RemoteRequestHandler, sub_action: str) -> None:
+    state = handler.server.state
+    if sub_action == "toggle":
+        _post_bool_or_str_setting(
+            handler,
+            field="enabled",
+            field_type=bool,
+            error_hint='Expected JSON {"enabled": bool}',
+            apply_fn=lambda v: state.set_qa_enabled(bool(v)),
+            result_key="qa",
+        )
+        return
+    if sub_action == "update":
+        body = _parse_json_fields(
+            handler,
+            {"id": str, "action": str},
+            error_hint='Expected JSON {"id": str, "action": "star|unstar|answer|reopen|dismiss"}',
+        )
+        if body is None:
+            return
+        try:
+            qa_snap = state.moderate_qa_question(str(body["id"]), action=str(body["action"]))
+        except KeyError as exc:
+            handler._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": str(exc)})
+            return
+        except ValueError as exc:
+            handler._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            return
+        handler._send_json(
+            HTTPStatus.OK, {"ok": True, "qa": qa_snap, "state": state.get_admin_snapshot()}
+        )
+        return
+    if sub_action == "clear":
+        body = handler._read_json_body() or {}
+        answered_only = bool(body.get("answered_only", False))
+        res = state.clear_qa_questions(answered_only=answered_only)
+        handler._send_json(HTTPStatus.OK, {"ok": True, **res, "state": state.get_admin_snapshot()})
+        return
+    handler._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Unknown admin Q&A endpoint"})
+
+
+def _post_rehearsal_admin(handler: RemoteRequestHandler) -> None:
+    body = handler._read_json_body()
+    if body is None or not isinstance(body.get("action"), str):
+        handler._send_json(
+            HTTPStatus.BAD_REQUEST, {"ok": False, "error": 'Expected JSON {"action": str}'}
+        )
+        return
+    has_target = "target_minutes" in body
+    raw_target = body.get("target_minutes")
+    if has_target and raw_target is not None:
+        if isinstance(raw_target, bool) or not isinstance(raw_target, int | float):
+            handler._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "error": "'target_minutes' must be numeric or null"},
+            )
+            return
+        target_val: float | None = float(raw_target)
+    else:
+        target_val = None
+    state = handler.server.state
+    _send_admin_mutation(
+        handler,
+        lambda: {
+            "rehearsal": state.control_rehearsal(
+                str(body["action"]),
+                target_minutes=target_val,
+                has_target=has_target,
+            )
+        },
+    )
+
+
 _PUBLIC_ADMIN_POST: dict[tuple[str, ...], Callable[[RemoteRequestHandler, str], None]] = {
     ("login",): _post_login,
     ("logout",): _post_logout,
@@ -394,5 +467,9 @@ def handle_admin_post(handler: RemoteRequestHandler, tail: list[str], client_ip:
         )
     elif key in (("clients", "ban"), ("clients", "mute")):
         _post_client_flag(handler, key[1])
+    elif len(key) == 2 and key[0] == "qa":
+        _post_qa_admin(handler, key[1])
+    elif key == ("rehearsal",):
+        _post_rehearsal_admin(handler)
     else:
         handler._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Unknown admin endpoint"})

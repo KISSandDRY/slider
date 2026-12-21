@@ -180,6 +180,15 @@ export function buildStatusSections(
   if (data.pointer) {
     winPairs.push(["Scroll Mode", data.pointer.scroll_mode]);
   }
+  if (data.overlay) {
+    winPairs.push(["Screen Overlay", data.overlay.active ? data.overlay.backend : data.overlay.enabled ? "Ready" : "Disabled"]);
+  }
+  if (data.rehearsal && data.rehearsal.enabled) {
+    winPairs.push(["Rehearsal", `${data.rehearsal.elapsed_s ?? 0}s (${data.rehearsal.pace_status || "idle"})`]);
+  }
+  if (data.qa && data.qa.enabled) {
+    winPairs.push(["Live Q&A", `${data.qa.open_count ?? 0} open / ${data.qa.total ?? 0} total`]);
+  }
   sections.push({ key: "desktop", title: "Desktop & Mode State", pairs: winPairs });
 
   if (data.hotspot) {

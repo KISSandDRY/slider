@@ -35,6 +35,7 @@ from .config import RANDOM_PORT_MAX, RANDOM_PORT_MIN, RemoteConfig
 from .log_buffer import LogBufferHandler
 from .presentation import DeckError, PresentationState
 from .preview import PreviewCache
+from .qa import QaRateLimitError
 from .state import ServerState
 from .trust_store import TrustStore
 from .window_info import WindowInspector
@@ -61,6 +62,7 @@ STATIC_MIME_TYPES: dict[str, str] = {
     "presenter_stage.js": "application/javascript; charset=utf-8",
     "presenter_drawer.js": "application/javascript; charset=utf-8",
     "presenter_annotate.js": "application/javascript; charset=utf-8",
+    "presenter_qa_rehearsal.js": "application/javascript; charset=utf-8",
     "admin.js": "application/javascript; charset=utf-8",
     "admin_status.js": "application/javascript; charset=utf-8",
     "admin_clients.js": "application/javascript; charset=utf-8",
@@ -591,6 +593,10 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, snap, send_body=send_body)
             return
 
+        if subpath in (["api", "rehearsal"], ["api", "rehearsal", "export"], ["api", "qa"]):
+            self._handle_rehearsal_or_qa_get(subpath, query, send_body=send_body)
+            return
+
         if subpath == ["api", "preview"]:
             cache = self.server.state.preview_cache
             if cache is None or not cache.enabled:
@@ -1000,48 +1006,116 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         snap["ok"] = True
         self._send_json(HTTPStatus.OK, snap)
 
-    def do_POST(self) -> None:
-        subpath = self._authorize_request()
-        if subpath is None:
-            return
-        if not self._is_same_origin():
-            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Cross-origin POST rejected"})
-            return
+    def _qa_client_id(self) -> str:
+        cookie_id = extract_cookie_value(self.headers.get("Cookie", ""), "slider_client")
+        return cookie_id or self.client_address[0]
 
-        client_ip = self.client_address[0]
-        user_agent = self.headers.get("User-Agent", "")
-
-        if len(subpath) >= 2 and subpath[0] == "api" and subpath[1] == "admin":
-            self._handle_admin_post(subpath[2:], client_ip)
+    def _handle_rehearsal_or_qa_get(self, subpath: list[str], query: str, *, send_body: bool) -> None:
+        if subpath == ["api", "rehearsal"]:
+            snap = self.server.state.get_rehearsal_snapshot()
+            snap["ok"] = True
+            self._send_json(HTTPStatus.OK, snap, send_body=send_body)
             return
-
-        if self.server.state.is_client_muted(client_ip, self.headers.get("Cookie", "")):
+        if subpath == ["api", "rehearsal", "export"]:
+            fmt = parse_qs(query).get("format", ["json"])[0].strip().lower()
+            if fmt == "csv":
+                csv_body = self.server.state.export_rehearsal_csv().encode("utf-8")
+                self._send_bytes(
+                    HTTPStatus.OK,
+                    csv_body,
+                    "text/csv; charset=utf-8",
+                    send_body=send_body,
+                    extra_headers={"Content-Disposition": 'attachment; filename="slider-rehearsal.csv"'},
+                )
+                return
+            snap = self.server.state.get_rehearsal_snapshot()
             self._send_json(
-                HTTPStatus.LOCKED,
-                {"ok": False, "error": "Input muted by admin"},
+                HTTPStatus.OK,
+                snap,
+                send_body=send_body,
+                extra_headers={"Content-Disposition": 'attachment; filename="slider-rehearsal.json"'},
             )
             return
+        qa_snap = self.server.state.get_qa_snapshot(client_id=self._qa_client_id())
+        qa_snap["ok"] = True
+        self._send_json(HTTPStatus.OK, qa_snap, send_body=send_body)
 
-        if subpath == ["api", "state"]:
-            self._handle_state_post(client_ip)
+    def _handle_rehearsal_post(self) -> None:
+        body = self._read_json_body()
+        if body is None or not isinstance(body.get("action"), str):
+            self._send_json(
+                HTTPStatus.BAD_REQUEST, {"ok": False, "error": 'Expected JSON {"action": str}'}
+            )
             return
-
-        if len(subpath) == 3 and subpath[0] == "api" and subpath[1] == "mouse":
-            self._handle_mouse_post(subpath[2], client_ip, user_agent)
+        has_target = "target_minutes" in body
+        raw_target = body.get("target_minutes")
+        if has_target and raw_target is not None:
+            if isinstance(raw_target, bool) or not isinstance(raw_target, int | float):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error": "'target_minutes' must be numeric or null"},
+                )
+                return
+            target_val: float | None = float(raw_target)
+        else:
+            target_val = None
+        try:
+            snap = self.server.state.control_rehearsal(
+                body["action"],
+                target_minutes=target_val,
+                has_target=has_target,
+            )
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
             return
+        snap["ok"] = True
+        self._send_json(HTTPStatus.OK, snap)
 
-        if len(subpath) == 3 and subpath[0] == "api" and subpath[1] == "keyboard":
-            self._handle_keyboard_post(subpath[2], client_ip, user_agent)
+    def _handle_qa_post(self, endpoint: str) -> None:
+        body = self._read_json_body()
+        if body is None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON payload"})
             return
-
-        if subpath == ["api", "jump"]:
-            self._handle_jump_post(client_ip, user_agent)
+        cid = self._qa_client_id()
+        try:
+            if endpoint == "submit":
+                raw_text = body.get("text")
+                if not isinstance(raw_text, str):
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST, {"ok": False, "error": "'text' must be a string"}
+                    )
+                    return
+                author = str(body.get("author", "")) if body.get("author") is not None else ""
+                item = self.server.state.submit_qa_question(raw_text, client_id=cid, author=author)
+                snap = self.server.state.get_qa_snapshot(client_id=cid)
+                self._send_json(HTTPStatus.OK, {"ok": True, "item": item, "qa": snap})
+                return
+            if endpoint == "upvote":
+                raw_id = body.get("id")
+                if not isinstance(raw_id, str) or not raw_id.strip():
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST, {"ok": False, "error": "'id' must be a string"}
+                    )
+                    return
+                item = self.server.state.upvote_qa_question(raw_id.strip(), client_id=cid)
+                snap = self.server.state.get_qa_snapshot(client_id=cid)
+                self._send_json(HTTPStatus.OK, {"ok": True, "item": item, "qa": snap})
+                return
+        except PermissionError as exc:
+            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
             return
-
-        if subpath == ["api", "annotate"]:
-            self._handle_annotate_post(client_ip)
+        except QaRateLimitError as exc:
+            self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"ok": False, "error": str(exc)})
             return
+        except KeyError as exc:
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": str(exc)})
+            return
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            return
+        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Unknown Q&A endpoint"})
 
+    def _handle_trigger_post(self, subpath: list[str], client_ip: str, user_agent: str) -> None:
         action_id: str | None = None
         legacy = False
         if len(subpath) == 3 and subpath[0] == "api" and subpath[1] == "trigger":
@@ -1086,6 +1160,48 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             response_payload["total_slides"] = self.server.state.presentation.total_slides
             response_payload["is_blacked"] = self.server.state.presentation.is_blacked
         self._send_json(HTTPStatus.OK, response_payload)
+
+    def do_POST(self) -> None:
+        subpath = self._authorize_request()
+        if subpath is None:
+            return
+        if not self._is_same_origin():
+            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Cross-origin POST rejected"})
+            return
+
+        client_ip = self.client_address[0]
+        user_agent = self.headers.get("User-Agent", "")
+
+        if len(subpath) >= 2 and subpath[0] == "api" and subpath[1] == "admin":
+            self._handle_admin_post(subpath[2:], client_ip)
+            return
+
+        # Audience Q&A submissions & upvotes are allowed even for muted/view-only phones.
+        if len(subpath) == 3 and subpath[0] == "api" and subpath[1] == "qa":
+            self._handle_qa_post(subpath[2])
+            return
+
+        if self.server.state.is_client_muted(client_ip, self.headers.get("Cookie", "")):
+            self._send_json(
+                HTTPStatus.LOCKED,
+                {"ok": False, "error": "Input muted by admin"},
+            )
+            return
+
+        if subpath == ["api", "state"]:
+            self._handle_state_post(client_ip)
+        elif len(subpath) == 3 and subpath[0] == "api" and subpath[1] == "mouse":
+            self._handle_mouse_post(subpath[2], client_ip, user_agent)
+        elif len(subpath) == 3 and subpath[0] == "api" and subpath[1] == "keyboard":
+            self._handle_keyboard_post(subpath[2], client_ip, user_agent)
+        elif subpath == ["api", "jump"]:
+            self._handle_jump_post(client_ip, user_agent)
+        elif subpath == ["api", "annotate"]:
+            self._handle_annotate_post(client_ip)
+        elif subpath == ["api", "rehearsal"]:
+            self._handle_rehearsal_post()
+        else:
+            self._handle_trigger_post(subpath, client_ip, user_agent)
 
     def log_message(self, format: str, *args: object) -> None:
         msg = sanitize_terminal_text(format % args)

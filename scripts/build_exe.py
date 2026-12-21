@@ -171,6 +171,8 @@ def build_pyinstaller_args(
         "slider.overlay",
         "slider.overlay_linux",
         "slider.overlay_win32",
+        "slider.rehearsal",
+        "slider.qa",
         "slider.tui",
         "slider.ctl",
         "slider.session_file",
