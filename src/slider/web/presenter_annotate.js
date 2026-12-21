@@ -1,5 +1,7 @@
 // Interactive slide annotation (Pen, Translucent Highlighter, Live Visual Laser) canvas controller
 
+import { isModalVisible } from "./dom_utils.js";
+
 export const PALETTE_COLORS = ["#ef4444", "#facc15", "#38bdf8", "#4ade80", "#ffffff"];
 
 const SIZE_LEVELS = [
@@ -61,17 +63,7 @@ export function createAnnotateController({
   let lastLaserSentAt = 0;
   let strokeSeq = 0;
 
-  function isOpen() {
-    return Boolean(
-      modal &&
-        !modal.hidden &&
-        !(
-          modal.classList &&
-          typeof modal.classList.contains === "function" &&
-          modal.classList.contains("is-closing")
-        )
-    );
-  }
+  const isOpen = () => isModalVisible(modal);
 
   function resizeCanvas() {
     if (!canvas || typeof canvas.getBoundingClientRect !== "function") {
@@ -571,6 +563,11 @@ export function createAnnotateController({
 
     bindSwipeCloseZone(dragHandle);
     bindSwipeCloseZone(annotateHeader);
+  }
+  if (bgImg && typeof bgImg.addEventListener === "function") {
+    bgImg.addEventListener("error", () => {
+      bgImg.hidden = true;
+    });
   }
   if (undoBtn) {
     undoBtn.addEventListener("click", undo);

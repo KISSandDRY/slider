@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { FakeNode } from "./_dom_mock.mjs";
+import { FakeNode, installDomEnv } from "./_dom_mock.mjs";
+import { bindSearchClear, bindTablistKeyboard, el } from "../../src/slider/web/dom_utils.js";
 import { createFullscreenController, isFullscreenSupported } from "../../src/slider/web/fullscreen.js";
 
 function makeFakeFullscreenEnv({ supported = true, rejectFirst = false } = {}) {
@@ -136,5 +137,58 @@ describe("fullscreen.js", () => {
     assert.equal(ctrl.isActive(), false);
     assert.equal(env.storage.getItem("slider_fs_dismissed"), "1");
     ctrl.destroy();
+  });
+
+  it("remembers wanted fullscreen state across route switches until explicitly dismissed", async () => {
+    const env = makeFakeFullscreenEnv({ supported: true, rejectFirst: false });
+    const ctrl = createFullscreenController({ doc: env.doc, storage: env.storage, autoEnter: true });
+    ctrl.armAutoEnter();
+    await Promise.resolve();
+    assert.equal(ctrl.isActive(), true);
+    assert.equal(env.storage.getItem("slider_fs_wanted"), "1");
+
+    // Switching autoEnter off (e.g. navigating to /admin) keeps active fullscreen intact.
+    ctrl.setAutoEnter(false);
+    assert.equal(ctrl.isActive(), true);
+    ctrl.destroy();
+  });
+});
+
+describe("dom_utils.js", () => {
+  it("builds safe DOM elements, wires search clear button, and handles tablist arrows", () => {
+    installDomEnv();
+    const node = el(
+      "div",
+      { className: "card", dataset: { id: 7 }, attrs: { role: "region" } },
+      el("span", { text: "Hello" })
+    );
+    assert.equal(node.className, "card");
+    assert.equal(node.dataset.id, "7");
+    assert.equal(node.getAttribute("role"), "region");
+    assert.equal(node.children[0].textContent, "Hello");
+
+    const input = new FakeNode("input");
+    const clearBtn = new FakeNode("button");
+    let cleared = 0;
+    bindSearchClear(input, clearBtn, () => {
+      cleared += 1;
+    });
+    assert.equal(clearBtn.hidden, true);
+    input.value = "192.168";
+    input.dispatchEvent("input", {});
+    assert.equal(clearBtn.hidden, false);
+    clearBtn.click();
+    assert.equal(input.value, "");
+    assert.equal(clearBtn.hidden, true);
+    assert.equal(cleared, 1);
+
+    const b1 = new FakeNode("button");
+    const b2 = new FakeNode("button");
+    let selected = null;
+    bindTablistKeyboard([b1, b2], (target) => {
+      selected = target;
+    });
+    b1.dispatchEvent("keydown", { key: "ArrowRight", preventDefault() {} });
+    assert.equal(selected, b2);
   });
 });

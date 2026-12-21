@@ -167,18 +167,13 @@
         <div id="slides-pager-track" class="slides-pager-track">
           <div id="drawer-pane-slides" class="drawer-pane" role="tabpanel" aria-labelledby="drawer-tab-slides">
             <div class="jump-bar">
-              <label class="field-group">
-                <span>Go to</span>
-                <input id="jump-input" type="number" min="1" max="9999" inputmode="numeric" value="1">
-              </label>
-              <button id="jump-go-btn" class="mini-btn primary" type="button">Go</button>
-              <label class="field-group">
-                <span>Total</span>
-                <input id="total-input" type="number" min="1" max="9999" inputmode="numeric" placeholder="auto">
-              </label>
-              <button id="total-save-btn" class="mini-btn" type="button">Set</button>
-            </div>
-            <div class="jump-options">
+              <div class="jump-go-group">
+                <label class="field-group">
+                  <span>Go to</span>
+                  <input id="jump-input" type="number" min="1" max="9999" inputmode="numeric" value="1">
+                </label>
+                <button id="jump-go-btn" class="mini-btn primary" type="button">Go</button>
+              </div>
               <label class="field-inline">
                 <span>Jump mode</span>
                 <select id="jump-mode-select">
@@ -403,7 +398,10 @@
             </div>
           </div>
           <div class="clients-toolbar">
-            <input id="admin-client-search" class="log-search-input" type="search" placeholder="Search IP / name…" aria-label="Search clients">
+            <div class="search-field">
+              <input id="admin-client-search" class="log-search-input" type="search" placeholder="Search IP / name…" aria-label="Search clients">
+              <button id="admin-client-search-clear" class="search-clear-btn" type="button" title="Clear search" aria-label="Clear client search" hidden>✕</button>
+            </div>
             <button id="admin-mute-all-btn" class="mini-btn client-action-btn warn" type="button">Mute All Clients</button>
           </div>
           <div id="admin-client-filters" class="client-filter-bar" role="group" aria-label="Filter clients by status">
@@ -423,6 +421,9 @@
               </div>
               <p class="device-meta">Trusted devices bypass Mute and Reject join policies automatically on reconnect.</p>
               <form id="trust-mac-form" class="trust-mac-form">
+                <select id="trust-device-select" class="log-level-select trust-device-select" aria-label="Select connected device to trust">
+                  <option value="">Pick a connected device…</option>
+                </select>
                 <input id="trust-mac-input" class="log-search-input trust-mac-input" type="text" placeholder="MAC e.g. aa:bb:cc:dd:ee:ff" aria-label="Device MAC address" autocomplete="off" spellcheck="false">
                 <input id="trust-label-input" class="log-search-input trust-label-input" type="text" placeholder="Label (optional)" aria-label="Trusted device label" maxlength="80">
                 <button id="trust-mac-submit" class="mini-btn client-action-btn trust" type="submit">Trust MAC</button>
@@ -439,7 +440,10 @@
               <option value="WARNING">WARNING+</option>
               <option value="ERROR">ERROR</option>
             </select>
-            <input id="admin-log-search" class="log-search-input" type="search" placeholder="Search logs…" aria-label="Filter logs">
+            <div class="search-field">
+              <input id="admin-log-search" class="log-search-input" type="search" placeholder="Search logs…" aria-label="Filter logs">
+              <button id="admin-log-search-clear" class="search-clear-btn" type="button" title="Clear search" aria-label="Clear log search" hidden>✕</button>
+            </div>
             <button id="admin-logs-export-btn" class="mini-btn" type="button">Download</button>
             <button id="admin-logs-clear-btn" class="mini-btn" type="button">Clear</button>
           </div>
@@ -495,6 +499,20 @@
       <div id="invite-mdns-row" class="invite-url-row" hidden>
         <input id="invite-mdns-input" class="kbd-input invite-url-input" type="text" readonly aria-label="mDNS URL">
         <button id="invite-mdns-copy-btn" class="mini-btn" type="button">Copy .local</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="confirm-modal" class="modal" role="alertdialog" aria-modal="true" aria-labelledby="confirm-modal-title" aria-describedby="confirm-modal-desc" hidden>
+    <div class="modal-backdrop" id="confirm-modal-backdrop"></div>
+    <div class="modal-sheet transfer-sheet confirm-sheet">
+      <div class="modal-header">
+        <h2 id="confirm-modal-title">Confirm action</h2>
+      </div>
+      <p id="confirm-modal-desc" class="admin-auth-desc"></p>
+      <div class="transfer-actions">
+        <button id="confirm-cancel-btn" class="mini-btn client-action-btn" type="button">Cancel</button>
+        <button id="confirm-ok-btn" class="mini-btn client-action-btn danger" type="button">Confirm</button>
       </div>
     </div>
   </div>

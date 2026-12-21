@@ -4,15 +4,17 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 4px 2px 0;
+  flex-wrap: wrap;
+  padding: 2px 2px 0;
   min-height: 34px;
-  gap: 8px;
+  gap: 6px 8px;
 }
 
 .title-wrap {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex: 1 1 115px;
   min-width: 0;
 }
 
@@ -29,8 +31,11 @@
 .topbar-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
   flex-shrink: 0;
+  max-width: 100%;
 }
 
 .status-dot {
@@ -331,6 +336,11 @@
   gap: var(--gap);
 }
 
+.section-compact {
+  grid-template-columns: repeat(auto-fit, minmax(72px, 1fr));
+  gap: 8px;
+}
+
 .controls[data-mode="remote"] .section-compact {
   grid-template-columns: repeat(3, 1fr);
   gap: 8px;
@@ -447,7 +457,7 @@
 .modal-sheet {
   position: relative;
   width: 100%;
-  max-width: 680px;
+  max-width: min(100%, 680px);
   max-height: 86vh;
   background: var(--surface);
   border: 1px solid var(--border);
@@ -480,7 +490,7 @@
 .modal.modal-top .modal-sheet {
   border-radius: 0 0 22px 22px;
   border-top: none;
-  max-width: 760px;
+  max-width: min(100%, 760px);
   height: 100vh;
   height: 100dvh;
   max-height: 100vh;
@@ -524,8 +534,15 @@
 .jump-bar {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 8px 10px;
   flex-wrap: wrap;
+}
+
+.jump-go-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .field-group {
@@ -554,16 +571,23 @@
 .field-inline {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
-  width: 100%;
+  flex: 1 1 220px;
+  min-width: 0;
   font-size: 0.84rem;
   color: var(--muted);
 }
 
+.field-inline span {
+  white-space: nowrap;
+}
+
 .field-inline select {
   flex: 1;
+  width: 100%;
+  max-width: 100%;
   min-width: 0;
+  text-overflow: ellipsis;
 }
 
 .mini-btn {
@@ -625,6 +649,17 @@ body.is-client-muted .jump-options {
   .icon-pill {
     width: 44px;
     height: 44px;
+  }
+
+  .topbar .text-pill {
+    min-height: 36px;
+    padding: 4px 10px;
+    font-size: 0.75rem;
+  }
+
+  .topbar .icon-pill {
+    width: 36px;
+    height: 36px;
   }
 }
 

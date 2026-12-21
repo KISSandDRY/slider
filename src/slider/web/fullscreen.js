@@ -1,6 +1,9 @@
 // Cross-browser Fullscreen API helper (auto-enter on connect/first tap + explicit exit toggle)
 
+import { safeStorageGet, safeStorageRemove, safeStorageSet } from "./dom_utils.js";
+
 const DISMISS_STORAGE_KEY = "slider_fs_dismissed";
+const WANTED_STORAGE_KEY = "slider_fs_wanted";
 
 export function isFullscreenSupported(doc = document) {
   if (!doc || !doc.documentElement) {
@@ -30,27 +33,23 @@ export function createFullscreenController({
   autoEnter = true,
   haptic = null,
 } = {}) {
-  const btn = buttonEl || (doc && typeof doc.getElementById === "function" ? doc.getElementById("fullscreen-btn") : null);
+  const btn =
+    buttonEl ||
+    (doc && typeof doc.getElementById === "function" ? doc.getElementById("fullscreen-btn") : null);
   const supported = isFullscreenSupported(doc);
+  let allowAutoEnter = Boolean(autoEnter);
   let wasFullscreen = isFullscreenActive(doc);
   let autoArmed = false;
-  let userDismissed = false;
-
-  try {
-    userDismissed = Boolean(storage && storage.getItem(DISMISS_STORAGE_KEY) === "1");
-  } catch (_) {}
+  let userDismissed = safeStorageGet(storage, DISMISS_STORAGE_KEY) === "1";
 
   function setDismissed(flag) {
     userDismissed = Boolean(flag);
-    try {
-      if (storage) {
-        if (userDismissed) {
-          storage.setItem(DISMISS_STORAGE_KEY, "1");
-        } else {
-          storage.removeItem(DISMISS_STORAGE_KEY);
-        }
-      }
-    } catch (_) {}
+    if (userDismissed) {
+      safeStorageSet(storage, DISMISS_STORAGE_KEY, "1");
+      safeStorageRemove(storage, WANTED_STORAGE_KEY);
+    } else {
+      safeStorageRemove(storage, DISMISS_STORAGE_KEY);
+    }
   }
 
   function syncButton() {
@@ -120,7 +119,13 @@ export function createFullscreenController({
       disarmAutoListeners();
       return;
     }
-    if (btn && e && e.target && (e.target === btn || (typeof e.target.closest === "function" && e.target.closest("#fullscreen-btn")))) {
+    if (
+      btn &&
+      e &&
+      e.target &&
+      (e.target === btn ||
+        (typeof e.target.closest === "function" && e.target.closest("#fullscreen-btn")))
+    ) {
       return;
     }
     disarmAutoListeners();
@@ -137,8 +142,10 @@ export function createFullscreenController({
     doc.removeEventListener("click", onFirstGesture, true);
   }
 
-  function armAutoEnter() {
-    if (!supported || !autoEnter || userDismissed || isFullscreenActive(doc)) {
+  function armAutoEnter({ forceWanted = false } = {}) {
+    const rememberedWanted = safeStorageGet(storage, WANTED_STORAGE_KEY) === "1";
+    const shouldAuto = allowAutoEnter || forceWanted || rememberedWanted;
+    if (!supported || !shouldAuto || userDismissed || isFullscreenActive(doc)) {
       return;
     }
     if (!autoArmed && doc && typeof doc.addEventListener === "function") {
@@ -152,6 +159,9 @@ export function createFullscreenController({
   function onFullscreenChange() {
     const active = isFullscreenActive(doc);
     if (active) {
+      safeStorageSet(storage, WANTED_STORAGE_KEY, "1");
+      safeStorageRemove(storage, DISMISS_STORAGE_KEY);
+      userDismissed = false;
       disarmAutoListeners();
     } else if (wasFullscreen) {
       setDismissed(true);
@@ -186,6 +196,9 @@ export function createFullscreenController({
   return {
     isSupported: () => supported,
     isActive: () => isFullscreenActive(doc),
+    setAutoEnter(flag) {
+      allowAutoEnter = Boolean(flag);
+    },
     enter,
     exit,
     armAutoEnter,

@@ -1,5 +1,7 @@
 // Log feed filtering, incremental DOM windowing, bidirectional paging, and streaming export
 
+import { el } from "./dom_utils.js";
+
 export const MAX_WEB_LOG_WINDOW = 600;
 
 function filterLogs(logs, rawQuery) {
@@ -14,30 +16,20 @@ function filterLogs(logs, rawQuery) {
 }
 
 function makeLogLineElement(entry) {
-  const line = document.createElement("div");
-  line.className = "log-line";
-  if (entry.seq !== undefined) {
-    line.dataset.seq = String(entry.seq);
-  }
-  const tsEl = document.createElement("span");
-  tsEl.className = "log-ts";
-  tsEl.textContent = entry.ts || "";
-  const lvlEl = document.createElement("span");
-  lvlEl.className = `log-lvl log-lvl-${entry.level || "INFO"}`;
-  lvlEl.textContent = `[${entry.level || "INFO"}]`;
-  line.appendChild(tsEl);
-  line.appendChild(lvlEl);
-  if (entry.logger) {
-    const modEl = document.createElement("span");
-    modEl.className = "log-mod";
-    modEl.textContent = entry.logger;
-    line.appendChild(modEl);
-  }
-  const msgEl = document.createElement("span");
-  msgEl.className = "log-msg";
-  msgEl.textContent = entry.message || "";
-  line.appendChild(msgEl);
-  return line;
+  return el(
+    "div",
+    {
+      className: "log-line",
+      dataset: entry.seq !== undefined ? { seq: entry.seq } : undefined,
+    },
+    el("span", { className: "log-ts", text: entry.ts || "" }),
+    el("span", {
+      className: `log-lvl log-lvl-${entry.level || "INFO"}`,
+      text: `[${entry.level || "INFO"}]`,
+    }),
+    entry.logger ? el("span", { className: "log-mod", text: entry.logger }) : null,
+    el("span", { className: "log-msg", text: entry.message || "" })
+  );
 }
 
 export function renderFilteredLogs({ feedEl, searchEl, logs }) {

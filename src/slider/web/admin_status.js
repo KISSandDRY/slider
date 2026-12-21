@@ -1,20 +1,19 @@
 // Status cards, overview telemetry, and mode/join-policy controls for Admin Console
 
+import { el } from "./dom_utils.js";
+
 function makeAdminSection(titleText, childNode, headerAction = null) {
-  const sec = document.createElement("div");
-  sec.className = "admin-section";
-  const header = document.createElement("div");
-  header.className = "admin-section-header";
-  const heading = document.createElement("div");
-  heading.className = "admin-section-title";
-  heading.textContent = titleText;
-  header.appendChild(heading);
-  if (headerAction) {
-    header.appendChild(headerAction);
-  }
-  sec.appendChild(header);
-  sec.appendChild(childNode);
-  return sec;
+  return el(
+    "div",
+    { className: "admin-section" },
+    el(
+      "div",
+      { className: "admin-section-header" },
+      el("div", { className: "admin-section-title", text: titleText }),
+      headerAction
+    ),
+    childNode
+  );
 }
 
 function formatKvValue(val) {
@@ -22,24 +21,18 @@ function formatKvValue(val) {
 }
 
 function makeKvGrid(pairs) {
-  const grid = document.createElement("div");
-  grid.className = "admin-kv-grid";
-  pairs.forEach(([key, val]) => {
-    const box = document.createElement("div");
-    const isWide = key === "Title" || key === "Deck";
-    box.className = isWide ? "admin-kv admin-kv-wide" : "admin-kv";
-    const kEl = document.createElement("div");
-    kEl.className = "admin-k";
-    kEl.textContent = key;
-    const vEl = document.createElement("div");
-    vEl.className = "admin-v";
+  const grid = el("div", { className: "admin-kv-grid" });
+  for (const [key, val] of pairs) {
     const textVal = formatKvValue(val);
-    vEl.textContent = textVal;
-    vEl.title = textVal;
-    box.appendChild(kEl);
-    box.appendChild(vEl);
-    grid.appendChild(box);
-  });
+    grid.appendChild(
+      el(
+        "div",
+        { className: key === "Title" || key === "Deck" ? "admin-kv admin-kv-wide" : "admin-kv" },
+        el("div", { className: "admin-k", text: key }),
+        el("div", { className: "admin-v", text: textVal, title: textVal })
+      )
+    );
+  }
   return grid;
 }
 

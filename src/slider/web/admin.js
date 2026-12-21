@@ -5,6 +5,7 @@ import {
   renderFilteredClients,
   renderTrustedDevices,
   syncClientFilterButtons,
+  syncTrustDevicePicker,
 } from "./admin_clients.js";
 import { createAdminLogPanelController } from "./admin_log_panel.js";
 import { createAdminModalsController } from "./admin_modals.js";
@@ -14,6 +15,12 @@ import {
   syncModeSwitchUi,
   updateStatusCardsInPlace,
 } from "./admin_status.js";
+import {
+  bindSearchClear,
+  bindTablistKeyboard,
+  safeStorageGet,
+  safeStorageSet,
+} from "./dom_utils.js";
 
 const ADMIN_TAB_KEY = "slider_admin_tab";
 
@@ -28,6 +35,8 @@ export function createAdminController({
   hideRemoteUi,
   onAdminAuthChange,
 }) {
+  const checkAdminRoute =
+    typeof isAdminRoute === "function" ? isAdminRoute : () => Boolean(isAdminRoute);
   const adminBtn = document.getElementById("admin-btn");
   const adminPage = document.getElementById("admin-page");
   const adminPageHost = document.getElementById("admin-page-host");
@@ -44,6 +53,7 @@ export function createAdminController({
   const adminClientsListEl = document.getElementById("admin-clients-list");
   const adminClientFiltersEl = document.getElementById("admin-client-filters");
   const adminClientSearchEl = document.getElementById("admin-client-search");
+  const adminClientSearchClearBtn = document.getElementById("admin-client-search-clear");
   const adminMuteAllBtn = document.getElementById("admin-mute-all-btn");
   const adminSummaryEl = document.getElementById("admin-status-summary");
   const adminStatusCardsEl = document.getElementById("admin-status-cards");
@@ -58,6 +68,7 @@ export function createAdminController({
   const adminTrustedTitle = document.getElementById("admin-trusted-title");
   const adminTrustedStatus = document.getElementById("admin-trusted-status");
   const trustMacForm = document.getElementById("trust-mac-form");
+  const trustDeviceSelect = document.getElementById("trust-device-select");
   const trustMacInput = document.getElementById("trust-mac-input");
   const trustLabelInput = document.getElementById("trust-label-input");
   const trustMacSubmit = document.getElementById("trust-mac-submit");
@@ -85,12 +96,10 @@ export function createAdminController({
   let adminPollInFlight = false;
   const activeClientFilters = new Set();
 
-  try {
-    const savedTab = sessionStorage.getItem(ADMIN_TAB_KEY);
-    if (savedTab && ["status", "clients", "logs"].includes(savedTab)) {
-      activeAdminTab = savedTab;
-    }
-  } catch (_) {}
+  const savedTab = safeStorageGet(typeof sessionStorage !== "undefined" ? sessionStorage : null, ADMIN_TAB_KEY);
+  if (savedTab && ["status", "clients", "logs"].includes(savedTab)) {
+    activeAdminTab = savedTab;
+  }
 
   function setAdminStatus(isAdmin) {
     const next = Boolean(isAdmin);
@@ -98,7 +107,7 @@ export function createAdminController({
       return;
     }
     isCurrentAdmin = next;
-    if (!isAdminRoute) {
+    if (!checkAdminRoute()) {
       adminBtn.hidden = !isCurrentAdmin;
       if (isCurrentAdmin) {
         adminBtn.href = `${basePath}/admin`;
@@ -137,7 +146,7 @@ export function createAdminController({
       }
       if (data.caller_is_admin === false) {
         setAdminStatus(false);
-        if (isAdminRoute) {
+        if (checkAdminRoute()) {
           adminPageHost.hidden = true;
           adminDeniedCard.hidden = false;
           stopPolling();
@@ -162,21 +171,22 @@ export function createAdminController({
     }
   }
 
-  const logPanel = createAdminLogPanelController({
-    basePath,
-    showToast,
-    onAuthRevoked: () => setAdminStatus(false),
-  });
-
   const modals = createAdminModalsController({
     basePath,
-    isAdminRoute,
+    isAdminRoute: checkAdminRoute,
     openModal,
     closeModal,
     showToast,
     postAdmin,
     onAdminAccepted: () => setAdminStatus(true),
     getMyClientIp: () => myClientIp,
+  });
+
+  const logPanel = createAdminLogPanelController({
+    basePath,
+    showToast,
+    onAuthRevoked: () => setAdminStatus(false),
+    confirmAction: modals.confirmAction,
   });
 
   function refreshClientsView() {
@@ -278,6 +288,7 @@ export function createAdminController({
       clientsTabBtn.textContent = `Clients (${cachedClients.length})`;
     }
     refreshClientsView();
+    syncTrustDevicePicker(trustDeviceSelect, cachedClients, cachedTrustedDevices);
     lastTrustedSig = renderTrustedDevices({
       sectionEl: adminTrustedSection,
       titleEl: adminTrustedTitle,
@@ -349,9 +360,7 @@ export function createAdminController({
 
   function setAdminTab(tabName) {
     activeAdminTab = tabName;
-    try {
-      sessionStorage.setItem(ADMIN_TAB_KEY, tabName);
-    } catch (_) {}
+    safeStorageSet(typeof sessionStorage !== "undefined" ? sessionStorage : null, ADMIN_TAB_KEY, tabName);
     adminConsolePanel.querySelectorAll("[data-admin-tab]").forEach((btn) => {
       const selected = btn.getAttribute("data-admin-tab") === tabName;
       btn.classList.toggle("active", selected);
@@ -371,7 +380,7 @@ export function createAdminController({
       if (document.visibilityState !== "visible") {
         return;
       }
-      if (!isAdminRoute || !isCurrentAdmin) {
+      if (!checkAdminRoute() || !isCurrentAdmin) {
         return;
       }
       loadAdminState({ includeLogs: activeAdminTab === "logs" });
@@ -436,30 +445,19 @@ export function createAdminController({
   adminRefreshBtn.addEventListener("click", () => loadAdminState({ includeLogs: true }));
 
   const adminTabButtons = Array.from(adminConsolePanel.querySelectorAll("[data-admin-tab]"));
-  adminTabButtons.forEach((btn, idx) => {
+  adminTabButtons.forEach((btn) => {
     btn.addEventListener("click", () => {
       const tab = btn.getAttribute("data-admin-tab");
       if (tab) {
         setAdminTab(tab);
       }
     });
-    btn.addEventListener("keydown", (e) => {
-      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) {
-        return;
-      }
-      e.preventDefault();
-      let nextIdx = idx;
-      if (e.key === "ArrowRight") nextIdx = (idx + 1) % adminTabButtons.length;
-      else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + adminTabButtons.length) % adminTabButtons.length;
-      else if (e.key === "Home") nextIdx = 0;
-      else if (e.key === "End") nextIdx = adminTabButtons.length - 1;
-      const targetBtn = adminTabButtons[nextIdx];
-      const tab = targetBtn.getAttribute("data-admin-tab");
-      if (tab) {
-        setAdminTab(tab);
-        targetBtn.focus();
-      }
-    });
+  });
+  bindTablistKeyboard(adminTabButtons, (targetBtn) => {
+    const tab = targetBtn.getAttribute("data-admin-tab");
+    if (tab) {
+      setAdminTab(tab);
+    }
   });
 
   if (adminClientFiltersEl) {
@@ -481,6 +479,7 @@ export function createAdminController({
   }
   if (adminClientSearchEl) {
     adminClientSearchEl.addEventListener("input", refreshClientsView);
+    bindSearchClear(adminClientSearchEl, adminClientSearchClearBtn, refreshClientsView);
   }
 
   if (adminModeSwitchEl) {
@@ -535,13 +534,30 @@ export function createAdminController({
     adminMuteAllBtn.addEventListener("click", () => toggleMuteAll(adminMuteAllBtn));
   }
 
+  if (trustDeviceSelect && trustMacInput) {
+    trustDeviceSelect.addEventListener("change", () => {
+      const selectedMac = trustDeviceSelect.value.trim();
+      if (!selectedMac) {
+        return;
+      }
+      trustMacInput.value = selectedMac;
+      if (trustLabelInput) {
+        const opt = trustDeviceSelect.options && trustDeviceSelect.options[trustDeviceSelect.selectedIndex];
+        const suggestedLabel = opt && opt.dataset ? opt.dataset.label || "" : "";
+        if (suggestedLabel && !trustLabelInput.value.trim()) {
+          trustLabelInput.value = suggestedLabel;
+        }
+      }
+    });
+  }
+
   if (trustMacForm && trustMacInput) {
     trustMacForm.addEventListener("submit", async (e) => {
       e.preventDefault();
       const macVal = trustMacInput.value.trim();
       const labelVal = trustLabelInput ? trustLabelInput.value.trim() : "";
       if (!macVal) {
-        showToast("Enter a MAC address");
+        showToast("Enter a MAC address or pick a connected device");
         trustMacInput.focus();
         return;
       }
@@ -555,6 +571,9 @@ export function createAdminController({
         trustMacInput.value = "";
         if (trustLabelInput) {
           trustLabelInput.value = "";
+        }
+        if (trustDeviceSelect) {
+          trustDeviceSelect.value = "";
         }
       }
     });
@@ -623,6 +642,7 @@ export function createAdminController({
 
   return {
     applyRemoteConfig(config) {
+      stopPolling();
       isCurrentAdmin = Boolean(config.is_admin);
       adminMode = config.admin_mode || "first";
       myClientIp = config.client_ip || "";
@@ -634,13 +654,16 @@ export function createAdminController({
     setAdminStatus,
     handleTransferPrompt: modals.handleTransferPrompt,
     closeTransferPrompt: modals.closeTransferPrompt,
+    closeConfirmModal: modals.closeConfirmModal,
+    confirmAction: modals.confirmAction,
     renderAdminRoute,
     stopPolling,
     isModalOpen: modals.isModalOpen,
     transferModalElement: modals.transferModalElement,
     inviteModalElement: modals.inviteModalElement,
+    confirmModalElement: modals.confirmModalElement,
     refreshIfOpen() {
-      if (isAdminRoute && isCurrentAdmin) {
+      if (checkAdminRoute() && isCurrentAdmin) {
         loadAdminState({ includeLogs: activeAdminTab === "logs" });
       }
     },

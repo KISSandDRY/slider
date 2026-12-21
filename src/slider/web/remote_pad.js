@@ -1,6 +1,8 @@
 // Pointer touchpad controller (remote mode: move/click/drag/2D-scroll/optical-pinch/keyboard)
 // and dedicated visual-only Laser Pointer pad (presentation mode)
 
+import { isModalVisible, safeStorageGet, safeStorageSet } from "./dom_utils.js";
+
 const SCROLL_PREF_KEY = "slider_scroll_mode";
 const SPEED_PREF_KEY = "slider_pointer_speed";
 const MOUSE_BTNS_PREF_KEY = "slider_mouse_btns_visible";
@@ -98,9 +100,7 @@ export function createPointerController({
     scrollNaturalBtn.setAttribute("aria-pressed", String(scrollMode === "natural"));
     scrollRegularBtn.setAttribute("aria-pressed", String(scrollMode === "regular"));
     if (persist) {
-      try {
-        localStorage.setItem(SCROLL_PREF_KEY, scrollMode);
-      } catch (_) {}
+      safeStorageSet(typeof localStorage !== "undefined" ? localStorage : null, SCROLL_PREF_KEY, scrollMode);
     }
   }
 
@@ -116,9 +116,7 @@ export function createPointerController({
       laserSpeedVal.textContent = `${pointerSpeedInput.value}x`;
     }
     if (persist) {
-      try {
-        localStorage.setItem(SPEED_PREF_KEY, String(currentSpeed));
-      } catch (_) {}
+      safeStorageSet(typeof localStorage !== "undefined" ? localStorage : null, SPEED_PREF_KEY, currentSpeed);
     }
   }
 
@@ -133,9 +131,11 @@ export function createPointerController({
       mouseBtnsToggleBtn.textContent = mouseBtnsVisible ? "Buttons" : "Show Btns";
     }
     if (persist) {
-      try {
-        localStorage.setItem(MOUSE_BTNS_PREF_KEY, mouseBtnsVisible ? "1" : "0");
-      } catch (_) {}
+      safeStorageSet(
+        typeof localStorage !== "undefined" ? localStorage : null,
+        MOUSE_BTNS_PREF_KEY,
+        mouseBtnsVisible ? "1" : "0"
+      );
     }
   }
 
@@ -983,14 +983,10 @@ export function createPointerController({
     applyConfig(config) {
       pointerMode = Boolean(config.pointer_mode);
       const canShowTouchpad = canUseTouchPointer();
-      let savedScroll = null;
-      let savedSpeed = null;
-      let savedBtns = null;
-      try {
-        savedScroll = localStorage.getItem(SCROLL_PREF_KEY);
-        savedSpeed = localStorage.getItem(SPEED_PREF_KEY);
-        savedBtns = localStorage.getItem(MOUSE_BTNS_PREF_KEY);
-      } catch (_) {}
+      const store = typeof localStorage !== "undefined" ? localStorage : null;
+      const savedScroll = safeStorageGet(store, SCROLL_PREF_KEY);
+      const savedSpeed = safeStorageGet(store, SPEED_PREF_KEY);
+      const savedBtns = safeStorageGet(store, MOUSE_BTNS_PREF_KEY);
       setScrollMode(savedScroll || config.scroll_mode || "natural", { persist: false });
       setPointerSpeed(savedSpeed || "1.5", { persist: false });
       setMouseButtonsVisible(savedBtns !== "0", { persist: false });
@@ -1023,27 +1019,8 @@ export function createPointerController({
     setMouseButtonsVisible,
     isMouseButtonsVisible: () => mouseBtnsVisible,
     isDragging: () => dragLocked || tapDragging,
-    isEnabled: () =>
-      canUseTouchPointer() ||
-      Boolean(
-        laserModal &&
-          !laserModal.hidden &&
-          !(
-            laserModal.classList &&
-            typeof laserModal.classList.contains === "function" &&
-            laserModal.classList.contains("is-closing")
-          )
-      ),
-    isModalOpen: () =>
-      Boolean(
-        laserModal &&
-          !laserModal.hidden &&
-          !(
-            laserModal.classList &&
-            typeof laserModal.classList.contains === "function" &&
-            laserModal.classList.contains("is-closing")
-          )
-      ),
+    isEnabled: () => canUseTouchPointer() || isModalVisible(laserModal),
+    isModalOpen: () => isModalVisible(laserModal),
     modalElement: laserModal,
     hideAll() {
       releaseDragState({ releaseLock: true });

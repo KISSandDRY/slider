@@ -5,6 +5,7 @@ import {
   renderFilteredClients,
   renderTrustedDevices,
   syncClientFilterButtons,
+  syncTrustDevicePicker,
 } from "../../src/slider/web/admin_clients.js";
 import { FakeNode, installDomEnv } from "./_dom_mock.mjs";
 
@@ -164,5 +165,28 @@ describe("admin_clients.js", () => {
       path: "trust",
       body: { mac: "aa:bb:cc:11:22:33", trusted: false },
     });
+  });
+
+  it("populates connected-device trust picker excluding already-trusted MACs and memoizes across polls", () => {
+    const selectEl = new FakeNode("select");
+    const clients = [
+      { ip: "192.168.1.30", hostname: "tablet-b", mac: "aa:bb:cc:dd:ee:30", online: false },
+      { ip: "192.168.1.10", hostname: "phone-a", mac: "aa:bb:cc:dd:ee:10", online: true },
+      { ip: "192.168.1.20", hostname: "already", mac: "aa:bb:cc:dd:ee:20", online: true },
+      { ip: "127.0.0.1", hostname: "localhost", mac: "", online: true },
+    ];
+    const trusted = [{ mac: "aa:bb:cc:dd:ee:20", label: "Already Trusted" }];
+
+    syncTrustDevicePicker(selectEl, clients, trusted);
+    assert.equal(selectEl.children.length, 3);
+    assert.equal(selectEl.children[1].value, "aa:bb:cc:dd:ee:10");
+    assert.equal(selectEl.children[1].dataset.label, "phone-a");
+    assert.equal(selectEl.children[2].value, "aa:bb:cc:dd:ee:30");
+
+    const optRef = selectEl.children[1];
+    selectEl.value = "aa:bb:cc:dd:ee:10";
+    syncTrustDevicePicker(selectEl, clients, trusted);
+    assert.equal(selectEl.children[1], optRef);
+    assert.equal(selectEl.value, "aa:bb:cc:dd:ee:10");
   });
 });

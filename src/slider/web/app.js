@@ -1,11 +1,14 @@
 import { createAdminController } from "./admin.js";
+import { isModalVisible } from "./dom_utils.js";
 import { createFullscreenController } from "./fullscreen.js";
 import { createPresenterController } from "./presenter.js";
 import { createAnnotateController } from "./presenter_annotate.js";
 import { createQaRehearsalController } from "./presenter_qa_rehearsal.js";
 import { createPointerController } from "./remote_pad.js";
 
-const isAdminRoute = /\/admin\/?$/.test(window.location.pathname);
+const isAdminPathname = (pathname) => /\/admin\/?$/.test(pathname || "");
+let currentRouteIsAdmin = isAdminPathname(window.location.pathname);
+const getIsAdminRoute = () => currentRouteIsAdmin;
 const basePath = window.location.pathname.replace(/\/admin\/?$/, "").replace(/\/+$/, "");
 
 const controlsEl = document.getElementById("controls");
@@ -15,6 +18,9 @@ const statusTextEl = document.getElementById("status-text");
 const mutedBannerEl = document.getElementById("muted-banner");
 const toastEl = document.getElementById("toast");
 const slidesModal = document.getElementById("slides-modal");
+const adminBtnEl = document.getElementById("admin-btn");
+const adminBackLinkEl = document.getElementById("admin-back-link");
+const adminDeniedBackEl = document.getElementById("admin-denied-back");
 
 let toastTimer = null;
 let clientMuted = false;
@@ -75,7 +81,7 @@ function disconnectControlSocket() {
 }
 
 async function reloadRemoteConfig() {
-  if (isAdminRoute) {
+  if (currentRouteIsAdmin) {
     return;
   }
   if (configReloadInFlight) {
@@ -202,18 +208,33 @@ async function postFastMouse(endpoint, payload) {
   }
 }
 
-function getActiveModal() {
-  const candidates = [
+function getAllModalElements() {
+  return [
+    adminCtrl ? adminCtrl.confirmModalElement : null,
+    adminCtrl ? adminCtrl.transferModalElement : null,
+    adminCtrl ? adminCtrl.inviteModalElement : null,
     slidesModal,
     annotateCtrl ? annotateCtrl.modalElement : null,
     ...(qaRehearsalCtrl ? qaRehearsalCtrl.modalElements : []),
     pointerCtrl ? pointerCtrl.modalElement : null,
-    adminCtrl ? adminCtrl.transferModalElement : null,
-    adminCtrl ? adminCtrl.inviteModalElement : null,
-  ];
-  return (
-    candidates.find((el) => el && !el.hidden && !el.classList.contains("is-closing")) || null
-  );
+  ].filter(Boolean);
+}
+
+function getActiveModal() {
+  return getAllModalElements().find((el) => isModalVisible(el)) || null;
+}
+
+function dismissActiveModal(activeModal, opts = {}) {
+  if (!activeModal) {
+    return;
+  }
+  if (adminCtrl && activeModal === adminCtrl.confirmModalElement) {
+    adminCtrl.closeConfirmModal(opts);
+  } else if (adminCtrl && activeModal === adminCtrl.transferModalElement) {
+    adminCtrl.closeTransferPrompt(opts);
+  } else {
+    closeModal(activeModal, opts);
+  }
 }
 
 function openModal(modalEl, triggerEl) {
@@ -355,7 +376,7 @@ const presenterCtrl = createPresenterController({
     }
   },
   onAdminStateChanged() {
-    if (isAdminRoute && adminCtrl) {
+    if (currentRouteIsAdmin && adminCtrl) {
       adminCtrl.refreshIfOpen();
     }
   },
@@ -451,13 +472,13 @@ const pointerCtrl = createPointerController({
 });
 
 const fullscreenCtrl = createFullscreenController({
-  autoEnter: !isAdminRoute,
+  autoEnter: !currentRouteIsAdmin,
   haptic,
 });
 
 adminCtrl = createAdminController({
   basePath,
-  isAdminRoute,
+  isAdminRoute: getIsAdminRoute,
   openModal,
   closeModal,
   showToast,
@@ -478,7 +499,7 @@ adminCtrl = createAdminController({
       if (!presenterCtrl.hasEventSource()) {
         presenterCtrl.connectEvents();
       }
-    } else if (isAdminRoute) {
+    } else if (currentRouteIsAdmin) {
       presenterCtrl.disconnectEvents();
     }
   },
@@ -672,7 +693,7 @@ const coarsePointerMq =
   typeof window.matchMedia === "function" ? window.matchMedia("(pointer: coarse)") : null;
 if (coarsePointerMq) {
   const onCoarsePointerChange = () => {
-    if (isAdminRoute || !lastRenderedConfig) {
+    if (currentRouteIsAdmin || !lastRenderedConfig) {
       return;
     }
     renderControls(lastRenderedConfig);
@@ -745,7 +766,7 @@ function renderControls(config) {
 }
 
 async function requestWakeLock() {
-  if (isAdminRoute || wakeLockSentinel || document.visibilityState !== "visible") {
+  if (currentRouteIsAdmin || wakeLockSentinel || document.visibilityState !== "visible") {
     return;
   }
   if (navigator.wakeLock && typeof navigator.wakeLock.request === "function") {
@@ -793,7 +814,7 @@ document.querySelectorAll("[data-close]").forEach((el) => {
 
 function reconnectAfterNetworkOrResume() {
   refreshHealth();
-  if (isAdminRoute) {
+  if (currentRouteIsAdmin) {
     adminCtrl.refreshIfOpen();
     return;
   }
@@ -828,94 +849,169 @@ window.addEventListener("online", () => {
 });
 
 let allowTouchMovePrevent = false;
-if (!isAdminRoute) {
-  document.addEventListener(
-    "touchstart",
-    (e) => {
-      if (pointerCtrl.isEnabled() || getActiveModal()) {
-        allowTouchMovePrevent = false;
-        return;
-      }
-      if (e.touches.length === 1) {
-        touchStartX = e.touches[0].clientX;
-        touchStartY = e.touches[0].clientY;
-        const inScrollable =
-          e.target instanceof Element &&
-          Boolean(e.target.closest(".admin-page, .modal-sheet, .log-feed, .slides-grid, .speaker-notes-body"));
-        allowTouchMovePrevent =
-          !inScrollable && document.documentElement.scrollHeight <= window.innerHeight + 2;
-      }
-    },
-    { passive: true }
-  );
-
-  document.addEventListener(
-    "touchmove",
-    (e) => {
-      if (!allowTouchMovePrevent || pointerCtrl.isEnabled() || touchStartY === null || e.touches.length !== 1 || getActiveModal()) {
-        return;
-      }
-      e.preventDefault();
-    },
-    { passive: false }
-  );
-
-  document.addEventListener(
-    "touchend",
-    (e) => {
+document.addEventListener(
+  "touchstart",
+  (e) => {
+    if (currentRouteIsAdmin || pointerCtrl.isEnabled() || getActiveModal()) {
       allowTouchMovePrevent = false;
-      if (
-        pointerCtrl.isEnabled() ||
-        getActiveModal() ||
-        touchStartX === null ||
-        touchStartY === null ||
-        e.changedTouches.length !== 1
-      ) {
-        touchStartX = null;
-        touchStartY = null;
-        return;
-      }
-      const dx = e.changedTouches[0].clientX - touchStartX;
-      const dy = e.changedTouches[0].clientY - touchStartY;
+      return;
+    }
+    if (e.touches.length === 1) {
+      touchStartX = e.touches[0].clientX;
+      touchStartY = e.touches[0].clientY;
+      const inScrollable =
+        e.target instanceof Element &&
+        Boolean(e.target.closest(".admin-page, .modal-sheet, .log-feed, .slides-grid, .speaker-notes-body"));
+      allowTouchMovePrevent =
+        !inScrollable && document.documentElement.scrollHeight <= window.innerHeight + 2;
+    }
+  },
+  { passive: true }
+);
+
+document.addEventListener(
+  "touchmove",
+  (e) => {
+    if (
+      currentRouteIsAdmin ||
+      !allowTouchMovePrevent ||
+      pointerCtrl.isEnabled() ||
+      touchStartY === null ||
+      e.touches.length !== 1 ||
+      getActiveModal()
+    ) {
+      return;
+    }
+    e.preventDefault();
+  },
+  { passive: false }
+);
+
+document.addEventListener(
+  "touchend",
+  (e) => {
+    allowTouchMovePrevent = false;
+    if (
+      currentRouteIsAdmin ||
+      pointerCtrl.isEnabled() ||
+      getActiveModal() ||
+      touchStartX === null ||
+      touchStartY === null ||
+      e.changedTouches.length !== 1
+    ) {
       touchStartX = null;
       touchStartY = null;
-
-      if (Math.abs(dx) > 65 && Math.abs(dx) > Math.abs(dy) * 1.6) {
-        const targetAction = dx < 0 ? swipeConfig.left : swipeConfig.right;
-        if (targetAction) {
-          lastSwipeAt = Date.now();
-          const btn = controlsEl.querySelector(`[data-action-id="${CSS.escape(targetAction)}"]`);
-          triggerAction(targetAction, btn);
-        }
-      } else if (
-        presenterCtrl.isHudEnabled() &&
-        presenterCtrl.isPresenting() &&
-        dy < -70 &&
-        Math.abs(dy) > Math.abs(dx) * 1.6
-      ) {
-        lastSwipeAt = Date.now();
-        haptic();
-        presenterCtrl.openSlidesModal();
-      } else if (
-        presenterCtrl.isHudEnabled() &&
-        isMobileTouchDevice() &&
-        dy > 70 &&
-        Math.abs(dy) > Math.abs(dx) * 1.6
-      ) {
-        lastSwipeAt = Date.now();
-        haptic();
-        pointerCtrl.openLaserModal();
-      }
-    },
-    { passive: true }
-  );
-
-  document.addEventListener("touchcancel", () => {
-    allowTouchMovePrevent = false;
+      return;
+    }
+    const dx = e.changedTouches[0].clientX - touchStartX;
+    const dy = e.changedTouches[0].clientY - touchStartY;
     touchStartX = null;
     touchStartY = null;
+
+    if (Math.abs(dx) > 65 && Math.abs(dx) > Math.abs(dy) * 1.6) {
+      const targetAction = dx < 0 ? swipeConfig.left : swipeConfig.right;
+      if (targetAction) {
+        lastSwipeAt = Date.now();
+        const btn = controlsEl.querySelector(`[data-action-id="${CSS.escape(targetAction)}"]`);
+        triggerAction(targetAction, btn);
+      }
+    } else if (
+      presenterCtrl.isHudEnabled() &&
+      presenterCtrl.isPresenting() &&
+      dy < -70 &&
+      Math.abs(dy) > Math.abs(dx) * 1.6
+    ) {
+      lastSwipeAt = Date.now();
+      haptic();
+      presenterCtrl.openSlidesModal();
+    } else if (
+      presenterCtrl.isHudEnabled() &&
+      isMobileTouchDevice() &&
+      dy > 70 &&
+      Math.abs(dy) > Math.abs(dx) * 1.6
+    ) {
+      lastSwipeAt = Date.now();
+      haptic();
+      pointerCtrl.openLaserModal();
+    }
+  },
+  { passive: true }
+);
+
+document.addEventListener("touchcancel", () => {
+  allowTouchMovePrevent = false;
+  touchStartX = null;
+  touchStartY = null;
+});
+
+function closeAllModalsForRouteChange() {
+  for (const modalEl of getAllModalElements()) {
+    if (isModalVisible(modalEl)) {
+      dismissActiveModal(modalEl, { fromPopstate: true });
+    }
+  }
+}
+
+async function applyRouteConfig(toAdmin, config) {
+  currentRouteIsAdmin = Boolean(toAdmin);
+  fullscreenCtrl.setAutoEnter(!currentRouteIsAdmin);
+  if (currentRouteIsAdmin) {
+    disconnectControlSocket();
+    releaseWakeLock();
+    adminCtrl.renderAdminRoute(config);
+    setStatus("connected");
+    fullscreenCtrl.armAutoEnter();
+    return;
+  }
+  adminCtrl.stopPolling();
+  renderControls(config);
+  setStatus("connected");
+  fullscreenCtrl.armAutoEnter();
+  presenterCtrl.connectEvents();
+  syncPointerSocket();
+  if (presenterCtrl.isHudEnabled() || presenterCtrl.isPointerMode()) {
+    presenterCtrl.fetchState();
+  }
+  requestWakeLock();
+}
+
+async function navigateRoute(toAdmin, { pushHistory = true } = {}) {
+  const targetAdmin = Boolean(toAdmin);
+  closeAllModalsForRouteChange();
+  const targetUrl = targetAdmin ? `${basePath}/admin` : `${basePath}/`;
+  if (pushHistory && isAdminPathname(window.location.pathname) !== targetAdmin) {
+    history.pushState({ psRoute: targetAdmin ? "admin" : "remote" }, "", targetUrl);
+  }
+  try {
+    const resp = await fetch(`${basePath}/api/config`);
+    if (!resp.ok) {
+      throw new Error(`Config load failed (${resp.status})`);
+    }
+    const config = await resp.json();
+    await applyRouteConfig(targetAdmin, config);
+  } catch (err) {
+    setStatus("error");
+    showToast(err.message || "Failed to switch view");
+  }
+}
+
+function bindSpaRouteLink(linkEl, toAdmin) {
+  if (!linkEl) {
+    return;
+  }
+  linkEl.addEventListener("click", (e) => {
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) {
+      return;
+    }
+    e.preventDefault();
+    haptic();
+    navigateRoute(toAdmin, { pushHistory: true });
   });
 }
+
+bindSpaRouteLink(adminBtnEl, true);
+bindSpaRouteLink(adminBackLinkEl, false);
+bindSpaRouteLink(adminDeniedBackEl, false);
 
 window.addEventListener("popstate", () => {
   if (pendingHistoryBack > 0) {
@@ -923,12 +1019,13 @@ window.addEventListener("popstate", () => {
     return;
   }
   const activeModal = getActiveModal();
-  if (activeModal) {
-    if (adminCtrl && activeModal === adminCtrl.transferModalElement) {
-      adminCtrl.closeTransferPrompt();
-    } else {
-      closeModal(activeModal, { fromPopstate: true });
-    }
+  if (activeModal && !(history.state && history.state.psModal === activeModal.id)) {
+    dismissActiveModal(activeModal, { fromPopstate: true });
+    return;
+  }
+  const nextIsAdmin = isAdminPathname(window.location.pathname);
+  if (nextIsAdmin !== currentRouteIsAdmin) {
+    navigateRoute(nextIsAdmin, { pushHistory: false });
   }
 });
 
@@ -936,11 +1033,7 @@ document.addEventListener("keydown", (e) => {
   const activeModal = getActiveModal();
   if (activeModal) {
     if (e.key === "Escape") {
-      if (adminCtrl && activeModal === adminCtrl.transferModalElement) {
-        adminCtrl.closeTransferPrompt();
-      } else {
-        closeModal(activeModal);
-      }
+      dismissActiveModal(activeModal);
       return;
     }
     if (e.key === "Tab") {
@@ -964,6 +1057,9 @@ document.addEventListener("keydown", (e) => {
     }
     return;
   }
+  if (currentRouteIsAdmin) {
+    return;
+  }
   if (e.target instanceof HTMLElement && e.target.closest("input, select, textarea")) {
     return;
   }
@@ -983,21 +1079,11 @@ async function init() {
       throw new Error(`Config load failed (${resp.status})`);
     }
     const config = await resp.json();
-    if (isAdminRoute) {
-      adminCtrl.renderAdminRoute(config);
-      setStatus("connected");
-    } else {
-      renderControls(config);
-      setStatus("connected");
-      fullscreenCtrl.armAutoEnter();
-      presenterCtrl.connectEvents();
-      connectControlSocket();
-    }
+    await applyRouteConfig(currentRouteIsAdmin, config);
   } catch (err) {
     setStatus("error");
     showToast(err.message || "Failed to connect");
   }
-  requestWakeLock();
 }
 
 init();

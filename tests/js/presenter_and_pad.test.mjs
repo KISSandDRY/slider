@@ -207,4 +207,46 @@ describe("admin_modals.js", () => {
     modals.handleTransferPrompt(null);
     assert.equal(transferModal.hidden, true);
   });
+
+  it("opens reusable confirmation dialog and resolves true on confirm and false on cancel", async () => {
+    const { doc } = installDomEnv();
+    const confirmModal = doc.getElementById("confirm-modal");
+    confirmModal.hidden = true;
+    const okBtn = doc.getElementById("confirm-ok-btn");
+    const cancelBtn = doc.getElementById("confirm-cancel-btn");
+    const titleEl = doc.getElementById("confirm-modal-title");
+
+    const modals = createAdminModalsController({
+      basePath: "/tok",
+      isAdminRoute: () => true,
+      openModal: (m) => {
+        m.hidden = false;
+      },
+      closeModal: (m) => {
+        m.hidden = true;
+      },
+      showToast() {},
+      postAdmin: async () => null,
+      onAdminAccepted() {},
+      getMyClientIp: () => "127.0.0.1",
+    });
+
+    const p1 = modals.confirmAction({
+      title: "Clear server logs?",
+      description: "Cannot be undone.",
+      confirmLabel: "Clear Logs",
+    });
+    assert.equal(confirmModal.hidden, false);
+    assert.equal(titleEl.textContent, "Clear server logs?");
+    assert.equal(okBtn.textContent, "Clear Logs");
+    okBtn.click();
+    assert.equal(await p1, true);
+    assert.equal(confirmModal.hidden, true);
+
+    const p2 = modals.confirmAction({ title: "Clear server logs?" });
+    assert.equal(confirmModal.hidden, false);
+    cancelBtn.click();
+    assert.equal(await p2, false);
+    assert.equal(confirmModal.hidden, true);
+  });
 });

@@ -1,4 +1,6 @@
-// Admin Console modals: Share QR Invite dialog and Admin Role Transfer confirmation prompt
+// Admin Console modals: Share QR Invite, Admin Role Transfer prompt, and Confirmation dialog
+
+import { isModalVisible } from "./dom_utils.js";
 
 export function createAdminModalsController({
   basePath,
@@ -10,6 +12,9 @@ export function createAdminModalsController({
   onAdminAccepted,
   getMyClientIp,
 }) {
+  const checkAdminRoute =
+    typeof isAdminRoute === "function" ? isAdminRoute : () => Boolean(isAdminRoute);
+
   const adminInviteBtn = document.getElementById("admin-invite-btn");
   const inviteModal = document.getElementById("invite-modal");
   const inviteLockBanner = document.getElementById("invite-lock-banner");
@@ -29,9 +34,76 @@ export function createAdminModalsController({
   const transferAcceptBtn = document.getElementById("transfer-accept-btn");
   const transferDeclineBtn = document.getElementById("transfer-decline-btn");
 
+  const confirmModal = document.getElementById("confirm-modal");
+  const confirmBackdrop = document.getElementById("confirm-modal-backdrop");
+  const confirmTitleEl = document.getElementById("confirm-modal-title");
+  const confirmDescEl = document.getElementById("confirm-modal-desc");
+  const confirmCancelBtn = document.getElementById("confirm-cancel-btn");
+  const confirmOkBtn = document.getElementById("confirm-ok-btn");
+
   let activePromptTransferId = null;
   let transferCountdownTimer = null;
   let transferExpiresAtMs = 0;
+  let pendingConfirmResolve = null;
+
+  function settleConfirm(result, { fromPopstate = false } = {}) {
+    const resolve = pendingConfirmResolve;
+    pendingConfirmResolve = null;
+    if (confirmModal && !confirmModal.hidden) {
+      if (closeModal) {
+        closeModal(confirmModal, { fromPopstate });
+      } else {
+        confirmModal.hidden = true;
+      }
+    }
+    if (typeof resolve === "function") {
+      resolve(Boolean(result));
+    }
+  }
+
+  function confirmAction({
+    title = "Confirm action",
+    description = "",
+    confirmLabel = "Confirm",
+    danger = true,
+    triggerEl = null,
+  } = {}) {
+    if (!confirmModal) {
+      return Promise.resolve(true);
+    }
+    if (pendingConfirmResolve) {
+      pendingConfirmResolve(false);
+      pendingConfirmResolve = null;
+    }
+    if (confirmTitleEl) {
+      confirmTitleEl.textContent = title;
+    }
+    if (confirmDescEl) {
+      confirmDescEl.textContent = description;
+    }
+    if (confirmOkBtn) {
+      confirmOkBtn.textContent = confirmLabel;
+      confirmOkBtn.className = `mini-btn client-action-btn ${danger ? "danger" : "primary"}`;
+    }
+    return new Promise((resolve) => {
+      pendingConfirmResolve = resolve;
+      if (openModal) {
+        openModal(confirmModal, triggerEl);
+      } else {
+        confirmModal.hidden = false;
+      }
+    });
+  }
+
+  if (confirmCancelBtn) {
+    confirmCancelBtn.addEventListener("click", () => settleConfirm(false));
+  }
+  if (confirmBackdrop) {
+    confirmBackdrop.addEventListener("click", () => settleConfirm(false));
+  }
+  if (confirmOkBtn) {
+    confirmOkBtn.addEventListener("click", () => settleConfirm(true));
+  }
 
   async function openInviteModal() {
     if (!inviteModal) {
@@ -79,13 +151,13 @@ export function createAdminModalsController({
     }
   }
 
-  function closeTransferPrompt() {
+  function closeTransferPrompt({ fromPopstate = false } = {}) {
     clearInterval(transferCountdownTimer);
     transferCountdownTimer = null;
     activePromptTransferId = null;
     if (transferModal && !transferModal.hidden) {
       if (closeModal) {
-        closeModal(transferModal);
+        closeModal(transferModal, { fromPopstate });
       } else {
         transferModal.hidden = true;
       }
@@ -104,7 +176,7 @@ export function createAdminModalsController({
   }
 
   function handleTransferPrompt(pending) {
-    if (!transferModal || isAdminRoute) {
+    if (!transferModal || checkAdminRoute()) {
       return;
     }
     const myClientIp = getMyClientIp ? getMyClientIp() : "";
@@ -207,6 +279,7 @@ export function createAdminModalsController({
       }
     });
   }
+
   async function copyInputValue(inputEl, successMsg) {
     const val = inputEl ? inputEl.value : "";
     if (!val) {
@@ -233,7 +306,9 @@ export function createAdminModalsController({
     inviteCopyBtn.addEventListener("click", () => copyInputValue(inviteUrlInput, "Invite URL copied"));
   }
   if (inviteMdnsCopyBtn && inviteMdnsInput) {
-    inviteMdnsCopyBtn.addEventListener("click", () => copyInputValue(inviteMdnsInput, "mDNS URL copied"));
+    inviteMdnsCopyBtn.addEventListener("click", () =>
+      copyInputValue(inviteMdnsInput, "mDNS URL copied")
+    );
   }
 
   if (transferAcceptForm) {
@@ -252,10 +327,14 @@ export function createAdminModalsController({
     openInviteModal,
     handleTransferPrompt,
     closeTransferPrompt,
+    confirmAction,
+    closeConfirmModal: (opts) => settleConfirm(false, opts),
     isModalOpen: () =>
-      Boolean(transferModal && !transferModal.hidden) ||
-      Boolean(inviteModal && !inviteModal.hidden),
+      isModalVisible(transferModal) ||
+      isModalVisible(inviteModal) ||
+      isModalVisible(confirmModal),
     transferModalElement: transferModal,
     inviteModalElement: inviteModal,
+    confirmModalElement: confirmModal,
   };
 }

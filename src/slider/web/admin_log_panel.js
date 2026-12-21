@@ -6,10 +6,17 @@ import {
   prependLogsWithAnchor,
   renderFilteredLogs,
 } from "./admin_logs.js";
+import { bindSearchClear } from "./dom_utils.js";
 
-export function createAdminLogPanelController({ basePath, showToast, onAuthRevoked }) {
+export function createAdminLogPanelController({
+  basePath,
+  showToast,
+  onAuthRevoked,
+  confirmAction,
+}) {
   const adminLogLevelEl = document.getElementById("admin-log-level");
   const adminLogSearchEl = document.getElementById("admin-log-search");
+  const adminLogSearchClearBtn = document.getElementById("admin-log-search-clear");
   const adminLogsExportBtn = document.getElementById("admin-logs-export-btn");
   const adminLogsClearBtn = document.getElementById("admin-logs-clear-btn");
   const adminLogsCountEl = document.getElementById("admin-logs-count");
@@ -289,6 +296,11 @@ export function createAdminLogPanelController({ basePath, showToast, onAuthRevok
   }
 
   adminLogLevelEl.addEventListener("change", () => load({ reset: true }));
+  bindSearchClear(adminLogSearchEl, adminLogSearchClearBtn, () => {
+    clearTimeout(logSearchDebounce);
+    logSearchPending = false;
+    load({ reset: true });
+  });
   adminLogSearchEl.addEventListener("input", () => {
     logSearchPending = true;
     refreshLogsView();
@@ -346,6 +358,18 @@ export function createAdminLogPanelController({ basePath, showToast, onAuthRevok
     );
   }
   adminLogsClearBtn.addEventListener("click", async () => {
+    if (typeof confirmAction === "function") {
+      const confirmed = await confirmAction({
+        title: "Clear server logs?",
+        description: "This removes all buffered log entries for the current session and cannot be undone.",
+        confirmLabel: "Clear Logs",
+        danger: true,
+        triggerEl: adminLogsClearBtn,
+      });
+      if (!confirmed) {
+        return;
+      }
+    }
     clearTimeout(logSearchDebounce);
     logSearchPending = false;
     logRequestSeq += 1;
@@ -356,15 +380,17 @@ export function createAdminLogPanelController({ basePath, showToast, onAuthRevok
     logLoading = false;
     try {
       const resp = await fetch(`${basePath}/api/admin/logs/clear`, { method: "POST" });
+      const data = await resp.json().catch(() => ({}));
       if (resp.ok) {
         lastLogSeq = 0;
+        logGeneration = typeof data.generation === "number" ? data.generation : -1;
         logTotalCount = 0;
         logHasOlder = false;
         logHasNewer = false;
         cachedLogs = [];
         refreshLogsView();
+        showToast("Server logs cleared");
       } else {
-        const data = await resp.json().catch(() => ({}));
         showToast(data.error || `HTTP ${resp.status}`);
       }
     } catch (_) {

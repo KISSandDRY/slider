@@ -1,5 +1,7 @@
 // Unified Slides/Notes modal drawer, slide grid, jump controls, and X/Y touch swipe gestures
 
+import { bindTablistKeyboard, isModalVisible } from "./dom_utils.js";
+
 export function extractSlideNotes(state) {
   if (!state) {
     return "";
@@ -39,8 +41,6 @@ export function createPresenterDrawerController({
   const slidesGrid = document.getElementById("slides-grid");
   const jumpInput = document.getElementById("jump-input");
   const jumpGoBtn = document.getElementById("jump-go-btn");
-  const totalInput = document.getElementById("total-input");
-  const totalSaveBtn = document.getElementById("total-save-btn");
   const jumpModeSelect = document.getElementById("jump-mode-select");
 
   let activeDrawerPane = "slides";
@@ -190,14 +190,10 @@ export function createPresenterDrawerController({
 
   function syncSlideControls(state) {
     const cur = state.current_slide || 1;
-    const tot = state.total_slides;
-    if (document.activeElement !== jumpInput) {
+    if (jumpInput && document.activeElement !== jumpInput) {
       jumpInput.value = String(cur);
     }
-    if (document.activeElement !== totalInput) {
-      totalInput.value = tot ? String(tot) : "";
-    }
-    if (state.jump_mode) {
+    if (jumpModeSelect && state.jump_mode) {
       jumpModeSelect.value = state.jump_mode;
     }
     if (!slidesModal.hidden) {
@@ -221,14 +217,14 @@ export function createPresenterDrawerController({
   }
 
   function closeIfOpen() {
-    if (slidesModal && !slidesModal.hidden && !slidesModal.classList.contains("is-closing")) {
+    if (isModalVisible(slidesModal)) {
       closeModal(slidesModal);
     }
   }
 
   if (slidesDrawerTabs) {
     const drawerTabBtns = Array.from(slidesDrawerTabs.querySelectorAll("[data-drawer-pane]"));
-    drawerTabBtns.forEach((btn, idx) => {
+    drawerTabBtns.forEach((btn) => {
       btn.addEventListener("click", () => {
         const pane = btn.getAttribute("data-drawer-pane");
         if (pane && pane !== activeDrawerPane) {
@@ -236,24 +232,13 @@ export function createPresenterDrawerController({
           setDrawerPane(pane);
         }
       });
-      btn.addEventListener("keydown", (e) => {
-        if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) {
-          return;
-        }
-        e.preventDefault();
-        let nextIdx = idx;
-        if (e.key === "ArrowRight") nextIdx = (idx + 1) % drawerTabBtns.length;
-        else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + drawerTabBtns.length) % drawerTabBtns.length;
-        else if (e.key === "Home") nextIdx = 0;
-        else if (e.key === "End") nextIdx = drawerTabBtns.length - 1;
-        const targetBtn = drawerTabBtns[nextIdx];
-        const pane = targetBtn.getAttribute("data-drawer-pane");
-        if (pane) {
-          haptic();
-          setDrawerPane(pane);
-          targetBtn.focus();
-        }
-      });
+    });
+    bindTablistKeyboard(drawerTabBtns, (targetBtn) => {
+      const pane = targetBtn.getAttribute("data-drawer-pane");
+      if (pane) {
+        haptic();
+        setDrawerPane(pane);
+      }
     });
   }
 
@@ -377,21 +362,30 @@ export function createPresenterDrawerController({
 
   slidesModal.addEventListener("touchcancel", resetDrawerGestures);
 
-  jumpGoBtn.addEventListener("click", () => onJumpToSlide(jumpInput.value, jumpModeSelect.value));
-  jumpInput.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      onJumpToSlide(jumpInput.value, jumpModeSelect.value);
+  async function submitJumpInput() {
+    if (!jumpInput) {
+      return;
     }
-  });
-  totalSaveBtn.addEventListener("click", () => {
-    const tot = Number.parseInt(totalInput.value, 10);
-    if (Number.isFinite(tot) && tot >= 1) {
-      onUpdateSlideSettings({ total_slides: tot });
-    }
-  });
-  jumpModeSelect.addEventListener("change", () => {
-    onUpdateSlideSettings({ jump_mode: jumpModeSelect.value });
-  });
+    await onJumpToSlide(jumpInput.value, jumpModeSelect ? jumpModeSelect.value : undefined);
+    closeIfOpen();
+  }
+
+  if (jumpGoBtn) {
+    jumpGoBtn.addEventListener("click", submitJumpInput);
+  }
+  if (jumpInput) {
+    jumpInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        submitJumpInput();
+      }
+    });
+  }
+  if (jumpModeSelect) {
+    jumpModeSelect.addEventListener("change", () => {
+      onUpdateSlideSettings({ jump_mode: jumpModeSelect.value });
+    });
+  }
 
   return {
     setDrawerPane,

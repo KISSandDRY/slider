@@ -1,5 +1,7 @@
 // Opt-in Rehearsal pacing analytics modal and Live Audience Q&A inbox controller
 
+import { el, isModalVisible } from "./dom_utils.js";
+
 export function formatDuration(rawSeconds) {
   const secs = Math.max(0, Math.floor(Number(rawSeconds) || 0));
   const hrs = Math.floor(secs / 3600);
@@ -68,18 +70,6 @@ export function createQaRehearsalController({
   let isAdmin = false;
   let presentationHud = false;
   let tickTimer = null;
-
-  function isModalVisible(el) {
-    return Boolean(
-      el &&
-        !el.hidden &&
-        !(
-          el.classList &&
-          typeof el.classList.contains === "function" &&
-          el.classList.contains("is-closing")
-        )
-    );
-  }
 
   function liveRehearsalElapsed() {
     if (!rehearsalState) {
@@ -153,19 +143,16 @@ export function createQaRehearsalController({
       ],
     ];
     const summaryFrag = document.createDocumentFragment();
-    cards.forEach(([label, val]) => {
-      const card = document.createElement("div");
-      card.className = "rehearsal-stat";
-      const k = document.createElement("span");
-      k.className = "rehearsal-stat-k";
-      k.textContent = label;
-      const v = document.createElement("strong");
-      v.className = "rehearsal-stat-v";
-      v.textContent = val;
-      card.appendChild(k);
-      card.appendChild(v);
-      summaryFrag.appendChild(card);
-    });
+    for (const [label, val] of cards) {
+      summaryFrag.appendChild(
+        el(
+          "div",
+          { className: "rehearsal-stat" },
+          el("span", { className: "rehearsal-stat-k", text: label }),
+          el("strong", { className: "rehearsal-stat-v", text: val })
+        )
+      );
+    }
     rehearsalSummaryEl.replaceChildren(summaryFrag);
 
     const rows = Array.isArray(rehearsalState.slides) ? rehearsalState.slides : [];
