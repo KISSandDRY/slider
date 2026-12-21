@@ -16,8 +16,9 @@
    - Detached background launches pass `--token`, `--admin-password`, `--transfer-password`, and `--hotspot-password` via child environment variables rather than `argv` so secrets do not appear in process tables.
    - Linux `nmcli` hotspot creation pipes the Wi-Fi passphrase over `stdin` (`nmcli connection edit`) rather than passing `password <psk>` in process `argv`, and both the Linux AppIndicator tray helper (`tray_appindicator.py`) and the Linux GTK3 screen overlay (`overlay_linux.py`) run as standalone modules under isolated mode (`python -I`).
 
-2. **First-device IP Lock & Default Join Policy:**
-   - By default (`lock_ip = true`), the server automatically locks to the **first non-loopback device** that opens the valid URL, rejecting other LAN devices unless `--no-ip-lock` is enabled or unlocked by the Admin Console.
+2. **First-device IP Lock, Roaming & Default Join Policy:**
+   - By default (`lock_ip = true`), the server automatically locks to the **first non-loopback device** that opens the valid URL, rejecting other LAN devices unless `--no-ip-lock` is enabled or unlocked by the Admin Console. Re-enabling IP lock pins the active remote admin (when unset) and immediately disconnects non-authorized remote WebSocket/SSE streams.
+   - Remote browsers receive a session-scoped `HttpOnly` `slider_client` cookie so legitimate phones can roam across DHCP/Wi-Fi IP changes without losing control; MAC-only fallback roaming is restricted strictly to `ip_lock` (`authorized_ip`) when the previous IP is offline and never migrates `admin_ip` or hijacks session cookies.
    - In multi-device sessions (`--no-ip-lock`), `--join-policy` (`allow`, `muted`, `reject`) lets presenters keep newcomers view-only or reject extra devices completely, while `TrustStore` optionally allowlists verified MAC addresses (`--trust-store` / `--no-trust-store`).
 
 3. **Transport Encryption (`--tls` / `--tls-cert` / `--tls-key`):**
@@ -37,12 +38,13 @@
    - `firewalld` and `iptables` integrations create **session-scoped runtime rules** (never `--permanent`) and clean them up on exit; note that `ufw` and Windows Defender Firewall rules are added and explicitly deleted on clean shutdown (if the host crashes or loses power abruptly, remove the rule manually via the printed command).
    - LAN IP discovery inspects `/proc/net/route` and kernel interface enumeration (`getifaddrs`) on POSIX before any socket probes so outbound application firewalls (such as OpenSnitch) are not triggered and `ip_nonlocal_bind` cannot spoof local host identity.
 
-7. **Safe Document Parsing, Speaker Privacy, Live Q&A & Screen Overlay:**
-   - `.pptx` and `.odp` archive parsers enforce per-entry and cumulative uncompressed XML size caps, streaming read limits, compression-ratio zip-bomb guards, and Expat `DOCTYPE`/entity rejection.
-   - Speaker notes are served only to authorized clients and never injected onto the host display.
-   - Opt-in Live Q&A (`--qa`) allows muted/view-only clients holding a valid session token to submit and upvote questions while enforcing per-client cooldowns (`10s`), per-client active caps (`5`), total queue caps (`150`), text length/control-char sanitization, and admin-only moderation. Rehearsal CSV exports neutralize spreadsheet formula prefixes (`=`, `+`, `-`, `@`).
-   - Screen overlay coordinates and stroke batches are strictly clamped (`[0.0, 1.0]`), color-validated (`#rrggbb`), and bounded (`200` strokes/slide, `600` points/stroke); held mouse buttons and active laser dots auto-release on WebSocket disconnect, mute, ban, or shutdown.
-   - Zero-dependency mDNS (`mdns.py`) enforces RFC 1035 compression-pointer cycle/bounds guards on incoming UDP packets, never runs during `--doctor`, and never advertises URL tokens over multicast.
+7. **Safe Document Parsing, Speaker Privacy, Live Q&A, Screen Overlay & mDNS:**
+   - `.pptx` and `.odp` archive parsers enforce per-entry and cumulative uncompressed XML size caps (including speaker-note parts), streaming read limits, compression-ratio zip-bomb guards, and Expat `DOCTYPE`/entity rejection.
+   - Speaker notes are served only to authorized, unmuted clients (redacted for muted/view-only phones) and never injected onto the host display; muted clients are also blocked from `force=1` preview bypasses and WebSocket pointer/pinch/laser input frames.
+   - Opt-in Live Q&A (`--qa`) derives per-client identity from server-bound `HttpOnly` cookies (never raw caller-forged `Cookie` headers), allows muted/view-only clients holding a valid session token to submit and upvote questions while enforcing per-client cooldowns (`10s`, bounded tracking), per-client active caps (`5`), total queue caps (`150`), per-item upvote caps (`2,048`), text length/control-char sanitization, and admin-only moderation. Rehearsal CSV exports neutralize spreadsheet formula prefixes (`=`, `+`, `-`, `@`).
+   - Screen overlay coordinates and stroke batches are strictly clamped (`[0.0, 1.0]`), finite-validated, color-validated (`#rrggbb`), and bounded (`200` strokes/slide, `600` points/stroke, `80` slides, `50,000` total points); held mouse buttons and active laser dots auto-release on WebSocket disconnect, mute, ban, or shutdown.
+   - Zero-dependency mDNS (`mdns.py`) enforces RFC 1035 compression-pointer cycle/bounds guards, RFC 6762 §6 per-second multicast throttling, per-source unicast caps, and LAN-source checks on incoming UDP packets, never runs during `--doctor`, and never advertises URL tokens over multicast.
+   - `slider debug-bundle` writes `0o600` archives, strips `qa.items[*].client_id`, and scrubs URL tokens, hotspot passphrases, and QR blocks from `daemon_server.log` even when the server is stopped.
 
 ## Reporting a Vulnerability
 

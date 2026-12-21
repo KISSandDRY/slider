@@ -35,6 +35,10 @@ ruff format --check src tests scripts main.py
 # Static type checking
 mypy src scripts
 
+# Frontend JS lint, asset-parity & unit tests (Node 20+)
+node scripts/lint_js.mjs
+node --test tests/js/*.test.mjs
+
 # Unit & integration tests (stdlib unittest or pytest)
 python -m unittest discover -s tests -v
 python -O -m unittest discover -s tests
@@ -88,7 +92,7 @@ Common types:
 
 Guidelines:
 1. Keep the subject line imperative, lowercase after the colon, under **72 characters**, with no trailing period (for example, `feat(ui): add natural/regular scroll toggle`).
-2. Keep commits focused on one logical change and run `ruff check`, `ruff format --check`, `mypy src`, and `unittest` before committing.
+2. Keep commits focused on one logical change and run `ruff check`, `ruff format --check`, `mypy src scripts`, `node scripts/lint_js.mjs`, `node --test tests/js/*.test.mjs`, and `unittest` before committing.
 3. Never commit secrets, temporary session tokens, or untracked local artifacts.
 
 ## Cutting a Release
@@ -96,10 +100,10 @@ Guidelines:
 `pyproject.toml` (`[project].version`) is the single source of truth for `slider.__version__` and CLI output (`--version`, `--doctor`, Admin Console). To publish a synchronized release:
 
 1. Update `[project].version` in `pyproject.toml` and add a matching `## [<version>]` section in `CHANGELOG.md`.
-2. Run all quality checks (`ruff`, `mypy`, `unittest`, `--doctor`) and commit cleanly (e.g. `chore(release): prepare v1.1.0`).
+2. Run all quality checks (`make ci` or `ruff`, `mypy`, `lint_js.mjs`, `node --test`, `unittest`, `--doctor`) and commit cleanly (e.g. `chore(release): prepare v1.3.0`).
 3. Create an annotated Git tag matching the exact version and push both `main` and the tag:
    ```bash
-   git tag -a v1.1.0 -m "Release v1.1.0"
-   git push origin main v1.1.0
+   git tag -a v1.3.0 -m "Release v1.3.0"
+   git push origin main v1.3.0
    ```
    Pushing `v*` triggers `.github/workflows/release.yml`, which verifies `tag == v<pyproject.toml version> == slider.__version__`, runs CI tests, builds the wheel, source tarball, and standalone Linux/Windows PyInstaller executables, validates metadata with `twine check`, smoke-tests the installed wheel and binaries outside the repo, and publishes the GitHub Release with SHA-256 checksums.

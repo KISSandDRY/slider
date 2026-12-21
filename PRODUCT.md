@@ -27,11 +27,11 @@ Unlike commercial phone remotes that require paired mobile apps, cloud relays, a
 
 ## Capabilities and Constraints
 
-- **Built-in modes:** `presentation` (default; active window HUD, dynamic `Slide X / Y` tracking, Jump to Slide & All Slides overview grid, Speaker Notes, event-driven live preview card), `simple`, `media`, `navigation`, and `remote` (alias `touchpad`; relative drag touchpad, tap/multi-finger clicks, natural/regular scroll toggle, speed slider, pop-out mobile keyboard).
+- **Built-in modes:** `presentation` (default; active window HUD, dynamic `Slide X / Y` tracking, Jump to Slide & 960px All Slides/Speaker Notes drawer, automatic 3-pane Tablet Presenter Stage, content-hashed deck cache with live same-file hot-reload, visual on-screen Laser Pointer & fullscreen per-slide Slide Paint overlay, opt-in Rehearsal pacing & Live Audience Q&A), `simple`, `media`, `navigation`, and `remote` (alias `touchpad`; full-display + live cursor desktop preview, side-by-side Tablet Remote cockpit, multi-touch trackpad with double-tap/lock drag, 2-finger omnidirectional scroll, native optical pinch-to-zoom, natural/regular scroll toggle, toggleable click buttons, and pop-out multilingual mobile keyboard).
 - **Custom layouts:** User-defined `.toml` / `.json` action buttons, colors, sizes, and key combinations (`--config`).
-- **Event-driven sync:** SSE event stream (`/<token>/api/events`), smart desktop change watcher, and dirty-flag/ETag preview cache so screenshots are only captured when slides or active windows change.
+- **Event-driven sync & discovery:** Fullscreen-preserving SPA (`/` ↔ `/admin`), SSE event stream (`/<token>/api/events`), zero-wakeup idle desktop watcher, dirty-flag/ETag preview cache, per-client bounded WebSocket preview queues, and zero-dependency `slider.local` mDNS discovery.
 - **Dependency discipline:** Prefer the Python 3.11+ standard library (`dependencies = []` in `pyproject.toml`); only add third-party runtime dependencies when clearly justified, keeping optional extras (`[qr]`, `[preview]`, `[tray]`) and dev tools graceful when absent.
-- **Security & firewall invariants:** Constant-time token verification (`secrets.compare_digest`), optional first-IP lock (`--no-ip-lock` disables), dedicated Admin Console (`/<token>/admin`) in `first` or `password` mode, strict response headers (`no-store`, `nosniff`, `no-referrer`, CSP), session-scoped temporary firewall rules only (no `--permanent`), and silent OpenSnitch-friendly network detection.
+- **Security & firewall invariants:** Constant-time token verification (`secrets.compare_digest`), optional first-IP lock with `HttpOnly` roaming cookies (`--no-ip-lock` disables), dedicated Admin Console (`/<token>/admin`) in `first` or `password` mode, strict response headers (`no-store`, `nosniff`, `no-referrer`, CSP), session-scoped temporary firewall rules only (no `--permanent`), and silent OpenSnitch-friendly network detection.
 
 ## Brand Commitments
 
