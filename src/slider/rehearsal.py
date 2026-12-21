@@ -12,6 +12,9 @@ from typing import Any
 MAX_TIMELINE_ENTRIES = 500
 MIN_TARGET_MINUTES = 0.5
 MAX_TARGET_MINUTES = 360.0
+DEFAULT_WRAP_UP_SECONDS = 60.0
+MIN_SLIDE_WARN_SECONDS = 10.0
+MAX_SLIDE_WARN_SECONDS = 3600.0
 
 
 def _csv_safe_cell(text: str) -> str:
@@ -37,6 +40,10 @@ class RehearsalTracker:
         self._clock = clock
         self._enabled = bool(enabled)
         self._target_minutes = self._validate_target(target_minutes)
+        self._slide_warn_seconds: float | None = None
+        self._wrap_up_seconds: float = DEFAULT_WRAP_UP_SECONDS
+        self._freeze_during_qa: bool = False
+        self._qa_frozen: bool = False
         self._running = bool(enabled)
         self._paused = False
         self._current_slide = max(1, int(initial_slide))
@@ -45,6 +52,19 @@ class RehearsalTracker:
         self._slide_visits: dict[int, int] = {self._current_slide: 1} if self._running else {}
         self._slide_titles: dict[int, str] = {}
         self._timeline: list[dict[str, Any]] = []
+
+    @staticmethod
+    def _validate_slide_warn(seconds: float | None) -> float | None:
+        if seconds is None:
+            return None
+        if isinstance(seconds, bool) or not isinstance(seconds, int | float):
+            raise ValueError("slide_warn_seconds must be a positive number")
+        val = float(seconds)
+        if not (MIN_SLIDE_WARN_SECONDS <= val <= MAX_SLIDE_WARN_SECONDS):
+            raise ValueError(
+                f"slide_warn_seconds must be between {int(MIN_SLIDE_WARN_SECONDS)} and {int(MAX_SLIDE_WARN_SECONDS)}"
+            )
+        return round(val, 1)
 
     @staticmethod
     def _validate_target(minutes: float | None) -> float | None:
@@ -184,6 +204,48 @@ class RehearsalTracker:
             self._target_minutes = validated
         return self.snapshot()
 
+    def set_slide_warn_seconds(self, seconds: float | None) -> dict[str, Any]:
+        """Configure optional per-slide soft warning threshold in seconds."""
+        validated = self._validate_slide_warn(seconds)
+        with self._lock:
+            self._slide_warn_seconds = validated
+        return self.snapshot()
+
+    def set_wrap_up_seconds(self, seconds: float) -> dict[str, Any]:
+        """Configure how many seconds before target_minutes triggers the wrap-up flash."""
+        if isinstance(seconds, bool) or not isinstance(seconds, int | float):
+            raise ValueError("wrap_up_seconds must be numeric")
+        val = max(10.0, min(600.0, float(seconds)))
+        with self._lock:
+            self._wrap_up_seconds = round(val, 1)
+        return self.snapshot()
+
+    def set_freeze_during_qa(self, enabled: bool) -> dict[str, Any]:
+        """Enable or disable freezing timer accumulation while Q&A freeze is active."""
+        now = float(self._clock())
+        with self._lock:
+            self._freeze_during_qa = bool(enabled)
+            if not self._freeze_during_qa and self._qa_frozen:
+                self._qa_frozen = False
+                if self._running and not self._paused and self._slide_started_at is None:
+                    self._slide_started_at = now
+        return self.snapshot()
+
+    def set_qa_frozen(self, frozen: bool) -> dict[str, Any]:
+        """Freeze or unfreeze timer accumulation during Q&A without altering manual pause."""
+        now = float(self._clock())
+        with self._lock:
+            want_freeze = bool(frozen) and self._freeze_during_qa
+            if want_freeze and not self._qa_frozen:
+                self._commit_active_segment_locked(now)
+                self._qa_frozen = True
+                self._slide_started_at = None
+            elif not want_freeze and self._qa_frozen:
+                self._qa_frozen = False
+                if self._running and not self._paused:
+                    self._slide_started_at = now
+        return self.snapshot()
+
     def on_slide_change(self, slide_num: int, *, title: str = "") -> bool:
         """Record a slide transition if rehearsal timing is active; return True if updated."""
         target = max(1, int(slide_num))
@@ -250,7 +312,12 @@ class RehearsalTracker:
             visits = dict(self._slide_visits)
             titles = dict(self._slide_titles)
             live_seg = 0.0
-            if self._running and not self._paused and self._slide_started_at is not None:
+            if (
+                self._running
+                and not self._paused
+                and not self._qa_frozen
+                and self._slide_started_at is not None
+            ):
                 live_seg = max(0.0, now - self._slide_started_at)
                 times[self._current_slide] = times.get(self._current_slide, 0.0) + live_seg
             elapsed_s = sum(times.values())
@@ -258,6 +325,10 @@ class RehearsalTracker:
             cur_slide_total = times.get(cur_slide, 0.0)
             target_min = self._target_minutes
             target_s = (target_min * 60.0) if target_min is not None else None
+            slide_warn_s = self._slide_warn_seconds
+            wrap_up_s = self._wrap_up_seconds
+            freeze_during_qa = self._freeze_during_qa
+            qa_frozen = self._qa_frozen
             enabled = self._enabled
             running = self._running
             paused = self._paused
@@ -286,13 +357,33 @@ class RehearsalTracker:
             total_slides=total_slides,
             target_s=target_s,
         )
+        remaining_s = round(target_s - elapsed_s, 1) if target_s is not None else None
+        overtime_s = round(max(0.0, elapsed_s - target_s), 1) if target_s is not None else 0.0
+        is_overtime = bool(target_s is not None and elapsed_s > target_s)
+        wrap_up = bool(
+            running
+            and not paused
+            and not qa_frozen
+            and target_s is not None
+            and (0.0 <= (target_s - elapsed_s) <= wrap_up_s or is_overtime)
+        )
+        slide_over_warn = bool(slide_warn_s is not None and cur_slide_total >= slide_warn_s)
         return {
             "enabled": enabled,
             "running": running,
             "paused": paused,
+            "freeze_during_qa": freeze_during_qa,
+            "qa_frozen": qa_frozen,
             "current_slide": cur_slide,
             "total_slides": total_slides,
             "elapsed_s": round(elapsed_s, 1),
+            "remaining_s": remaining_s,
+            "overtime_s": overtime_s,
+            "is_overtime": is_overtime,
+            "wrap_up": wrap_up,
+            "wrap_up_seconds": wrap_up_s,
+            "slide_warn_seconds": slide_warn_s,
+            "slide_over_warn": slide_over_warn,
             "current_slide_elapsed_s": round(cur_slide_total, 1),
             "current_segment_s": round(live_seg, 1),
             "target_minutes": target_min,

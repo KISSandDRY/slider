@@ -15,6 +15,81 @@ if TYPE_CHECKING:
     from .server import RemoteRequestHandler
 
 
+def _get_admin_invite(handler: RemoteRequestHandler, query: str, *, send_body: bool) -> None:
+    state = handler.server.state
+    invite_url = state.invite_url
+    if not invite_url:
+        scheme = "https" if handler.server.is_tls else "http"
+        host_hdr = (handler.headers.get("Host") or "").strip() or (
+            f"127.0.0.1:{handler.server.server_address[1]}"
+        )
+        invite_url = f"{scheme}://{host_hdr}/{state.config.token}/"
+    base_url = invite_url.rstrip("/")
+    presets = {
+        "presenter": f"{base_url}/",
+        "qa": f"{base_url}/qa",
+        "confidence": f"{base_url}/confidence",
+        "captions": f"{base_url}/captions",
+    }
+    codes = state.get_role_invite_codes()
+    role_links = {
+        "presenter": f"{base_url}/join/{codes['presenter']}",
+        "moderator": f"{base_url}/join/{codes['moderator']}",
+        "viewer": f"{base_url}/join/{codes['viewer']}",
+    }
+    qs = parse_qs(query)
+    req_preset = qs.get("preset", [""])[0].strip().lower()
+    req_role = qs.get("role", [""])[0].strip().lower()
+    selected_url = invite_url
+    if req_role in role_links:
+        selected_url = role_links[req_role]
+    elif req_preset in presets:
+        selected_url = presets[req_preset]
+    qr_svg = ""
+    try:
+        qr_svg = format_qr_svg(encode_qr_matrix(selected_url))
+    except ValueError:
+        qr_svg = ""
+    handler._send_json(
+        HTTPStatus.OK,
+        {
+            "ok": True,
+            "url": selected_url,
+            "base_url": invite_url,
+            "presets": presets,
+            "role_links": role_links,
+            "mdns_url": state.mdns_url,
+            "tls_sha256": state.tls_sha256,
+            "is_tls": bool(handler.server.is_tls),
+            "qr_svg": qr_svg,
+            "lock_ip": state.config.lock_ip,
+            "hotspot": state.hotspot_info,
+        },
+        send_body=send_body,
+    )
+
+
+def _get_admin_logs(handler: RemoteRequestHandler, query: str, *, send_body: bool) -> None:
+    qs = parse_qs(query)
+
+    def _qs_int(key: str, default: int) -> int:
+        try:
+            return int(qs.get(key, [str(default)])[0])
+        except ValueError:
+            return default
+
+    from_start = qs.get("from_start", ["0"])[0].strip().lower() in ("1", "true", "yes")
+    page = handler.server.state.log_buffer.snapshot_page(
+        since=_qs_int("since", 0),
+        before=_qs_int("before", 0),
+        from_start=from_start,
+        min_level=qs.get("level", ["ALL"])[0],
+        query=qs.get("q", [""])[0],
+        limit=_qs_int("limit", 250),
+    )
+    handler._send_json(HTTPStatus.OK, {"ok": True, **page}, send_body=send_body)
+
+
 def handle_admin_get(
     handler: RemoteRequestHandler,
     subpath: list[str],
@@ -34,35 +109,7 @@ def handle_admin_get(
     if subpath == ["api", "admin", "logs"]:
         if not handler._require_admin(send_body=send_body):
             return True
-        qs = parse_qs(query)
-        try:
-            since = int(qs.get("since", ["0"])[0])
-        except ValueError:
-            since = 0
-        try:
-            before = int(qs.get("before", ["0"])[0])
-        except ValueError:
-            before = 0
-        try:
-            limit = int(qs.get("limit", ["250"])[0])
-        except ValueError:
-            limit = 250
-        from_start = qs.get("from_start", ["0"])[0].strip().lower() in ("1", "true", "yes")
-        level = qs.get("level", ["ALL"])[0]
-        query_text = qs.get("q", [""])[0]
-        page = state.log_buffer.snapshot_page(
-            since=since,
-            before=before,
-            from_start=from_start,
-            min_level=level,
-            query=query_text,
-            limit=limit,
-        )
-        handler._send_json(
-            HTTPStatus.OK,
-            {"ok": True, **page},
-            send_body=send_body,
-        )
+        _get_admin_logs(handler, query, send_body=send_body)
         return True
 
     if subpath == ["api", "admin", "logs", "export"]:
@@ -94,35 +141,30 @@ def handle_admin_get(
         )
         return True
 
+    if subpath == ["api", "admin", "telemetry"]:
+        if not handler._require_admin(send_body=send_body):
+            return True
+        handler._send_json(
+            HTTPStatus.OK,
+            {"ok": True, "telemetry": state.get_telemetry_snapshot()},
+            send_body=send_body,
+        )
+        return True
+
+    if subpath == ["api", "admin", "privacy"]:
+        if not handler._require_admin(send_body=send_body):
+            return True
+        handler._send_json(
+            HTTPStatus.OK,
+            {"ok": True, "privacy_guard": state.privacy_guard.status_dict()},
+            send_body=send_body,
+        )
+        return True
+
     if subpath == ["api", "admin", "invite"]:
         if not handler._require_admin(send_body=send_body):
             return True
-        invite_url = state.invite_url
-        if not invite_url:
-            scheme = "https" if handler.server.is_tls else "http"
-            host_hdr = (handler.headers.get("Host") or "").strip() or (
-                f"127.0.0.1:{handler.server.server_address[1]}"
-            )
-            invite_url = f"{scheme}://{host_hdr}/{state.config.token}/"
-        qr_svg = ""
-        try:
-            qr_svg = format_qr_svg(encode_qr_matrix(invite_url))
-        except ValueError:
-            qr_svg = ""
-        handler._send_json(
-            HTTPStatus.OK,
-            {
-                "ok": True,
-                "url": invite_url,
-                "mdns_url": state.mdns_url,
-                "tls_sha256": state.tls_sha256,
-                "is_tls": bool(handler.server.is_tls),
-                "qr_svg": qr_svg,
-                "lock_ip": state.config.lock_ip,
-                "hotspot": state.hotspot_info,
-            },
-            send_body=send_body,
-        )
+        _get_admin_invite(handler, query, send_body=send_body)
         return True
 
     return False
@@ -276,7 +318,9 @@ def _post_transfer_direct(handler: RemoteRequestHandler, _client_ip: str) -> Non
     _send_admin_mutation(handler, _do_transfer)
 
 
-def _post_client_flag(handler: RemoteRequestHandler, action_kind: str) -> None:
+def _post_client_flag(
+    handler: RemoteRequestHandler, action_kind: str, *, include_admin_state: bool = True
+) -> None:
     field_name = "banned" if action_kind == "ban" else "muted"
     body = _parse_json_fields(
         handler,
@@ -285,15 +329,30 @@ def _post_client_flag(handler: RemoteRequestHandler, action_kind: str) -> None:
     )
     if body is None:
         return
+    raw_dur = body.get("duration_s")
+    duration_s: float | None = None
+    if raw_dur is not None:
+        if isinstance(raw_dur, bool) or not isinstance(raw_dur, int | float):
+            handler._send_json(
+                HTTPStatus.BAD_REQUEST, {"ok": False, "error": "'duration_s' must be numeric"}
+            )
+            return
+        duration_s = float(raw_dur)
     state = handler.server.state
     target_ip = str(body["ip"])
     flag_val = bool(body[field_name])
-    _send_admin_mutation(
-        handler,
-        (lambda: state.set_client_banned(target_ip, flag_val))
-        if action_kind == "ban"
-        else (lambda: state.set_client_muted(target_ip, flag_val)),
-    )
+    try:
+        if action_kind == "ban":
+            state.set_client_banned(target_ip, flag_val, duration_s=duration_s)
+        else:
+            state.set_client_muted(target_ip, flag_val, duration_s=duration_s)
+    except ValueError as exc:
+        handler._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+        return
+    payload: dict[str, Any] = {"ok": True}
+    if include_admin_state:
+        payload["state"] = state.get_admin_snapshot()
+    handler._send_json(HTTPStatus.OK, payload)
 
 
 def _post_bool_or_str_setting(
@@ -315,55 +374,122 @@ def _post_bool_or_str_setting(
         _send_admin_mutation(handler, lambda: apply_fn(val))
 
 
-def _post_qa_admin(handler: RemoteRequestHandler, sub_action: str) -> None:
+def _send_qa_mod_response(
+    handler: RemoteRequestHandler, payload: dict[str, Any], *, is_admin: bool
+) -> None:
+    if is_admin:
+        payload["state"] = handler.server.state.get_admin_snapshot()
+    handler._send_json(HTTPStatus.OK, payload)
+
+
+def _post_qa_merge_or_update(
+    handler: RemoteRequestHandler,
+    sub_action: str,
+    *,
+    is_admin: bool,
+    client_ip: str,
+) -> None:
     state = handler.server.state
-    if sub_action == "toggle":
-        _post_bool_or_str_setting(
-            handler,
-            field="enabled",
-            field_type=bool,
-            error_hint='Expected JSON {"enabled": bool}',
-            apply_fn=lambda v: state.set_qa_enabled(bool(v)),
-            result_key="qa",
-        )
-        return
-    if sub_action == "moderation":
-        _post_bool_or_str_setting(
-            handler,
-            field="enabled",
-            field_type=bool,
-            error_hint='Expected JSON {"enabled": bool}',
-            apply_fn=lambda v: state.set_qa_moderation(bool(v)),
-            result_key="qa",
-        )
-        return
-    if sub_action == "update":
+    if sub_action == "merge":
         body = _parse_json_fields(
             handler,
-            {"id": str, "action": str},
-            error_hint='Expected JSON {"id": str, "action": "approve|decline|star|unstar|answer|reopen|dismiss"}',
+            {"source_id": str, "target_id": str},
+            error_hint='Expected JSON {"source_id": str, "target_id": str}',
         )
         if body is None:
             return
         try:
-            qa_snap = state.moderate_qa_question(str(body["id"]), action=str(body["action"]))
+            qa_snap = state.merge_qa_questions(
+                str(body["source_id"]), str(body["target_id"]), is_admin=is_admin
+            )
         except KeyError as exc:
             handler._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": str(exc)})
             return
         except ValueError as exc:
             handler._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
             return
-        handler._send_json(
-            HTTPStatus.OK, {"ok": True, "qa": qa_snap, "state": state.get_admin_snapshot()}
+        _send_qa_mod_response(handler, {"ok": True, "qa": qa_snap}, is_admin=is_admin)
+        return
+    body = _parse_json_fields(
+        handler,
+        {"id": str, "action": str},
+        error_hint='Expected JSON {"id": str, "action": "approve|decline|star|unstar|answer|reopen|dismiss"}',
+    )
+    if body is None:
+        return
+    try:
+        qa_snap = state.moderate_qa_question(
+            str(body["id"]),
+            action=str(body["action"]),
+            jump_slide=bool(body.get("jump_slide", False)),
+            client_ip=client_ip,
+            user_agent=handler.headers.get("User-Agent", ""),
+            is_admin=is_admin,
         )
+    except KeyError as exc:
+        handler._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": str(exc)})
+        return
+    except ValueError as exc:
+        handler._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+        return
+    _send_qa_mod_response(handler, {"ok": True, "qa": qa_snap}, is_admin=is_admin)
+
+
+def _post_qa_admin(
+    handler: RemoteRequestHandler,
+    sub_action: str,
+    *,
+    is_admin: bool = True,
+    client_ip: str = "unknown",
+) -> None:
+    state = handler.server.state
+    if sub_action in ("toggle", "moderation"):
+        if not is_admin:
+            handler._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Admin access required."})
+            return
+        apply_fn = (
+            (lambda v: state.set_qa_enabled(bool(v)))
+            if sub_action == "toggle"
+            else (lambda v: state.set_qa_moderation(bool(v)))
+        )
+        _post_bool_or_str_setting(
+            handler,
+            field="enabled",
+            field_type=bool,
+            error_hint='Expected JSON {"enabled": bool}',
+            apply_fn=apply_fn,
+            result_key="qa",
+        )
+        return
+    if sub_action == "anonymous":
+        body = _parse_json_fields(
+            handler, {"enabled": bool}, error_hint='Expected JSON {"enabled": bool}'
+        )
+        if body is not None:
+            qa_snap = state.set_qa_anonymous_to_moderators(bool(body["enabled"]))
+            _send_qa_mod_response(handler, {"ok": True, "qa": qa_snap}, is_admin=is_admin)
+        return
+    if sub_action in ("merge", "update"):
+        _post_qa_merge_or_update(handler, sub_action, is_admin=is_admin, client_ip=client_ip)
         return
     if sub_action == "clear":
         body = handler._read_json_body() or {}
-        answered_only = bool(body.get("answered_only", False))
-        res = state.clear_qa_questions(answered_only=answered_only)
-        handler._send_json(HTTPStatus.OK, {"ok": True, **res, "state": state.get_admin_snapshot()})
+        res = state.clear_qa_questions(answered_only=bool(body.get("answered_only", False)))
+        _send_qa_mod_response(handler, {"ok": True, **res}, is_admin=is_admin)
         return
     handler._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Unknown admin Q&A endpoint"})
+
+
+def _parse_optional_numeric(body: dict[str, Any], key: str) -> tuple[bool, float | None, bool]:
+    """Return ``(present, value, valid)`` for an optional float/null field."""
+    if key not in body:
+        return False, None, True
+    raw = body.get(key)
+    if raw is None:
+        return True, None, True
+    if isinstance(raw, bool) or not isinstance(raw, int | float):
+        return True, None, False
+    return True, float(raw), True
 
 
 def _post_rehearsal_admin(handler: RemoteRequestHandler) -> None:
@@ -373,18 +499,17 @@ def _post_rehearsal_admin(handler: RemoteRequestHandler) -> None:
             HTTPStatus.BAD_REQUEST, {"ok": False, "error": 'Expected JSON {"action": str}'}
         )
         return
-    has_target = "target_minutes" in body
-    raw_target = body.get("target_minutes")
-    if has_target and raw_target is not None:
-        if isinstance(raw_target, bool) or not isinstance(raw_target, int | float):
-            handler._send_json(
-                HTTPStatus.BAD_REQUEST,
-                {"ok": False, "error": "'target_minutes' must be numeric or null"},
-            )
-            return
-        target_val: float | None = float(raw_target)
-    else:
-        target_val = None
+    has_target, target_val, ok_t = _parse_optional_numeric(body, "target_minutes")
+    has_warn, warn_val, ok_w = _parse_optional_numeric(body, "slide_warn_seconds")
+    _has_wu, wrap_val, ok_wu = _parse_optional_numeric(body, "wrap_up_seconds")
+    if not (ok_t and ok_w and ok_wu):
+        handler._send_json(
+            HTTPStatus.BAD_REQUEST,
+            {"ok": False, "error": "Timer thresholds must be numeric or null"},
+        )
+        return
+    freeze_qa = body.get("freeze_during_qa") if isinstance(body.get("freeze_during_qa"), bool) else None
+    qa_frozen = body.get("qa_frozen") if isinstance(body.get("qa_frozen"), bool) else None
     state = handler.server.state
     _send_admin_mutation(
         handler,
@@ -393,6 +518,11 @@ def _post_rehearsal_admin(handler: RemoteRequestHandler) -> None:
                 str(body["action"]),
                 target_minutes=target_val,
                 has_target=has_target,
+                slide_warn_seconds=warn_val,
+                has_slide_warn=has_warn,
+                wrap_up_seconds=wrap_val,
+                freeze_during_qa=freeze_qa,
+                qa_frozen=qa_frozen,
             )
         },
     )
@@ -405,9 +535,14 @@ _PUBLIC_ADMIN_POST: dict[tuple[str, ...], Callable[[RemoteRequestHandler, str], 
 }
 
 
-def _post_clients_admin(handler: RemoteRequestHandler, sub_action: str) -> None:
+def _post_clients_admin(
+    handler: RemoteRequestHandler, sub_action: str, *, is_admin: bool = True
+) -> None:
     state = handler.server.state
     if sub_action == "mute-all":
+        if not is_admin:
+            handler._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Admin access required."})
+            return
         _post_bool_or_str_setting(
             handler,
             field="muted",
@@ -417,9 +552,39 @@ def _post_clients_admin(handler: RemoteRequestHandler, sub_action: str) -> None:
         )
         return
     if sub_action in ("ban", "mute"):
-        _post_client_flag(handler, sub_action)
+        _post_client_flag(handler, sub_action, include_admin_state=is_admin)
+        return
+    if sub_action == "role":
+        if not is_admin:
+            handler._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Admin access required."})
+            return
+        body = _parse_json_fields(
+            handler,
+            {"ip": str, "role": str},
+            error_hint='Expected JSON {"ip": str, "role": "moderator|presenter|viewer"}',
+        )
+        if body is not None:
+            target_ip = str(body["ip"])
+            role_val = str(body["role"])
+            _send_admin_mutation(handler, lambda: {"role": state.set_client_role(target_ip, role_val)})
+        return
+    if sub_action == "moderator-delegation":
+        if not is_admin:
+            handler._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Admin access required."})
+            return
+        _post_bool_or_str_setting(
+            handler,
+            field="enabled",
+            field_type=bool,
+            error_hint='Expected JSON {"enabled": bool}',
+            apply_fn=lambda v: state.set_moderator_delegation(bool(v)),
+            result_key="moderator_can_moderate_clients",
+        )
         return
     if sub_action == "viewer":
+        if not is_admin:
+            handler._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Admin access required."})
+            return
         body = _parse_json_fields(
             handler,
             {"ip": str, "viewer": bool},
@@ -434,12 +599,22 @@ def _post_clients_admin(handler: RemoteRequestHandler, sub_action: str) -> None:
         body = _parse_json_fields(handler, {"ip": str}, error_hint='Expected JSON {"ip": str}')
         if body is not None:
             target_ip = str(body["ip"])
-            _send_admin_mutation(handler, lambda: state.kick_client(target_ip))
+            try:
+                state.kick_client(target_ip)
+            except ValueError as exc:
+                handler._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+            payload: dict[str, Any] = {"ok": True}
+            if is_admin:
+                payload["state"] = state.get_admin_snapshot()
+            handler._send_json(HTTPStatus.OK, payload)
         return
     handler._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Unknown admin client endpoint"})
 
 
-def _post_annotations_clear_client(handler: RemoteRequestHandler, _client_ip: str) -> None:
+def _post_annotations_clear_client(
+    handler: RemoteRequestHandler, _client_ip: str, *, is_admin: bool = True
+) -> None:
     body = handler._read_json_body()
     if body is None:
         handler._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON payload"})
@@ -447,10 +622,15 @@ def _post_annotations_clear_client(handler: RemoteRequestHandler, _client_ip: st
     clear_all = bool(body.get("all", False))
     target_ip = str(body.get("ip") or "")
     state = handler.server.state
-    _send_admin_mutation(
-        handler,
-        lambda: {"removed": state.clear_client_annotations(target_ip, clear_all=clear_all)},
-    )
+    try:
+        removed = state.clear_client_annotations(target_ip, clear_all=clear_all)
+    except ValueError as exc:
+        handler._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+        return
+    payload: dict[str, Any] = {"ok": True, "removed": removed}
+    if is_admin:
+        payload["state"] = state.get_admin_snapshot()
+    handler._send_json(HTTPStatus.OK, payload)
 
 
 def _post_simple_admin_route(
@@ -521,6 +701,35 @@ def _post_simple_admin_route(
             apply_fn=lambda v: state.set_target_monitor(str(v)),
             result_key="selected_monitor",
         )
+    elif key == ("reactions", "toggle"):
+        _post_bool_or_str_setting(
+            handler,
+            field="enabled",
+            field_type=bool,
+            error_hint='Expected JSON {"enabled": bool}',
+            apply_fn=lambda v: state.set_reactions_enabled(bool(v)),
+            result_key="reactions",
+        )
+    elif key == ("mdns", "toggle"):
+        _post_bool_or_str_setting(
+            handler,
+            field="enabled",
+            field_type=bool,
+            error_hint='Expected JSON {"enabled": bool}',
+            apply_fn=lambda v: state.toggle_mdns(bool(v)),
+            result_key="mdns",
+        )
+    elif key == ("privacy",):
+        body = handler._read_json_body()
+        if body is None:
+            handler._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON payload"})
+            return True
+        mute_audio = body.get("mute_audio") if isinstance(body.get("mute_audio"), bool) else None
+        dnd = body.get("dnd") if isinstance(body.get("dnd"), bool) else None
+        _send_admin_mutation(
+            handler,
+            lambda: {"privacy_guard": state.set_privacy_guardrails(mute_audio=mute_audio, dnd=dnd)},
+        )
     elif key == ("mode",):
         _post_bool_or_str_setting(
             handler,
@@ -535,12 +744,49 @@ def _post_simple_admin_route(
     return True
 
 
+def _try_moderator_admin_post(
+    handler: RemoteRequestHandler, key: tuple[str, ...], client_ip: str
+) -> bool:
+    """Allow delegated Moderator actions without granting server/role/token admin access."""
+    state = handler.server.state
+    cookie_hdr = handler.headers.get("Cookie", "")
+    ctl_hdr = handler.headers.get("X-Slider-Ctl", "")
+    is_admin = state.is_admin_request(client_ip, cookie_hdr, ctl_hdr)
+    if is_admin:
+        return False
+    if key == ("annotations", "clear-client") and state.is_moderator_or_admin_request(
+        client_ip, cookie_hdr, ctl_hdr
+    ):
+        _post_annotations_clear_client(handler, client_ip, is_admin=False)
+        return True
+    if (
+        len(key) == 2
+        and key[0] == "qa"
+        and key[1] in ("update", "merge", "clear", "anonymous")
+        and state.is_moderator_or_admin_request(client_ip, cookie_hdr, ctl_hdr)
+    ):
+        _post_qa_admin(handler, key[1], is_admin=False, client_ip=client_ip)
+        return True
+    if (
+        len(key) == 2
+        and key[0] == "clients"
+        and key[1] in ("mute", "ban", "kick")
+        and state.can_moderate_clients_request(client_ip, cookie_hdr, ctl_hdr)
+    ):
+        _post_clients_admin(handler, key[1], is_admin=False)
+        return True
+    return False
+
+
 def handle_admin_post(handler: RemoteRequestHandler, tail: list[str], client_ip: str) -> None:
     """Handle ``/api/admin/*`` POST endpoints."""
     key = tuple(tail)
     public_handler = _PUBLIC_ADMIN_POST.get(key)
     if public_handler is not None:
         public_handler(handler, client_ip)
+        return
+
+    if _try_moderator_admin_post(handler, key, client_ip):
         return
 
     if not handler._require_admin():
@@ -550,7 +796,7 @@ def handle_admin_post(handler: RemoteRequestHandler, tail: list[str], client_ip:
         return
     state = handler.server.state
     if key == ("annotations", "clear-client"):
-        _post_annotations_clear_client(handler, client_ip)
+        _post_annotations_clear_client(handler, client_ip, is_admin=True)
     elif key == ("trust",):
         _post_trust(handler, client_ip)
     elif key == ("transfer", "request"):
@@ -568,9 +814,9 @@ def handle_admin_post(handler: RemoteRequestHandler, tail: list[str], client_ip:
     elif key == ("transfer",):
         _post_transfer_direct(handler, client_ip)
     elif len(key) == 2 and key[0] == "clients":
-        _post_clients_admin(handler, key[1])
+        _post_clients_admin(handler, key[1], is_admin=True)
     elif len(key) == 2 and key[0] == "qa":
-        _post_qa_admin(handler, key[1])
+        _post_qa_admin(handler, key[1], is_admin=True, client_ip=client_ip)
     elif key == ("rehearsal",):
         _post_rehearsal_admin(handler)
     else:

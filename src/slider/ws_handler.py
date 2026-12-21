@@ -71,6 +71,8 @@ def _dispatch_ws_annotation(
                 x=msg.get("x"),
                 y=msg.get("y"),
                 color=msg.get("color") if isinstance(msg.get("color"), str) else None,
+                size=msg.get("size"),
+                trail_ms=msg.get("trail_ms"),
                 client_ip=client_ip,
             )
             return True
@@ -169,7 +171,17 @@ def dispatch_ws_message(
                 send_json({"t": "err", "error": str(exc)})
             return
         if kind == "ping":
-            send_json({"t": "pong", "protocol_version": 2, "epoch": state.boot_epoch})
+            raw_rtt = msg.get("rtt_ms")
+            if (
+                raw_rtt is not None
+                and not isinstance(raw_rtt, bool)
+                and isinstance(raw_rtt, int | float)
+            ):
+                state.telemetry.record_rtt(float(raw_rtt), transport="ws")
+            pong: dict[str, Any] = {"t": "pong", "protocol_version": 2, "epoch": state.boot_epoch}
+            if "ts" in msg and not isinstance(msg["ts"], bool) and isinstance(msg["ts"], int | float):
+                pong["ts"] = msg["ts"]
+            send_json(pong)
             return
     except BackendError as exc:
         send_json({"t": "err", "error": str(exc)})

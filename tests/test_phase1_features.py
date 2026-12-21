@@ -342,9 +342,9 @@ class Phase1HttpIntegrationTests(ServerTestBase):
         self.assertTrue(self.server.state.is_client_muted("198.51.100.20"))
         self.assertFalse(self.server.state.can_client_paint("198.51.100.20"))
 
-        # Promote second client to regular member: still cannot paint while client_paint_enabled=False
+        # Promote second client to presenter: still cannot paint while client_paint_enabled=False
         self.server.state.set_client_viewer("198.51.100.20", False)
-        self.assertEqual(self.server.state.get_client_role("198.51.100.20"), "client")
+        self.assertEqual(self.server.state.get_client_role("198.51.100.20"), "presenter")
         self.assertFalse(self.server.state.can_client_paint("198.51.100.20"))
         with self.assertRaises(PermissionError):
             self.server.state.handle_annotation_action(

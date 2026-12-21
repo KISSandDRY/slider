@@ -16,6 +16,11 @@ MAX_SLIDES_STORED = 80
 MAX_TOTAL_POINTS = 50_000
 MAX_BATCH_POINTS = 128
 LASER_IDLE_TIMEOUT_S = 1.5
+MAX_LASER_TRAIL_POINTS = 16
+MAX_LASER_TRAIL_MS = 900
+DEFAULT_LASER_TRAIL_MS = 350
+DEFAULT_LASER_SIZE = 1.0
+MAX_ACTIVE_LASERS = 8
 VALID_TOOLS = frozenset({"pen", "highlighter"})
 DEFAULT_PEN_COLOR = "#ef4444"
 DEFAULT_HIGHLIGHTER_COLOR = "#facc15"
@@ -93,8 +98,12 @@ class AnnotationState:
             "x": 0.5,
             "y": 0.5,
             "color": DEFAULT_LASER_COLOR,
+            "size": DEFAULT_LASER_SIZE,
+            "trail_ms": DEFAULT_LASER_TRAIL_MS,
+            "trail": [],
             "updated_at": 0.0,
         }
+        self._lasers_by_client: dict[str, dict[str, Any]] = {}
         self._version = 0
         self._strokes_version = 0
         self._total_points = 0
@@ -150,18 +159,79 @@ class AnnotationState:
             if not cur_strokes:
                 self._slides.pop(protect_key, None)
 
-    def _laser_public_locked(self) -> dict[str, Any]:
-        now = float(self._clock())
-        active = bool(self._laser["active"])
-        if active and (now - float(self._laser["updated_at"])) > LASER_IDLE_TIMEOUT_S:
-            self._laser["active"] = False
+    @staticmethod
+    def _normalize_laser_size(raw: Any) -> float:
+        if isinstance(raw, str):
+            preset = {"small": 0.7, "medium": 1.0, "large": 1.5}.get(raw.strip().lower())
+            if preset is not None:
+                return preset
+        if isinstance(raw, bool) or not isinstance(raw, int | float):
+            return DEFAULT_LASER_SIZE
+        val = float(raw)
+        if not math.isfinite(val):
+            return DEFAULT_LASER_SIZE
+        return min(2.2, max(0.5, round(val, 2)))
+
+    @staticmethod
+    def _normalize_trail_ms(raw: Any) -> int:
+        if isinstance(raw, bool):
+            return DEFAULT_LASER_TRAIL_MS if raw else 0
+        if not isinstance(raw, int | float):
+            return DEFAULT_LASER_TRAIL_MS
+        val = float(raw)
+        if not math.isfinite(val):
+            return DEFAULT_LASER_TRAIL_MS
+        return max(0, min(MAX_LASER_TRAIL_MS, round(val)))
+
+    @staticmethod
+    def _serialize_laser_entry(entry: dict[str, Any], now: float) -> dict[str, Any]:
+        active = bool(entry["active"])
+        if active and (now - float(entry["updated_at"])) > LASER_IDLE_TIMEOUT_S:
+            entry["active"] = False
             active = False
+        trail_ms = int(entry.get("trail_ms", DEFAULT_LASER_TRAIL_MS))
+        trail_s = trail_ms / 1000.0
+        raw_trail: list[tuple[float, float, float]] = entry.get("trail", [])
+        live_trail: list[list[float]] = []
+        if active and trail_s > 0.0 and raw_trail:
+            kept: list[tuple[float, float, float]] = []
+            for tx, ty, ts in raw_trail:
+                age = now - ts
+                if 0.0 <= age <= trail_s:
+                    kept.append((tx, ty, ts))
+                    alpha = max(0.05, round(1.0 - (age / trail_s), 3))
+                    live_trail.append([tx, ty, alpha])
+            entry["trail"] = kept[-MAX_LASER_TRAIL_POINTS:]
+        elif not active:
+            entry["trail"] = []
         return {
             "active": active,
-            "x": float(self._laser["x"]),
-            "y": float(self._laser["y"]),
-            "color": str(self._laser["color"]),
+            "x": float(entry["x"]),
+            "y": float(entry["y"]),
+            "color": str(entry["color"]),
+            "size": float(entry.get("size", DEFAULT_LASER_SIZE)),
+            "trail_ms": trail_ms,
+            "trail": live_trail,
+            "client_id": str(entry.get("client_id", "")),
         }
+
+    def _laser_public_locked(self) -> dict[str, Any]:
+        now = float(self._clock())
+        return self._serialize_laser_entry(self._laser, now)
+
+    def _all_lasers_public_locked(self) -> list[dict[str, Any]]:
+        now = float(self._clock())
+        out: list[dict[str, Any]] = []
+        stale: list[str] = []
+        for cid, entry in self._lasers_by_client.items():
+            ser = self._serialize_laser_entry(entry, now)
+            if ser["active"]:
+                out.append(ser)
+            else:
+                stale.append(cid)
+        for cid in stale:
+            self._lasers_by_client.pop(cid, None)
+        return out
 
     def set_active_slide(self, slide_key: str) -> bool:
         """Switch active slide key (per-slide ink persists per key). Returns True on change."""
@@ -394,10 +464,14 @@ class AnnotationState:
     def clear_all(self) -> bool:
         """Clear all strokes across all slides and hide any active laser dot."""
         with self._lock:
-            had_anything = bool(self._slides) or bool(self._laser["active"])
+            had_anything = (
+                bool(self._slides) or bool(self._laser["active"]) or bool(self._lasers_by_client)
+            )
             self._slides.clear()
             self._total_points = 0
             self._laser["active"] = False
+            self._laser["trail"] = []
+            self._lasers_by_client.clear()
             if had_anything:
                 self._version += 1
                 self._strokes_version += 1
@@ -410,19 +484,63 @@ class AnnotationState:
         x: float | None = None,
         y: float | None = None,
         color: str | None = None,
+        size: float | str | None = None,
+        trail_ms: int | float | bool | None = None,
+        client_id: str = "",
     ) -> dict[str, Any]:
-        """Update live visual laser pointer coordinates or deactivate it."""
+        """Update live visual laser pointer coordinates, per-user styling, and fade trail."""
+        now = float(self._clock())
+        cid = client_id.strip()[:64] if isinstance(client_id, str) else ""
         with self._lock:
-            self._laser["active"] = bool(active)
-            if x is not None:
-                self._laser["x"] = clamp_coord(x)
-            if y is not None:
-                self._laser["y"] = clamp_coord(y)
-            if color is not None:
-                self._laser["color"] = normalize_color(color, default=DEFAULT_LASER_COLOR)
-            self._laser["updated_at"] = float(self._clock()) if active else 0.0
+            entry = self._laser
+            if cid:
+                if (
+                    cid not in self._lasers_by_client
+                    and len(self._lasers_by_client) >= MAX_ACTIVE_LASERS
+                ):
+                    oldest = min(
+                        self._lasers_by_client,
+                        key=lambda k: float(self._lasers_by_client[k].get("updated_at", 0.0)),
+                    )
+                    self._lasers_by_client.pop(oldest, None)
+                entry = self._lasers_by_client.setdefault(
+                    cid,
+                    {
+                        "active": False,
+                        "x": 0.5,
+                        "y": 0.5,
+                        "color": DEFAULT_LASER_COLOR,
+                        "size": DEFAULT_LASER_SIZE,
+                        "trail_ms": DEFAULT_LASER_TRAIL_MS,
+                        "trail": [],
+                        "updated_at": 0.0,
+                        "client_id": cid,
+                    },
+                )
+            for target in (entry, self._laser) if entry is not self._laser else (self._laser,):
+                target["active"] = bool(active)
+                if x is not None:
+                    target["x"] = clamp_coord(x)
+                if y is not None:
+                    target["y"] = clamp_coord(y)
+                if color is not None:
+                    target["color"] = normalize_color(color, default=DEFAULT_LASER_COLOR)
+                if size is not None:
+                    target["size"] = self._normalize_laser_size(size)
+                if trail_ms is not None:
+                    target["trail_ms"] = self._normalize_trail_ms(trail_ms)
+                target["updated_at"] = now if active else 0.0
+                if active and target.get("trail_ms", DEFAULT_LASER_TRAIL_MS) > 0:
+                    trail_list: list[tuple[float, float, float]] = target.setdefault("trail", [])
+                    trail_list.append((float(target["x"]), float(target["y"]), now))
+                    if len(trail_list) > MAX_LASER_TRAIL_POINTS:
+                        del trail_list[:-MAX_LASER_TRAIL_POINTS]
+                elif not active:
+                    target["trail"] = []
+            if cid and not active:
+                self._lasers_by_client.pop(cid, None)
             self._version += 1
-            return self._laser_public_locked()
+            return self._serialize_laser_entry(entry, now)
 
     def has_active_content(self) -> bool:
         """Return True if the active slide has strokes or the laser pointer is live."""
@@ -454,5 +572,6 @@ class AnnotationState:
                 "strokes_version": self._strokes_version,
                 "strokes": strokes,
                 "laser": self._laser_public_locked(),
+                "lasers": self._all_lasers_public_locked(),
                 "annotated_slides": len(self._slides),
             }

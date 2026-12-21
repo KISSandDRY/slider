@@ -37,7 +37,15 @@ def encode_binary_preview_packet(frame: PreviewFrame) -> bytes:
 class _WsPreviewSender:
     """Per-client bounded async queue isolating slow WebSockets from preview broadcasts."""
 
-    __slots__ = ("_closed", "_cond", "_queue", "_send_frame", "_worker_started")
+    __slots__ = (
+        "_closed",
+        "_cond",
+        "_dropped",
+        "_queue",
+        "_send_frame",
+        "_sent",
+        "_worker_started",
+    )
 
     def __init__(self, send_frame: Callable[[int, bytes], None]) -> None:
         self._send_frame = send_frame
@@ -45,6 +53,8 @@ class _WsPreviewSender:
         self._queue: deque[bytes] = deque(maxlen=MAX_WS_PREVIEW_QUEUE)
         self._closed = False
         self._worker_started = False
+        self._dropped = 0
+        self._sent = 0
 
     def enqueue(self, packet: bytes) -> bool:
         """Queue *packet* without blocking; drop oldest pending frame when saturated."""
@@ -52,6 +62,8 @@ class _WsPreviewSender:
         with self._cond:
             if self._closed:
                 return False
+            if len(self._queue) >= MAX_WS_PREVIEW_QUEUE:
+                self._dropped += 1
             self._queue.append(packet)
             if not self._worker_started:
                 self._worker_started = True
@@ -65,6 +77,10 @@ class _WsPreviewSender:
             ).start()
         return True
 
+    def stats(self) -> tuple[int, int, int]:
+        with self._cond:
+            return len(self._queue), self._sent, self._dropped
+
     def _run(self) -> None:
         while True:
             with self._cond:
@@ -75,6 +91,8 @@ class _WsPreviewSender:
                 packet = self._queue.popleft()
             try:
                 self._send_frame(OP_BINARY, packet)
+                with self._cond:
+                    self._sent += 1
             except (OSError, ValueError):
                 with self._cond:
                     self._closed = True
@@ -91,16 +109,26 @@ class _WsPreviewSender:
 class _InlinePreviewTarget:
     """Adapter wrapping a caller-owned single-threaded preview enqueue callback (e.g. TLS WS)."""
 
-    __slots__ = ("_closed", "_enqueue")
+    __slots__ = ("_closed", "_dropped", "_enqueue", "_sent")
 
     def __init__(self, enqueue: Callable[[bytes], bool]) -> None:
         self._enqueue = enqueue
         self._closed = False
+        self._sent = 0
+        self._dropped = 0
 
     def enqueue(self, packet: bytes) -> bool:
         if self._closed:
             return False
-        return self._enqueue(packet)
+        ok = self._enqueue(packet)
+        if ok:
+            self._sent += 1
+        else:
+            self._dropped += 1
+        return ok
+
+    def stats(self) -> tuple[int, int, int]:
+        return 0, self._sent, self._dropped
 
     def close(self) -> None:
         self._closed = True
@@ -326,6 +354,32 @@ class PresenceHub:
                 with contextlib.suppress(OSError):
                     sock.shutdown(socket.SHUT_RDWR)
         return len(victims)
+
+    def queue_metrics(self) -> dict[str, int]:
+        """Return lightweight WS/SSE connection, queue depth, and dropped-frame counters."""
+        with self._ws_lock:
+            ws_count = len(self._ws_sockets)
+            sse_count = len(self._sse_clients)
+            senders = list(self._ws_frame_senders.values())
+        q_depth = 0
+        max_q = 0
+        sent = 0
+        dropped = 0
+        for sender in senders:
+            depth, s_cnt, d_cnt = sender.stats()
+            q_depth += depth
+            if depth > max_q:
+                max_q = depth
+            sent += s_cnt
+            dropped += d_cnt
+        return {
+            "ws_connections": ws_count,
+            "sse_connections": sse_count,
+            "queue_depth": q_depth,
+            "max_queue_depth": max_q,
+            "frames_sent": sent,
+            "dropped_frames": dropped,
+        }
 
     def close(self) -> None:
         with self._ws_lock:

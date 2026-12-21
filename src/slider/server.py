@@ -18,6 +18,7 @@ import socket
 import ssl
 import sys
 import threading
+import time
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -38,6 +39,7 @@ from .log_buffer import LogBufferHandler
 from .presentation import DeckError, PresentationState
 from .preview import PreviewCache
 from .qa import QaRateLimitError
+from .reactions import ReactionRateLimitError
 from .state import ServerState
 from .trust_store import TrustStore
 from .window_info import WindowInspector
@@ -60,6 +62,7 @@ STATIC_MIME_TYPES: dict[str, str] = {
     "admin.css": "text/css; charset=utf-8",
     "app.js": "application/javascript; charset=utf-8",
     "dom_utils.js": "application/javascript; charset=utf-8",
+    "i18n.js": "application/javascript; charset=utf-8",
     "fullscreen.js": "application/javascript; charset=utf-8",
     "remote_pad.js": "application/javascript; charset=utf-8",
     "presenter.js": "application/javascript; charset=utf-8",
@@ -278,7 +281,8 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         self.log_message(format, *args)
 
     def _authorize_request(self, *, send_body: bool = True) -> list[str] | None:
-        raw_path = urlsplit(self.path).path
+        parsed_url = urlsplit(self.path)
+        raw_path = parsed_url.path
         segments = [seg for seg in raw_path.split("/") if seg]
         client_ip = self.client_address[0]
         user_agent = self.headers.get("User-Agent", "")
@@ -297,12 +301,18 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             return None
         self._pending_client_cookie = ""
         cookie_hdr = self.headers.get("Cookie", "")
+        role_invite_code = ""
+        if len(segments) == 3 and segments[1] == "join":
+            role_invite_code = segments[2]
+        elif parsed_url.query:
+            role_invite_code = parse_qs(parsed_url.query).get("role_key", [""])[0]
         if not self.server.state.authorize(
             segments[0],
             client_ip,
             user_agent=user_agent,
             ctl_header=self.headers.get("X-Slider-Ctl", ""),
             cookie_header=cookie_hdr,
+            role_invite_code=role_invite_code,
         ):
             if not self.server.state.has_valid_token(segments[0]):
                 self.server.state.record_token_failure(client_ip)
@@ -591,6 +601,39 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             sub.close()
 
     def _handle_misc_api_get(self, subpath: list[str], query: str, *, send_body: bool) -> bool:
+        if subpath == ["api", "ping"]:
+            qs = parse_qs(query)
+            pad_bytes = 0
+            raw_pad = qs.get("bytes", ["0"])[0]
+            if raw_pad.isdigit():
+                pad_bytes = min(32768, max(0, int(raw_pad)))
+            payload: dict[str, Any] = {
+                "ok": True,
+                "server_ts_ms": int(time.time() * 1000),
+                "epoch": self.server.state.boot_epoch,
+                "protocol_version": 2,
+            }
+            if pad_bytes > 0:
+                payload["pad"] = "0" * pad_bytes
+            self._send_json(HTTPStatus.OK, payload, send_body=send_body)
+            return True
+        if subpath == ["api", "telemetry"]:
+            self._send_json(
+                HTTPStatus.OK,
+                {"ok": True, "telemetry": self.server.state.get_telemetry_snapshot()},
+                send_body=send_body,
+            )
+            return True
+        if subpath == ["api", "reactions"]:
+            snap = self.server.state.reactions.snapshot()
+            snap["ok"] = True
+            self._send_json(HTTPStatus.OK, snap, send_body=send_body)
+            return True
+        if subpath == ["api", "handoff"]:
+            snap = self.server.state.stage_handoff.snapshot()
+            snap["ok"] = True
+            self._send_json(HTTPStatus.OK, snap, send_body=send_body)
+            return True
         if subpath == ["api", "annotations"]:
             qs = parse_qs(query)
             req_key = qs.get("slide_key", [""])[0].strip() or None
@@ -640,10 +683,14 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             payload["client_ip"] = client_ip
             payload["client_name"] = self.server.state.get_client_display_name(client_ip)
             payload["client_role"] = self.server.state.get_client_role(client_ip, cookie_hdr)
+            payload["client_capabilities"] = self.server.state.get_client_capabilities(
+                client_ip, cookie_hdr
+            )
             payload["client_muted"] = self.server.state.is_client_muted(client_ip, cookie_hdr)
             payload["can_paint"] = self.server.state.can_client_paint(client_ip, cookie_hdr)
             payload["client_paint_enabled"] = self.server.state.client_paint_enabled
             payload["clipboard_enabled"] = self.server.state.clipboard_enabled
+            payload["reactions_enabled"] = self.server.state.reactions.enabled
             self._send_json(HTTPStatus.OK, payload, send_body=send_body)
             return
 
@@ -658,13 +705,15 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         if subpath == ["api", "state"]:
             cookie_hdr = self.headers.get("Cookie", "")
             client_ip = self.client_address[0]
+            caps = self.server.state.get_client_capabilities(client_ip, cookie_hdr)
             is_muted = self.server.state.is_client_muted(client_ip, cookie_hdr)
             snap = self.server.state.get_presentation_snapshot(
-                client_ip=client_ip, include_notes=not is_muted
+                client_ip=client_ip, include_notes=bool(caps["can_view_notes"] and not is_muted)
             )
             snap["client_ip"] = client_ip
             snap["client_name"] = self.server.state.get_client_display_name(client_ip)
             snap["client_role"] = self.server.state.get_client_role(client_ip, cookie_hdr)
+            snap["client_capabilities"] = caps
             snap["client_muted"] = is_muted
             snap["can_paint"] = self.server.state.can_client_paint(client_ip, cookie_hdr)
             snap["is_admin"] = self.server.state.is_admin_request(client_ip, cookie_hdr)
@@ -836,7 +885,22 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if subpath == ["admin"]:
+        if len(subpath) == 2 and subpath[0] == "join":
+            invited_role = self.server.state.resolve_role_invite_code(subpath[1])
+            if invited_role is None:
+                self._send_forbidden(send_body=send_body)
+                return
+            dest_suffix = "qa" if invited_role == "viewer" else ""
+            loc = f"/{self.server.state.config.token}/{dest_suffix}"
+            self.send_response(HTTPStatus.FOUND)
+            self.send_header("Location", loc)
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self._send_security_headers()
+            self.end_headers()
+            return
+
+        if subpath in (["admin"], ["qa"], ["confidence"], ["captions"]):
             raw_html, gz_html = self.server.state.get_web_asset("index.html")
             self._send_bytes(
                 HTTPStatus.OK,
@@ -847,7 +911,11 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if len(subpath) == 2 and subpath[0] == "admin" and subpath[1] in STATIC_MIME_TYPES:
+        if (
+            len(subpath) == 2
+            and subpath[0] in ("admin", "qa", "confidence", "captions")
+            and subpath[1] in STATIC_MIME_TYPES
+        ):
             self._send_static_asset(subpath[1], send_body=send_body)
             return
 
@@ -1152,12 +1220,21 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 extra_headers={"Content-Disposition": 'attachment; filename="slider-rehearsal.json"'},
             )
             return
-        is_admin = self.server.state.is_admin_request(
-            self.client_address[0], self.headers.get("Cookie", ""), self.headers.get("X-Slider-Ctl", "")
-        )
+        client_ip = self.client_address[0]
+        cookie_hdr = self.headers.get("Cookie", "")
+        ctl_hdr = self.headers.get("X-Slider-Ctl", "")
+        is_admin = self.server.state.is_admin_request(client_ip, cookie_hdr, ctl_hdr)
+        is_mod = self.server.state.is_moderator_or_admin_request(client_ip, cookie_hdr, ctl_hdr)
+        qs = parse_qs(query)
+        sort_mode = qs.get("sort", ["votes"])[0]
+        tag_filter = qs.get("tag", [""])[0]
         qa_snap = self.server.state.get_qa_snapshot(
             client_id=self._qa_client_id(),
-            include_pending=is_admin,
+            include_client_ids=is_admin,
+            include_pending=is_mod,
+            sort=sort_mode,
+            tag=tag_filter,
+            is_admin=is_admin,
         )
         qa_snap["ok"] = True
         self._send_json(HTTPStatus.OK, qa_snap, send_body=send_body)
@@ -1181,11 +1258,39 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             target_val: float | None = float(raw_target)
         else:
             target_val = None
+        has_warn = "slide_warn_seconds" in body
+        raw_warn = body.get("slide_warn_seconds")
+        warn_val: float | None = None
+        if has_warn and raw_warn is not None:
+            if isinstance(raw_warn, bool) or not isinstance(raw_warn, int | float):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error": "'slide_warn_seconds' must be numeric or null"},
+                )
+                return
+            warn_val = float(raw_warn)
+        raw_wrap = body.get("wrap_up_seconds")
+        wrap_val = (
+            float(raw_wrap)
+            if raw_wrap is not None
+            and not isinstance(raw_wrap, bool)
+            and isinstance(raw_wrap, int | float)
+            else None
+        )
+        freeze_qa = (
+            body.get("freeze_during_qa") if isinstance(body.get("freeze_during_qa"), bool) else None
+        )
+        qa_frozen = body.get("qa_frozen") if isinstance(body.get("qa_frozen"), bool) else None
         try:
             snap = self.server.state.control_rehearsal(
                 body["action"],
                 target_minutes=target_val,
                 has_target=has_target,
+                slide_warn_seconds=warn_val,
+                has_slide_warn=has_warn,
+                wrap_up_seconds=wrap_val,
+                freeze_during_qa=freeze_qa,
+                qa_frozen=qa_frozen,
             )
         except ValueError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
@@ -1208,17 +1313,29 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                     )
                     return
                 client_ip = self.client_address[0]
-                is_admin = self.server.state.is_admin_request(
-                    client_ip, self.headers.get("Cookie", ""), self.headers.get("X-Slider-Ctl", "")
-                )
+                cookie_hdr = self.headers.get("Cookie", "")
+                ctl_hdr = self.headers.get("X-Slider-Ctl", "")
+                is_admin = self.server.state.is_admin_request(client_ip, cookie_hdr, ctl_hdr)
+                is_mod = self.server.state.is_moderator_or_admin_request(client_ip, cookie_hdr, ctl_hdr)
+                role = self.server.state.get_client_role(client_ip, cookie_hdr)
                 author = self.server.state.get_client_display_name(client_ip)
+                raw_tags = body.get("tags")
+                tags = (
+                    [str(t) for t in raw_tags if isinstance(t, str)]
+                    if isinstance(raw_tags, list)
+                    else []
+                )
                 item = self.server.state.submit_qa_question(
                     raw_text,
                     client_id=cid,
                     author=author,
-                    auto_approve=is_admin,
+                    auto_approve=is_mod,
+                    role=role,
+                    tags=tags,
                 )
-                snap = self.server.state.get_qa_snapshot(client_id=cid, include_pending=is_admin)
+                snap = self.server.state.get_qa_snapshot(
+                    client_id=cid, include_pending=is_mod, is_admin=is_admin
+                )
                 self._send_json(HTTPStatus.OK, {"ok": True, "item": item, "qa": snap})
                 return
             if endpoint == "upvote":
@@ -1369,6 +1486,118 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             response_payload["is_blacked"] = self.server.state.presentation.is_blacked
         self._send_json(HTTPStatus.OK, response_payload)
 
+    def _handle_reactions_post(self, client_ip: str) -> None:
+        body = self._read_json_body()
+        if body is None or not isinstance(body.get("kind"), str):
+            self._send_json(
+                HTTPStatus.BAD_REQUEST, {"ok": False, "error": 'Expected JSON {"kind": str}'}
+            )
+            return
+        try:
+            snap = self.server.state.send_reaction(
+                str(body["kind"]), client_ip=client_ip, cookie_header=self.headers.get("Cookie", "")
+            )
+        except PermissionError as exc:
+            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
+            return
+        except ReactionRateLimitError as exc:
+            self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"ok": False, "error": str(exc)})
+            return
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            return
+        snap["ok"] = True
+        self._send_json(HTTPStatus.OK, snap)
+
+    def _handle_telemetry_post(self) -> None:
+        body = self._read_json_body()
+        if body is None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON payload"})
+            return
+        raw_rtt = body.get("rtt_ms")
+        rtt_val = (
+            float(raw_rtt)
+            if raw_rtt is not None and not isinstance(raw_rtt, bool) and isinstance(raw_rtt, int | float)
+            else None
+        )
+        dropped = (
+            int(body.get("dropped_frames", 0)) if is_strict_int(body.get("dropped_frames", 0)) else 0
+        )
+        transport = str(body.get("transport") or "ws")
+        self.server.state.telemetry.record_client_report(
+            rtt_ms=rtt_val,
+            dropped_frames=dropped,
+            transport=transport,
+            fallback=bool(body.get("fallback", False)),
+            reconnect=bool(body.get("reconnect", False)),
+        )
+        self._send_json(
+            HTTPStatus.OK,
+            {"ok": True, "telemetry": self.server.state.get_telemetry_snapshot()},
+        )
+
+    def _handle_handoff_post(self, action: str, client_ip: str) -> None:
+        body = self._read_json_body() or {}
+        cookie_hdr = self.headers.get("Cookie", "")
+        ctl_hdr = self.headers.get("X-Slider-Ctl", "")
+        is_admin = self.server.state.is_admin_request(client_ip, cookie_hdr, ctl_hdr)
+        try:
+            if action == "request":
+                snap = self.server.state.request_stage_control(
+                    client_ip, note=str(body.get("note") or "")
+                )
+            elif action == "cancel":
+                snap = self.server.state.cancel_stage_request(client_ip)
+            elif action == "pass":
+                target_ip = str(body.get("ip") or "")
+                snap = self.server.state.pass_stage_control(client_ip, target_ip, is_admin=is_admin)
+            elif action == "next":
+                if (
+                    not is_admin
+                    and not self.server.state.get_client_capabilities(client_ip, cookie_hdr)[
+                        "can_control_stage"
+                    ]
+                ):
+                    raise PermissionError("Stage control permission required.")
+                snap = self.server.state.set_next_speaker(
+                    str(body.get("ip") or ""), target_name=str(body.get("name") or "")
+                )
+            else:
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Unknown handoff endpoint"})
+                return
+        except PermissionError as exc:
+            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
+            return
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            return
+        snap["ok"] = True
+        self._send_json(HTTPStatus.OK, snap)
+
+    def _dispatch_unmuted_post(self, subpath: list[str], client_ip: str, user_agent: str) -> None:
+        if subpath == ["api", "state"]:
+            self._handle_state_post(client_ip)
+        elif len(subpath) == 3 and subpath[0] == "api" and subpath[1] == "handoff":
+            self._handle_handoff_post(subpath[2], client_ip)
+        elif len(subpath) == 3 and subpath[0] == "api" and subpath[1] == "mouse":
+            self._handle_mouse_post(subpath[2], client_ip, user_agent)
+        elif len(subpath) == 3 and subpath[0] == "api" and subpath[1] == "keyboard":
+            self._handle_keyboard_post(subpath[2], client_ip, user_agent)
+        elif subpath == ["api", "jump"]:
+            self._handle_jump_post(client_ip, user_agent)
+        elif subpath == ["api", "annotate"]:
+            self._handle_annotate_post(client_ip)
+        elif subpath == ["api", "rehearsal"]:
+            self._handle_rehearsal_post()
+        elif subpath == ["api", "media"]:
+            self._handle_media_post(client_ip, user_agent)
+        elif subpath == ["api", "monitor"]:
+            self._handle_monitor_post()
+        elif subpath == ["api", "clipboard"]:
+            self._handle_clipboard_post(client_ip)
+        else:
+            self._handle_trigger_post(subpath, client_ip, user_agent)
+
     def do_POST(self) -> None:
         if self.server.state.is_stopping():
             self.close_connection = True
@@ -1391,9 +1620,15 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self._handle_admin_post(subpath[2:], client_ip)
             return
 
-        # Audience Q&A submissions & upvotes are allowed even for muted/view-only phones.
+        # Audience Q&A, Reactions, and Telemetry reports work for muted/view-only phones too.
         if len(subpath) == 3 and subpath[0] == "api" and subpath[1] == "qa":
             self._handle_qa_post(subpath[2])
+            return
+        if subpath == ["api", "reactions"]:
+            self._handle_reactions_post(client_ip)
+            return
+        if subpath == ["api", "telemetry"]:
+            self._handle_telemetry_post()
             return
 
         if self.server.state.is_client_muted(client_ip, self.headers.get("Cookie", "")):
@@ -1403,26 +1638,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if subpath == ["api", "state"]:
-            self._handle_state_post(client_ip)
-        elif len(subpath) == 3 and subpath[0] == "api" and subpath[1] == "mouse":
-            self._handle_mouse_post(subpath[2], client_ip, user_agent)
-        elif len(subpath) == 3 and subpath[0] == "api" and subpath[1] == "keyboard":
-            self._handle_keyboard_post(subpath[2], client_ip, user_agent)
-        elif subpath == ["api", "jump"]:
-            self._handle_jump_post(client_ip, user_agent)
-        elif subpath == ["api", "annotate"]:
-            self._handle_annotate_post(client_ip)
-        elif subpath == ["api", "rehearsal"]:
-            self._handle_rehearsal_post()
-        elif subpath == ["api", "media"]:
-            self._handle_media_post(client_ip, user_agent)
-        elif subpath == ["api", "monitor"]:
-            self._handle_monitor_post()
-        elif subpath == ["api", "clipboard"]:
-            self._handle_clipboard_post(client_ip)
-        else:
-            self._handle_trigger_post(subpath, client_ip, user_agent)
+        self._dispatch_unmuted_post(subpath, client_ip, user_agent)
 
     def log_message(self, format: str, *args: object) -> None:
         msg = sanitize_terminal_text(format % args)

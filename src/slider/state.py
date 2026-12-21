@@ -52,8 +52,12 @@ from .pointer_worker import PointerCoalescer
 from .presence import HTTP_PRESENCE_TTL_S, PresenceHub
 from .presentation import PresentationState
 from .preview import PreviewCache, PreviewFrame, list_available_monitors
+from .privacy_guard import PrivacyGuardController
 from .qa import QaInbox
+from .reactions import ReactionHub
 from .rehearsal import RehearsalTracker
+from .stage_handoff import StageHandoffManager
+from .telemetry import TelemetryTracker
 from .trust_store import TrustStore
 from .window_info import WindowInfo, WindowInspector
 
@@ -79,6 +83,7 @@ WEB_ASSET_FILES: tuple[str, ...] = (
     "admin.css",
     "app.js",
     "dom_utils.js",
+    "i18n.js",
     "fullscreen.js",
     "remote_pad.js",
     "presenter.js",
@@ -153,6 +158,11 @@ class ServerState:
     overlay: ScreenOverlayController | None = None
     rehearsal: RehearsalTracker = field(init=False)
     qa: QaInbox = field(init=False)
+    reactions: ReactionHub = field(init=False)
+    stage_handoff: StageHandoffManager = field(init=False)
+    telemetry: TelemetryTracker = field(init=False)
+    privacy_guard: PrivacyGuardController = field(default_factory=PrivacyGuardController)
+    _mdns_responder: Any = field(default=None, init=False, repr=False)
     invite_url: str = ""
     mdns_url: str = ""
     tls_sha256: str = ""
@@ -213,6 +223,9 @@ class ServerState:
             enabled=bool(self.config.qa_enabled),
             moderation_required=bool(self.config.qa_moderation),
         )
+        self.reactions = ReactionHub(enabled=True)
+        self.stage_handoff = StageHandoffManager()
+        self.telemetry = TelemetryTracker()
         self.client_paint_enabled = bool(self.config.client_paint_enabled)
         self.clipboard_enabled = bool(self.config.clipboard_enabled)
         self._assets = {name: _load_web_asset(name) for name in WEB_ASSET_FILES}
@@ -435,6 +448,7 @@ class ServerState:
         self.pointer.wake_all()
         if self.overlay is not None:
             self.overlay.stop()
+        self.privacy_guard.restore()
         self.presence.close()
         self.admin_policy.close()
         self.event_bus.close()
@@ -506,6 +520,7 @@ class ServerState:
         user_agent: str = "",
         ctl_header: str = "",
         cookie_header: str = "",
+        role_invite_code: str = "",
     ) -> bool:
         return self.access.authorize(
             token_segment,
@@ -513,7 +528,14 @@ class ServerState:
             user_agent=user_agent,
             ctl_header=ctl_header,
             cookie_header=cookie_header,
+            role_invite_code=role_invite_code,
         )
+
+    def resolve_role_invite_code(self, code: str) -> str | None:
+        return self.access.resolve_role_invite_code(code)
+
+    def get_role_invite_codes(self) -> dict[str, str]:
+        return self.access.get_role_invite_codes()
 
     def is_client_muted(self, client_ip: str, cookie_header: str = "") -> bool:
         return self.access.is_client_muted(client_ip, cookie_header)
@@ -523,6 +545,25 @@ class ServerState:
 
     def get_client_role(self, client_ip: str, cookie_header: str = "") -> str:
         return self.access.get_client_role(client_ip, cookie_header)
+
+    def get_client_capabilities(self, client_ip: str, cookie_header: str = "") -> dict[str, bool]:
+        return self.access.get_client_capabilities(client_ip, cookie_header)
+
+    def is_moderator_or_admin_request(
+        self, client_ip: str, cookie_header: str = "", ctl_header: str = ""
+    ) -> bool:
+        return self.access.is_moderator_or_admin_request(client_ip, cookie_header, ctl_header)
+
+    def can_moderate_clients_request(
+        self, client_ip: str, cookie_header: str = "", ctl_header: str = ""
+    ) -> bool:
+        return self.access.can_moderate_clients_request(client_ip, cookie_header, ctl_header)
+
+    def set_client_role(self, target_ip: str, role: str) -> str:
+        return self.access.set_client_role(target_ip, role)
+
+    def set_moderator_delegation(self, enabled: bool) -> bool:
+        return self.access.set_moderator_delegation(enabled)
 
     def get_client_display_name(self, client_ip: str) -> str:
         if is_local_host_ip(client_ip):
@@ -592,6 +633,7 @@ class ServerState:
         return val
 
     def kick_client(self, target_ip: str) -> None:
+        self.stage_handoff.clear_client(target_ip)
         self.access.kick_client(target_ip)
 
     def clear_client_annotations(self, target_ip: str = "", *, clear_all: bool = False) -> int:
@@ -779,19 +821,22 @@ class ServerState:
     def revoke_admin_session(self, cookie_header: str) -> None:
         self.admin_policy.revoke_admin_session(cookie_header)
 
-    def set_client_banned(self, target_ip: str, banned: bool) -> None:
+    def set_client_banned(
+        self, target_ip: str, banned: bool, *, duration_s: float | None = None
+    ) -> None:
         if banned:
             clean = target_ip.strip()
             self.pointer.release_held_buttons(clean)
             self.clear_laser_if_owner(clean)
-        self.access.set_client_banned(target_ip, banned)
+            self.stage_handoff.clear_client(clean)
+        self.access.set_client_banned(target_ip, banned, duration_s=duration_s)
 
-    def set_client_muted(self, target_ip: str, muted: bool) -> None:
+    def set_client_muted(self, target_ip: str, muted: bool, *, duration_s: float | None = None) -> None:
         if muted:
             clean = target_ip.strip()
             self.pointer.release_held_buttons(clean)
             self.clear_laser_if_owner(clean)
-        self.access.set_client_muted(target_ip, muted)
+        self.access.set_client_muted(target_ip, muted, duration_s=duration_s)
 
     def set_all_clients_muted(self, muted: bool) -> None:
         if muted:
@@ -984,6 +1029,8 @@ class ServerState:
         x: float | None = None,
         y: float | None = None,
         color: str | None = None,
+        size: float | str | None = None,
+        trail_ms: int | float | bool | None = None,
         client_ip: str = "unknown",
         force_clear: bool = False,
     ) -> dict[str, Any]:
@@ -1000,7 +1047,15 @@ class ServerState:
                 self._laser_owner_ip = client_ip
             else:
                 self._laser_owner_ip = None
-        laser = self.annotations.set_laser(active=active, x=x, y=y, color=color)
+        laser = self.annotations.set_laser(
+            active=active,
+            x=x,
+            y=y,
+            color=color,
+            size=size,
+            trail_ms=trail_ms,
+            client_id="" if client_ip == "unknown" else client_ip,
+        )
         if self.overlay is not None and self.overlay.can_render:
             self.overlay.push_laser(laser, strokes_version=self.annotations.strokes_version)
         return laser
@@ -1028,6 +1083,8 @@ class ServerState:
                 x=payload.get("x"),
                 y=payload.get("y"),
                 color=payload.get("color") if isinstance(payload.get("color"), str) else None,
+                size=payload.get("size"),
+                trail_ms=payload.get("trail_ms"),
                 client_ip=client_ip,
             )
             return self.annotations.snapshot(key_str) if need_snapshot else {}
@@ -1105,6 +1162,11 @@ class ServerState:
         *,
         target_minutes: float | None = None,
         has_target: bool = False,
+        slide_warn_seconds: float | None = None,
+        has_slide_warn: bool = False,
+        wrap_up_seconds: float | None = None,
+        freeze_during_qa: bool | None = None,
+        qa_frozen: bool | None = None,
     ) -> dict[str, Any]:
         act = action.strip().lower()
         cur_slide = self.presentation.current_slide if self.presentation is not None else 1
@@ -1128,6 +1190,16 @@ class ServerState:
         elif act == "configure":
             if has_target:
                 self.rehearsal.set_target_minutes(target_minutes)
+            if has_slide_warn:
+                self.rehearsal.set_slide_warn_seconds(slide_warn_seconds)
+            if wrap_up_seconds is not None:
+                self.rehearsal.set_wrap_up_seconds(wrap_up_seconds)
+            if freeze_during_qa is not None:
+                self.rehearsal.set_freeze_during_qa(freeze_during_qa)
+            if qa_frozen is not None:
+                self.rehearsal.set_qa_frozen(qa_frozen)
+        elif act == "qa_freeze":
+            self.rehearsal.set_qa_frozen(bool(qa_frozen) if qa_frozen is not None else True)
         else:
             raise ValueError(f"Unsupported rehearsal action: {action!r}")
         snap = self.get_rehearsal_snapshot()
@@ -1142,11 +1214,17 @@ class ServerState:
         client_id: str = "",
         include_client_ids: bool = False,
         include_pending: bool = False,
+        sort: str = "votes",
+        tag: str = "",
+        is_admin: bool = False,
     ) -> dict[str, Any]:
         return self.qa.snapshot(
             client_id=client_id,
             include_client_ids=include_client_ids,
             include_pending=include_pending,
+            sort=sort,
+            tag=tag,
+            is_admin=is_admin,
         )
 
     def set_qa_enabled(self, enabled: bool) -> dict[str, Any]:
@@ -1155,14 +1233,19 @@ class ServerState:
         snap = self.qa.snapshot()
         self.event_bus.publish("qa", snap)
         self.notify_state_changed(invalidate_preview=False)
-        return self.qa.snapshot(include_client_ids=True, include_pending=True)
+        return self.qa.snapshot(include_client_ids=True, include_pending=True, is_admin=True)
 
     def set_qa_moderation(self, required: bool) -> dict[str, Any]:
         self.qa.set_moderation_required(required)
         self.config.qa_moderation = bool(required)
         snap = self.qa.snapshot()
         self.event_bus.publish("qa", snap)
-        return self.qa.snapshot(include_client_ids=True, include_pending=True)
+        return self.qa.snapshot(include_client_ids=True, include_pending=True, is_admin=True)
+
+    def set_qa_anonymous_to_moderators(self, anonymous: bool) -> dict[str, Any]:
+        self.qa.set_anonymous_to_moderators(anonymous)
+        self.event_bus.publish("qa", self.qa.snapshot())
+        return self.qa.snapshot(include_client_ids=True, include_pending=True, is_admin=True)
 
     def submit_qa_question(
         self,
@@ -1171,8 +1254,22 @@ class ServerState:
         client_id: str,
         author: str = "",
         auto_approve: bool = False,
+        role: str = "viewer",
+        tags: list[str] | tuple[str, ...] = (),
+        slide_num: int | None = None,
     ) -> dict[str, Any]:
-        item = self.qa.submit(text, client_id=client_id, author=author, auto_approve=auto_approve)
+        cur_slide = slide_num
+        if cur_slide is None and self.presentation is not None and self._mode_snapshot.presentation_hud:
+            cur_slide = self.presentation.current_slide
+        item = self.qa.submit(
+            text,
+            client_id=client_id,
+            author=author,
+            auto_approve=auto_approve,
+            role=role,
+            tags=tags,
+            slide_num=cur_slide,
+        )
         self.event_bus.publish("qa", self.qa.snapshot())
         return item
 
@@ -1181,17 +1278,132 @@ class ServerState:
         self.event_bus.publish("qa", self.qa.snapshot())
         return item
 
-    def moderate_qa_question(self, question_id: str, *, action: str) -> dict[str, Any]:
-        self.qa.moderate(question_id, action=action)
-        snap = self.qa.snapshot(include_client_ids=True, include_pending=True)
+    def moderate_qa_question(
+        self,
+        question_id: str,
+        *,
+        action: str,
+        jump_slide: bool = False,
+        client_ip: str = "unknown",
+        user_agent: str = "",
+        is_admin: bool = True,
+    ) -> dict[str, Any]:
+        updated = self.qa.moderate(question_id, action=action)
+        if (
+            jump_slide
+            and updated is not None
+            and isinstance(updated.get("slide_num"), int)
+            and updated["slide_num"] >= 1
+        ):
+            self.jump_to_slide(int(updated["slide_num"]), client_ip=client_ip, user_agent=user_agent)
+        snap = self.qa.snapshot(include_client_ids=is_admin, include_pending=True, is_admin=is_admin)
+        self.event_bus.publish("qa", self.qa.snapshot())
+        return snap
+
+    def merge_qa_questions(
+        self, source_id: str, target_id: str, *, is_admin: bool = True
+    ) -> dict[str, Any]:
+        self.qa.merge(source_id, target_id)
+        snap = self.qa.snapshot(include_client_ids=is_admin, include_pending=True, is_admin=is_admin)
         self.event_bus.publish("qa", self.qa.snapshot())
         return snap
 
     def clear_qa_questions(self, *, answered_only: bool = False) -> dict[str, Any]:
         removed = self.qa.clear(answered_only=answered_only)
-        snap = self.qa.snapshot(include_client_ids=True, include_pending=True)
+        snap = self.qa.snapshot(include_client_ids=True, include_pending=True, is_admin=True)
         self.event_bus.publish("qa", self.qa.snapshot())
         return {"removed": removed, "qa": snap}
+
+    def send_reaction(self, kind: str, *, client_ip: str, cookie_header: str = "") -> dict[str, Any]:
+        role = self.get_client_role(client_ip, cookie_header)
+        snap = self.reactions.send(kind, client_id=client_ip, role=role)
+        self.event_bus.publish("reactions", snap)
+        return snap
+
+    def set_reactions_enabled(self, enabled: bool) -> dict[str, Any]:
+        self.reactions.set_enabled(enabled)
+        snap = self.reactions.snapshot()
+        self.event_bus.publish("reactions", snap)
+        self.notify_state_changed(invalidate_preview=False)
+        return snap
+
+    def request_stage_control(self, client_ip: str, *, note: str = "") -> dict[str, Any]:
+        name = self.get_client_display_name(client_ip)
+        snap = self.stage_handoff.request_control(client_ip, name, note=note)
+        self.notify_state_changed(invalidate_preview=False)
+        return snap
+
+    def cancel_stage_request(self, client_ip: str) -> dict[str, Any]:
+        snap = self.stage_handoff.cancel_request(client_ip)
+        self.notify_state_changed(invalidate_preview=False)
+        return snap
+
+    def pass_stage_control(
+        self, from_ip: str, target_ip: str, *, is_admin: bool = False
+    ) -> dict[str, Any]:
+        target_name = self.get_client_display_name(target_ip)
+        snap = self.stage_handoff.pass_control(
+            from_ip, target_ip, target_name=target_name, is_admin=is_admin
+        )
+        # Ensure co-presenter laptops/decks receive a full state sync immediately.
+        self.notify_state_changed(invalidate_preview=True, delay_preview_s=0.05)
+        return snap
+
+    def set_next_speaker(self, target_ip: str, *, target_name: str = "") -> dict[str, Any]:
+        resolved_name = target_name or (self.get_client_display_name(target_ip) if target_ip else "")
+        snap = self.stage_handoff.set_next_speaker(target_ip, target_name=resolved_name)
+        self.notify_state_changed(invalidate_preview=False)
+        return snap
+
+    def set_mdns_responder(self, responder: Any | None, *, scheme: str = "http", port: int = 0) -> None:
+        self._mdns_responder = responder
+        if responder is not None:
+
+            def _on_rename(new_hostname: str) -> None:
+                p = port or responder.port
+                self.mdns_url = f"{scheme}://{new_hostname}:{p}/{self.config.token}/"
+                self.notify_state_changed(invalidate_preview=False)
+
+            responder.set_hostname_callback(_on_rename)
+
+    def get_mdns_status(self) -> dict[str, Any]:
+        resp = self._mdns_responder
+        if resp is not None:
+            return dict(resp.status_dict())
+        return {
+            "active": False,
+            "hostname": f"{self.config.mdns_name}.local",
+            "requested_name": f"{self.config.mdns_name}.local",
+            "conflict_count": 0,
+            "ipv4": "",
+            "port": self.config.port,
+        }
+
+    def toggle_mdns(self, enabled: bool) -> dict[str, Any]:
+        resp = self._mdns_responder
+        self.config.enable_mdns = bool(enabled)
+        if resp is not None:
+            if enabled:
+                if resp.start():
+                    scheme = "https" if resp.is_tls else "http"
+                    self.mdns_url = f"{scheme}://{resp.hostname}:{resp.port}/{self.config.token}/"
+            else:
+                resp.stop()
+                self.mdns_url = ""
+        elif not enabled:
+            self.mdns_url = ""
+        self.notify_state_changed(invalidate_preview=False)
+        return self.get_mdns_status()
+
+    def get_telemetry_snapshot(self) -> dict[str, Any]:
+        return self.telemetry.snapshot(queue_metrics=self.presence.queue_metrics())
+
+    def set_privacy_guardrails(
+        self, *, mute_audio: bool | None = None, dnd: bool | None = None
+    ) -> dict[str, Any]:
+        res = self.privacy_guard.set_guardrails(mute_audio=mute_audio, dnd=dnd)
+        self.notify_state_changed(invalidate_preview=False)
+        return res
 
     def get_presentation_snapshot(
         self,
@@ -1248,10 +1460,13 @@ class ServerState:
         payload["qa_summary"] = {
             "enabled": qa_snap["enabled"],
             "moderation_required": qa_snap["moderation_required"],
+            "anonymous_to_moderators": qa_snap["anonymous_to_moderators"],
             "open_count": qa_snap["open_count"],
             "pending_count": qa_snap["pending_count"],
             "starred_count": qa_snap["starred_count"],
         }
+        payload["reactions"] = self.reactions.snapshot()
+        payload["stage_handoff"] = self.stage_handoff.snapshot()
         payload["client_paint_enabled"] = self.client_paint_enabled
         payload["pending_transfer"] = self.get_pending_transfer_public(client_ip=client_ip)
         return payload
@@ -1269,6 +1484,13 @@ class ServerState:
             locked_ip,
         ) = self.access.snapshot_moderation()
         viewer_snapshot, auto_viewer, max_clients = self.access.snapshot_viewer_settings()
+        (
+            moderator_snapshot,
+            _viewer_dup,
+            mute_rem_map,
+            ban_rem_map,
+            mod_delegated,
+        ) = self.access.snapshot_role_and_timers()
         stroke_counts = self.annotations.stroke_counts_by_client()
         ws_count, ws_ips, live_ips, left_snapshot = self.presence.snapshot(now)
         current_admin_ip, admin_sessions, recent_outcome = self.admin_policy.snapshot_stats()
@@ -1282,17 +1504,21 @@ class ServerState:
             entry["left"] = (c_ip in left_snapshot) and (c_ip not in live_ips)
             entry["trusted"] = self.is_mac_trusted(entry.get("mac"))
             entry["paint_strokes"] = stroke_counts.get(c_ip, 0)
+            entry["mute_remaining_s"] = mute_rem_map.get(c_ip, 0)
+            entry["ban_remaining_s"] = ban_rem_map.get(c_ip, 0)
             if is_local_host_ip(c_ip):
                 entry["role"] = "host"
             elif self.config.admin_mode == "first" and current_admin_ip and c_ip == current_admin_ip:
                 entry["role"] = "admin"
+            elif c_ip in moderator_snapshot:
+                entry["role"] = "moderator"
             elif c_ip in viewer_snapshot:
                 entry["role"] = "viewer"
             else:
-                entry["role"] = "client"
-            if entry["role"] in ("client", "viewer"):
+                entry["role"] = "presenter"
+            if entry["role"] in ("presenter", "viewer", "moderator"):
                 entry["muted"] = (
-                    (entry["role"] == "viewer")
+                    (entry["role"] in ("viewer", "moderator"))
                     or (c_ip in muted_snapshot)
                     or (all_muted and c_ip not in unmuted_snapshot)
                 )
@@ -1331,8 +1557,14 @@ class ServerState:
             "join_policy": policy,
             "auto_viewer_on_connect": auto_viewer,
             "max_clients": max_clients,
+            "moderator_can_moderate_clients": mod_delegated,
             "client_paint_enabled": self.client_paint_enabled,
             "clipboard_enabled": self.clipboard_enabled,
+            "reactions_enabled": self.reactions.enabled,
+            "mdns": self.get_mdns_status(),
+            "privacy_guard": self.privacy_guard.status_dict(),
+            "stage_handoff": self.stage_handoff.snapshot(),
+            "telemetry": self.get_telemetry_snapshot(),
             "trust_store_enabled": self.trust_store is not None,
             "trusted_devices": trusted_devices,
             "trusted_count": len(trusted_devices),
