@@ -41,6 +41,11 @@ const settingsClipboardPull = document.getElementById("settings-clipboard-pull")
 const adminBtnEl = document.getElementById("admin-btn");
 const adminBackLinkEl = document.getElementById("admin-back-link");
 const adminDeniedBackEl = document.getElementById("admin-denied-back");
+const pinModalEl = document.getElementById("pin-modal");
+const pinVerifyForm = document.getElementById("pin-verify-form");
+const pinVerifyInput = document.getElementById("pin-verify-input");
+const pinVerifyError = document.getElementById("pin-verify-error");
+const pinVerifySubmit = document.getElementById("pin-verify-submit");
 
 const CLIENT_PROTOCOL_VERSION = 2;
 let serverBootEpoch = null;
@@ -495,6 +500,14 @@ const presenterCtrl = createPresenterController({
     if (stageUiCtrl) {
       stageUiCtrl.renderReactions(snap);
     }
+  },
+  onTokenRotated(data) {
+    if (!data || !data.new_base_path) return;
+    showToast(`Session link rotated (${data.grace_seconds || 60}s grace) — switching…`);
+    const suffix = currentRouteIsAdmin ? "/admin" : "/";
+    setTimeout(() => {
+      window.location.replace(`${data.new_base_path}${suffix}`);
+    }, 600);
   },
 });
 
@@ -1298,8 +1311,50 @@ function closeAllModalsForRouteChange() {
   }
 }
 
+if (pinVerifyForm && pinVerifyInput) {
+  pinVerifyForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (pinVerifyError) pinVerifyError.hidden = true;
+    if (pinVerifySubmit) pinVerifySubmit.disabled = true;
+    try {
+      const resp = await fetch(`${basePath}/api/pin/verify`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pin: pinVerifyInput.value.trim() }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        if (pinVerifyError) {
+          pinVerifyError.textContent = data.error || `HTTP ${resp.status}`;
+          pinVerifyError.hidden = false;
+        }
+        return;
+      }
+      pinVerifyInput.value = "";
+      if (pinModalEl && !pinModalEl.hidden) {
+        closeModal(pinModalEl);
+      }
+      showToast("Session unlocked");
+      await init();
+    } catch (_) {
+      if (pinVerifyError) {
+        pinVerifyError.textContent = "Connection error — retry";
+        pinVerifyError.hidden = false;
+      }
+    } finally {
+      if (pinVerifySubmit) pinVerifySubmit.disabled = false;
+    }
+  });
+}
+
 async function applyRouteConfig(toAdmin, config) {
   currentRouteIsAdmin = Boolean(toAdmin);
+  if (config && config.pin_required && !config.pin_verified && pinModalEl) {
+    setStatus("connected");
+    openModal(pinModalEl);
+    if (pinVerifyInput) pinVerifyInput.focus();
+    return;
+  }
   fullscreenCtrl.setAutoEnter(!currentRouteIsAdmin);
   if (currentRouteIsAdmin) {
     disconnectControlSocket();

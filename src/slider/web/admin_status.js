@@ -164,6 +164,19 @@ export function buildStatusSections(
           ],
         ]
       : []),
+    ...(data.security && data.security.pin
+      ? [
+          [
+            "Join PIN",
+            data.security.pin.enabled
+              ? `${data.security.pin.pin} (${data.security.pin.verified_count || 0} verified)`
+              : "Off",
+          ],
+        ]
+      : []),
+    ...(data.security && data.security.token_rotation && data.security.token_rotation.grace_active
+      ? [["Token Grace", `${data.security.token_rotation.grace_remaining_s}s left`]]
+      : []),
     ["Muted / Banned", `${data.muted_count ?? 0} / ${data.banned_count ?? 0}`],
     ["Log Lines", data.log_count ?? 0],
   ];

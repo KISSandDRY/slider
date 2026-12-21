@@ -74,6 +74,14 @@ export function createAdminController({
   const adminPrivacyAudioBtn = document.getElementById("admin-privacy-audio-btn");
   const adminPrivacyDndBtn = document.getElementById("admin-privacy-dnd-btn");
   const adminClearAllPaintsBtn = document.getElementById("admin-clear-all-paints-btn");
+  const adminPinToggleBtn = document.getElementById("admin-pin-toggle");
+  const adminRotateTokenBtn = document.getElementById("admin-rotate-token-btn");
+  const adminOneUseInviteBtn = document.getElementById("admin-oneuse-invite-btn");
+  const adminReportRedactBtn = document.getElementById("admin-report-redact-toggle");
+  const adminExportMdLink = document.getElementById("admin-export-md");
+  const adminExportJsonLink = document.getElementById("admin-export-json");
+  const adminExportQaCsvLink = document.getElementById("admin-export-qa-csv");
+  const adminExportRehCsvLink = document.getElementById("admin-export-reh-csv");
   const adminQaPendingSection = document.getElementById("admin-qa-pending-section");
   const adminQaPendingTitle = document.getElementById("admin-qa-pending-title");
   const adminQaPendingList = document.getElementById("admin-qa-pending-list");
@@ -109,6 +117,8 @@ export function createAdminController({
   let currentModDelegated = true;
   let currentPrivacyAudio = false;
   let currentPrivacyDnd = false;
+  let currentPinEnabled = false;
+  let reportRedactPii = true;
   let lastPendingQaSig = "";
   let trustStoreEnabled = true;
   let cachedTrustedDevices = [];
@@ -315,6 +325,15 @@ export function createAdminController({
     currentModDelegated = data.moderator_can_moderate_clients !== false;
     currentPrivacyAudio = Boolean(data.privacy_guard && data.privacy_guard.audio_muted);
     currentPrivacyDnd = Boolean(data.privacy_guard && data.privacy_guard.dnd_active);
+    const secPin = data.security && data.security.pin ? data.security.pin : null;
+    currentPinEnabled = Boolean(secPin && secPin.enabled);
+    if (adminPinToggleBtn) {
+      adminPinToggleBtn.textContent = currentPinEnabled
+        ? `Join PIN: ${secPin.pin || "On"}`
+        : "Join PIN: Off";
+      adminPinToggleBtn.classList.toggle("primary", currentPinEnabled);
+      adminPinToggleBtn.setAttribute("aria-pressed", String(currentPinEnabled));
+    }
     if (adminRehearsalToggleBtn) {
       adminRehearsalToggleBtn.textContent = currentRehearsalEnabled ? "Rehearsal: On" : "Rehearsal: Off";
       adminRehearsalToggleBtn.classList.toggle("primary", currentRehearsalEnabled);
@@ -766,6 +785,84 @@ export function createAdminController({
         next ? "Host Do-Not-Disturb enabled" : "Host Do-Not-Disturb restored",
         adminPrivacyDndBtn
       );
+    });
+  }
+
+  function syncReportExportLinks() {
+    const rFlag = reportRedactPii ? "1" : "0";
+    if (adminReportRedactBtn) {
+      adminReportRedactBtn.textContent = reportRedactPii ? "Redact IP/MAC: On" : "Redact IP/MAC: Off";
+      adminReportRedactBtn.classList.toggle("primary", reportRedactPii);
+      adminReportRedactBtn.setAttribute("aria-pressed", String(reportRedactPii));
+    }
+    if (adminExportMdLink) {
+      adminExportMdLink.href = `${basePath}/api/admin/reports/export?format=md&redact=${rFlag}`;
+    }
+    if (adminExportJsonLink) {
+      adminExportJsonLink.href = `${basePath}/api/admin/reports/export?format=json&redact=${rFlag}`;
+    }
+    if (adminExportQaCsvLink) {
+      adminExportQaCsvLink.href = `${basePath}/api/admin/reports/export?format=csv&scope=qa&redact=${rFlag}`;
+    }
+    if (adminExportRehCsvLink) {
+      adminExportRehCsvLink.href = `${basePath}/api/admin/reports/export?format=csv&scope=rehearsal&redact=${rFlag}`;
+    }
+  }
+  syncReportExportLinks();
+
+  if (adminReportRedactBtn) {
+    adminReportRedactBtn.addEventListener("click", () => {
+      reportRedactPii = !reportRedactPii;
+      syncReportExportLinks();
+    });
+  }
+
+  if (adminPinToggleBtn) {
+    adminPinToggleBtn.addEventListener("click", () => {
+      const next = !currentPinEnabled;
+      postAdmin(
+        "security/pin",
+        { enabled: next },
+        next ? "Join PIN enabled" : "Join PIN disabled",
+        adminPinToggleBtn
+      );
+    });
+  }
+
+  if (adminRotateTokenBtn) {
+    adminRotateTokenBtn.addEventListener("click", async () => {
+      const ok = await modals.confirmAction({
+        title: "Rotate session token?",
+        message:
+          "Generate a brand-new URL token for the next talk. Existing devices keep working for a 60s grace window.",
+        confirmLabel: "Rotate Token",
+        danger: false,
+        triggerEl: adminRotateTokenBtn,
+      });
+      if (!ok) return;
+      const res = await postAdmin(
+        "security/rotate-token",
+        { grace_seconds: 60 },
+        "Token rotated (60s grace window)",
+        adminRotateTokenBtn
+      );
+      if (res && res.new_base_path) {
+        window.location.replace(`${res.new_base_path}/admin`);
+      }
+    });
+  }
+
+  if (adminOneUseInviteBtn) {
+    adminOneUseInviteBtn.addEventListener("click", async () => {
+      const res = await postAdmin(
+        "invites",
+        { ttl_seconds: 120, max_uses: 1, role: "presenter", view: "presenter", bypass_pin: true },
+        "Created 1-use QR invite (valid 2 min)",
+        adminOneUseInviteBtn
+      );
+      if (res && res.url && modals.showCustomInvite) {
+        modals.showCustomInvite({ url: res.url, qrSvg: res.qr_svg, triggerEl: adminOneUseInviteBtn });
+      }
     });
   }
 

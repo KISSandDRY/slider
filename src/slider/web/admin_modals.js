@@ -401,7 +401,33 @@ export function createAdminModalsController({
     });
   }
 
+  function showCustomInvite({ url = "", qrSvg = "", triggerEl = null } = {}) {
+    if (!inviteModal) return;
+    if (inviteUrlInput) inviteUrlInput.value = url;
+    if (inviteMdnsRow) inviteMdnsRow.hidden = true;
+    if (inviteQrFrame) {
+      inviteQrFrame.replaceChildren();
+      if (qrSvg) {
+        const qrImg = document.createElement("img");
+        qrImg.id = "invite-qr-img";
+        qrImg.className = "invite-qr-img";
+        qrImg.alt = "One-use QR invite";
+        qrImg.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(qrSvg)}`;
+        inviteQrFrame.appendChild(qrImg);
+        inviteQrFrame.hidden = false;
+      } else {
+        inviteQrFrame.hidden = true;
+      }
+    }
+    if (openModal) {
+      openModal(inviteModal, triggerEl || adminInviteBtn);
+    } else {
+      inviteModal.hidden = false;
+    }
+  }
+
   return {
+    showCustomInvite,
     handleTransferPrompt,
     closeTransferPrompt,
     closeAllAdminModals,

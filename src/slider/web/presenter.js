@@ -24,6 +24,7 @@ export function createPresenterController({
   onRehearsalUpdate,
   onQaUpdate,
   onReactionsUpdate,
+  onTokenRotated,
 }) {
   const checkAdminRoute =
     typeof isAdminRoute === "function" ? isAdminRoute : () => Boolean(isAdminRoute);
@@ -409,6 +410,14 @@ export function createPresenterController({
           const data = JSON.parse(evt.data);
           if (onReactionsUpdate) {
             onReactionsUpdate(data);
+          }
+        } catch (_) {}
+      });
+      es.addEventListener("token_rotated", (evt) => {
+        try {
+          const data = JSON.parse(evt.data);
+          if (onTokenRotated && data && data.new_base_path) {
+            onTokenRotated(data);
           }
         } catch (_) {}
       });

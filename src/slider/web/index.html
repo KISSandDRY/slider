@@ -510,6 +510,19 @@
               <button id="admin-clear-all-paints-btn" class="mini-btn client-action-btn warn" type="button">Clear All Paints</button>
             </div>
           </div>
+          <div class="join-policy-row feature-toggle-row">
+            <span class="join-policy-label">Security &amp; Reports</span>
+            <div class="admin-toolbar-actions">
+              <button id="admin-pin-toggle" class="mini-btn" type="button" aria-pressed="false">Join PIN: Off</button>
+              <button id="admin-rotate-token-btn" class="mini-btn client-action-btn warn" type="button">Rotate Token (60s)</button>
+              <button id="admin-oneuse-invite-btn" class="mini-btn primary" type="button">1-Use QR Invite</button>
+              <button id="admin-report-redact-toggle" class="mini-btn primary" type="button" aria-pressed="true">Redact IP/MAC: On</button>
+              <a id="admin-export-md" class="mini-btn admin-nav-link" href="api/admin/reports/export?format=md&amp;redact=1" download>Report .md</a>
+              <a id="admin-export-json" class="mini-btn admin-nav-link" href="api/admin/reports/export?format=json&amp;redact=1" download>Report .json</a>
+              <a id="admin-export-qa-csv" class="mini-btn admin-nav-link" href="api/admin/reports/export?format=csv&amp;scope=qa&amp;redact=1" download>Q&amp;A .csv</a>
+              <a id="admin-export-reh-csv" class="mini-btn admin-nav-link" href="api/admin/reports/export?format=csv&amp;scope=rehearsal&amp;redact=1" download>Rehearsal .csv</a>
+            </div>
+          </div>
           <div id="admin-qa-pending-section" class="admin-section" hidden>
             <div class="admin-section-header">
               <div id="admin-qa-pending-title" class="admin-section-title">Pending Q&amp;A Moderation</div>
@@ -705,6 +718,23 @@
           </div>
         </div>
       </div>
+    </div>
+  </div>
+
+  <div id="pin-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="pin-modal-title" hidden>
+    <div class="modal-backdrop"></div>
+    <div class="modal-sheet transfer-sheet">
+      <div class="modal-header">
+        <h2 id="pin-modal-title">Enter Room PIN</h2>
+      </div>
+      <p class="admin-auth-desc">This session requires a Join PIN after scanning the QR code.</p>
+      <form id="pin-verify-form" class="transfer-form">
+        <input id="pin-verify-input" class="kbd-input" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="4–8 digit PIN" aria-label="Room Join PIN" required>
+        <div id="pin-verify-error" class="admin-auth-error" role="alert" hidden></div>
+        <div class="transfer-actions">
+          <button id="pin-verify-submit" class="mini-btn client-action-btn primary" type="submit">Unlock Session</button>
+        </div>
+      </form>
     </div>
   </div>
 
