@@ -1,0 +1,234 @@
+"""Cross-platform click-through host screen overlay controller."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+import logging
+import os
+import sys
+import threading
+import time
+from typing import Any, Protocol
+
+from .overlay_linux import LinuxOverlayProcess, find_linux_overlay_python
+from .overlay_win32 import Win32OverlayWindow
+
+logger = logging.getLogger(__name__)
+
+OVERLAY_PUSH_INTERVAL_S = 1.0 / 60.0
+
+
+class OverlayBackend(Protocol):
+    """Minimal protocol implemented by OS screen overlay backends."""
+
+    def start(self) -> None: ...
+    def push_state(self, snapshot: dict[str, Any]) -> None: ...
+    def stop(self) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class OverlayCapability:
+    """Read-only report of native screen overlay readiness."""
+
+    backend: str
+    ready: bool
+    detail: str
+
+
+def detect_overlay_capability() -> OverlayCapability:
+    """Inspect whether the current host supports a native click-through screen overlay."""
+    if sys.platform == "win32":
+        return OverlayCapability(
+            backend="win32_layered",
+            ready=True,
+            detail="Win32 layered GDI+ click-through overlay (built-in)",
+        )
+    if sys.platform.startswith("linux"):
+        if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
+            return OverlayCapability(
+                backend="none",
+                ready=False,
+                detail="No DISPLAY or WAYLAND_DISPLAY session detected",
+            )
+        found = find_linux_overlay_python()
+        if found is None:
+            return OverlayCapability(
+                backend="none",
+                ready=False,
+                detail="GTK3 + PyGObject + Cairo not found (web canvas preview still works)",
+            )
+        _py, mode = found
+        return OverlayCapability(
+            backend=f"linux_{mode}",
+            ready=True,
+            detail=f"GTK3 + Cairo click-through overlay ({mode})",
+        )
+    return OverlayCapability(
+        backend="none",
+        ready=False,
+        detail="Web canvas preview only (native desktop overlay not available on this OS)",
+    )
+
+
+def _create_default_backend() -> tuple[OverlayBackend | None, str]:
+    if sys.platform == "win32":
+        return (Win32OverlayWindow(), "win32_layered")
+    if sys.platform.startswith("linux"):
+        found = find_linux_overlay_python()
+        if found is not None:
+            py_bin, mode = found
+            return (LinuxOverlayProcess(python_bin=py_bin), f"linux_{mode}")
+    return (None, "none")
+
+
+class ScreenOverlayController:
+    """Lazy, ~60 Hz coalesced controller for the host's visual laser & paint overlay."""
+
+    def __init__(
+        self,
+        *,
+        enabled: bool = True,
+        backend_factory: Callable[[], tuple[OverlayBackend | None, str]] | None = None,
+    ) -> None:
+        self._enabled = bool(enabled)
+        self._backend_factory = backend_factory or _create_default_backend
+        self._lock = threading.Lock()
+        self._wakeup = threading.Event()
+        self._stop_event = threading.Event()
+        self._backend: OverlayBackend | None = None
+        self._backend_name = "disabled" if not self._enabled else "idle"
+        self._failed = False
+        self._started = False
+        self._pending_snapshot: dict[str, Any] | None = None
+        self._worker: threading.Thread | None = None
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    @property
+    def active(self) -> bool:
+        with self._lock:
+            return self._backend is not None and not self._stop_event.is_set()
+
+    def status_dict(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "enabled": self._enabled,
+                "active": self._backend is not None,
+                "backend": self._backend_name,
+                "failed": self._failed,
+            }
+
+    @staticmethod
+    def _snapshot_has_content(snapshot: dict[str, Any]) -> bool:
+        laser = snapshot.get("laser") or {}
+        return bool(laser.get("active") or snapshot.get("strokes"))
+
+    def push_snapshot(self, snapshot: dict[str, Any]) -> None:
+        """Schedule a coalesced render update; starts the native overlay lazily on first ink/laser."""
+        if not self._enabled or self._stop_event.is_set():
+            return
+        with self._lock:
+            if self._failed:
+                return
+            if not self._started and not self._snapshot_has_content(snapshot):
+                return
+            self._pending_snapshot = snapshot
+            start_worker = False
+            if not self._started:
+                self._started = True
+                start_worker = True
+        if start_worker:
+            worker = threading.Thread(
+                target=self._run_worker,
+                name="slider-overlay-worker",
+                daemon=True,
+            )
+            self._worker = worker
+            worker.start()
+        self._wakeup.set()
+
+    def _ensure_backend_started(self) -> OverlayBackend | None:
+        with self._lock:
+            if self._backend is not None or self._failed:
+                return self._backend
+        try:
+            backend, name = self._backend_factory()
+            if backend is None:
+                with self._lock:
+                    self._backend_name = name
+                    self._failed = True
+                logger.info(
+                    "Native desktop overlay unavailable (%s); continuing with browser canvas.", name
+                )
+                return None
+            backend.start()
+        except Exception as exc:
+            with self._lock:
+                self._backend_name = "unavailable"
+                self._failed = True
+            logger.warning("Could not start desktop annotation overlay: %s", exc)
+            return None
+
+        with self._lock:
+            if self._stop_event.is_set():
+                backend.stop()
+                return None
+            self._backend = backend
+            self._backend_name = getattr(backend, "backend_mode", name)
+            logger.info("Desktop annotation overlay active (%s)", self._backend_name)
+            return backend
+
+    def _run_worker(self) -> None:
+        last_push = 0.0
+        try:
+            while not self._stop_event.is_set():
+                self._wakeup.wait(timeout=0.5)
+                self._wakeup.clear()
+                if self._stop_event.is_set():
+                    break
+                with self._lock:
+                    snap = self._pending_snapshot
+                    self._pending_snapshot = None
+                if snap is None:
+                    continue
+                backend = self._ensure_backend_started()
+                if backend is None:
+                    break
+                now = time.monotonic()
+                wait_s = OVERLAY_PUSH_INTERVAL_S - (now - last_push)
+                if wait_s > 0 and self._stop_event.wait(wait_s):
+                    break
+                with self._lock:
+                    if self._pending_snapshot is not None:
+                        snap = self._pending_snapshot
+                        self._pending_snapshot = None
+                try:
+                    backend.push_state(snap)
+                    last_push = time.monotonic()
+                except Exception as exc:
+                    logger.debug("Desktop overlay frame push failed: %s", exc)
+        finally:
+            self._shutdown_backend()
+
+    def _shutdown_backend(self) -> None:
+        with self._lock:
+            backend = self._backend
+            self._backend = None
+        if backend is not None:
+            try:
+                backend.stop()
+            except Exception as exc:
+                logger.debug("Desktop overlay stop failed: %s", exc)
+
+    def stop(self) -> None:
+        """Stop the overlay worker and close any active desktop overlay window."""
+        self._stop_event.set()
+        self._wakeup.set()
+        worker = self._worker
+        self._worker = None
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=2.0)
+        self._shutdown_backend()

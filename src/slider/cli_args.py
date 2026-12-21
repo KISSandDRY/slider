@@ -88,6 +88,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable live active-window slide preview capture in the phone UI.",
     )
     parser.add_argument(
+        "--no-overlay",
+        action="store_true",
+        default=None,
+        help="Disable native click-through desktop laser/paint overlay window (web canvas remains active).",
+    )
+    parser.add_argument(
         "--admin-mode",
         choices=sorted(VALID_ADMIN_MODES),
         default=None,

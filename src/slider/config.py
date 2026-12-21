@@ -188,6 +188,7 @@ class RemoteConfig:
     tls_cert: str | None = None
     tls_key: str | None = None
     enable_preview: bool = True
+    enable_overlay: bool = True
     join_policy: str = "allow"
     trust_store_path: str | None = None
     use_trust_store: bool = True
@@ -293,6 +294,7 @@ class RemoteConfig:
             "pointer_mode": bool(self.pointer_mode),
             "scroll_mode": self.scroll_mode,
             "enable_preview": bool(self.enable_preview),
+            "enable_overlay": bool(self.enable_overlay),
             "admin_mode": self.admin_mode,
             "is_admin": resolved_admin,
             "requires_admin_login": bool(self.admin_mode == "password" and not resolved_admin),
@@ -394,6 +396,7 @@ def build_config(
     tls_cert: str | None = None,
     tls_key: str | None = None,
     enable_preview: bool | None = None,
+    enable_overlay: bool | None = None,
     join_policy: str | None = None,
     trust_store_path: str | None = None,
     use_trust_store: bool | None = None,
@@ -486,6 +489,9 @@ def build_config(
         tls_key=tls_key if tls_key is not None else raw.get("tls_key"),
         enable_preview=(
             enable_preview if enable_preview is not None else bool(raw.get("enable_preview", True))
+        ),
+        enable_overlay=(
+            enable_overlay if enable_overlay is not None else bool(raw.get("enable_overlay", True))
         ),
         join_policy=(join_policy if join_policy is not None else str(raw.get("join_policy", "allow"))),
         trust_store_path=(

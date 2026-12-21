@@ -51,6 +51,33 @@ def validate_keyboard_keys(raw_keys: object) -> list[str] | None:
     return [k.strip() for k in raw_keys]
 
 
+def _dispatch_ws_annotation(
+    state: ServerState,
+    kind: object,
+    msg: dict[str, Any],
+    client_ip: str,
+    send_json: Callable[[dict[str, Any]], None],
+) -> bool:
+    """Handle visual laser (``lz``) and stroke annotation (``an``) WS frames."""
+    try:
+        if kind == "lz":
+            state.set_visual_laser(
+                active=bool(msg.get("active", False)),
+                x=msg.get("x"),
+                y=msg.get("y"),
+                color=msg.get("color") if isinstance(msg.get("color"), str) else None,
+                client_ip=client_ip,
+            )
+            return True
+        if kind == "an":
+            state.handle_annotation_action(msg, client_ip=client_ip)
+            return True
+    except ValueError as exc:
+        send_json({"t": "err", "error": str(exc)})
+        return True
+    return False
+
+
 def dispatch_ws_message(
     state: ServerState,
     msg: dict[str, Any],
@@ -60,6 +87,8 @@ def dispatch_ws_message(
 ) -> None:
     """Dispatch a single decoded WebSocket JSON message to ``ServerState``."""
     kind = msg.get("t")
+    if _dispatch_ws_annotation(state, kind, msg, client_ip, send_json):
+        return
     try:
         if kind == "m":
             dx, dy = msg.get("dx", 0), msg.get("dy", 0)
@@ -166,11 +195,12 @@ def _process_ws_text_payload(
             sanitize_terminal_text(str(kind or "")),
             len(payload),
         )
-    if kind in ("m", "s", "c", "md", "z", "kt", "kk") and state.is_client_muted(
-        client_ip, cookie_header
-    ):
+    is_active_laser = kind == "lz" and bool(msg.get("active", False))
+    if (
+        kind in ("m", "s", "c", "md", "z", "kt", "kk", "an") or is_active_laser
+    ) and state.is_client_muted(client_ip, cookie_header):
         now = time.monotonic()
-        if now - last_mute_warn > 2.0 or kind in ("c", "md", "z", "kt", "kk"):
+        if now - last_mute_warn > 2.0 or kind in ("c", "md", "z", "kt", "kk", "an"):
             last_mute_warn = now
             send_json({"t": "err", "error": "Input muted by admin"})
         return last_mute_warn
@@ -269,4 +299,5 @@ def handle_websocket(handler: RemoteRequestHandler) -> None:
         logger.debug("WebSocket disconnected (%s)", client_ip)
     finally:
         state.release_held_buttons(client_ip)
+        state.clear_laser_if_owner(client_ip)
         state.unregister_ws(handler.connection)

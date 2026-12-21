@@ -1,5 +1,6 @@
 import { createAdminController } from "./admin.js";
 import { createPresenterController } from "./presenter.js";
+import { createAnnotateController } from "./presenter_annotate.js";
 import { createPointerController } from "./remote_pad.js";
 
 const isAdminRoute = /\/admin\/?$/.test(window.location.pathname);
@@ -203,6 +204,7 @@ async function postFastMouse(endpoint, payload) {
 function getActiveModal() {
   const candidates = [
     slidesModal,
+    annotateCtrl ? annotateCtrl.modalElement : null,
     pointerCtrl ? pointerCtrl.modalElement : null,
     adminCtrl ? adminCtrl.transferModalElement : null,
     adminCtrl ? adminCtrl.inviteModalElement : null,
@@ -251,8 +253,12 @@ function closeModal(modalEl, { fromDrag = false, fromPopstate = false } = {}) {
     history.back();
   }
   const isLaserModal = Boolean(pointerCtrl && modalEl === pointerCtrl.modalElement);
+  const isAnnotateModal = Boolean(annotateCtrl && modalEl === annotateCtrl.modalElement);
   if (isLaserModal && pointerCtrl && typeof pointerCtrl.releaseDrag === "function") {
     pointerCtrl.releaseDrag();
+  }
+  if (isAnnotateModal && annotateCtrl && typeof annotateCtrl.onModalClosed === "function") {
+    annotateCtrl.onModalClosed();
   }
   const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const sheet = modalEl.querySelector(".modal-sheet");
@@ -263,12 +269,13 @@ function closeModal(modalEl, { fromDrag = false, fromPopstate = false } = {}) {
       sheet.style.transition = "";
     }
     modalEl.hidden = true;
-    if (isLaserModal) {
+    if (isLaserModal || isAnnotateModal) {
       syncPointerSocket();
     }
     const laserClosed = !pointerCtrl || !pointerCtrl.isModalOpen();
     const adminClosed = !adminCtrl || !adminCtrl.isModalOpen();
-    if (slidesModal.hidden && laserClosed && adminClosed && lastFocusedTrigger && typeof lastFocusedTrigger.focus === "function") {
+    const annotateClosed = !annotateCtrl || !annotateCtrl.isOpen();
+    if (slidesModal.hidden && laserClosed && adminClosed && annotateClosed && lastFocusedTrigger && typeof lastFocusedTrigger.focus === "function") {
       const target = lastFocusedTrigger;
       lastFocusedTrigger = null;
       target.focus();
@@ -278,7 +285,7 @@ function closeModal(modalEl, { fromDrag = false, fromPopstate = false } = {}) {
 
   modalEl.classList.add("is-closing");
   modalEl.classList.remove("is-open");
-  if (isLaserModal) {
+  if (isLaserModal || isAnnotateModal) {
     syncPointerSocket();
   }
   if (sheet) {
@@ -300,12 +307,13 @@ function closeModal(modalEl, { fromDrag = false, fromPopstate = false } = {}) {
       sheet.style.transform = "";
       sheet.style.transition = "";
     }
-    if (isLaserModal) {
+    if (isLaserModal || isAnnotateModal) {
       syncPointerSocket();
     }
     const stillLaserClosed = !pointerCtrl || !pointerCtrl.isModalOpen();
     const stillAdminClosed = !adminCtrl || !adminCtrl.isModalOpen();
-    if (slidesModal.hidden && stillLaserClosed && stillAdminClosed && lastFocusedTrigger && typeof lastFocusedTrigger.focus === "function") {
+    const stillAnnotateClosed = !annotateCtrl || !annotateCtrl.isOpen();
+    if (slidesModal.hidden && stillLaserClosed && stillAdminClosed && stillAnnotateClosed && lastFocusedTrigger && typeof lastFocusedTrigger.focus === "function") {
       const target = lastFocusedTrigger;
       lastFocusedTrigger = null;
       target.focus();
@@ -349,18 +357,50 @@ const presenterCtrl = createPresenterController({
   onConfigChanged() {
     reloadRemoteConfig();
   },
+  onAnnotationUpdate(snap) {
+    if (annotateCtrl) {
+      annotateCtrl.applySnapshot(snap);
+    }
+  },
+  onPresenterStateChange(state) {
+    if (annotateCtrl) {
+      annotateCtrl.syncFromPresenterState(state);
+    }
+  },
 });
 
 let lastRenderedConfig = null;
+let annotateCtrl = null;
+
+function wantsControlSocket() {
+  return Boolean(
+    (pointerCtrl && pointerCtrl.isEnabled()) || (annotateCtrl && annotateCtrl.isOpen())
+  );
+}
 
 function syncPointerSocket() {
-  if (pointerCtrl.isEnabled()) {
+  if (wantsControlSocket()) {
     wsRetryMs = 800;
     connectControlSocket();
   } else {
     disconnectControlSocket();
   }
 }
+
+annotateCtrl = createAnnotateController({
+  basePath,
+  sendWs,
+  isWsOpen,
+  postJson: postControlJson,
+  openModal,
+  closeModal,
+  haptic,
+  onTriggerAction: triggerAction,
+  onEnsureWs() {
+    wsRetryMs = 800;
+    connectControlSocket();
+  },
+});
 
 const pointerCtrl = createPointerController({
   sendWs,
@@ -395,6 +435,9 @@ adminCtrl = createAdminController({
     swipeHintEl.hidden = true;
     presenterCtrl.hideAll();
     pointerCtrl.hideAll();
+    if (annotateCtrl) {
+      annotateCtrl.close();
+    }
   },
   onAdminAuthChange(isAdmin) {
     if (isAdmin) {
@@ -408,7 +451,7 @@ adminCtrl = createAdminController({
 });
 
 function connectControlSocket() {
-  if (!pointerCtrl.isEnabled() || typeof WebSocket !== "function") {
+  if (!wantsControlSocket() || typeof WebSocket !== "function") {
     return;
   }
   if (controlWs && (controlWs.readyState === WebSocket.OPEN || controlWs.readyState === WebSocket.CONNECTING)) {
@@ -458,13 +501,13 @@ function connectControlSocket() {
     if (controlWs === ws) {
       controlWs = null;
     }
-    if (!wsOpenedOnce && !wsFallbackNoticeShown && pointerCtrl.isEnabled()) {
+    if (!wsOpenedOnce && !wsFallbackNoticeShown && wantsControlSocket()) {
       wsFallbackNoticeShown = true;
       if (window.location.protocol === "https:") {
         showToast("Using fast HTTP pointer mode (browser blocked WSS)");
       }
     }
-    if (pointerCtrl.isEnabled() && document.visibilityState === "visible") {
+    if (wantsControlSocket() && document.visibilityState === "visible") {
       wsReconnectTimer = setTimeout(connectControlSocket, wsRetryMs);
       wsRetryMs = Math.min(wsRetryMs * 2, 5000);
     }
@@ -516,6 +559,34 @@ function makeLaserToggleButton() {
     }
     haptic();
     pointerCtrl.openLaserModal(btn);
+  });
+  return btn;
+}
+
+function makeAnnotateToggleButton() {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.id = "annotate-open-btn";
+  btn.className = "btn btn-compact btn-annotate";
+
+  const iconSpan = document.createElement("span");
+  iconSpan.className = "btn-icon";
+  iconSpan.textContent = "✎";
+  btn.appendChild(iconSpan);
+
+  const labelSpan = document.createElement("span");
+  labelSpan.className = "btn-label";
+  labelSpan.textContent = "Draw";
+  btn.appendChild(labelSpan);
+
+  btn.addEventListener("click", () => {
+    if (Date.now() - lastSwipeAt < 350) {
+      return;
+    }
+    haptic();
+    if (annotateCtrl) {
+      annotateCtrl.open(btn, presenterCtrl.getLatestState());
+    }
   });
   return btn;
 }
@@ -607,6 +678,7 @@ function renderControls(config) {
   const showLaserBtn = Boolean(
     config.presentation_hud && !config.pointer_mode && isMobileTouchDevice()
   );
+  const showAnnotateBtn = Boolean(config.presentation_hud && !config.pointer_mode);
 
   if (large.length > 0) {
     const largeWrap = document.createElement("div");
@@ -627,6 +699,9 @@ function renderControls(config) {
       compactWrap.appendChild(makeButton(a));
       if (showLaserBtn && idx === 0) {
         compactWrap.appendChild(makeLaserToggleButton());
+      }
+      if (showAnnotateBtn && idx === 0) {
+        compactWrap.appendChild(makeAnnotateToggleButton());
       }
     });
     controlsEl.appendChild(compactWrap);

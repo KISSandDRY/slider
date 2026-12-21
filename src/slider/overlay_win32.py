@@ -1,0 +1,558 @@
+"""Pure-ctypes Win32 click-through layered window + GDI+ visual laser & paint overlay.
+
+Uses built-in Windows DLLs (``user32.dll``, ``gdi32.dll``, ``gdiplus.dll``, ``kernel32.dll``)
+with explicit 64-bit ``ctypes`` handle signatures (``c_void_p``) so zero third-party packages
+are required. The rendering helper and API binding helper are cross-platform testable on Linux.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import ctypes
+import logging
+import sys
+import threading
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+WS_POPUP = 0x80000000
+WS_VISIBLE = 0x10000000
+WS_EX_LAYERED = 0x00080000
+WS_EX_TRANSPARENT = 0x00000020
+WS_EX_TOPMOST = 0x00000008
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_NOACTIVATE = 0x08000000
+
+ULW_ALPHA = 0x00000002
+AC_SRC_OVER = 0x00
+AC_SRC_ALPHA = 0x01
+DIB_RGB_COLORS = 0
+BI_RGB = 0
+
+SM_CXSCREEN = 0
+SM_CYSCREEN = 1
+
+WM_DESTROY = 0x0002
+WM_CLOSE = 0x0010
+WM_APP_RENDER = 0x8001
+
+SMOOTHING_MODE_ANTIALIAS = 4
+LINE_CAP_ROUND = 2
+LINE_JOIN_ROUND = 2
+
+
+class _POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+class _SIZE(ctypes.Structure):
+    _fields_ = [("cx", ctypes.c_long), ("cy", ctypes.c_long)]
+
+
+class _BLENDFUNCTION(ctypes.Structure):
+    _fields_ = [
+        ("BlendOp", ctypes.c_ubyte),
+        ("BlendFlags", ctypes.c_ubyte),
+        ("SourceConstantAlpha", ctypes.c_ubyte),
+        ("AlphaFormat", ctypes.c_ubyte),
+    ]
+
+
+class _BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", ctypes.c_uint32),
+        ("biWidth", ctypes.c_int32),
+        ("biHeight", ctypes.c_int32),
+        ("biPlanes", ctypes.c_uint16),
+        ("biBitCount", ctypes.c_uint16),
+        ("biCompression", ctypes.c_uint32),
+        ("biSizeImage", ctypes.c_uint32),
+        ("biXPelsPerMeter", ctypes.c_int32),
+        ("biYPelsPerMeter", ctypes.c_int32),
+        ("biClrUsed", ctypes.c_uint32),
+        ("biClrImportant", ctypes.c_uint32),
+    ]
+
+
+class _BITMAPINFO(ctypes.Structure):
+    _fields_ = [
+        ("bmiHeader", _BITMAPINFOHEADER),
+        ("bmiColors", ctypes.c_uint32 * 3),
+    ]
+
+
+class _GdiplusStartupInput(ctypes.Structure):
+    _fields_ = [
+        ("GdiplusVersion", ctypes.c_uint32),
+        ("DebugEventCallback", ctypes.c_void_p),
+        ("SuppressBackgroundThread", ctypes.c_int),
+        ("SuppressExternalCodecs", ctypes.c_int),
+    ]
+
+
+class _PointF(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_float), ("y", ctypes.c_float)]
+
+
+class _MSG(ctypes.Structure):
+    _fields_ = [
+        ("hwnd", ctypes.c_void_p),
+        ("message", ctypes.c_uint32),
+        ("wParam", ctypes.c_size_t),
+        ("lParam", ctypes.c_ssize_t),
+        ("time", ctypes.c_uint32),
+        ("pt", _POINT),
+    ]
+
+
+def hex_to_argb(color: str, alpha_byte: int = 255) -> int:
+    """Convert ``#rrggbb`` and alpha byte ``[0, 255]`` into a 32-bit GDI+ ARGB integer."""
+    a = max(0, min(255, int(alpha_byte)))
+    raw = color.strip().lstrip("#")
+    if len(raw) != 6:
+        return (a << 24) | 0xEF4444
+    try:
+        rgb = int(raw, 16)
+    except ValueError:
+        rgb = 0xEF4444
+    return (a << 24) | (rgb & 0xFFFFFF)
+
+
+def bind_win32_overlay_apis(
+    user32: Any,
+    gdi32: Any,
+    gdiplus: Any,
+    kernel32: Any,
+) -> None:
+    """Bind explicit 64-bit-safe ``argtypes``/``restype`` signatures on Win32 overlay DLLs."""
+    kernel32.GetModuleHandleW.argtypes = (ctypes.c_wchar_p,)
+    kernel32.GetModuleHandleW.restype = ctypes.c_void_p
+
+    user32.GetSystemMetrics.argtypes = (ctypes.c_int,)
+    user32.GetSystemMetrics.restype = ctypes.c_int
+    user32.GetDC.argtypes = (ctypes.c_void_p,)
+    user32.GetDC.restype = ctypes.c_void_p
+    user32.ReleaseDC.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+    user32.ReleaseDC.restype = ctypes.c_int
+    user32.CreateWindowExW.argtypes = (
+        ctypes.c_uint32,
+        ctypes.c_wchar_p,
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    )
+    user32.CreateWindowExW.restype = ctypes.c_void_p
+    user32.DestroyWindow.argtypes = (ctypes.c_void_p,)
+    user32.DestroyWindow.restype = ctypes.c_int
+    user32.PostMessageW.argtypes = (
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_size_t,
+        ctypes.c_ssize_t,
+    )
+    user32.PostMessageW.restype = ctypes.c_int
+    user32.PostQuitMessage.argtypes = (ctypes.c_int,)
+    user32.PostQuitMessage.restype = None
+    user32.DefWindowProcW.argtypes = (
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_size_t,
+        ctypes.c_ssize_t,
+    )
+    user32.DefWindowProcW.restype = ctypes.c_ssize_t
+    user32.UpdateLayeredWindow.argtypes = (
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(_POINT),
+        ctypes.POINTER(_SIZE),
+        ctypes.c_void_p,
+        ctypes.POINTER(_POINT),
+        ctypes.c_uint32,
+        ctypes.POINTER(_BLENDFUNCTION),
+        ctypes.c_uint32,
+    )
+    user32.UpdateLayeredWindow.restype = ctypes.c_int
+
+    gdi32.CreateCompatibleDC.argtypes = (ctypes.c_void_p,)
+    gdi32.CreateCompatibleDC.restype = ctypes.c_void_p
+    gdi32.DeleteDC.argtypes = (ctypes.c_void_p,)
+    gdi32.DeleteDC.restype = ctypes.c_int
+    gdi32.CreateDIBSection.argtypes = (
+        ctypes.c_void_p,
+        ctypes.POINTER(_BITMAPINFO),
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+    )
+    gdi32.CreateDIBSection.restype = ctypes.c_void_p
+    gdi32.SelectObject.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+    gdi32.SelectObject.restype = ctypes.c_void_p
+    gdi32.DeleteObject.argtypes = (ctypes.c_void_p,)
+    gdi32.DeleteObject.restype = ctypes.c_int
+
+    gdiplus.GdiplusStartup.argtypes = (
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(_GdiplusStartupInput),
+        ctypes.c_void_p,
+    )
+    gdiplus.GdiplusStartup.restype = ctypes.c_int
+    gdiplus.GdiplusShutdown.argtypes = (ctypes.c_void_p,)
+    gdiplus.GdiplusShutdown.restype = None
+    gdiplus.GdipCreateFromHDC.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
+    gdiplus.GdipCreateFromHDC.restype = ctypes.c_int
+    gdiplus.GdipDeleteGraphics.argtypes = (ctypes.c_void_p,)
+    gdiplus.GdipDeleteGraphics.restype = ctypes.c_int
+    gdiplus.GdipGraphicsClear.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+    gdiplus.GdipGraphicsClear.restype = ctypes.c_int
+    gdiplus.GdipSetSmoothingMode.argtypes = (ctypes.c_void_p, ctypes.c_int)
+    gdiplus.GdipSetSmoothingMode.restype = ctypes.c_int
+    gdiplus.GdipCreatePen1.argtypes = (
+        ctypes.c_uint32,
+        ctypes.c_float,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_void_p),
+    )
+    gdiplus.GdipCreatePen1.restype = ctypes.c_int
+    gdiplus.GdipSetPenStartCap.argtypes = (ctypes.c_void_p, ctypes.c_int)
+    gdiplus.GdipSetPenStartCap.restype = ctypes.c_int
+    gdiplus.GdipSetPenEndCap.argtypes = (ctypes.c_void_p, ctypes.c_int)
+    gdiplus.GdipSetPenEndCap.restype = ctypes.c_int
+    gdiplus.GdipSetPenLineJoin.argtypes = (ctypes.c_void_p, ctypes.c_int)
+    gdiplus.GdipSetPenLineJoin.restype = ctypes.c_int
+    gdiplus.GdipDrawLines.argtypes = (
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(_PointF),
+        ctypes.c_int,
+    )
+    gdiplus.GdipDrawLines.restype = ctypes.c_int
+    gdiplus.GdipDeletePen.argtypes = (ctypes.c_void_p,)
+    gdiplus.GdipDeletePen.restype = ctypes.c_int
+    gdiplus.GdipCreateSolidFill.argtypes = (ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p))
+    gdiplus.GdipCreateSolidFill.restype = ctypes.c_int
+    gdiplus.GdipFillEllipse.argtypes = (
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_float,
+    )
+    gdiplus.GdipFillEllipse.restype = ctypes.c_int
+    gdiplus.GdipDeleteBrush.argtypes = (ctypes.c_void_p,)
+    gdiplus.GdipDeleteBrush.restype = ctypes.c_int
+
+
+def _draw_gdiplus_stroke(
+    gdiplus: Any, graphics: Any, stroke: dict[str, Any], width: int, height: int, scale: float
+) -> None:
+    pts = stroke.get("points") or []
+    if not pts:
+        return
+    is_hl = stroke.get("tool") == "highlighter"
+    argb = hex_to_argb(str(stroke.get("color", "#ef4444")), 92 if is_hl else 242)
+    lw = max(2.0, float(stroke.get("width", 0.005)) * scale)
+
+    if len(pts) == 1:
+        brush = ctypes.c_void_p()
+        if gdiplus.GdipCreateSolidFill(argb, ctypes.byref(brush)) == 0 and brush.value:
+            try:
+                cx = float(pts[0][0]) * width
+                cy = float(pts[0][1]) * height
+                gdiplus.GdipFillEllipse(graphics, brush, cx - lw / 2.0, cy - lw / 2.0, lw, lw)
+            finally:
+                gdiplus.GdipDeleteBrush(brush)
+        return
+
+    pen = ctypes.c_void_p()
+    if gdiplus.GdipCreatePen1(argb, lw, 2, ctypes.byref(pen)) != 0 or not pen.value:
+        return
+    try:
+        gdiplus.GdipSetPenStartCap(pen, LINE_CAP_ROUND)
+        gdiplus.GdipSetPenEndCap(pen, LINE_CAP_ROUND)
+        gdiplus.GdipSetPenLineJoin(pen, LINE_JOIN_ROUND)
+        arr = (_PointF * len(pts))(*(_PointF(float(p[0]) * width, float(p[1]) * height) for p in pts))
+        gdiplus.GdipDrawLines(graphics, pen, arr, len(pts))
+    finally:
+        gdiplus.GdipDeletePen(pen)
+
+
+def _draw_gdiplus_laser(
+    gdiplus: Any, graphics: Any, laser: dict[str, Any], width: int, height: int, scale: float
+) -> None:
+    if not laser.get("active"):
+        return
+    lx = float(laser.get("x", 0.5)) * width
+    ly = float(laser.get("y", 0.5)) * height
+    color = str(laser.get("color", "#ef4444"))
+    outer_r = max(12.0, scale * 0.022)
+    rings = (
+        (outer_r, hex_to_argb(color, 65)),
+        (outer_r * 0.62, hex_to_argb(color, 170)),
+        (outer_r * 0.34, hex_to_argb(color, 245)),
+        (outer_r * 0.16, 0xFFFDF2F2),
+    )
+    for radius, argb in rings:
+        brush = ctypes.c_void_p()
+        if gdiplus.GdipCreateSolidFill(argb, ctypes.byref(brush)) == 0 and brush.value:
+            try:
+                gdiplus.GdipFillEllipse(
+                    graphics, brush, lx - radius, ly - radius, radius * 2.0, radius * 2.0
+                )
+            finally:
+                gdiplus.GdipDeleteBrush(brush)
+
+
+def render_overlay_to_graphics(
+    gdiplus: Any,
+    graphics: Any,
+    width: int,
+    height: int,
+    strokes: list[dict[str, Any]],
+    laser: dict[str, Any],
+) -> None:
+    """Clear *graphics* to transparent and draw highlighters, pen strokes, and laser dot."""
+    gdiplus.GdipGraphicsClear(graphics, 0x00000000)
+    gdiplus.GdipSetSmoothingMode(graphics, SMOOTHING_MODE_ANTIALIAS)
+    scale = max(1.0, float(min(width, height)))
+    ordered = [s for s in strokes if s.get("tool") == "highlighter"] + [
+        s for s in strokes if s.get("tool") != "highlighter"
+    ]
+    for stroke in ordered:
+        _draw_gdiplus_stroke(gdiplus, graphics, stroke, width, height, scale)
+    _draw_gdiplus_laser(gdiplus, graphics, laser, width, height, scale)
+
+
+class Win32OverlayWindow:  # pragma: no cover - Win32 runtime
+    """Full-screen click-through Win32 layered window running on a dedicated GUI thread."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._latest_snapshot: dict[str, Any] = {"strokes": [], "laser": {"active": False}}
+        self._hwnd: int = 0
+        self._thread: threading.Thread | None = None
+        self._ready = threading.Event()
+        self._start_error: str | None = None
+        self._user32: Any = None
+        self._gdi32: Any = None
+        self._gdiplus: Any = None
+        self._kernel32: Any = None
+        if sys.platform != "win32":
+            raise RuntimeError("Win32OverlayWindow is only supported on Windows")
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._ready.clear()
+        self._start_error = None
+        self._thread = threading.Thread(
+            target=self._run_message_loop,
+            name="slider-overlay-win32",
+            daemon=True,
+        )
+        self._thread.start()
+        self._ready.wait(timeout=3.0)
+        if self._start_error:
+            raise RuntimeError(self._start_error)
+        if not self._hwnd:
+            raise RuntimeError("Win32 overlay window failed to initialize")
+
+    def push_state(self, snapshot: dict[str, Any]) -> None:
+        with self._lock:
+            self._latest_snapshot = {
+                "strokes": snapshot.get("strokes", []),
+                "laser": snapshot.get("laser", {"active": False}),
+            }
+            hwnd = self._hwnd
+            user32 = self._user32
+        if hwnd and user32 is not None:
+            with contextlib.suppress(Exception):
+                user32.PostMessageW(hwnd, WM_APP_RENDER, 0, 0)
+
+    def stop(self) -> None:
+        with self._lock:
+            hwnd = self._hwnd
+            user32 = self._user32
+        if hwnd and user32 is not None:
+            with contextlib.suppress(Exception):
+                user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+
+    def _present_frame(self, hwnd: int, width: int, height: int) -> None:
+        with self._lock:
+            snap = dict(self._latest_snapshot)
+        screen_dc = self._user32.GetDC(None)
+        if not screen_dc:
+            return
+        mem_dc = self._gdi32.CreateCompatibleDC(screen_dc)
+        if not mem_dc:
+            self._user32.ReleaseDC(None, screen_dc)
+            return
+
+        bmi = _BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = width
+        bmi.bmiHeader.biHeight = -height  # top-down 32-bit BGRA DIB
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 32
+        bmi.bmiHeader.biCompression = BI_RGB
+        bits_ptr = ctypes.c_void_p()
+        hbmp = self._gdi32.CreateDIBSection(
+            mem_dc, ctypes.byref(bmi), DIB_RGB_COLORS, ctypes.byref(bits_ptr), None, 0
+        )
+        if not hbmp:
+            self._gdi32.DeleteDC(mem_dc)
+            self._user32.ReleaseDC(None, screen_dc)
+            return
+
+        old_obj = self._gdi32.SelectObject(mem_dc, hbmp)
+        graphics = ctypes.c_void_p()
+        try:
+            if self._gdiplus.GdipCreateFromHDC(mem_dc, ctypes.byref(graphics)) == 0 and graphics.value:
+                try:
+                    render_overlay_to_graphics(
+                        self._gdiplus,
+                        graphics,
+                        width,
+                        height,
+                        snap.get("strokes", []),
+                        snap.get("laser", {"active": False}),
+                    )
+                finally:
+                    self._gdiplus.GdipDeleteGraphics(graphics)
+            dst_pt = _POINT(0, 0)
+            src_pt = _POINT(0, 0)
+            size = _SIZE(width, height)
+            blend = _BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)
+            self._user32.UpdateLayeredWindow(
+                hwnd,
+                screen_dc,
+                ctypes.byref(dst_pt),
+                ctypes.byref(size),
+                mem_dc,
+                ctypes.byref(src_pt),
+                0,
+                ctypes.byref(blend),
+                ULW_ALPHA,
+            )
+        finally:
+            if old_obj:
+                self._gdi32.SelectObject(mem_dc, old_obj)
+            self._gdi32.DeleteObject(hbmp)
+            self._gdi32.DeleteDC(mem_dc)
+            self._user32.ReleaseDC(None, screen_dc)
+
+    def _run_message_loop(self) -> None:
+        if sys.platform != "win32":
+            self._ready.set()
+            return
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+        gdiplus = ctypes.WinDLL("gdiplus", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        bind_win32_overlay_apis(user32, gdi32, gdiplus, kernel32)
+        self._user32 = user32
+        self._gdi32 = gdi32
+        self._gdiplus = gdiplus
+        self._kernel32 = kernel32
+
+        gdip_token = ctypes.c_void_p()
+        startup = _GdiplusStartupInput(1, None, 0, 0)
+        if gdiplus.GdiplusStartup(ctypes.byref(gdip_token), ctypes.byref(startup), None) != 0:
+            self._start_error = "GdiplusStartup failed"
+            self._ready.set()
+            return
+
+        width = max(1, int(user32.GetSystemMetrics(SM_CXSCREEN)))
+        height = max(1, int(user32.GetSystemMetrics(SM_CYSCREEN)))
+
+        wndproc_t = ctypes.WINFUNCTYPE(
+            ctypes.c_ssize_t, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_size_t, ctypes.c_ssize_t
+        )
+
+        def wndproc(hwnd: Any, msg: int, wparam: int, lparam: int) -> int:
+            if msg == WM_APP_RENDER:
+                self._present_frame(int(hwnd), width, height)
+                return 0
+            if msg == WM_CLOSE:
+                user32.DestroyWindow(hwnd)
+                return 0
+            if msg == WM_DESTROY:
+                user32.PostQuitMessage(0)
+                return 0
+            return int(user32.DefWindowProcW(hwnd, msg, wparam, lparam))
+
+        wndproc_cb = wndproc_t(wndproc)
+
+        class _WNDCLASSEXW(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", ctypes.c_uint32),
+                ("style", ctypes.c_uint32),
+                ("lpfnWndProc", wndproc_t),
+                ("cbClsExtra", ctypes.c_int),
+                ("cbWndExtra", ctypes.c_int),
+                ("hInstance", ctypes.c_void_p),
+                ("hIcon", ctypes.c_void_p),
+                ("hCursor", ctypes.c_void_p),
+                ("hbrBackground", ctypes.c_void_p),
+                ("lpszMenuName", ctypes.c_wchar_p),
+                ("lpszClassName", ctypes.c_wchar_p),
+                ("hIconSm", ctypes.c_void_p),
+            ]
+
+        class_name = "SliderScreenOverlayClass"
+        hinstance = kernel32.GetModuleHandleW(None)
+        wc = _WNDCLASSEXW()
+        wc.cbSize = ctypes.sizeof(_WNDCLASSEXW)
+        wc.lpfnWndProc = wndproc_cb
+        wc.hInstance = hinstance
+        wc.lpszClassName = class_name
+        user32.RegisterClassExW(ctypes.byref(wc))
+
+        ex_style = (
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+        )
+        hwnd = user32.CreateWindowExW(
+            ex_style,
+            class_name,
+            "Slider Overlay",
+            WS_POPUP | WS_VISIBLE,
+            0,
+            0,
+            width,
+            height,
+            None,
+            None,
+            hinstance,
+            None,
+        )
+        if not hwnd:
+            self._start_error = f"CreateWindowExW failed (err={ctypes.get_last_error()})"
+            gdiplus.GdiplusShutdown(gdip_token)
+            self._ready.set()
+            return
+
+        with self._lock:
+            self._hwnd = int(hwnd)
+        self._present_frame(int(hwnd), width, height)
+        self._ready.set()
+
+        msg = _MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+
+        with self._lock:
+            self._hwnd = 0
+        gdiplus.GdiplusShutdown(gdip_token)

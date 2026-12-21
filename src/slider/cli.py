@@ -261,6 +261,7 @@ def _build_runtime_config(args: argparse.Namespace) -> RemoteConfig:
         tls_cert=args.tls_cert,
         tls_key=args.tls_key,
         enable_preview=False if args.no_preview else None,
+        enable_overlay=False if args.no_overlay else None,
         join_policy=args.join_policy,
         trust_store_path=args.trust_store,
         use_trust_store=False if args.no_trust_store else None,

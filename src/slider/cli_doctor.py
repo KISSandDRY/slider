@@ -26,6 +26,7 @@ from .ctl import ControlError, LoopbackControlClient, read_active_session
 from .firewall import detect_firewall_advice
 from .hotspot import detect_hotspot_capability
 from .network import detect_local_ip
+from .overlay import detect_overlay_capability
 from .session_file import default_daemon_log_path
 from .tray import detect_tray_capability
 from .window_info import WindowInspector
@@ -58,6 +59,7 @@ def collect_doctor_report(*, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT)
         }
 
     tray_cap = detect_tray_capability()
+    overlay_cap = detect_overlay_capability()
     effective_port = port if port > 0 else DEFAULT_PORT
     advice = detect_firewall_advice(host, effective_port)
     hs_cap = detect_hotspot_capability()
@@ -111,6 +113,11 @@ def collect_doctor_report(*, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT)
             "title": win.title[:70] if win.title else "",
         },
         "preview": preview_info,
+        "overlay": {
+            "backend": overlay_cap.backend,
+            "ready": overlay_cap.ready,
+            "detail": overlay_cap.detail,
+        },
     }
     if linux_info is not None:
         report["linux"] = linux_info
@@ -204,6 +211,8 @@ def run_doctor(
         print("Live preview:    win32 BitBlt/StretchBlt (built-in)", file=stream)
     elif "screencapture" in prev:
         print(f"Live preview:    screencapture={prev['screencapture']}", file=stream)
+    ov = report["overlay"]
+    print(f"Screen overlay:  {ov['backend']} ({ov['detail']})", file=stream)
     print("-" * 48, file=stream)
     print(
         "Diagnostics complete (no server started). Run without --doctor to start and display the URL + QR code.",

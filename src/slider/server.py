@@ -60,6 +60,7 @@ STATIC_MIME_TYPES: dict[str, str] = {
     "presenter.js": "application/javascript; charset=utf-8",
     "presenter_stage.js": "application/javascript; charset=utf-8",
     "presenter_drawer.js": "application/javascript; charset=utf-8",
+    "presenter_annotate.js": "application/javascript; charset=utf-8",
     "admin.js": "application/javascript; charset=utf-8",
     "admin_status.js": "application/javascript; charset=utf-8",
     "admin_clients.js": "application/javascript; charset=utf-8",
@@ -70,6 +71,7 @@ STATIC_MIME_TYPES: dict[str, str] = {
 }
 
 MAX_JSON_BODY_BYTES = 4096
+MAX_ANNOTATE_BODY_BYTES = 32768
 _MIN_GZIP_BYTES = 512
 _GZIP_MIME_PREFIXES = (
     "text/",
@@ -289,7 +291,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 self._pending_client_cookie = bound_cookie
         return segments[1:]
 
-    def _read_json_body(self) -> dict[str, Any] | None:
+    def _read_json_body(self, *, max_bytes: int = MAX_JSON_BODY_BYTES) -> dict[str, Any] | None:
         if self.headers.get("Transfer-Encoding"):
             self.close_connection = True
             return None
@@ -301,7 +303,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             return None
         if length == 0:
             return {}
-        if length < 0 or length > MAX_JSON_BODY_BYTES:
+        if length < 0 or length > max_bytes:
             self.close_connection = True
             return None
         raw = self.rfile.read(length)
@@ -579,6 +581,14 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
 
         if subpath == ["api", "events"] and send_body:
             self._handle_sse_events()
+            return
+
+        if subpath == ["api", "annotations"]:
+            qs = parse_qs(query)
+            req_key = qs.get("slide_key", [""])[0].strip() or None
+            snap = self.server.state.get_annotations_snapshot(req_key)
+            snap["ok"] = True
+            self._send_json(HTTPStatus.OK, snap, send_body=send_body)
             return
 
         if subpath == ["api", "preview"]:
@@ -974,6 +984,22 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         payload["ok"] = True
         self._send_json(HTTPStatus.OK, payload)
 
+    def _handle_annotate_post(self, client_ip: str) -> None:
+        body = self._read_json_body(max_bytes=MAX_ANNOTATE_BODY_BYTES)
+        if body is None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON payload"})
+            return
+        try:
+            snap = self.server.state.handle_annotation_action(body, client_ip=client_ip)
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            return
+        if body.get("fast") is True:
+            self._send_no_content()
+            return
+        snap["ok"] = True
+        self._send_json(HTTPStatus.OK, snap)
+
     def do_POST(self) -> None:
         subpath = self._authorize_request()
         if subpath is None:
@@ -1010,6 +1036,10 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
 
         if subpath == ["api", "jump"]:
             self._handle_jump_post(client_ip, user_agent)
+            return
+
+        if subpath == ["api", "annotate"]:
+            self._handle_annotate_post(client_ip)
             return
 
         action_id: str | None = None

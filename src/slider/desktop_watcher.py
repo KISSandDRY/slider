@@ -45,6 +45,7 @@ class DesktopWatcher:
         get_admin_ip: Callable[[], str | None],
         get_clients_muted: Callable[[], bool],
         get_pending_transfer: Callable[[], dict[str, Any] | None],
+        on_slide_observed: Callable[[int, int, str, bool], None] | None = None,
     ) -> None:
         self._get_mode_snapshot = get_mode_snapshot
         self._is_preview_enabled = is_preview_enabled
@@ -57,6 +58,7 @@ class DesktopWatcher:
         self._get_admin_ip = get_admin_ip
         self._get_clients_muted = get_clients_muted
         self._get_pending_transfer = get_pending_transfer
+        self._on_slide_observed = on_slide_observed
 
         self._timer_lock = threading.Lock()
         self._watcher_lock = threading.Lock()
@@ -387,6 +389,13 @@ class DesktopWatcher:
             )
             else "live"
         )
+        deck_id = matched_deck.deck_id if matched_deck is not None else 0
+        cur_slide = pres.current_slide if (hud and pres) else 1
+        if self._on_slide_observed is not None:
+            slide_title = ""
+            if matched_deck is not None and 1 <= cur_slide <= len(matched_deck.slides):
+                slide_title = matched_deck.slides[cur_slide - 1].title
+            self._on_slide_observed(deck_id, cur_slide, slide_title, is_presenting)
         return {
             "mode": snap.mode,
             "is_presenting": is_presenting,
@@ -396,12 +405,12 @@ class DesktopWatcher:
             "pending_transfer": self._get_pending_transfer(),
             "preview_version": preview_ver,
             "preview_source": preview_source,
-            "deck_id": matched_deck.deck_id if matched_deck is not None else 0,
+            "deck_id": deck_id,
             "deck_name": matched_deck.source_path.name if matched_deck is not None else None,
             "current_notes": (pres.get_current_notes(win) if (hud and pres is not None) else ""),
             "thumbs_ready": bool(matched_deck and matched_deck.thumbs_ready),
             "thumbs_loading": bool(matched_deck and matched_deck.thumbs_loading),
-            "current_slide": pres.current_slide if (hud and pres) else 1,
+            "current_slide": cur_slide,
             "total_slides": pres.total_slides if (hud and pres) else None,
         }
 

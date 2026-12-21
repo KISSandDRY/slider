@@ -208,6 +208,49 @@
     </div>
   </div>
 
+  <div id="annotate-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="annotate-modal-title" hidden>
+    <div class="modal-backdrop" data-close="annotate-modal"></div>
+    <div class="modal-sheet annotate-sheet">
+      <div class="modal-header annotate-header">
+        <div class="annotate-title-group">
+          <h2 id="annotate-modal-title">Slide Paint</h2>
+          <span id="annotate-slide-label" class="notes-slide-badge">Slide 1</span>
+        </div>
+        <div class="annotate-nav-group">
+          <button id="annotate-prev-btn" class="mini-btn" type="button" title="Previous slide" aria-label="Previous slide">◀</button>
+          <button id="annotate-next-btn" class="mini-btn" type="button" title="Next slide" aria-label="Next slide">▶</button>
+          <button class="modal-close" type="button" data-close="annotate-modal" aria-label="Close">✕</button>
+        </div>
+      </div>
+      <div class="annotate-stage-wrap">
+        <div class="annotate-stage">
+          <img id="annotate-bg-img" class="annotate-bg-img" alt="Current slide background" hidden>
+          <canvas id="annotate-canvas" class="annotate-canvas" aria-label="Slide drawing surface"></canvas>
+        </div>
+      </div>
+      <div class="annotate-toolbar">
+        <div id="annotate-tools" class="segmented annotate-tool-seg" role="group" aria-label="Annotation tool">
+          <button class="seg-btn" type="button" aria-pressed="false" data-annotate-tool="laser">◉ Laser</button>
+          <button class="seg-btn active" type="button" aria-pressed="true" data-annotate-tool="pen">✎ Pen</button>
+          <button class="seg-btn" type="button" aria-pressed="false" data-annotate-tool="highlighter">🖍 Highlight</button>
+        </div>
+        <div id="annotate-colors" class="annotate-colors" role="group" aria-label="Ink color">
+          <button class="color-swatch active" type="button" aria-pressed="true" aria-label="Red" data-annotate-color="#ef4444"></button>
+          <button class="color-swatch" type="button" aria-pressed="false" aria-label="Yellow" data-annotate-color="#facc15"></button>
+          <button class="color-swatch" type="button" aria-pressed="false" aria-label="Cyan" data-annotate-color="#38bdf8"></button>
+          <button class="color-swatch" type="button" aria-pressed="false" aria-label="Green" data-annotate-color="#4ade80"></button>
+          <button class="color-swatch" type="button" aria-pressed="false" aria-label="White" data-annotate-color="#ffffff"></button>
+        </div>
+        <div class="annotate-actions">
+          <button id="annotate-size-btn" class="mini-btn" type="button" title="Cycle stroke width" aria-label="Stroke size">M</button>
+          <button id="annotate-undo-btn" class="mini-btn" type="button" title="Undo last stroke">↶ Undo</button>
+          <button id="annotate-clear-slide-btn" class="mini-btn" type="button" title="Clear current slide">Clear Slide</button>
+          <button id="annotate-clear-all-btn" class="mini-btn danger-outline" type="button" title="Clear all slides">Clear All</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <section id="admin-page" class="admin-page" hidden>
     <div class="admin-page-bar">
       <a id="admin-back-link" class="mini-btn admin-nav-link" href="./">← Remote</a>

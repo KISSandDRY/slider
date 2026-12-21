@@ -18,6 +18,8 @@ export function createPresenterController({
   onTransferChange,
   onAdminStateChanged,
   onConfigChanged,
+  onAnnotationUpdate,
+  onPresenterStateChange,
 }) {
   const presenterBar = document.getElementById("presenter-bar");
   const windowTitleEl = document.getElementById("window-title");
@@ -162,6 +164,9 @@ export function createPresenterController({
     stage.updatePreviewVisibility();
     stage.syncPreviewForState(state);
     drawer.syncNotesUi(state);
+    if (onPresenterStateChange) {
+      onPresenterStateChange(state);
+    }
   }
 
   async function fetchState() {
@@ -310,6 +315,14 @@ export function createPresenterController({
           stage.loadPreviewFrame(data.preview_version);
         } catch (_) {}
       });
+      es.addEventListener("annotation", (evt) => {
+        try {
+          const data = JSON.parse(evt.data);
+          if (onAnnotationUpdate) {
+            onAnnotationUpdate(data);
+          }
+        } catch (_) {}
+      });
       es.onerror = () => {
         setStatus("error");
         if (es.readyState === EventSource.CLOSED) {
@@ -394,6 +407,7 @@ export function createPresenterController({
     disconnectEvents,
     handleBinaryPreview: stage.handleBinaryPreview,
     openSlidesModal: () => openSlidesModal(slidesOpenBtn),
+    getLatestState: () => latestState,
     hideAll() {
       isPresenting = false;
       presenterBar.hidden = true;

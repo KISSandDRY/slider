@@ -147,6 +147,8 @@ def build_pyinstaller_args(
             [
                 "--add-data",
                 f"{repo_root / 'src' / 'slider' / 'tray_appindicator.py'}{data_sep}slider",
+                "--add-data",
+                f"{repo_root / 'src' / 'slider' / 'overlay_linux.py'}{data_sep}slider",
             ]
         )
     if build_info_path is not None:
@@ -165,6 +167,10 @@ def build_pyinstaller_args(
         args.extend(["--icon", str(icon_path)])
 
     hidden_imports = [
+        "slider.annotations",
+        "slider.overlay",
+        "slider.overlay_linux",
+        "slider.overlay_win32",
         "slider.tui",
         "slider.ctl",
         "slider.session_file",

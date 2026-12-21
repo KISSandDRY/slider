@@ -27,6 +27,7 @@ from .admin_policy import (
     TransferRateLimitError,
     _record_window_failure,
 )
+from .annotations import AnnotationState, make_slide_key
 from .backends.base import InputBackend
 from .client_access import MAX_ADMITTED_IPS, ClientAccessManager
 from .client_info import ClientResolver
@@ -46,6 +47,7 @@ from .desktop_watcher import (
 from .events import EventBus, Subscription
 from .log_buffer import LogBufferHandler
 from .network import is_local_host_ip
+from .overlay import ScreenOverlayController
 from .pointer_worker import PointerCoalescer
 from .presence import HTTP_PRESENCE_TTL_S, PresenceHub, encode_binary_preview_packet
 from .presentation import PresentationState
@@ -81,6 +83,7 @@ WEB_ASSET_FILES: tuple[str, ...] = (
     "presenter.js",
     "presenter_stage.js",
     "presenter_drawer.js",
+    "presenter_annotate.js",
     "admin.js",
     "admin_status.js",
     "admin_clients.js",
@@ -143,6 +146,8 @@ class ServerState:
     preview_cache: PreviewCache | None = None
     event_bus: EventBus = field(default_factory=EventBus)
     trust_store: TrustStore | None = None
+    annotations: AnnotationState = field(default_factory=AnnotationState)
+    overlay: ScreenOverlayController | None = None
     invite_url: str = ""
     tls_sha256: str = ""
     ctl_secret: str = ""
@@ -158,6 +163,7 @@ class ServerState:
     _mode_snapshot: _ModeSnapshot = field(init=False)
     _token_filter: TokenRedactingFilter = field(init=False)
     _filtered_targets: list[logging.Filterer] = field(default_factory=list, init=False)
+    _laser_owner_ip: str | None = field(default=None, init=False)
     _assets: dict[str, bytes] = field(init=False)
     _assets_gz: dict[str, bytes] = field(init=False)
     admin_policy: AdminAuthPolicy = field(init=False)
@@ -180,6 +186,8 @@ class ServerState:
             )
         if self.preview_cache is None:
             self.preview_cache = PreviewCache(enabled=self.config.enable_preview)
+        if self.overlay is None:
+            self.overlay = ScreenOverlayController(enabled=self.config.enable_overlay)
         self._assets = {name: _load_web_asset(name) for name in WEB_ASSET_FILES}
         self._assets_gz = {
             name: gzip.compress(raw, compresslevel=6) for name, raw in self._assets.items()
@@ -217,6 +225,7 @@ class ServerState:
             get_admin_ip=self.admin_policy.get_admin_ip,
             get_clients_muted=lambda: self.access.clients_muted,
             get_pending_transfer=self.get_pending_transfer_public,
+            on_slide_observed=self._on_slide_observed,
         )
         self.presentation.on_change = self.watcher.on_presentation_async_update
         self.pointer = PointerCoalescer(
@@ -396,6 +405,8 @@ class ServerState:
         self.log_buffer.close()
         self.pointer.release_held_buttons()
         self.pointer.wake_all()
+        if self.overlay is not None:
+            self.overlay.stop()
         self.presence.close()
         self.admin_policy.close()
         self.event_bus.close()
@@ -590,17 +601,22 @@ class ServerState:
 
     def set_client_banned(self, target_ip: str, banned: bool) -> None:
         if banned:
-            self.pointer.release_held_buttons(target_ip.strip())
+            clean = target_ip.strip()
+            self.pointer.release_held_buttons(clean)
+            self.clear_laser_if_owner(clean)
         self.access.set_client_banned(target_ip, banned)
 
     def set_client_muted(self, target_ip: str, muted: bool) -> None:
         if muted:
-            self.pointer.release_held_buttons(target_ip.strip())
+            clean = target_ip.strip()
+            self.pointer.release_held_buttons(clean)
+            self.clear_laser_if_owner(clean)
         self.access.set_client_muted(target_ip, muted)
 
     def set_all_clients_muted(self, muted: bool) -> None:
         if muted:
             self.pointer.release_held_buttons()
+            self.set_visual_laser(active=False)
         self.access.set_all_clients_muted(muted)
 
     def set_mode(self, mode_name: str) -> str:
@@ -741,6 +757,96 @@ class ServerState:
     ) -> None:
         self.pointer.press_keyboard_combo(keys, client_ip=client_ip, user_agent=user_agent)
 
+    def _on_slide_observed(
+        self, deck_id: int, current_slide: int, _slide_title: str, _is_presenting: bool
+    ) -> None:
+        key = make_slide_key(deck_id, current_slide)
+        prev_had = self.annotations.has_active_content()
+        if self.annotations.set_active_slide(key):
+            snap = self.annotations.snapshot()
+            if prev_had or snap["strokes"] or snap["laser"]["active"]:
+                if self.overlay is not None:
+                    self.overlay.push_snapshot(snap)
+                self.event_bus.publish("annotation", snap)
+
+    def clear_laser_if_owner(self, client_ip: str) -> None:
+        if client_ip and self._laser_owner_ip == client_ip:
+            self.set_visual_laser(active=False, client_ip=client_ip)
+
+    def set_visual_laser(
+        self,
+        *,
+        active: bool,
+        x: float | None = None,
+        y: float | None = None,
+        color: str | None = None,
+        client_ip: str = "unknown",
+    ) -> dict[str, Any]:
+        laser = self.annotations.set_laser(active=active, x=x, y=y, color=color)
+        self._laser_owner_ip = client_ip if active else None
+        snap = self.annotations.snapshot()
+        if self.overlay is not None:
+            self.overlay.push_snapshot(snap)
+        return laser
+
+    def handle_annotation_action(
+        self,
+        payload: dict[str, Any],
+        *,
+        client_ip: str = "unknown",
+        broadcast: bool = True,
+    ) -> dict[str, Any]:
+        op = str(payload.get("op", "")).strip().lower()
+        slide_key = payload.get("slide_key")
+        key_str = str(slide_key) if isinstance(slide_key, str) and slide_key.strip() else None
+        should_broadcast = broadcast
+
+        if op == "laser":
+            self.set_visual_laser(
+                active=bool(payload.get("active", False)),
+                x=payload.get("x"),
+                y=payload.get("y"),
+                color=payload.get("color") if isinstance(payload.get("color"), str) else None,
+                client_ip=client_ip,
+            )
+            return self.annotations.snapshot(key_str)
+        if op == "begin":
+            self.annotations.begin_stroke(
+                slide_key=key_str,
+                stroke_id=payload.get("id") if isinstance(payload.get("id"), str) else None,
+                tool=str(payload.get("tool", "pen")),
+                color=payload.get("color") if isinstance(payload.get("color"), str) else None,
+                width=payload.get("width"),
+                points=payload.get("points") or (),
+            )
+        elif op == "append":
+            self.annotations.append_points(
+                stroke_id=str(payload.get("id", "")),
+                points=payload.get("points") or (),
+                slide_key=key_str,
+            )
+            should_broadcast = False
+        elif op == "end":
+            pass
+        elif op == "undo":
+            self.annotations.undo(slide_key=key_str)
+        elif op == "clear_slide":
+            self.annotations.clear_slide(slide_key=key_str)
+        elif op == "clear_all":
+            self.annotations.clear_all()
+        else:
+            raise ValueError(f"Unsupported annotation op: {op!r}")
+
+        snap = self.annotations.snapshot(key_str)
+        if self.overlay is not None:
+            self.overlay.push_snapshot(self.annotations.snapshot())
+        if should_broadcast:
+            self.event_bus.publish("annotation", snap)
+        return snap
+
+    def get_annotations_snapshot(self, slide_key: str | None = None) -> dict[str, Any]:
+        return self.annotations.snapshot(slide_key)
+
     def get_presentation_snapshot(
         self, *, force_window_refresh: bool = False, client_ip: str = ""
     ) -> dict[str, Any]:
@@ -776,6 +882,7 @@ class ServerState:
         payload["mode"] = snap.mode
         payload["state_version"] = self.event_bus.version
         payload["preview_version"] = self.preview_cache.version if self.preview_cache else 0
+        payload["annotation_slide_key"] = self.annotations.active_slide_key
         payload["pending_transfer"] = self.get_pending_transfer_public(client_ip=client_ip)
         return payload
 
@@ -862,6 +969,8 @@ class ServerState:
             payload["presentation"] = self.presentation.admin_summary(
                 preview_version=self.preview_cache.version if self.preview_cache else 0,
             )
+        if self.overlay is not None:
+            payload["overlay"] = self.overlay.status_dict()
         if snap.pointer_mode:
             payload["pointer"] = {"scroll_mode": self.config.scroll_mode}
         if self.hotspot_info:

@@ -1,0 +1,430 @@
+"""Hardened standalone Linux GTK3 + GtkLayerShell/X11 + Cairo click-through screen overlay.
+
+Launched directly via ``[python_bin, "-I", overlay_linux.py]`` (never ``python -c``) so
+virtualenvs without system PyGObject can render an anti-aliased, 100% click-through visual
+laser pointer and slide annotation layer over Wayland (via ``gtk-layer-shell``) or X11.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import importlib
+import json
+import os
+from pathlib import Path
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+
+_SCRIPT_PATH = Path(__file__).resolve()
+
+
+def resolve_overlay_script_path() -> Path | None:
+    """Locate the readable ``overlay_linux.py`` file (checkout, wheel, or PyInstaller)."""
+    if _SCRIPT_PATH.is_file():
+        return _SCRIPT_PATH
+    meipass = getattr(sys, "_MEIPASS", None)
+    if isinstance(meipass, str | Path):
+        candidate = Path(meipass) / "slider" / "overlay_linux.py"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def parse_hex_rgba(color: str, alpha: float = 1.0) -> tuple[float, float, float, float]:
+    """Convert ``#rrggbb`` into normalized ``(r, g, b, a)`` floats for Cairo."""
+    raw = color.strip().lstrip("#")
+    if len(raw) != 6:
+        return (0.94, 0.27, 0.27, max(0.0, min(1.0, alpha)))
+    try:
+        r = int(raw[0:2], 16) / 255.0
+        g = int(raw[2:4], 16) / 255.0
+        b = int(raw[4:6], 16) / 255.0
+    except ValueError:
+        return (0.94, 0.27, 0.27, max(0.0, min(1.0, alpha)))
+    return (r, g, b, max(0.0, min(1.0, alpha)))
+
+
+def _probe_python_for_overlay(py_bin: str, script: Path) -> str | None:
+    """Run ``--probe`` under *py_bin* and return ``'wayland'``/``'x11'`` or None."""
+    try:
+        res = subprocess.run(
+            [py_bin, "-I", str(script), "--probe"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode == 0:
+        return res.stdout.strip() or "gtk3"
+    return None
+
+
+def find_linux_overlay_python() -> tuple[str, str] | None:
+    """Return ``(python_bin, mode)`` capable of running the GTK3+Cairo Linux overlay."""
+    if not sys.platform.startswith("linux"):
+        return None
+    if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
+        return None
+    script = resolve_overlay_script_path()
+    if script is None:
+        return None
+
+    candidates: list[str] = []
+    for raw in (str(sys.executable or ""), "/usr/bin/python3", shutil.which("python3") or ""):
+        if raw and raw not in candidates and Path(raw).is_file():
+            candidates.append(raw)
+
+    for py_bin in candidates:
+        mode = _probe_python_for_overlay(py_bin, script)
+        if mode is not None:
+            return (py_bin, mode)
+    return None
+
+
+class LinuxOverlayProcess:
+    """Controller for the isolated Linux GTK3/Cairo screen overlay subprocess."""
+
+    def __init__(self, *, python_bin: str, script_path: Path | None = None) -> None:
+        resolved = script_path or resolve_overlay_script_path()
+        if resolved is None:
+            raise RuntimeError("Linux overlay script is unavailable")
+        self._python_bin = python_bin
+        self._script_path = resolved
+        self._proc: subprocess.Popen[str] | None = None
+        self._write_lock = threading.Lock()
+        self._stopped = False
+        self.backend_mode = "unknown"
+
+    def start(self) -> None:
+        """Spawn the isolated GTK3 overlay process and wait briefly for its ready handshake."""
+        if self._proc is not None and self._proc.poll() is None:
+            return
+        self._stopped = False
+        proc = subprocess.Popen(
+            [self._python_bin, "-I", str(self._script_path)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self._proc = proc
+        ready_line = ""
+        if proc.stdout is not None:
+            can_read = True
+            try:
+                ready_fds, _, _ = select.select([proc.stdout], [], [], 5.0)
+                can_read = bool(ready_fds)
+            except (OSError, ValueError, TypeError):
+                can_read = True
+            if can_read:
+                ready_line = proc.stdout.readline().strip()
+
+        if not ready_line.startswith("ready:") or proc.poll() is not None:
+            err = ""
+            if proc.stderr is not None:
+                with contextlib.suppress(OSError):
+                    err = proc.stderr.read(240).strip()
+            self.stop()
+            raise RuntimeError(err or "Linux overlay process failed to start")
+
+        self.backend_mode = ready_line.split(":", 1)[1] or "gtk3"
+        threading.Thread(
+            target=self._drain_pipes,
+            args=(proc,),
+            name="slider-overlay-linux-drain",
+            daemon=True,
+        ).start()
+
+    @staticmethod
+    def _drain_pipes(proc: subprocess.Popen[str]) -> None:
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is None:
+                continue
+            try:
+                while pipe.read(4096):
+                    pass
+            except (OSError, ValueError):
+                pass
+
+    def push_state(self, snapshot: dict[str, Any]) -> None:
+        """Send the latest normalized strokes and laser state over stdin as JSON."""
+        proc = self._proc
+        if self._stopped or proc is None or proc.poll() is not None or proc.stdin is None:
+            return
+        payload = json.dumps(
+            {
+                "cmd": "state",
+                "strokes": snapshot.get("strokes", []),
+                "laser": snapshot.get("laser", {"active": False}),
+            },
+            separators=(",", ":"),
+        )
+        with self._write_lock, contextlib.suppress(OSError, ValueError):
+            proc.stdin.write(payload + "\n")
+            proc.stdin.flush()
+
+    def stop(self) -> None:
+        """Stop the overlay helper cleanly."""
+        self._stopped = True
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        with self._write_lock:
+            if proc.stdin is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    proc.stdin.write('{"cmd":"quit"}\n')
+                    proc.stdin.flush()
+                    proc.stdin.close()
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            proc.wait(timeout=1.5)
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.terminate()
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                proc.wait(timeout=1.0)
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.kill()
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                proc.wait(timeout=1.0)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    pipe.close()
+
+
+def _load_gtk_overlay_modules() -> tuple[Any, Any, Any, Any, Any | None] | None:
+    """Import ``GLib``, ``Gdk``, ``Gtk``, ``cairo``, and optional ``GtkLayerShell``."""
+    try:
+        gi = importlib.import_module("gi")
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("Gdk", "3.0")
+        glib = importlib.import_module("gi.repository.GLib")
+        gdk = importlib.import_module("gi.repository.Gdk")
+        gtk = importlib.import_module("gi.repository.Gtk")
+        cairo = importlib.import_module("cairo")
+    except Exception:
+        return None
+
+    layer_shell = None
+    if os.environ.get("WAYLAND_DISPLAY"):
+        with contextlib.suppress(Exception):
+            gi.require_version("GtkLayerShell", "0.1")
+            layer_shell = importlib.import_module("gi.repository.GtkLayerShell")
+    return glib, gdk, gtk, cairo, layer_shell
+
+
+def _draw_overlay_cairo(
+    ctx: Any,
+    cairo: Any,
+    width: int,
+    height: int,
+    strokes: list[dict[str, Any]],
+    laser: dict[str, Any],
+) -> None:
+    """Render translucent highlighter, crisp pen strokes, and radial laser dot onto Cairo."""
+    ctx.set_operator(cairo.OPERATOR_SOURCE)
+    ctx.set_source_rgba(0.0, 0.0, 0.0, 0.0)
+    ctx.paint()
+    ctx.set_operator(cairo.OPERATOR_OVER)
+
+    scale = max(1.0, float(min(width, height)))
+    ctx.set_line_cap(cairo.LINE_CAP_ROUND)
+    ctx.set_line_join(cairo.LINE_JOIN_ROUND)
+
+    # Render highlighters first, then pen strokes so ink stays crisp over highlights.
+    ordered = [s for s in strokes if s.get("tool") == "highlighter"] + [
+        s for s in strokes if s.get("tool") != "highlighter"
+    ]
+    for stroke in ordered:
+        pts = stroke.get("points") or []
+        if not pts:
+            continue
+        is_hl = stroke.get("tool") == "highlighter"
+        r, g, b, a = parse_hex_rgba(str(stroke.get("color", "#ef4444")), 0.36 if is_hl else 0.95)
+        lw = max(2.0, float(stroke.get("width", 0.005)) * scale)
+        ctx.set_source_rgba(r, g, b, a)
+        ctx.set_line_width(lw)
+        x0, y0 = float(pts[0][0]) * width, float(pts[0][1]) * height
+        if len(pts) == 1:
+            ctx.arc(x0, y0, lw / 2.0, 0.0, 6.283185307179586)
+            ctx.fill()
+            continue
+        ctx.new_path()
+        ctx.move_to(x0, y0)
+        for pt in pts[1:]:
+            ctx.line_to(float(pt[0]) * width, float(pt[1]) * height)
+        ctx.stroke()
+
+    if laser.get("active"):
+        lx = float(laser.get("x", 0.5)) * width
+        ly = float(laser.get("y", 0.5)) * height
+        r, g, b, _ = parse_hex_rgba(str(laser.get("color", "#ef4444")), 1.0)
+        radius = max(12.0, scale * 0.022)
+        grad = cairo.RadialGradient(lx, ly, 1.0, lx, ly, radius)
+        grad.add_color_stop_rgba(0.0, 1.0, 0.95, 0.95, 0.98)
+        grad.add_color_stop_rgba(0.28, r, g, b, 0.92)
+        grad.add_color_stop_rgba(0.65, r, g, b, 0.35)
+        grad.add_color_stop_rgba(1.0, r, g, b, 0.0)
+        ctx.set_source(grad)
+        ctx.arc(lx, ly, radius, 0.0, 6.283185307179586)
+        ctx.fill()
+
+
+def _configure_overlay_window(
+    win: Any, gdk: Any, gtk: Any, cairo: Any, layer_shell: Any | None
+) -> str:  # pragma: no cover - GUI runtime
+    """Configure a transparent, click-through fullscreen GTK3 window."""
+    win.set_decorated(False)
+    win.set_app_paintable(True)
+    win.set_accept_focus(False)
+    win.set_focus_on_map(False)
+    win.set_skip_taskbar_hint(True)
+    win.set_skip_pager_hint(True)
+    screen = win.get_screen()
+    if screen is not None:
+        visual = screen.get_rgba_visual()
+        if visual is not None:
+            win.set_visual(visual)
+
+    mode = "x11"
+    if layer_shell is not None and layer_shell.is_supported():
+        layer_shell.init_for_window(win)
+        layer_shell.set_layer(win, layer_shell.Layer.OVERLAY)
+        layer_shell.set_namespace(win, "slider-overlay")
+        layer_shell.set_exclusive_zone(win, -1)
+        layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.NONE)
+        for edge in (
+            layer_shell.Edge.TOP,
+            layer_shell.Edge.BOTTOM,
+            layer_shell.Edge.LEFT,
+            layer_shell.Edge.RIGHT,
+        ):
+            layer_shell.set_anchor(win, edge, True)
+        mode = "wayland"
+    else:
+        win.set_type_hint(gdk.WindowTypeHint.DOCK)
+        win.set_keep_above(True)
+        win.stick()
+        display = gdk.Display.get_default()
+        monitor = display.get_primary_monitor() if display is not None else None
+        if monitor is None and display is not None and display.get_n_monitors() > 0:
+            monitor = display.get_monitor(0)
+        if monitor is not None:
+            geo = monitor.get_geometry()
+            win.move(geo.x, geo.y)
+            win.set_default_size(geo.width, geo.height)
+            win.resize(geo.width, geo.height)
+        else:
+            win.fullscreen()
+
+    def apply_click_through(*_args: Any) -> None:
+        win.input_shape_combine_region(cairo.Region())
+        gdk_win = win.get_window()
+        if gdk_win is not None:
+            gdk_win.set_pass_through(True)
+
+    win.connect("realize", apply_click_through)
+    win.connect("size-allocate", apply_click_through)
+    return mode
+
+
+def _run_overlay_process(argv: list[str]) -> int:  # pragma: no cover - runs under system GTK3
+    """Subprocess entrypoint executed via ``python -I overlay_linux.py``."""
+    loaded = _load_gtk_overlay_modules()
+    if argv == ["--probe"]:
+        if loaded is None:
+            return 1
+        _glib, _gdk, _gtk, _cairo, layer_shell = loaded
+        mode = "wayland" if (layer_shell is not None and os.environ.get("WAYLAND_DISPLAY")) else "x11"
+        sys.stdout.write(mode + "\n")
+        sys.stdout.flush()
+        return 0
+
+    if loaded is None:
+        return 2
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    glib, gdk, gtk, cairo, layer_shell = loaded
+
+    state: dict[str, Any] = {"strokes": [], "laser": {"active": False}, "laser_ts": 0.0}
+    win = gtk.Window(type=gtk.WindowType.TOPLEVEL)
+    mode = _configure_overlay_window(win, gdk, gtk, cairo, layer_shell)
+
+    drawing = gtk.DrawingArea()
+    drawing.set_app_paintable(True)
+
+    def on_draw(widget: Any, ctx: Any) -> bool:
+        alloc = widget.get_allocation()
+        _draw_overlay_cairo(
+            ctx, cairo, max(1, alloc.width), max(1, alloc.height), state["strokes"], state["laser"]
+        )
+        return False
+
+    drawing.connect("draw", on_draw)
+    win.add(drawing)
+    win.show_all()
+
+    buf = ""
+
+    def on_stdin(fd: int, _cond: object) -> bool:
+        nonlocal buf
+        try:
+            chunk = os.read(fd, 65536).decode("utf-8", errors="ignore")
+        except OSError:
+            chunk = ""
+        if not chunk:
+            gtk.main_quit()
+            return False
+        buf += chunk
+        redraw = False
+        while "\n" in buf:
+            line, buf = buf.split("\n", 1)
+            if not line.strip():
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            cmd = msg.get("cmd")
+            if cmd == "quit":
+                gtk.main_quit()
+                return False
+            if cmd == "state":
+                state["strokes"] = msg.get("strokes", [])
+                laser = msg.get("laser", {"active": False})
+                state["laser"] = laser
+                if laser.get("active"):
+                    state["laser_ts"] = time.monotonic()
+                redraw = True
+        if redraw:
+            drawing.queue_draw()
+        return True
+
+    def on_tick() -> bool:
+        laser = state["laser"]
+        if laser.get("active") and (time.monotonic() - float(state["laser_ts"])) > 1.6:
+            state["laser"] = {"active": False}
+            drawing.queue_draw()
+        return True
+
+    glib.io_add_watch(sys.stdin.fileno(), glib.IO_IN | glib.IO_HUP, on_stdin)
+    glib.timeout_add(250, on_tick)
+    sys.stdout.write(f"ready:{mode}\n")
+    sys.stdout.flush()
+    gtk.main()
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(_run_overlay_process(sys.argv[1:]))

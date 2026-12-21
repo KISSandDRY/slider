@@ -1,0 +1,303 @@
+"""Thread-safe per-slide annotation strokes and live visual laser pointer state."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+import math
+import re
+import threading
+import time
+from typing import Any
+import uuid
+
+MAX_STROKES_PER_SLIDE = 200
+MAX_POINTS_PER_STROKE = 600
+MAX_SLIDES_STORED = 200
+MAX_BATCH_POINTS = 128
+LASER_IDLE_TIMEOUT_S = 1.5
+VALID_TOOLS = frozenset({"pen", "highlighter"})
+DEFAULT_PEN_COLOR = "#ef4444"
+DEFAULT_HIGHLIGHTER_COLOR = "#facc15"
+DEFAULT_LASER_COLOR = "#ef4444"
+HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+VALID_STROKE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,48}$")
+
+
+def clamp_coord(value: Any) -> float:
+    """Validate and clamp a normalized canvas coordinate into ``[0.0, 1.0]``."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValueError(f"Coordinate must be numeric, got {value!r}")
+    val = float(value)
+    if not math.isfinite(val):
+        raise ValueError("Coordinate must be finite")
+    return min(1.0, max(0.0, round(val, 5)))
+
+
+def normalize_color(raw: Any, default: str = DEFAULT_PEN_COLOR) -> str:
+    """Return a validated ``#rrggbb`` color string or *default*."""
+    if isinstance(raw, str):
+        candidate = raw.strip()
+        if HEX_COLOR_RE.fullmatch(candidate):
+            return candidate.lower()
+    return default
+
+
+def normalize_width(raw: Any, tool: str) -> float:
+    """Validate and clamp normalized stroke width relative to canvas height."""
+    default = 0.028 if tool == "highlighter" else 0.005
+    min_w = 0.008 if tool == "highlighter" else 0.0015
+    max_w = 0.065 if tool == "highlighter" else 0.025
+    if isinstance(raw, bool) or not isinstance(raw, int | float):
+        return default
+    val = float(raw)
+    if not math.isfinite(val):
+        return default
+    return min(max_w, max(min_w, round(val, 5)))
+
+
+def sanitize_points(raw_points: Any, *, limit: int = MAX_BATCH_POINTS) -> list[list[float]]:
+    """Parse and clamp a sequence of ``[x, y]`` normalized points."""
+    if not isinstance(raw_points, list | tuple):
+        return []
+    out: list[list[float]] = []
+    for item in raw_points[:limit]:
+        if not isinstance(item, list | tuple) or len(item) < 2:
+            continue
+        try:
+            x = clamp_coord(item[0])
+            y = clamp_coord(item[1])
+        except ValueError:
+            continue
+        out.append([x, y])
+    return out
+
+
+def make_slide_key(deck_id: int, slide_number: int) -> str:
+    """Build a stable per-slide annotation storage key."""
+    safe_deck = max(0, int(deck_id))
+    safe_slide = max(1, int(slide_number))
+    return f"{safe_deck}:{safe_slide}"
+
+
+class AnnotationState:
+    """Thread-safe store for per-slide ink strokes and the transient visual laser dot."""
+
+    def __init__(self, *, clock: Any = time.monotonic) -> None:
+        self._lock = threading.Lock()
+        self._clock = clock
+        self._active_slide_key = "0:1"
+        self._slides: dict[str, list[dict[str, Any]]] = {}
+        self._laser: dict[str, Any] = {
+            "active": False,
+            "x": 0.5,
+            "y": 0.5,
+            "color": DEFAULT_LASER_COLOR,
+            "updated_at": 0.0,
+        }
+        self._version = 0
+
+    @property
+    def active_slide_key(self) -> str:
+        with self._lock:
+            return self._active_slide_key
+
+    @property
+    def version(self) -> int:
+        with self._lock:
+            return self._version
+
+    def _resolve_slide_key(self, slide_key: str | None) -> str:
+        if isinstance(slide_key, str) and slide_key.strip():
+            return slide_key.strip()[:64]
+        return self._active_slide_key
+
+    def _evict_oldest_slide_if_needed(self) -> None:
+        while len(self._slides) >= MAX_SLIDES_STORED:
+            oldest = next(iter(self._slides))
+            if oldest == self._active_slide_key and len(self._slides) > 1:
+                # Keep active slide; remove the next oldest slide instead.
+                it = iter(self._slides)
+                next(it)
+                oldest = next(it)
+            self._slides.pop(oldest, None)
+
+    def _laser_public_locked(self) -> dict[str, Any]:
+        now = float(self._clock())
+        active = bool(self._laser["active"])
+        if active and (now - float(self._laser["updated_at"])) > LASER_IDLE_TIMEOUT_S:
+            self._laser["active"] = False
+            active = False
+        return {
+            "active": active,
+            "x": float(self._laser["x"]),
+            "y": float(self._laser["y"]),
+            "color": str(self._laser["color"]),
+        }
+
+    def set_active_slide(self, slide_key: str) -> bool:
+        """Switch active slide key (per-slide ink persists per key). Returns True on change."""
+        normalized = slide_key.strip()[:64] if slide_key and slide_key.strip() else "0:1"
+        with self._lock:
+            if normalized == self._active_slide_key:
+                return False
+            self._active_slide_key = normalized
+            self._version += 1
+            return True
+
+    def begin_stroke(
+        self,
+        *,
+        slide_key: str | None = None,
+        stroke_id: str | None = None,
+        tool: str = "pen",
+        color: str | None = None,
+        width: float | None = None,
+        points: Sequence[Sequence[float]] = (),
+    ) -> dict[str, Any]:
+        """Start a new pen or highlighter stroke on *slide_key* (default: active slide)."""
+        clean_tool = tool if tool in VALID_TOOLS else "pen"
+        default_col = DEFAULT_HIGHLIGHTER_COLOR if clean_tool == "highlighter" else DEFAULT_PEN_COLOR
+        clean_color = normalize_color(color, default=default_col)
+        clean_width = normalize_width(width, clean_tool)
+        clean_points = sanitize_points(list(points), limit=MAX_POINTS_PER_STROKE)
+        if isinstance(stroke_id, str) and VALID_STROKE_ID_RE.fullmatch(stroke_id):
+            sid = stroke_id
+        else:
+            sid = uuid.uuid4().hex[:12]
+
+        with self._lock:
+            key = self._resolve_slide_key(slide_key)
+            if key not in self._slides:
+                self._evict_oldest_slide_if_needed()
+                self._slides[key] = []
+            strokes = self._slides[key]
+            # Replace existing stroke if same id is re-sent.
+            strokes[:] = [s for s in strokes if s["id"] != sid]
+            if len(strokes) >= MAX_STROKES_PER_SLIDE:
+                del strokes[0]
+            stroke: dict[str, Any] = {
+                "id": sid,
+                "tool": clean_tool,
+                "color": clean_color,
+                "width": clean_width,
+                "points": clean_points,
+            }
+            strokes.append(stroke)
+            self._version += 1
+            return {
+                "id": sid,
+                "tool": clean_tool,
+                "color": clean_color,
+                "width": clean_width,
+                "points": [pt[:] for pt in clean_points],
+            }
+
+    def append_points(
+        self,
+        *,
+        stroke_id: str,
+        points: Sequence[Sequence[float]],
+        slide_key: str | None = None,
+    ) -> bool:
+        """Append normalized points to an existing stroke up to ``MAX_POINTS_PER_STROKE``."""
+        clean_points = sanitize_points(list(points), limit=MAX_BATCH_POINTS)
+        if not clean_points or not stroke_id:
+            return False
+        with self._lock:
+            key = self._resolve_slide_key(slide_key)
+            strokes = self._slides.get(key)
+            if not strokes:
+                return False
+            for stroke in reversed(strokes):
+                if stroke["id"] == stroke_id:
+                    pts: list[list[float]] = stroke["points"]
+                    room = MAX_POINTS_PER_STROKE - len(pts)
+                    if room <= 0:
+                        return False
+                    pts.extend(clean_points[:room])
+                    self._version += 1
+                    return True
+            return False
+
+    def undo(self, slide_key: str | None = None) -> bool:
+        """Remove the most recent stroke on *slide_key*."""
+        with self._lock:
+            key = self._resolve_slide_key(slide_key)
+            strokes = self._slides.get(key)
+            if not strokes:
+                return False
+            strokes.pop()
+            if not strokes:
+                self._slides.pop(key, None)
+            self._version += 1
+            return True
+
+    def clear_slide(self, slide_key: str | None = None) -> bool:
+        """Clear all strokes on *slide_key* while preserving other slides' ink."""
+        with self._lock:
+            key = self._resolve_slide_key(slide_key)
+            existed = bool(self._slides.pop(key, None))
+            if existed:
+                self._version += 1
+            return existed
+
+    def clear_all(self) -> bool:
+        """Clear all strokes across all slides and hide any active laser dot."""
+        with self._lock:
+            had_anything = bool(self._slides) or bool(self._laser["active"])
+            self._slides.clear()
+            self._laser["active"] = False
+            if had_anything:
+                self._version += 1
+            return had_anything
+
+    def set_laser(
+        self,
+        *,
+        active: bool,
+        x: float | None = None,
+        y: float | None = None,
+        color: str | None = None,
+    ) -> dict[str, Any]:
+        """Update live visual laser pointer coordinates or deactivate it."""
+        with self._lock:
+            self._laser["active"] = bool(active)
+            if x is not None:
+                self._laser["x"] = clamp_coord(x)
+            if y is not None:
+                self._laser["y"] = clamp_coord(y)
+            if color is not None:
+                self._laser["color"] = normalize_color(color, default=DEFAULT_LASER_COLOR)
+            self._laser["updated_at"] = float(self._clock()) if active else 0.0
+            self._version += 1
+            return self._laser_public_locked()
+
+    def has_active_content(self) -> bool:
+        """Return True if the active slide has strokes or the laser pointer is live."""
+        with self._lock:
+            laser = self._laser_public_locked()
+            return bool(laser["active"] or self._slides.get(self._active_slide_key))
+
+    def snapshot(self, slide_key: str | None = None) -> dict[str, Any]:
+        """Return a thread-safe serializable snapshot for the requested or active slide."""
+        with self._lock:
+            key = self._resolve_slide_key(slide_key)
+            raw_strokes = self._slides.get(key, ())
+            strokes = [
+                {
+                    "id": s["id"],
+                    "tool": s["tool"],
+                    "color": s["color"],
+                    "width": s["width"],
+                    "points": [pt[:] for pt in s["points"]],
+                }
+                for s in raw_strokes
+            ]
+            return {
+                "slide_key": key,
+                "active_slide_key": self._active_slide_key,
+                "version": self._version,
+                "strokes": strokes,
+                "laser": self._laser_public_locked(),
+                "annotated_slides": len(self._slides),
+            }
