@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -173,11 +174,23 @@ _YDOTOOL_MOUSE_UP: dict[str, str] = {
 _EV_SYN = 0x00
 _EV_KEY = 0x01
 _EV_REL = 0x02
+_EV_ABS = 0x03
 _SYN_REPORT = 0x00
 _REL_X = 0x00
 _REL_Y = 0x01
 _REL_HWHEEL = 0x06
 _REL_WHEEL = 0x08
+_ABS_X = 0x00
+_ABS_Y = 0x01
+_ABS_MT_SLOT = 0x2F
+_ABS_MT_POSITION_X = 0x35
+_ABS_MT_POSITION_Y = 0x36
+_ABS_MT_TRACKING_ID = 0x39
+_BTN_TOOL_FINGER = 0x145
+_BTN_TOUCH = 0x14A
+_BTN_TOOL_DOUBLETAP = 0x14D
+_INPUT_PROP_POINTER = 0x00
+_INPUT_PROP_BUTTONPAD = 0x02
 _KEY_LEFTCTRL = 29
 _UINPUT_MOUSE_BTNS: dict[str, int] = {
     "left": 0x110,
@@ -186,9 +199,13 @@ _UINPUT_MOUSE_BTNS: dict[str, int] = {
 }
 _UI_DEV_CREATE = 0x5501
 _UI_DEV_DESTROY = 0x5502
+_UI_DEV_SETUP = 0x405C5503
+_UI_ABS_SETUP = 0x401C5504
 _UI_SET_EVBIT = 0x40045564
 _UI_SET_KEYBIT = 0x40045565
 _UI_SET_RELBIT = 0x40045566
+_UI_SET_ABSBIT = 0x40045567
+_UI_SET_PROPBIT = 0x4004556E
 
 
 class _InputEvent(ctypes.Structure):
@@ -331,6 +348,154 @@ class _UInputMouse:
             os.close(fd)
 
 
+class _UInputTouchpad:
+    """Direct ``/dev/uinput`` precision touchpad emitting native libinput 2-finger pinch gestures."""
+
+    _CENTER_X = 500
+    _CENTER_Y = 500
+    _BASE_HALF = 150
+
+    def __init__(self, fd: int) -> None:
+        self._fd: int | None = fd
+        self._pinch_active = False
+        self._tracking_seq = 1
+
+    @classmethod
+    def try_open(cls) -> _UInputTouchpad | None:
+        if not sys.platform.startswith("linux"):
+            return None
+        try:
+            import fcntl
+        except ImportError:
+            return None
+        fd: int | None = None
+        try:
+            fd = os.open("/dev/uinput", os.O_WRONLY)
+            for evbit in (_EV_SYN, _EV_KEY, _EV_ABS):
+                fcntl.ioctl(fd, _UI_SET_EVBIT, evbit)
+            for keybit in (
+                _UINPUT_MOUSE_BTNS["left"],
+                _BTN_TOUCH,
+                _BTN_TOOL_FINGER,
+                _BTN_TOOL_DOUBLETAP,
+            ):
+                fcntl.ioctl(fd, _UI_SET_KEYBIT, keybit)
+            for prop in (_INPUT_PROP_POINTER, _INPUT_PROP_BUTTONPAD):
+                fcntl.ioctl(fd, _UI_SET_PROPBIT, prop)
+            abs_specs = (
+                (_ABS_X, 0, 1000, 10),
+                (_ABS_Y, 0, 1000, 10),
+                (_ABS_MT_SLOT, 0, 1, 0),
+                (_ABS_MT_POSITION_X, 0, 1000, 10),
+                (_ABS_MT_POSITION_Y, 0, 1000, 10),
+                (_ABS_MT_TRACKING_ID, 0, 65535, 0),
+            )
+            for code, lo, hi, res in abs_specs:
+                fcntl.ioctl(fd, _UI_SET_ABSBIT, code)
+                fcntl.ioctl(fd, _UI_ABS_SETUP, struct.pack("=HHiiiiii", code, 0, 0, lo, hi, 0, 0, res))
+            setup = struct.pack("=HHHH80sI", 0x03, 0x1234, 0x5679, 1, b"Slider Virtual Touchpad", 0)
+            fcntl.ioctl(fd, _UI_DEV_SETUP, setup)
+            fcntl.ioctl(fd, _UI_DEV_CREATE)
+            time.sleep(0.08)
+            logger.info("Using direct /dev/uinput precision touchpad for optical pinch-to-zoom.")
+            return cls(fd)
+        except OSError as exc:
+            logger.debug("Direct /dev/uinput touchpad unavailable (%s).", exc)
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            return None
+
+    def _emit(self, events: list[tuple[int, int, int]]) -> None:
+        if self._fd is None:
+            raise OSError("uinput touchpad is closed")
+        buf = bytearray()
+        for ev_type, code, value in (*events, (_EV_SYN, _SYN_REPORT, 0)):
+            buf.extend(bytes(_InputEvent(0, 0, ev_type, code, value)))
+        view = memoryview(buf)
+        written = 0
+        while written < len(view):
+            n = os.write(self._fd, view[written:])
+            if n <= 0:
+                raise OSError("short write to /dev/uinput touchpad")
+            written += n
+
+    def _next_tid(self) -> int:
+        self._tracking_seq = (self._tracking_seq % 60000) + 1
+        return self._tracking_seq
+
+    def pinch(self, phase: str, scale: float = 1.0) -> None:
+        clamped = min(5.0, max(0.2, float(scale)))
+        if phase == "begin":
+            if self._pinch_active:
+                self.pinch("end", 1.0)
+            x0 = self._CENTER_X - self._BASE_HALF
+            x1 = self._CENTER_X + self._BASE_HALF
+            self._emit(
+                [
+                    (_EV_ABS, _ABS_MT_SLOT, 0),
+                    (_EV_ABS, _ABS_MT_TRACKING_ID, self._next_tid()),
+                    (_EV_ABS, _ABS_MT_POSITION_X, x0),
+                    (_EV_ABS, _ABS_MT_POSITION_Y, self._CENTER_Y),
+                    (_EV_ABS, _ABS_MT_SLOT, 1),
+                    (_EV_ABS, _ABS_MT_TRACKING_ID, self._next_tid()),
+                    (_EV_ABS, _ABS_MT_POSITION_X, x1),
+                    (_EV_ABS, _ABS_MT_POSITION_Y, self._CENTER_Y),
+                    (_EV_KEY, _BTN_TOUCH, 1),
+                    (_EV_KEY, _BTN_TOOL_DOUBLETAP, 1),
+                    (_EV_ABS, _ABS_X, x0),
+                    (_EV_ABS, _ABS_Y, self._CENTER_Y),
+                ]
+            )
+            self._pinch_active = True
+            return
+        if phase == "update":
+            if not self._pinch_active:
+                self.pinch("begin", 1.0)
+            half = max(25, min(480, round(self._BASE_HALF * clamped)))
+            x0 = self._CENTER_X - half
+            x1 = self._CENTER_X + half
+            self._emit(
+                [
+                    (_EV_ABS, _ABS_MT_SLOT, 0),
+                    (_EV_ABS, _ABS_MT_POSITION_X, x0),
+                    (_EV_ABS, _ABS_MT_SLOT, 1),
+                    (_EV_ABS, _ABS_MT_POSITION_X, x1),
+                    (_EV_ABS, _ABS_X, x0),
+                ]
+            )
+            return
+        if phase == "end" and self._pinch_active:
+            self._emit(
+                [
+                    (_EV_ABS, _ABS_MT_SLOT, 0),
+                    (_EV_ABS, _ABS_MT_TRACKING_ID, -1),
+                    (_EV_ABS, _ABS_MT_SLOT, 1),
+                    (_EV_ABS, _ABS_MT_TRACKING_ID, -1),
+                    (_EV_KEY, _BTN_TOUCH, 0),
+                    (_EV_KEY, _BTN_TOOL_DOUBLETAP, 0),
+                ]
+            )
+            self._pinch_active = False
+
+    def close(self) -> None:
+        if self._pinch_active and self._fd is not None:
+            with contextlib.suppress(OSError):
+                self.pinch("end", 1.0)
+        fd = self._fd
+        self._fd = None
+        if fd is None:
+            return
+        try:
+            import fcntl
+
+            fcntl.ioctl(fd, _UI_DEV_DESTROY)
+        except OSError:
+            pass
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
 class YdotoolBackend(InputBackend):
     """Linux input backend using ``ydotool`` and auto-managing ``ydotoold`` if needed."""
 
@@ -352,6 +517,8 @@ class YdotoolBackend(InputBackend):
         self._atexit_registered = False
         self._uinput_mouse: _UInputMouse | None = None
         self._uinput_probed = False
+        self._uinput_touchpad: _UInputTouchpad | None = None
+        self._uinput_touchpad_probed = False
         self._paste_keys: tuple[str, ...] = ("ctrl", "v")
 
     def set_terminal_focused(self, active: bool) -> None:
@@ -365,6 +532,15 @@ class YdotoolBackend(InputBackend):
                 atexit.register(self.stop)
                 self._atexit_registered = True
         return self._uinput_mouse
+
+    def _get_uinput_touchpad(self) -> _UInputTouchpad | None:
+        if not self._uinput_touchpad_probed:
+            self._uinput_touchpad_probed = True
+            self._uinput_touchpad = _UInputTouchpad.try_open()
+            if self._uinput_touchpad is not None and not self._atexit_registered:
+                atexit.register(self.stop)
+                self._atexit_registered = True
+        return self._uinput_touchpad
 
     def _run_uinput(self, fn: Callable[[_UInputMouse], None]) -> bool:
         uinput = self._get_uinput_mouse()
@@ -470,6 +646,10 @@ class YdotoolBackend(InputBackend):
             self._uinput_mouse.close()
             self._uinput_mouse = None
         self._uinput_probed = False
+        if self._uinput_touchpad is not None:
+            self._uinput_touchpad.close()
+            self._uinput_touchpad = None
+        self._uinput_touchpad_probed = False
         proc = self._daemon_proc
         self._daemon_proc = None
         if proc is not None and proc.poll() is None:
@@ -593,6 +773,17 @@ class YdotoolBackend(InputBackend):
             tool_name="ydotool",
             env=self._ydotool_env,
         )
+
+    def pinch_zoom(self, phase: str, scale: float = 1.0) -> None:
+        pad = self._get_uinput_touchpad()
+        if pad is not None:
+            try:
+                pad.pinch(phase, scale)
+                return
+            except OSError:
+                pad.close()
+                self._uinput_touchpad = None
+        super().pinch_zoom(phase, scale)
 
     def zoom(self, delta: int) -> None:
         if delta == 0:

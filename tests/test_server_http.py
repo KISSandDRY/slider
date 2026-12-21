@@ -371,6 +371,36 @@ class ServerHttpTests(ServerTestBase):
         finally:
             fallback_srv.server_close()
 
+    def test_stopping_state_blocks_keepalive_requests_and_closes_sockets(self) -> None:
+        import http.client
+
+        # Open a persistent HTTP/1.1 keep-alive connection and verify normal action works first
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=2.0)
+        try:
+            conn.request("GET", f"/{self.token}/api/health")
+            r1 = conn.getresponse()
+            self.assertEqual(r1.status, 200)
+            r1.read()
+
+            # Simulate TUI pressing 'y' (sets stop_event before Polkit firewall cleanup blocks)
+            self.server.state._stop_event.set()
+            conn.request("POST", f"/{self.token}/api/trigger/next")
+            r2 = conn.getresponse()
+            self.assertEqual(r2.status, 503)
+            r2.read()
+            self.assertEqual(self.backend.history, [])
+
+            # Direct BackendError guard on ServerState while stopping
+            from slider.backends.base import BackendError
+
+            action = self.server.state.get_action("next")
+            assert action is not None
+            with self.assertRaises(BackendError):
+                self.server.state.trigger_action(action, client_ip="127.0.0.1")
+            self.assertEqual(self.backend.history, [])
+        finally:
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

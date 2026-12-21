@@ -364,6 +364,29 @@ class InputBackend(ABC):
         """Zoom in (*delta > 0*) or out (*delta < 0*) in the focused application."""
         raise BackendError(f"Backend {self.name!r} does not support zoom gestures.")
 
+    def pinch_zoom(self, phase: str, scale: float = 1.0) -> None:
+        """Dispatch a continuous 2-finger optical pinch-zoom gesture (``begin|update|end``).
+
+        Backends with native multi-touch support (Linux uinput touchpad, Windows Touch Injection)
+        override this for smooth visual-viewport magnification without page scaling. Other backends
+        fall back to incremental ``zoom()`` steps.
+        """
+        prev = getattr(self, "_fallback_pinch_scale", 1.0)
+        if phase == "begin":
+            self._fallback_pinch_scale = 1.0
+            return
+        if phase == "end":
+            self._fallback_pinch_scale = 1.0
+            return
+        if phase == "update" and scale > 0:
+            ratio = scale / max(0.1, float(prev))
+            if ratio >= 1.15:
+                self.zoom(1)
+                self._fallback_pinch_scale = scale
+            elif ratio <= 0.87:
+                self.zoom(-1)
+                self._fallback_pinch_scale = scale
+
     def type_text(self, text: str) -> None:
         """Type raw UTF-8 text into the currently focused desktop window."""
         raise BackendError(f"Backend {self.name!r} does not support text typing.")

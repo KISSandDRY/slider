@@ -351,11 +351,13 @@ class WebSocketTests(unittest.TestCase):
                     resp += ws.recv(4096)
                 self.assertIn(b"101 Switching Protocols", resp)
 
-                # Send drag down (without explicit mu!), 2D diagonal scroll, zoom, laser, and stroke
+                # Send drag down (without explicit mu!), 2D diagonal scroll, zoom, optical pinch, laser, and stroke
                 for frame in (
                     {"t": "md", "button": "left"},
                     {"t": "s", "dx": -2, "dy": 3},
                     {"t": "z", "delta": 2},
+                    {"t": "zp", "phase": "begin", "scale": 1.0},
+                    {"t": "zp", "phase": "update", "scale": 1.6},
                     {"t": "lz", "active": True, "x": 0.4, "y": 0.6, "color": "#ef4444"},
                     {
                         "t": "an",
@@ -369,13 +371,14 @@ class WebSocketTests(unittest.TestCase):
                     ws.sendall(_client_ws_frame(OP_TEXT, json.dumps(frame).encode()))
                 ws.sendall(_client_ws_frame(OP_CLOSE, b""))
 
-            # Wait until WS handler cleanup auto-releases the held button and deactivates laser
+            # Wait until WS handler cleanup auto-releases held button, active pinch, and laser
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline:
                 if (
                     "left" in backend.mouse_downs
                     and "left" in backend.mouse_ups
                     and backend.zoom_deltas == [2]
+                    and ("end", 1.0) in backend.pinch_events
                     and sum(dx for dx, _ in backend.mouse_scrolls_2d) == -2
                     and sum(dy for _, dy in backend.mouse_scrolls_2d) == 3
                     and not server.state.annotations.snapshot()["laser"]["active"]
@@ -386,6 +389,9 @@ class WebSocketTests(unittest.TestCase):
             self.assertEqual(backend.mouse_downs, ["left"])
             self.assertEqual(backend.mouse_ups, ["left"])
             self.assertEqual(backend.zoom_deltas, [2])
+            self.assertIn(("begin", 1.0), backend.pinch_events)
+            self.assertIn(("update", 1.6), backend.pinch_events)
+            self.assertEqual(backend.pinch_events[-1], ("end", 1.0))
             self.assertEqual(sum(dx for dx, _ in backend.mouse_scrolls_2d), -2)
             self.assertEqual(sum(dy for _, dy in backend.mouse_scrolls_2d), 3)
             snap = server.state.annotations.snapshot()

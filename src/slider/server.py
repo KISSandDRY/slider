@@ -124,6 +124,7 @@ class SliderHTTPServer(ThreadingHTTPServer):
         self._conn_sem = threading.BoundedSemaphore(MAX_CONCURRENT_CONNECTIONS)
         self._ip_conn_lock = threading.Lock()
         self._ip_conn_counts: dict[str, int] = {}
+        self._active_sockets: set[socket.socket] = set()
         self._bound = False
         super().__init__(server_address, RemoteRequestHandler)
         self._bound = True
@@ -147,6 +148,9 @@ class SliderHTTPServer(ThreadingHTTPServer):
     def process_request(
         self, request: socket.socket | tuple[bytes, socket.socket], client_address: Any
     ) -> None:
+        if self.state.is_stopping():
+            self.shutdown_request(request)
+            return
         if not self._conn_sem.acquire(blocking=False):
             logger.warning(
                 "Rejected connection from %s: max concurrent connections reached", client_address
@@ -178,11 +182,29 @@ class SliderHTTPServer(ThreadingHTTPServer):
         self, request: socket.socket | tuple[bytes, socket.socket], client_address: Any
     ) -> None:
         client_ip = self._client_ip_from_address(client_address)
+        sock = request if isinstance(request, socket.socket) else None
+        if sock is not None:
+            with self._ip_conn_lock:
+                self._active_sockets.add(sock)
         try:
             super().process_request_thread(request, client_address)
         finally:
+            if sock is not None:
+                with self._ip_conn_lock:
+                    self._active_sockets.discard(sock)
             self._release_ip_slot(client_ip)
             self._conn_sem.release()
+
+    def close_active_connections(self) -> None:
+        """Forcibly close all open keep-alive client sockets during shutdown."""
+        with self._ip_conn_lock:
+            sockets = list(self._active_sockets)
+            self._active_sockets.clear()
+        for sock in sockets:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                sock.close()
 
     def finish_request(
         self, request: socket.socket | tuple[bytes, socket.socket], client_address: Any
@@ -214,6 +236,7 @@ class SliderHTTPServer(ThreadingHTTPServer):
     def server_close(self) -> None:
         if getattr(self, "_bound", True):
             self.state.close()
+        self.close_active_connections()
         super().server_close()
 
 
@@ -707,6 +730,14 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"}, send_body=send_body)
 
     def _handle_get_or_head(self, *, send_body: bool) -> None:
+        if self.server.state.is_stopping():
+            self.close_connection = True
+            self._send_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"ok": False, "error": "Server is shutting down"},
+                send_body=send_body,
+            )
+            return
         parsed = urlsplit(self.path)
         raw_path = parsed.path
         if raw_path == "/favicon.ico":
@@ -860,6 +891,28 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                     )
                     return
                 self.server.state.zoom_view(raw_delta, client_ip=client_ip, user_agent=user_agent)
+                if body.get("fast") is True:
+                    self._send_no_content()
+                    return
+                self._send_json(HTTPStatus.OK, {"ok": True})
+                return
+
+            if endpoint == "pinch":
+                phase = str(body.get("phase", ""))
+                raw_scale = body.get("scale", 1.0)
+                if (
+                    phase not in ("begin", "update", "end")
+                    or isinstance(raw_scale, bool)
+                    or not isinstance(raw_scale, int | float)
+                ):
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "Expected phase in begin|update|end and numeric scale"},
+                    )
+                    return
+                self.server.state.pinch_zoom(
+                    phase, float(raw_scale), client_ip=client_ip, user_agent=user_agent
+                )
                 if body.get("fast") is True:
                     self._send_no_content()
                     return
@@ -1162,6 +1215,13 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.OK, response_payload)
 
     def do_POST(self) -> None:
+        if self.server.state.is_stopping():
+            self.close_connection = True
+            self._send_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"ok": False, "error": "Server is shutting down"},
+            )
+            return
         subpath = self._authorize_request()
         if subpath is None:
             return

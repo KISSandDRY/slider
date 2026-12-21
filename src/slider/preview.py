@@ -125,7 +125,7 @@ def _configure_win32_gdi_apis(user32: Any, gdi32: Any) -> None:
 def _capture_windows_foreground_raw(
     window: WindowInfo,
     *,
-    max_width: int = 480,
+    max_width: int = 960,
     platform: str | None = None,
     user32: Any | None = None,
     gdi32: Any | None = None,
@@ -258,7 +258,7 @@ def _encode_windows_dib_preview(width: int, height: int, bottom_up_bgr: bytes) -
                 "RGB", (width, height), bottom_up_bgr, "raw", "BGR", row_stride, -1
             )
             buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=68)
+            img.save(buf, format="JPEG", quality=80)
             jpg = buf.getvalue()
             if jpg:
                 return jpg, "image/jpeg"
@@ -294,7 +294,8 @@ def capture_window_preview(
     plat = platform if platform is not None else sys.platform
 
     if plat == "win32":
-        raw_win = _capture_windows_foreground_raw(window, platform=plat)
+        target_w = 960 if _load_pil_image() is not None else 640
+        raw_win = _capture_windows_foreground_raw(window, max_width=target_w, platform=plat)
         return _encode_windows_dib_preview(*raw_win) if raw_win is not None else None
 
     if which is shutil.which:
@@ -324,7 +325,7 @@ def capture_window_preview(
 
     if plat.startswith("linux"):
         if grim and os.environ.get("WAYLAND_DISPLAY"):
-            cmd = [grim, "-s", "0.35", "-t", "jpeg", "-q", "65"]
+            cmd = [grim, "-s", "0.65", "-t", "jpeg", "-q", "80"]
             if window.rect is not None:
                 x, y, w, h = window.rect
                 if w > 20 and h > 20:
@@ -339,7 +340,7 @@ def capture_window_preview(
 
         if im_import and os.environ.get("DISPLAY"):
             target = str(window.wid) if window.wid else "root"
-            cmd = [im_import, "-window", target, "-resize", "520x", "-quality", "65", "jpg:-"]
+            cmd = [im_import, "-window", target, "-resize", "960x", "-quality", "80", "jpg:-"]
             try:
                 res = run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=2.5, check=False)
                 if res.returncode == 0 and res.stdout:

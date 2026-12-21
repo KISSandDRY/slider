@@ -78,6 +78,51 @@ def _dispatch_ws_annotation(
     return False
 
 
+def _dispatch_ws_mouse(
+    state: ServerState,
+    kind: object,
+    msg: dict[str, Any],
+    client_ip: str,
+    user_agent: str,
+) -> bool:
+    """Dispatch pointer/scroll/drag/zoom/pinch WebSocket frames; return True if matched."""
+    if kind == "m":
+        dx, dy = msg.get("dx", 0), msg.get("dy", 0)
+        if is_strict_int(dx) and is_strict_int(dy):
+            state.queue_mouse_move(dx, dy, client_ip=client_ip, user_agent=user_agent)
+        return True
+    if kind == "s":
+        dy, dx = msg.get("dy", 0), msg.get("dx", 0)
+        if is_strict_int(dy) and is_strict_int(dx):
+            state.queue_mouse_scroll(dy, dx, client_ip=client_ip, user_agent=user_agent)
+        return True
+    if kind == "c":
+        state.click_mouse(str(msg.get("button", "left")), client_ip=client_ip, user_agent=user_agent)
+        return True
+    if kind == "md":
+        state.mouse_down(str(msg.get("button", "left")), client_ip=client_ip, user_agent=user_agent)
+        return True
+    if kind == "mu":
+        state.mouse_up(str(msg.get("button", "left")), client_ip=client_ip, user_agent=user_agent)
+        return True
+    if kind == "z":
+        delta = msg.get("delta", 0)
+        if is_strict_int(delta):
+            state.zoom_view(delta, client_ip=client_ip, user_agent=user_agent)
+        return True
+    if kind == "zp":
+        phase = str(msg.get("phase", ""))
+        raw_scale = msg.get("scale", 1.0)
+        if (
+            phase in ("begin", "update", "end")
+            and not isinstance(raw_scale, bool)
+            and isinstance(raw_scale, int | float)
+        ):
+            state.pinch_zoom(phase, float(raw_scale), client_ip=client_ip, user_agent=user_agent)
+        return True
+    return False
+
+
 def dispatch_ws_message(
     state: ServerState,
     msg: dict[str, Any],
@@ -90,29 +135,7 @@ def dispatch_ws_message(
     if _dispatch_ws_annotation(state, kind, msg, client_ip, send_json):
         return
     try:
-        if kind == "m":
-            dx, dy = msg.get("dx", 0), msg.get("dy", 0)
-            if is_strict_int(dx) and is_strict_int(dy):
-                state.queue_mouse_move(dx, dy, client_ip=client_ip, user_agent=user_agent)
-            return
-        if kind == "s":
-            dy, dx = msg.get("dy", 0), msg.get("dx", 0)
-            if is_strict_int(dy) and is_strict_int(dx):
-                state.queue_mouse_scroll(dy, dx, client_ip=client_ip, user_agent=user_agent)
-            return
-        if kind == "c":
-            state.click_mouse(str(msg.get("button", "left")), client_ip=client_ip, user_agent=user_agent)
-            return
-        if kind == "md":
-            state.mouse_down(str(msg.get("button", "left")), client_ip=client_ip, user_agent=user_agent)
-            return
-        if kind == "mu":
-            state.mouse_up(str(msg.get("button", "left")), client_ip=client_ip, user_agent=user_agent)
-            return
-        if kind == "z":
-            delta = msg.get("delta", 0)
-            if is_strict_int(delta):
-                state.zoom_view(delta, client_ip=client_ip, user_agent=user_agent)
+        if _dispatch_ws_mouse(state, kind, msg, client_ip, user_agent):
             return
         if kind == "kt":
             raw_text = msg.get("text")
@@ -196,8 +219,9 @@ def _process_ws_text_payload(
             len(payload),
         )
     is_active_laser = kind == "lz" and bool(msg.get("active", False))
+    is_active_pinch = kind == "zp" and str(msg.get("phase", "")) != "end"
     if (
-        kind in ("m", "s", "c", "md", "z", "kt", "kk", "an") or is_active_laser
+        kind in ("m", "s", "c", "md", "z", "kt", "kk", "an") or is_active_laser or is_active_pinch
     ) and state.is_client_muted(client_ip, cookie_header):
         now = time.monotonic()
         if now - last_mute_warn > 2.0 or kind in ("c", "md", "z", "kt", "kk", "an"):

@@ -28,7 +28,7 @@ from .admin_policy import (
     _record_window_failure,
 )
 from .annotations import AnnotationState, make_slide_key
-from .backends.base import InputBackend
+from .backends.base import BackendError, InputBackend
 from .client_access import MAX_ADMITTED_IPS, ClientAccessManager
 from .client_info import ClientResolver
 from .config import (
@@ -505,6 +505,10 @@ class ServerState:
     def get_action(self, action_id: str) -> ActionConfig | None:
         return self._mode_snapshot.actions_by_id.get(action_id)
 
+    def _ensure_not_stopping(self) -> None:
+        if self._stop_event.is_set():
+            raise BackendError("Server is shutting down.")
+
     def trigger_action(
         self,
         action: ActionConfig,
@@ -512,6 +516,7 @@ class ServerState:
         client_ip: str = "unknown",
         user_agent: str = "",
     ) -> float:
+        self._ensure_not_stopping()
         start = time.perf_counter()
         with self._input_lock:
             self.backend.press_keys(action.keys)
@@ -565,6 +570,7 @@ class ServerState:
         client_ip: str = "unknown",
         user_agent: str = "",
     ) -> int:
+        self._ensure_not_stopping()
         if self.presentation is None:
             raise RuntimeError("Presentation controller is not initialized.")
         start = time.perf_counter()
@@ -731,20 +737,27 @@ class ServerState:
     def queue_mouse_move(
         self, dx: int, dy: int, *, client_ip: str = "unknown", user_agent: str = ""
     ) -> None:
+        if self._stop_event.is_set():
+            return
         self.pointer.queue_move(dx, dy, client_ip=client_ip)
 
     def queue_mouse_scroll(
         self, dy: int, dx: int = 0, *, client_ip: str = "unknown", user_agent: str = ""
     ) -> None:
+        if self._stop_event.is_set():
+            return
         self.pointer.queue_scroll(dy, dx, client_ip=client_ip)
 
     def move_mouse(self, dx: int, dy: int, *, client_ip: str = "unknown", user_agent: str = "") -> None:
+        self._ensure_not_stopping()
         self.pointer.move(dx, dy, client_ip=client_ip)
 
     def click_mouse(self, button: str, *, client_ip: str = "unknown", user_agent: str = "") -> None:
+        self._ensure_not_stopping()
         self.pointer.click(button, client_ip=client_ip, user_agent=user_agent)
 
     def mouse_down(self, button: str, *, client_ip: str = "unknown", user_agent: str = "") -> None:
+        self._ensure_not_stopping()
         self.pointer.mouse_down(button, client_ip=client_ip, user_agent=user_agent)
 
     def mouse_up(self, button: str, *, client_ip: str = "unknown", user_agent: str = "") -> None:
@@ -756,17 +769,28 @@ class ServerState:
     def scroll_mouse(
         self, dy: int, dx: int = 0, *, client_ip: str = "unknown", user_agent: str = ""
     ) -> None:
+        self._ensure_not_stopping()
         self.pointer.scroll(dy, dx, client_ip=client_ip)
 
     def zoom_view(self, delta: int, *, client_ip: str = "unknown", user_agent: str = "") -> None:
+        self._ensure_not_stopping()
         self.pointer.zoom(delta, client_ip=client_ip, user_agent=user_agent)
 
+    def pinch_zoom(
+        self, phase: str, scale: float = 1.0, *, client_ip: str = "unknown", user_agent: str = ""
+    ) -> None:
+        if phase != "end":
+            self._ensure_not_stopping()
+        self.pointer.pinch_zoom(phase, scale, client_ip=client_ip, user_agent=user_agent)
+
     def type_text(self, text: str, *, client_ip: str = "unknown", user_agent: str = "") -> None:
+        self._ensure_not_stopping()
         self.pointer.type_text(text, client_ip=client_ip, user_agent=user_agent)
 
     def press_keyboard_combo(
         self, keys: list[str], *, client_ip: str = "unknown", user_agent: str = ""
     ) -> None:
+        self._ensure_not_stopping()
         self.pointer.press_keyboard_combo(keys, client_ip=client_ip, user_agent=user_agent)
 
     def _on_slide_observed(
@@ -810,6 +834,8 @@ class ServerState:
         client_ip: str = "unknown",
         broadcast: bool = True,
     ) -> dict[str, Any]:
+        if self._stop_event.is_set():
+            return self.annotations.snapshot()
         op = str(payload.get("op", "")).strip().lower()
         slide_key = payload.get("slide_key")
         key_str = str(slide_key) if isinstance(slide_key, str) and slide_key.strip() else None

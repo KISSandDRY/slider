@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+import contextlib
 import ctypes
 import logging
 import sys
@@ -29,6 +30,17 @@ MOUSEEVENTF_MIDDLEUP = 0x0040
 MOUSEEVENTF_WHEEL = 0x0800
 MOUSEEVENTF_HWHEEL = 0x01000
 WHEEL_DELTA = 120
+
+PT_TOUCH = 0x00000002
+TOUCH_FEEDBACK_NONE = 0x00000003
+POINTER_FLAG_INRANGE = 0x00000002
+POINTER_FLAG_INCONTACT = 0x00000004
+POINTER_FLAG_DOWN = 0x00010000
+POINTER_FLAG_UPDATE = 0x00020000
+POINTER_FLAG_UP = 0x00040000
+TOUCH_MASK_CONTACTAREA = 0x00000001
+TOUCH_MASK_ORIENTATION = 0x00000002
+TOUCH_MASK_PRESSURE = 0x00000004
 
 _MOUSE_BUTTON_FLAGS: dict[str, tuple[int, int]] = {
     "left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
@@ -135,6 +147,74 @@ class INPUT(ctypes.Structure):
         ("type", ctypes.c_uint32),
         ("_input", _INPUT_UNION),
     ]
+
+
+class _POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_int32), ("y", ctypes.c_int32)]
+
+
+class _RECT(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_int32),
+        ("top", ctypes.c_int32),
+        ("right", ctypes.c_int32),
+        ("bottom", ctypes.c_int32),
+    ]
+
+
+class POINTER_INFO(ctypes.Structure):
+    _fields_ = [
+        ("pointerType", ctypes.c_uint32),
+        ("pointerId", ctypes.c_uint32),
+        ("frameId", ctypes.c_uint32),
+        ("pointerFlags", ctypes.c_uint32),
+        ("sourceDevice", ctypes.c_void_p),
+        ("hwndTarget", ctypes.c_void_p),
+        ("ptPixelLocation", _POINT),
+        ("ptHimetricLocation", _POINT),
+        ("ptPixelLocationRaw", _POINT),
+        ("ptHimetricLocationRaw", _POINT),
+        ("dwTime", ctypes.c_uint32),
+        ("historyCount", ctypes.c_uint32),
+        ("InputData", ctypes.c_int32),
+        ("dwKeyStates", ctypes.c_uint32),
+        ("PerformanceCount", ctypes.c_uint64),
+        ("ButtonChangeType", ctypes.c_int32),
+    ]
+
+
+class POINTER_TOUCH_INFO(ctypes.Structure):
+    _fields_ = [
+        ("pointerInfo", POINTER_INFO),
+        ("touchFlags", ctypes.c_uint32),
+        ("touchMask", ctypes.c_uint32),
+        ("rcContact", _RECT),
+        ("rcContactRaw", _RECT),
+        ("orientation", ctypes.c_uint32),
+        ("pressure", ctypes.c_uint32),
+    ]
+
+
+def build_touch_pinch_contacts(
+    cx: int,
+    cy: int,
+    half_span: int,
+    flags: int,
+) -> tuple[POINTER_TOUCH_INFO, POINTER_TOUCH_INFO]:
+    """Build two symmetric Win32 ``POINTER_TOUCH_INFO`` contacts around ``(cx, cy)``."""
+    contacts: list[POINTER_TOUCH_INFO] = []
+    for idx, x_pos in enumerate((cx - half_span, cx + half_span)):
+        contact = POINTER_TOUCH_INFO()
+        contact.pointerInfo.pointerType = PT_TOUCH
+        contact.pointerInfo.pointerId = idx
+        contact.pointerInfo.pointerFlags = flags
+        contact.pointerInfo.ptPixelLocation = _POINT(x_pos, cy)
+        contact.touchMask = TOUCH_MASK_CONTACTAREA | TOUCH_MASK_ORIENTATION | TOUCH_MASK_PRESSURE
+        contact.rcContact = _RECT(x_pos - 2, cy - 2, x_pos + 2, cy + 2)
+        contact.orientation = 90
+        contact.pressure = 32000
+        contacts.append(contact)
+    return (contacts[0], contacts[1])
 
 
 def resolve_vk(key: str) -> int:
@@ -289,6 +369,10 @@ class WindowsSendInputBackend(InputBackend):
 
     def __init__(self, user32: Any | None = None) -> None:
         self._user32 = user32
+        self._touch_ready: bool | None = None
+        self._pinch_active = False
+        self._pinch_center = (500, 500)
+        self._pinch_half = 70
 
     def start(self) -> None:
         if self._user32 is None:
@@ -303,7 +387,24 @@ class WindowsSendInputBackend(InputBackend):
             user32.SendInput.restype = ctypes.c_uint
             user32.MapVirtualKeyW.argtypes = (ctypes.c_uint, ctypes.c_uint)
             user32.MapVirtualKeyW.restype = ctypes.c_uint
+            if hasattr(user32, "GetCursorPos"):
+                user32.GetCursorPos.argtypes = (ctypes.POINTER(_POINT),)
+                user32.GetCursorPos.restype = ctypes.c_int
+            if hasattr(user32, "InitializeTouchInjection"):
+                user32.InitializeTouchInjection.argtypes = (ctypes.c_uint32, ctypes.c_uint32)
+                user32.InitializeTouchInjection.restype = ctypes.c_int
+            if hasattr(user32, "InjectTouchInput"):
+                user32.InjectTouchInput.argtypes = (
+                    ctypes.c_uint32,
+                    ctypes.POINTER(POINTER_TOUCH_INFO),
+                )
+                user32.InjectTouchInput.restype = ctypes.c_int
             self._user32 = user32
+
+    def stop(self) -> None:
+        if self._pinch_active:
+            with contextlib.suppress(Exception):
+                self.pinch_zoom("end", 1.0)
 
     def _lookup_scancode(self, vk: int) -> int:
         if self._user32 is None:
@@ -355,6 +456,77 @@ class WindowsSendInputBackend(InputBackend):
         events = build_mouse_scroll_events(dy, dx)
         if events:
             self._dispatch_inputs(events)
+
+    def _ensure_touch_injection(self) -> bool:
+        if self._touch_ready is not None:
+            return self._touch_ready
+        if self._user32 is None:
+            self.start()
+        u32 = self._user32
+        if u32 is None or not (
+            hasattr(u32, "InitializeTouchInjection")
+            and hasattr(u32, "InjectTouchInput")
+            and hasattr(u32, "GetCursorPos")
+        ):
+            self._touch_ready = False
+            return False
+        try:
+            self._touch_ready = bool(u32.InitializeTouchInjection(2, TOUCH_FEEDBACK_NONE))
+        except Exception:
+            self._touch_ready = False
+        return self._touch_ready
+
+    def _inject_pinch_frame(self, half_span: int, flags: int) -> bool:
+        u32 = self._user32
+        if u32 is None:
+            return False
+        cx, cy = self._pinch_center
+        c0, c1 = build_touch_pinch_contacts(cx, cy, half_span, flags)
+        arr = (POINTER_TOUCH_INFO * 2)(c0, c1)
+        try:
+            return bool(u32.InjectTouchInput(2, arr))
+        except Exception:
+            return False
+
+    def pinch_zoom(self, phase: str, scale: float = 1.0) -> None:
+        """Inject native 2-finger Win32 touch pinch for smooth visual-viewport zoom."""
+        if not self._ensure_touch_injection():
+            super().pinch_zoom(phase, scale)
+            return
+        u32 = self._user32
+        if u32 is None:
+            return
+        clamped_scale = min(5.0, max(0.2, float(scale)))
+        if phase == "begin":
+            pt = _POINT(500, 500)
+            with contextlib.suppress(Exception):
+                u32.GetCursorPos(ctypes.byref(pt))
+            self._pinch_center = (max(120, int(pt.x)), max(120, int(pt.y)))
+            self._pinch_half = 70
+            ok = self._inject_pinch_frame(
+                self._pinch_half,
+                POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+            )
+            self._pinch_active = ok
+            if not ok:
+                super().pinch_zoom(phase, scale)
+            return
+        if phase == "update":
+            if not self._pinch_active:
+                self.pinch_zoom("begin", 1.0)
+                if not self._pinch_active:
+                    super().pinch_zoom(phase, scale)
+                    return
+            self._pinch_half = max(16, min(360, round(70.0 * clamped_scale)))
+            if not self._inject_pinch_frame(
+                self._pinch_half,
+                POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+            ):
+                self._pinch_active = False
+            return
+        if phase == "end" and self._pinch_active:
+            self._inject_pinch_frame(self._pinch_half, POINTER_FLAG_UP)
+            self._pinch_active = False
 
     def zoom(self, delta: int) -> None:
         if delta == 0:

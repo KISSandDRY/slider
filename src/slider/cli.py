@@ -275,6 +275,23 @@ def _build_runtime_config(args: argparse.Namespace) -> RemoteConfig:
     )
 
 
+def _setup_optional_mdns(
+    config: RemoteConfig, server: SliderHTTPServer, display_ip: str, actual_port: int, scheme: str
+) -> MdnsResponder | None:
+    if not (config.enable_mdns and is_mdns_eligible_ip(display_ip)):
+        return None
+    candidate = MdnsResponder(
+        name=config.mdns_name,
+        ipv4=display_ip,
+        port=actual_port,
+        is_tls=server.is_tls,
+    )
+    if candidate.start():
+        server.state.mdns_url = f"{scheme}://{candidate.hostname}:{actual_port}/{config.token}/"
+        return candidate
+    return None
+
+
 def _configure_optional_tls(
     config: RemoteConfig, server: SliderHTTPServer, display_ip: str
 ) -> TlsConfig | None:
@@ -401,6 +418,10 @@ def _main_with_parsed_args(
     pid = os.getpid()
 
     def _shutdown_server_async() -> None:
+        server.state.close()
+        close_active = getattr(server, "close_active_connections", None)
+        if callable(close_active):
+            close_active()
         threading.Thread(target=server.shutdown, name="slider-shutdown", daemon=True).start()
 
     server.state.on_shutdown_requested = _shutdown_server_async
@@ -428,18 +449,7 @@ def _main_with_parsed_args(
         scheme = "https" if server.is_tls else "http"
         url = f"{scheme}://{format_host_for_url(display_ip)}:{actual_port}/{config.token}/"
         server.state.invite_url = url
-        if config.enable_mdns and is_mdns_eligible_ip(display_ip):
-            candidate_mdns = MdnsResponder(
-                name=config.mdns_name,
-                ipv4=display_ip,
-                port=actual_port,
-                is_tls=server.is_tls,
-            )
-            if candidate_mdns.start():
-                mdns_session = candidate_mdns
-                server.state.mdns_url = (
-                    f"{scheme}://{candidate_mdns.hostname}:{actual_port}/{config.token}/"
-                )
+        mdns_session = _setup_optional_mdns(config, server, display_ip, actual_port, scheme)
         _persist_runtime_session(
             server=server,
             config=config,
@@ -511,11 +521,14 @@ def _cleanup_server_resources(
         with contextlib.suppress(ValueError):
             signal.signal(signal.SIGTERM, previous_sigterm)
     remove_session_if_pid(pid)
-    if mdns_session is not None:
-        mdns_session.stop()
     server.state.close()
+    close_active = getattr(server, "close_active_connections", None)
+    if callable(close_active):
+        close_active()
     server.server_close()
     backend.stop()
+    if mdns_session is not None:
+        mdns_session.stop()
     if tls_session is not None:
         tls_session.cleanup()
     if fw_session is not None and not fw_session.close():

@@ -1054,10 +1054,82 @@ class BackendTests(unittest.TestCase):
         mock.mouse_up("left")
         mock.scroll_mouse(2, -1)
         mock.zoom(3)
+        mock.pinch_zoom("begin", 1.0)
+        mock.pinch_zoom("update", 1.5)
+        mock.pinch_zoom("end", 1.5)
         self.assertEqual(mock.mouse_downs, ["left"])
         self.assertEqual(mock.mouse_ups, ["left"])
         self.assertEqual(mock.mouse_scrolls_2d, [(-1, 2)])
         self.assertEqual(mock.zoom_deltas, [3])
+        self.assertEqual(mock.pinch_events, [("begin", 1.0), ("update", 1.5), ("end", 1.5)])
+
+    def test_native_optical_pinch_windows_touch_injection_and_linux_uinput(self) -> None:
+        from slider.backends.linux_ydotool import _UInputTouchpad
+        from slider.backends.windows import POINTER_INFO, POINTER_TOUCH_INFO
+
+        # Verify 64-bit / 32-bit Win32 POINTER_INFO & POINTER_TOUCH_INFO struct sizes match Windows SDK
+        expected_info = 96 if ctypes.sizeof(ctypes.c_void_p) == 8 else 88
+        expected_touch = 144 if ctypes.sizeof(ctypes.c_void_p) == 8 else 136
+        self.assertEqual(ctypes.sizeof(POINTER_INFO), expected_info)
+        self.assertEqual(ctypes.sizeof(POINTER_TOUCH_INFO), expected_touch)
+
+        class _FakeTouchUser32(_FakeUser32):
+            def __init__(self) -> None:
+                super().__init__()
+                self.touch_inits: list[tuple[int, int]] = []
+                self.injected_frames: list[tuple[int, list[tuple[int, int, int]]]] = []
+
+            def GetCursorPos(self, pt_ptr: object) -> int:
+                pt_ptr._obj.x = 640  # type: ignore[attr-defined]
+                pt_ptr._obj.y = 360  # type: ignore[attr-defined]
+                return 1
+
+            def InitializeTouchInjection(self, max_count: int, mode: int) -> int:
+                self.touch_inits.append((max_count, mode))
+                return 1
+
+            def InjectTouchInput(self, count: int, contacts_ptr: object) -> int:
+                frame = [
+                    (
+                        contacts_ptr[i].pointerInfo.pointerId,  # type: ignore[index]
+                        contacts_ptr[i].pointerInfo.ptPixelLocation.x,  # type: ignore[index]
+                        contacts_ptr[i].pointerInfo.pointerFlags,  # type: ignore[index]
+                    )
+                    for i in range(count)
+                ]
+                self.injected_frames.append((count, frame))
+                return 1
+
+        fake_u32 = _FakeTouchUser32()
+        win_backend = WindowsSendInputBackend(user32=fake_u32)
+        win_backend.pinch_zoom("begin", 1.0)
+        win_backend.pinch_zoom("update", 2.0)
+        win_backend.pinch_zoom("end", 2.0)
+        self.assertEqual(fake_u32.touch_inits, [(2, 3)])
+        self.assertEqual(len(fake_u32.injected_frames), 3)
+        # Span widened symmetrically around cursor x=640 (70 -> 140)
+        self.assertEqual(fake_u32.injected_frames[0][1][0][1], 570)
+        self.assertEqual(fake_u32.injected_frames[0][1][1][1], 710)
+        self.assertEqual(fake_u32.injected_frames[1][1][0][1], 500)
+        self.assertEqual(fake_u32.injected_frames[1][1][1][1], 780)
+        # Zero SendInput Ctrl+Wheel fallback calls when native touch injection works
+        self.assertEqual(fake_u32.calls, [])
+
+        # Linux _UInputTouchpad emits multi-touch slot events cleanly
+        written: list[bytes] = []
+
+        def fake_write(_fd: int, data: memoryview) -> int:
+            written.append(bytes(data))
+            return len(data)
+
+        pad = _UInputTouchpad(99)
+        with patch("slider.backends.linux_ydotool.os.write", side_effect=fake_write):
+            pad.pinch("begin", 1.0)
+            pad.pinch("update", 1.8)
+            pad.pinch("end", 1.8)
+        self.assertEqual(len(written), 3)
+        self.assertFalse(pad._pinch_active)
+        pad._fd = None  # prevent real close on fake fd 99
 
 
 if __name__ == "__main__":

@@ -24,6 +24,7 @@ class MockBackend(InputBackend):
         self.mouse_scrolls: list[int] = []
         self.mouse_scrolls_2d: list[tuple[int, int]] = []
         self.zoom_deltas: list[int] = []
+        self.pinch_events: list[tuple[str, float]] = []
         self.typed_texts: list[str] = []
 
     def press_keys(self, keys: Sequence[str]) -> None:
@@ -54,6 +55,9 @@ class MockBackend(InputBackend):
     def zoom(self, delta: int) -> None:
         self.zoom_deltas.append(delta)
         logger.info("[mock] zoom: %+d", delta)
+
+    def pinch_zoom(self, phase: str, scale: float = 1.0) -> None:
+        self.pinch_events.append((phase, round(float(scale), 4)))
 
     def type_text(self, text: str) -> None:
         self.typed_texts.append(text)

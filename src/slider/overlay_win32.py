@@ -43,11 +43,11 @@ LINE_JOIN_ROUND = 2
 
 
 class _POINT(ctypes.Structure):
-    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+    _fields_ = [("x", ctypes.c_int32), ("y", ctypes.c_int32)]
 
 
 class _SIZE(ctypes.Structure):
-    _fields_ = [("cx", ctypes.c_long), ("cy", ctypes.c_long)]
+    _fields_ = [("cx", ctypes.c_int32), ("cy", ctypes.c_int32)]
 
 
 class _BLENDFUNCTION(ctypes.Structure):

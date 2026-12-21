@@ -44,9 +44,9 @@ _MAX_NOTES_CHARS = 4000
 _IGNORED_NOTE_PH_TYPES = frozenset({"sldNum", "ftr", "hdr", "dt"})
 _IGNORED_ODP_NOTE_CLASSES = frozenset({"page-number", "footer", "header", "date-time"})
 
-_DISK_CACHE_VERSION = 1
+_DISK_CACHE_VERSION = 2
 _MAX_CACHED_DECKS = 12
-_MAX_CACHE_BYTES = 50 * 1024 * 1024
+_MAX_CACHE_BYTES = 120 * 1024 * 1024
 
 _DECK_ID_LOCK = threading.Lock()
 _DECK_ID_COUNTER = itertools.count(1)
@@ -767,13 +767,13 @@ try {
   }
   $sw = [double]$pres.PageSetup.SlideWidth
   $sh = [double]$pres.PageSetup.SlideHeight
-  $w = 320
+  $w = 960
   if ($sw -gt 0 -and $sh -gt 0) {
     $h = [int][Math]::Round($w * $sh / $sw)
-    if ($h -lt 120) { $h = 120 }
-    if ($h -gt 320) { $h = 320 }
+    if ($h -lt 240) { $h = 240 }
+    if ($h -gt 960) { $h = 960 }
   } else {
-    $h = 180
+    $h = 540
   }
   $count = [int]$pres.Slides.Count
   for ($i = 1; $i -le $count; $i++) {
@@ -823,7 +823,7 @@ $file = Await-Op ([Windows.Storage.StorageFile]::GetFileFromPathAsync($pdfPath))
 $pdf = Await-Op ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)) ([Windows.Data.Pdf.PdfDocument])
 $folder = Await-Op ([Windows.Storage.StorageFolder]::GetFolderFromPathAsync($outDir)) ([Windows.Storage.StorageFolder])
 $opts = New-Object Windows.Data.Pdf.PdfPageRenderOptions
-$opts.DestinationWidth = 320
+$opts.DestinationWidth = 960
 $opts.BitmapEncoderId = [Windows.Graphics.Imaging.BitmapEncoder]::JpegEncoderId
 for ($i = 0; $i -lt $pdf.PageCount; $i++) {
   $page = $pdf.GetPage([uint32]$i)
@@ -969,7 +969,7 @@ def _render_pdf_thumbnails(
     prefix = thumb_root / "slide"
     try:
         res = run(
-            [pdftoppm, "-jpeg", "-scale-to", "320", "--", str(resolved_pdf), str(prefix)],
+            [pdftoppm, "-jpeg", "-scale-to", "960", "--", str(resolved_pdf), str(prefix)],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
