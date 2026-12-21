@@ -11,11 +11,12 @@ A lightweight, secure, cross-platform Wi-Fi remote control that turns your phone
   - **macOS:** Uses native CoreGraphics `CGEvent` via `ctypes` (with `osascript` fallback for media/volume keys).
 - **Rich Presentation Mode (`presentation` mode):**
   - Displays the active presentation window title, mini app icon, **event-driven live slide preview** (`Preview` toggle + `↻` refresh when presenting; captured on slide/window changes via SSE + `ETag` caching using `grim` on Wayland, `import` on X11, built-in `BitBlt` on Windows, or `screencapture` on macOS, plus synced Black Screen state), and a dynamic slide counter (`Slide X` or `Slide X / Y` auto-discovered from LibreOffice, OnlyOffice, PowerPoint COM, PDF viewers, or browser titles).
-  - Swipe up (or tap **All Slides** / **Notes**) to open the unified **All Slides & Speaker Notes** drawer, swipe left/right between the thumbnail grid and private `.pptx`/`.odp` speaker notes, and swipe down on mobile touch devices to open a slide-down **Laser Pointer** touchpad (swipe up to close).
+  - Swipe up (or tap **All Slides** / **Notes**) to open the unified **All Slides & Speaker Notes** drawer, swipe left/right between the thumbnail grid and private `.pptx`/`.odp` speaker notes, swipe down on mobile touch devices to open the slide-down **Laser Pointer** touchpad, or tap **`✎ Draw`** on any phone, tablet, or desktop to open **Slide Paint** (live glowing on-screen Laser, Pen, and translucent Highlighter with per-slide ink persistence, Undo, Clear Slide, and Clear All rendered through a click-through host screen overlay on Linux Wayland/X11 via GTK3/Cairo and Windows via native Win32/GDI+; pass `--no-overlay` to keep drawing browser-only).
+  - **Opt-In Rehearsal Pacing & Live Audience Q&A:** Enable `--rehearsal` (with optional `--target-minutes N`) or toggle it live in Admin Console to track per-slide timing, real-time pace (`on_track`/`ahead`/`behind`), and export CSV/JSON analytics; enable `--qa` (or toggle in Admin Console) so audience devices — including **muted/view-only** phones — can submit and upvote questions while presenters Star, Mark Answered, or Dismiss them live.
   - **Automatic Tablet / Landscape Presenter Stage:** On wide/tablet screens (`>= 768×520`), `presentation` mode automatically switches to a 3-pane cockpit showing **Current Slide**, **Next Slide**, and scrollable **Speaker Notes** side-by-side without affecting mobile layouts.
   - **Persistent Deck Disk Cache & Zero-Idle Background Watcher:** Rendered `.pptx`/`.odp`/`.pdf` thumbnails and visual sync signatures are cached in a bounded LRU folder (`~/.cache/slider/decks` / `%LOCALAPPDATA%\slider\Cache\decks`) keyed by file timestamp and size, and the desktop polling loop sleeps with zero wakeups when no client UI is connected.
 - **Desktop Remote Mode (`remote` mode, alias `touchpad`):**
-  - Turn your phone screen into a full wireless desktop remote with a large touchpad (low-latency WebSocket + direct kernel `/dev/uinput` mouse streaming on Linux, adaptive binary WebSocket live preview frames during active touch gestures, cursor movement, tap-to-click, two-finger scroll/right-click, **Natural / Regular scroll toggle** via `--scroll-mode`, adjustable persisted cursor speed, and physical click buttons), a **pop-out mobile keyboard** (`⌨ Keys` for multilingual Android/iOS soft-keyboard typing and shortcut chips like `Ctrl+C`/`Alt+Tab`), and quick volume/media/escape controls.
+  - Turn your phone screen into a full wireless desktop remote with a large multi-touch touchpad (low-latency WebSocket + direct kernel `/dev/uinput` mouse streaming on Linux, adaptive binary WebSocket live preview frames during active touch gestures, cursor movement, tap-to-click, **double-tap-and-drag + 1-tap Drag lock button**, **2-finger omnidirectional vertical/horizontal/diagonal scrolling**, **2-finger pinch-to-zoom**, 2-finger tap right-click, **Natural / Regular scroll toggle** via `--scroll-mode`, adjustable persisted cursor speed, and physical click buttons), a **pop-out mobile keyboard** (`⌨ Keys` for multilingual Android/iOS soft-keyboard typing and shortcut chips like `Ctrl+C`/`Alt+Tab`), and quick volume/media/escape controls.
 - **Admin Console & Live Telemetry (`/<token>/admin`):**
   - Logs client IP, hostname (non-blocking DNS + DHCP lease lookup), MAC address (ARP/neighbor table), live online/left presence, and device/browser hint, plus a filterable/searchable in-memory server log stream with `.log` export and a **Share QR** invite card.
   - **Two Admin Modes:** **Automatic first-join (default)** grants Admin Console access (`🛡` button → `/<token>/admin`) only to the host (`127.0.0.1`) and the first connected device; or set `--admin-password <secret>` so every participant uses the main QR link while admins unlock `/<token>/admin` separately.
@@ -31,6 +32,8 @@ A lightweight, secure, cross-platform Wi-Fi remote control that turns your phone
   - Random per-session URL token verified with constant-time comparison (`secrets.compare_digest`), automatic first-device IP lock (optional `--no-ip-lock`), Origin-checked WebSockets, optional `--tls` HTTPS/WSS, and session-scoped firewall rules — see [SECURITY.md](SECURITY.md) for the full LAN threat model.
 - **Optional Desktop Tray & QR Control Window (`--tray`):**
   - Launch with `--tray` (and optional `pip install "slider[tray]"`) to display a cross-platform `pystray` system-tray icon (`Show QR Code`, `Open Admin Console`, `Open Remote UI`, `Copy Remote URL`, `Quit`) and a clickable Tkinter QR popup window on Linux and Windows — while keeping terminal logs, interactive TTY commands (`qr`, `status`, `quit`), and `Ctrl+C` active.
+- **Zero-Dependency mDNS (`slider.local`) Discovery:**
+  - Automatically advertises `slider.local` (customizable via `--mdns-name`, opt out with `--no-mdns`) via a pure-Python RFC 6762 responder on LAN sessions without leaking the secret URL token, shown alongside the direct LAN IP QR URL in the terminal banner, TUI Info card, and Admin Invite modal.
 - **Terminal QR Code (Windows & Linux out of the box):**
   - Built-in pure-Python QR encoder ([qr.py](src/slider/qr.py)) works immediately on Windows PowerShell, Windows CMD (with automatic ASCII fallback for non-UTF-8 codepages), and Linux without extra packages — or uses optional `qrcode` / `qrencode` if installed.
 
@@ -127,6 +130,13 @@ python main.py debug-bundle --output slider-debug.zip
 # Trace SSE/WebSocket framing events (never logs raw typed text)
 python main.py --trace-events -v
 
+# Presentation rehearsal with 15-minute pacing target + live audience Q&A (muted phones can still ask questions)
+python main.py --rehearsal --target-minutes 15 --qa --no-ip-lock --join-policy muted
+
+# Customize or disable mDNS (slider.local) discovery, or disable native host paint overlay
+python main.py --mdns-name lecture-hall
+python main.py --no-mdns --no-overlay
+
 # Bypass campus/institute Wi-Fi isolation with a temporary hotspot + internet passthrough
 python main.py --hotspot
 
@@ -164,8 +174,8 @@ python main.py stop                       # Gracefully stop the background serve
 
 | Category | Flags |
 | --- | --- |
-| **Network & TLS** | `--host`, `--port`, `--random-port`, `--token`, `--tls`, `--tls-cert`, `--tls-key`, `--no-firewall-check` |
-| **Mode & Presentation** | `-m`/`--mode`, `-c`/`--config`, `--title`, `--deck`, `--slides`, `--slide`, `--jump-mode`, `--scroll-mode`, `--no-preview` |
+| **Network & TLS** | `--host`, `--port`, `--random-port`, `--token`, `--tls`, `--tls-cert`, `--tls-key`, `--no-mdns`, `--mdns-name`, `--no-firewall-check` |
+| **Mode & Presentation** | `-m`/`--mode`, `-c`/`--config`, `--title`, `--deck`, `--slides`, `--slide`, `--jump-mode`, `--scroll-mode`, `--no-preview`, `--no-overlay`, `--rehearsal`, `--target-minutes`, `--qa` |
 | **Access & Admin** | `--no-ip-lock`, `--admin-password`, `--join-policy allow\|muted\|reject`, `--transfer-password`, `--transfer-timeout`, `--trust-store`, `--no-trust-store` |
 | **Interface & Daemon** | `--tui`, `--plain`/`--no-tui`, `--view info\|logs\|clients`, `--tray`, `-d`/`--background`, `--no-qr`, `--version` |
 | **Hotspot & Backend** | `--hotspot`, `--hotspot-ssid`, `--hotspot-password`, `--hotspot-ifname`, `--backend`, `--no-ydotoold`, `--doctor`, `--json` |

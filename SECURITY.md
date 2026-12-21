@@ -11,10 +11,10 @@
 
 1. **Per-session URL token (`const_eq` / `secrets.compare_digest`):**
    - Every server session generates a cryptographically random URL token unless explicitly overridden via `--token` (validated to safe URL/cookie characters `[A-Za-z0-9._~-]{1,128}`), and `--random-port` optionally binds a randomized unused high TCP port instead of default `41458`.
-   - Path verification uses UTF-8-safe constant-time comparison (`const_eq`), and raw tokens are masked as `/<token>` in logs, CLI banners/buffers, and omitted from unauthenticated endpoints.
+   - Path verification uses UTF-8-safe constant-time comparison (`const_eq`), and raw tokens are masked as `/<token>` in logs, CLI banners/buffers, debug bundles, and omitted from unauthenticated endpoints and mDNS TXT/SRV/PTR records.
    - Repeated invalid token attempts from an IP are temporarily rate-limited with `HTTP 429`.
    - Detached background launches pass `--token`, `--admin-password`, `--transfer-password`, and `--hotspot-password` via child environment variables rather than `argv` so secrets do not appear in process tables.
-   - Linux `nmcli` hotspot creation pipes the Wi-Fi passphrase over `stdin` (`nmcli connection edit`) rather than passing `password <psk>` in process `argv`, and the Linux AppIndicator tray helper runs as a standalone module under isolated mode (`python -I`) with `0o700`/`0o600` temp permissions.
+   - Linux `nmcli` hotspot creation pipes the Wi-Fi passphrase over `stdin` (`nmcli connection edit`) rather than passing `password <psk>` in process `argv`, and both the Linux AppIndicator tray helper (`tray_appindicator.py`) and the Linux GTK3 screen overlay (`overlay_linux.py`) run as standalone modules under isolated mode (`python -I`).
 
 2. **First-device IP Lock & Default Join Policy:**
    - By default (`lock_ip = true`), the server automatically locks to the **first non-loopback device** that opens the valid URL, rejecting other LAN devices unless `--no-ip-lock` is enabled or unlocked by the Admin Console.
@@ -37,9 +37,12 @@
    - `firewalld` and `iptables` integrations create **session-scoped runtime rules** (never `--permanent`) and clean them up on exit; note that `ufw` and Windows Defender Firewall rules are added and explicitly deleted on clean shutdown (if the host crashes or loses power abruptly, remove the rule manually via the printed command).
    - LAN IP discovery inspects `/proc/net/route` and kernel interface enumeration (`getifaddrs`) on POSIX before any socket probes so outbound application firewalls (such as OpenSnitch) are not triggered and `ip_nonlocal_bind` cannot spoof local host identity.
 
-7. **Safe Document Parsing & Speaker Privacy:**
+7. **Safe Document Parsing, Speaker Privacy, Live Q&A & Screen Overlay:**
    - `.pptx` and `.odp` archive parsers enforce per-entry and cumulative uncompressed XML size caps, streaming read limits, compression-ratio zip-bomb guards, and Expat `DOCTYPE`/entity rejection.
    - Speaker notes are served only to authorized clients and never injected onto the host display.
+   - Opt-in Live Q&A (`--qa`) allows muted/view-only clients holding a valid session token to submit and upvote questions while enforcing per-client cooldowns (`10s`), per-client active caps (`5`), total queue caps (`150`), text length/control-char sanitization, and admin-only moderation. Rehearsal CSV exports neutralize spreadsheet formula prefixes (`=`, `+`, `-`, `@`).
+   - Screen overlay coordinates and stroke batches are strictly clamped (`[0.0, 1.0]`), color-validated (`#rrggbb`), and bounded (`200` strokes/slide, `600` points/stroke); held mouse buttons and active laser dots auto-release on WebSocket disconnect, mute, ban, or shutdown.
+   - Zero-dependency mDNS (`mdns.py`) enforces RFC 1035 compression-pointer cycle/bounds guards on incoming UDP packets, never runs during `--doctor`, and never advertises URL tokens over multicast.
 
 ## Reporting a Vulnerability
 

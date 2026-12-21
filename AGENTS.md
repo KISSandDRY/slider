@@ -19,7 +19,8 @@ src/slider/
 ├── _priv.py                    # Shared privilege-elevation helpers (root/Admin/Polkit/pkexec/sudo)
 ├── _security.py                # Constant-time UTF-8 compare, ANSI sanitization, token masking & atomic JSON
 ├── admin_policy.py             # Admin cookies, brute-force throttles, timed role transfers
-├── admin_routes.py             # /api/admin/* HTTP GET/POST route handlers
+├── admin_routes.py             # /api/admin/* HTTP GET/POST route handlers (incl. Q&A & rehearsal)
+├── annotations.py              # Thread-safe per-slide ink strokes & transient visual laser state
 ├── cli.py                      # Lifecycle server runner, signal handling & subcommand routing
 ├── cli_args.py                 # Argparse CLI option definitions (--doctor, --trace-events, etc.)
 ├── cli_doctor.py               # --doctor [--json] diagnostics & sanitized debug-bundle ZIP export
@@ -34,12 +35,18 @@ src/slider/
 ├── firewall.py                 # Cross-distro Linux, Windows & macOS firewall advisor
 ├── hotspot.py                  # Temporary Wi-Fi hotspot (stdin PSK) w/ internet passthrough & checks
 ├── log_buffer.py               # Rotating disk-spooled paged log buffer with token redaction
+├── mdns.py                     # Zero-dep RFC 6762 / DNS-SD mDNS responder (slider.local, token-free)
 ├── network.py                  # Default interface/LAN IP detection (/proc/net/route + fallbacks) & QR
-├── pointer_worker.py           # Background mouse/scroll coalescing worker for smooth low-latency motion
+├── overlay.py                  # Cross-platform lazy 60 Hz click-through screen overlay controller
+├── overlay_linux.py            # Hardened python -I GTK3 + GtkLayerShell/X11 + Cairo screen overlay
+├── overlay_win32.py            # Pure-ctypes Win32 layered window + GDI+ screen overlay (64-bit safe)
+├── pointer_worker.py           # Background 2D mouse/scroll/drag/zoom coalescing & held-button safety
 ├── presence.py                 # WS/SSE/HTTP presence hub & per-client bounded WS preview queues
 ├── presentation.py             # PresentationState HUD, visual NCC slide matching & re-exports
 ├── preview.py                  # Event-driven live window preview capture, ETag cache & Pillow fast path
+├── qa.py                       # Opt-in rate-limited audience Q&A inbox (works for muted phones)
 ├── qr.py                       # Pure-Python ISO/IEC 18004 QR encoder (Versions 1-9, Unicode/ASCII)
+├── rehearsal.py                # Opt-in per-slide rehearsal timing, pacing gauge & safe CSV/JSON export
 ├── server.py                   # ThreadingHTTPServer (HTTP/HTTPS), static/API routing & security
 ├── session_file.py             # Owner-only session.json persistence & Win32/POSIX PID supervision
 ├── state.py                    # Thread-safe ServerState coordinator composing focused collaborators
