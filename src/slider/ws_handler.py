@@ -95,8 +95,7 @@ def dispatch_ws_message(
         send_json({"t": "err", "error": str(exc)})
 
 
-def handle_websocket(handler: RemoteRequestHandler) -> None:
-    """Upgrade an HTTP/1.1 connection to RFC 6455 WebSocket and process frames."""
+def _validate_ws_upgrade(handler: RemoteRequestHandler) -> str | None:
     upgrade = (handler.headers.get("Upgrade") or "").strip().lower()
     conn_hdr = (handler.headers.get("Connection") or "").lower()
     ws_key = (handler.headers.get("Sec-WebSocket-Key") or "").strip()
@@ -110,8 +109,7 @@ def handle_websocket(handler: RemoteRequestHandler) -> None:
         handler._send_json(
             HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Expected WebSocket upgrade request"}
         )
-        return
-
+        return None
     if not handler.is_same_origin():
         logger.warning(
             "Rejected WebSocket from %s due to Origin/Host mismatch (origin=%r, host=%r)",
@@ -122,18 +120,60 @@ def handle_websocket(handler: RemoteRequestHandler) -> None:
         handler.send_json(
             HTTPStatus.FORBIDDEN, {"ok": False, "error": "Cross-origin WebSocket rejected"}
         )
+        return None
+    if not handler.server.state.can_accept_ws(handler.client_address[0]):
+        handler.send_json(
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            {"ok": False, "error": "Too many active WebSocket connections"},
+        )
+        return None
+    return ws_key
+
+
+def _process_ws_text_payload(
+    state: ServerState,
+    payload: bytes,
+    *,
+    client_ip: str,
+    user_agent: str,
+    cookie_header: str,
+    last_mute_warn: float,
+    send_json: Callable[[dict[str, Any]], None],
+) -> float:
+    try:
+        msg = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        send_json({"t": "err", "error": "Invalid JSON message"})
+        return last_mute_warn
+    if not isinstance(msg, dict):
+        return last_mute_warn
+    kind = msg.get("t")
+    if trace_logger.isEnabledFor(logging.INFO):
+        trace_logger.info(
+            "WS recv client=%s type=%s bytes=%d",
+            client_ip,
+            sanitize_terminal_text(str(kind or "")),
+            len(payload),
+        )
+    if kind in ("m", "s", "c", "kt", "kk") and state.is_client_muted(client_ip, cookie_header):
+        now = time.monotonic()
+        if now - last_mute_warn > 2.0 or kind in ("c", "kt", "kk"):
+            last_mute_warn = now
+            send_json({"t": "err", "error": "Input muted by admin"})
+        return last_mute_warn
+    dispatch_ws_message(state, msg, client_ip, user_agent, send_json)
+    return last_mute_warn
+
+
+def handle_websocket(handler: RemoteRequestHandler) -> None:
+    """Upgrade an HTTP/1.1 connection to RFC 6455 WebSocket and process frames."""
+    ws_key = _validate_ws_upgrade(handler)
+    if ws_key is None:
         return
 
     client_ip = handler.client_address[0]
     user_agent = handler.headers.get("User-Agent", "")
     state = handler.server.state
-    if not state.can_accept_ws(client_ip):
-        handler.send_json(
-            HTTPStatus.SERVICE_UNAVAILABLE,
-            {"ok": False, "error": "Too many active WebSocket connections"},
-        )
-        return
-
     handler.close_connection = True
     with contextlib.suppress(OSError):
         handler.connection.settimeout(45.0)
@@ -194,32 +234,16 @@ def handle_websocket(handler: RemoteRequestHandler) -> None:
             if opcode == OP_PING:
                 send_frame(OP_PONG, payload)
                 continue
-            if opcode == OP_PONG:
-                continue
-            if opcode != OP_TEXT:
-                continue
-            try:
-                msg = json.loads(payload.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                send_json({"t": "err", "error": "Invalid JSON message"})
-                continue
-            if not isinstance(msg, dict):
-                continue
-            kind = msg.get("t")
-            if trace_logger.isEnabledFor(logging.INFO):
-                trace_logger.info(
-                    "WS recv client=%s type=%s bytes=%d",
-                    client_ip,
-                    sanitize_terminal_text(str(kind or "")),
-                    len(payload),
+            if opcode == OP_TEXT:
+                last_mute_warn = _process_ws_text_payload(
+                    state,
+                    payload,
+                    client_ip=client_ip,
+                    user_agent=user_agent,
+                    cookie_header=cookie_header,
+                    last_mute_warn=last_mute_warn,
+                    send_json=send_json,
                 )
-            if kind in ("m", "s", "c", "kt", "kk") and state.is_client_muted(client_ip, cookie_header):
-                now = time.monotonic()
-                if now - last_mute_warn > 2.0 or kind in ("c", "kt", "kk"):
-                    last_mute_warn = now
-                    send_json({"t": "err", "error": "Input muted by admin"})
-                continue
-            dispatch_ws_message(state, msg, client_ip, user_agent, send_json)
     except (
         WebSocketError,
         BrokenPipeError,

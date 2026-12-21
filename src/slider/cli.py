@@ -236,6 +236,55 @@ def main(argv: Sequence[str] | None = None) -> int:
             file_handler.close()
 
 
+def _build_runtime_config(args: argparse.Namespace) -> RemoteConfig:
+    return build_config(
+        config_path=args.config,
+        host=args.host,
+        port=args.port,
+        random_port=True if args.random_port else None,
+        token=args.token,
+        lock_ip=False if args.no_ip_lock else None,
+        title=args.title,
+        mode=args.mode,
+        backend=args.backend,
+        auto_ydotoold=False if args.no_ydotoold else None,
+        total_slides=args.slides,
+        initial_slide=args.slide,
+        jump_mode=args.jump_mode,
+        scroll_mode=args.scroll_mode,
+        deck_path=args.deck,
+        admin_mode=args.admin_mode,
+        admin_password=args.admin_password,
+        transfer_password=args.transfer_password,
+        transfer_timeout=args.transfer_timeout,
+        tls=True if args.tls else None,
+        tls_cert=args.tls_cert,
+        tls_key=args.tls_key,
+        enable_preview=False if args.no_preview else None,
+        join_policy=args.join_policy,
+        trust_store_path=args.trust_store,
+        use_trust_store=False if args.no_trust_store else None,
+    )
+
+
+def _configure_optional_tls(
+    config: RemoteConfig, server: SliderHTTPServer, display_ip: str
+) -> TlsConfig | None:
+    if not (config.tls or config.tls_cert):
+        return None
+    tls_session = prepare_tls_config(
+        tls_enabled=config.tls,
+        tls_cert=config.tls_cert,
+        tls_key=config.tls_key,
+        lan_ip=display_ip,
+    )
+    if tls_session is not None:
+        server.ssl_context = tls_session.create_ssl_context()
+        server.is_tls = True
+        server.state.tls_sha256 = tls_session.sha256_fingerprint
+    return tls_session
+
+
 def _main_with_parsed_args(
     args: argparse.Namespace,
     raw_argv: list[str],
@@ -253,34 +302,7 @@ def _main_with_parsed_args(
         _hydrate_daemon_child_secrets(args)
 
     try:
-        config = build_config(
-            config_path=args.config,
-            host=args.host,
-            port=args.port,
-            random_port=True if args.random_port else None,
-            token=args.token,
-            lock_ip=False if args.no_ip_lock else None,
-            title=args.title,
-            mode=args.mode,
-            backend=args.backend,
-            auto_ydotoold=False if args.no_ydotoold else None,
-            total_slides=args.slides,
-            initial_slide=args.slide,
-            jump_mode=args.jump_mode,
-            scroll_mode=args.scroll_mode,
-            deck_path=args.deck,
-            admin_mode=args.admin_mode,
-            admin_password=args.admin_password,
-            transfer_password=args.transfer_password,
-            transfer_timeout=args.transfer_timeout,
-            tls=True if args.tls else None,
-            tls_cert=args.tls_cert,
-            tls_key=args.tls_key,
-            enable_preview=False if args.no_preview else None,
-            join_policy=args.join_policy,
-            trust_store_path=args.trust_store,
-            use_trust_store=False if args.no_trust_store else None,
-        )
+        config = _build_runtime_config(args)
     except ConfigError as exc:
         logger.error("Configuration error: %s", exc)
         print(f"Configuration error: {exc}", file=sys.stderr)
@@ -332,11 +354,11 @@ def _main_with_parsed_args(
         print(f"Backend error: {exc}", file=sys.stderr)
         return 1
 
-    trust_store: TrustStore | None = None
-    if config.use_trust_store:
-        trust_store = (
-            TrustStore(config.trust_store_path) if config.trust_store_path else TrustStore.default()
-        )
+    trust_store = (
+        (TrustStore(config.trust_store_path) if config.trust_store_path else TrustStore.default())
+        if config.use_trust_store
+        else None
+    )
 
     is_tty = bool(sys.stdin and sys.stdout and sys.stdin.isatty() and sys.stdout.isatty())
     use_tui = (not args.plain and not args.daemon_child) and (args.tui or is_tty)
@@ -387,22 +409,12 @@ def _main_with_parsed_args(
             args, server, use_tui=use_tui, display_ip=display_ip
         )
 
-        if config.tls or config.tls_cert:
-            try:
-                tls_session = prepare_tls_config(
-                    tls_enabled=config.tls,
-                    tls_cert=config.tls_cert,
-                    tls_key=config.tls_key,
-                    lan_ip=display_ip,
-                )
-                if tls_session is not None:
-                    server.ssl_context = tls_session.create_ssl_context()
-                    server.is_tls = True
-                    server.state.tls_sha256 = tls_session.sha256_fingerprint
-            except TlsError as exc:
-                logger.error("TLS error: %s", exc)
-                print(f"TLS error: {exc}", file=sys.stderr)
-                return 2
+        try:
+            tls_session = _configure_optional_tls(config, server, display_ip)
+        except TlsError as exc:
+            logger.error("TLS error: %s", exc)
+            print(f"TLS error: {exc}", file=sys.stderr)
+            return 2
 
         scheme = "https" if server.is_tls else "http"
         url = f"{scheme}://{format_host_for_url(display_ip)}:{actual_port}/{config.token}/"
@@ -448,23 +460,46 @@ def _main_with_parsed_args(
     except KeyboardInterrupt:
         print("\nShutting down Slider...")
     finally:
-        if previous_sigterm is not None:
-            with contextlib.suppress(ValueError):
-                signal.signal(signal.SIGTERM, previous_sigterm)
-        remove_session_if_pid(pid)
-        server.state.close()
-        server.server_close()
-        backend.stop()
-        if tls_session is not None:
-            tls_session.cleanup()
-        if fw_session is not None and not fw_session.close():
-            print(
-                f"Note: could not auto-remove temporary firewall port {actual_port}; "
-                "it will clear on firewall reload/reboot."
-            )
-        if hotspot_session is not None and not hotspot_session.stop():
-            print("Note: could not automatically tear down the temporary hotspot.")
+        _cleanup_server_resources(
+            previous_sigterm=previous_sigterm,
+            pid=pid,
+            server=server,
+            backend=backend,
+            tls_session=tls_session,
+            fw_session=fw_session,
+            hotspot_session=hotspot_session,
+            actual_port=actual_port,
+        )
     return 0
+
+
+def _cleanup_server_resources(
+    *,
+    previous_sigterm: Any,
+    pid: int,
+    server: Any,
+    backend: Any,
+    tls_session: TlsConfig | None,
+    fw_session: TemporaryFirewallPort | None,
+    hotspot_session: HotspotSession | None,
+    actual_port: int,
+) -> None:
+    if previous_sigterm is not None:
+        with contextlib.suppress(ValueError):
+            signal.signal(signal.SIGTERM, previous_sigterm)
+    remove_session_if_pid(pid)
+    server.state.close()
+    server.server_close()
+    backend.stop()
+    if tls_session is not None:
+        tls_session.cleanup()
+    if fw_session is not None and not fw_session.close():
+        print(
+            f"Note: could not auto-remove temporary firewall port {actual_port}; "
+            "it will clear on firewall reload/reboot."
+        )
+    if hotspot_session is not None and not hotspot_session.stop():
+        print("Note: could not automatically tear down the temporary hotspot.")
 
 
 def _persist_runtime_session(

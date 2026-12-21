@@ -192,7 +192,7 @@ class RemoteConfig:
     trust_store_path: str | None = None
     use_trust_store: bool = True
 
-    def __post_init__(self) -> None:
+    def _validate_network_and_slides(self) -> None:
         if isinstance(self.port, bool) or not (0 <= self.port <= 65535):
             raise ConfigError(f"Port must be between 0 and 65535, got {self.port!r}.")
         if not isinstance(self.random_port, bool):
@@ -213,6 +213,8 @@ class RemoteConfig:
             raise ConfigError(
                 f"Invalid scroll_mode {self.scroll_mode!r}; expected one of {sorted(VALID_SCROLL_MODES)}."
             )
+
+    def _validate_security_options(self) -> None:
         if self.admin_password is not None and not self.admin_password.strip():
             raise ConfigError("admin_password must be a non-empty string.")
         if self.admin_password and self.admin_mode == "first":
@@ -236,6 +238,7 @@ class RemoteConfig:
         if bool(self.tls_cert) != bool(self.tls_key):
             raise ConfigError("Both 'tls_cert' and 'tls_key' must be provided together.")
 
+    def _resolve_mode_and_actions(self) -> None:
         self.mode = MODE_ALIASES.get(self.mode, self.mode)
         mode_def = get_mode(self.mode)
         if self.presentation_hud is None:
@@ -266,6 +269,11 @@ class RemoteConfig:
             raise ConfigError(f"Unknown swipe_left_action: {self.swipe_left_action!r}")
         if self.swipe_right_action and self.swipe_right_action not in seen:
             raise ConfigError(f"Unknown swipe_right_action: {self.swipe_right_action!r}")
+
+    def __post_init__(self) -> None:
+        self._validate_network_and_slides()
+        self._validate_security_options()
+        self._resolve_mode_and_actions()
 
     def action_map(self) -> dict[str, ActionConfig]:
         """Return a mapping of action id -> ActionConfig."""

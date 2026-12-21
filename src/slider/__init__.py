@@ -15,6 +15,30 @@ __all__ = ["__commit__", "__version__", "_resolve_commit", "_resolve_version", "
 _HEX_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 
 
+def _resolve_git_ref_sha(git_dir: Path, ref_name: str) -> str:
+    common_dir = git_dir
+    commondir_file = git_dir / "commondir"
+    if commondir_file.is_file():
+        rel = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+        if rel:
+            common_dir = (git_dir / rel).resolve()
+    for base in (git_dir, common_dir):
+        ref_file = base / ref_name
+        if ref_file.is_file():
+            sha = ref_file.read_text(encoding="utf-8", errors="replace").strip()
+            if _HEX_COMMIT_RE.fullmatch(sha):
+                return sha[:7].lower()
+    packed = common_dir / "packed-refs"
+    if packed.is_file():
+        for line in packed.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line or line.startswith(("#", "^")):
+                continue
+            parts = line.split(" ", 1)
+            if len(parts) == 2 and parts[1].strip() == ref_name and _HEX_COMMIT_RE.fullmatch(parts[0]):
+                return parts[0][:7].lower()
+    return ""
+
+
 def _read_git_head_commit(repo_root: Path) -> str:
     """Resolve the short 7-char Git commit hash directly from ``.git`` without spawning git."""
     git_entry = repo_root / ".git"
@@ -35,35 +59,8 @@ def _read_git_head_commit(repo_root: Path) -> str:
         if not head_file.is_file():
             return ""
         head = head_file.read_text(encoding="utf-8", errors="replace").strip()
-        if not head:
-            return ""
         if head.startswith("ref:"):
-            ref_name = head.split(":", 1)[1].strip()
-            commondir_file = git_dir / "commondir"
-            common_dir = git_dir
-            if commondir_file.is_file():
-                rel = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
-                if rel:
-                    common_dir = (git_dir / rel).resolve()
-            for base in (git_dir, common_dir):
-                ref_file = base / ref_name
-                if ref_file.is_file():
-                    sha = ref_file.read_text(encoding="utf-8", errors="replace").strip()
-                    if _HEX_COMMIT_RE.fullmatch(sha):
-                        return sha[:7].lower()
-            packed = common_dir / "packed-refs"
-            if packed.is_file():
-                for line in packed.read_text(encoding="utf-8", errors="replace").splitlines():
-                    if not line or line.startswith(("#", "^")):
-                        continue
-                    parts = line.split(" ", 1)
-                    if (
-                        len(parts) == 2
-                        and parts[1].strip() == ref_name
-                        and _HEX_COMMIT_RE.fullmatch(parts[0])
-                    ):
-                        return parts[0][:7].lower()
-            return ""
+            return _resolve_git_ref_sha(git_dir, head.split(":", 1)[1].strip())
         if _HEX_COMMIT_RE.fullmatch(head):
             return head[:7].lower()
     except OSError:

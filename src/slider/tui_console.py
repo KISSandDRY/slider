@@ -399,8 +399,36 @@ class _ConsoleIO:
             time.sleep(min(0.015, max(0.0, deadline - time.monotonic())))
 
     @staticmethod
+    def _parse_escape_seq(raw: bytes, i: int, *, flush_incomplete: bool) -> tuple[str | None, int, bool]:
+        """Parse an ESC/CSI/SS3 sequence at *i*; returns ``(key_or_none, next_index, incomplete)``."""
+        n = len(raw)
+        if i + 1 == n:
+            return ("ESC", i + 1, False) if flush_incomplete else (None, i, True)
+        nxt = raw[i + 1]
+        if nxt == ord("["):
+            if i + 2 >= n:
+                return (None, i + 2, False) if flush_incomplete else (None, i, True)
+            tail = raw[i + 2 : i + 8].decode("ascii", errors="ignore")
+            for seq, name in _CSI_SEQS:
+                if tail.startswith(seq):
+                    return name, i + 2 + len(seq), False
+            j = i + 2
+            while j < n and not (0x40 <= raw[j] <= 0x7E):
+                j += 1
+            if j >= n and not flush_incomplete and (n - i) < 12:
+                return None, i, True
+            return None, min(n, j + 1), False
+        if nxt == ord("O"):
+            if i + 2 >= n:
+                return (None, i + 2, False) if flush_incomplete else (None, i, True)
+            if raw[i + 2] in _SS3_MAP:
+                return _SS3_MAP[raw[i + 2]], i + 3, False
+            return None, i + 2, False
+        return "ESC", i + 1, False
+
+    @classmethod
     def parse_posix_keys_buffered(
-        raw: bytes, *, flush_incomplete: bool = False
+        cls, raw: bytes, *, flush_incomplete: bool = False
     ) -> tuple[list[str], bytes]:
         """Parse POSIX terminal bytes, returning ``(keys, leftover_incomplete_bytes)``."""
         keys: list[str] = []
@@ -409,52 +437,14 @@ class _ConsoleIO:
         while i < n:
             b = raw[i]
             if b == 0x1B:
-                if i + 1 == n:
-                    if not flush_incomplete:
-                        return keys, raw[i:]
-                    keys.append("ESC")
-                    i += 1
-                    continue
-                nxt = raw[i + 1]
-                if nxt == ord("["):
-                    if i + 2 >= n:
-                        if not flush_incomplete:
-                            return keys, raw[i:]
-                        i += 2
-                        continue
-                    tail = raw[i + 2 : i + 8].decode("ascii", errors="ignore")
-                    matched = None
-                    step = 0
-                    for seq, name in _CSI_SEQS:
-                        if tail.startswith(seq):
-                            matched = name
-                            step = 2 + len(seq)
-                            break
-                    if matched is not None:
-                        keys.append(matched)
-                        i += step
-                        continue
-                    j = i + 2
-                    while j < n and not (0x40 <= raw[j] <= 0x7E):
-                        j += 1
-                    if j >= n and not flush_incomplete and (n - i) < 12:
-                        return keys, raw[i:]
-                    i = min(n, j + 1)
-                    continue
-                if nxt == ord("O"):
-                    if i + 2 >= n:
-                        if not flush_incomplete:
-                            return keys, raw[i:]
-                        i += 2
-                        continue
-                    if raw[i + 2] in _SS3_MAP:
-                        keys.append(_SS3_MAP[raw[i + 2]])
-                        i += 3
-                        continue
-                    i += 2
-                    continue
-                keys.append("ESC")
-                i += 1
+                key, next_i, incomplete = cls._parse_escape_seq(
+                    raw, i, flush_incomplete=flush_incomplete
+                )
+                if incomplete:
+                    return keys, raw[i:]
+                if key is not None:
+                    keys.append(key)
+                i = next_i
                 continue
             if b in _CTRL_BYTES:
                 keys.append(_CTRL_BYTES[b])
@@ -468,14 +458,7 @@ class _ConsoleIO:
                 keys.append("BACKSPACE")
                 i += 1
                 continue
-            needed = 1
-            if b >= 0xC0:
-                if b < 0xE0:
-                    needed = 2
-                elif b < 0xF0:
-                    needed = 3
-                else:
-                    needed = 4
+            needed = 1 if b < 0xC0 else (2 if b < 0xE0 else (3 if b < 0xF0 else 4))
             if i + needed > n:
                 if not flush_incomplete:
                     return keys, raw[i:]

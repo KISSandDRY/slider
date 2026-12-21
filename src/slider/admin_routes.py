@@ -173,202 +173,226 @@ def _send_admin_mutation(
     handler._send_json(HTTPStatus.OK, payload)
 
 
+def _post_login(handler: RemoteRequestHandler, client_ip: str) -> None:
+    body = handler._read_json_body()
+    if body is None or not isinstance(body.get("password"), str):
+        handler._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "'password' must be a string"})
+        return
+    ok, status, val = handler.server.state.attempt_admin_login(client_ip, body["password"])
+    if not ok:
+        handler._send_json(status, {"ok": False, "error": val})
+        return
+    handler._send_json(
+        HTTPStatus.OK,
+        {"ok": True, "is_admin": True},
+        extra_headers={"Set-Cookie": handler._admin_cookie_header(val)},
+    )
+
+
+def _post_logout(handler: RemoteRequestHandler, _client_ip: str) -> None:
+    handler.server.state.revoke_admin_session(handler.headers.get("Cookie", ""))
+    handler._send_json(
+        HTTPStatus.OK,
+        {"ok": True},
+        extra_headers={"Set-Cookie": handler._admin_cookie_header("", max_age=0)},
+    )
+
+
+def _post_transfer_respond(handler: RemoteRequestHandler, client_ip: str) -> None:
+    state = handler.server.state
+    body = handler._read_json_body()
+    if body is None or not isinstance(body.get("accept"), bool):
+        handler._send_json(
+            HTTPStatus.BAD_REQUEST,
+            {"ok": False, "error": 'Expected JSON {"accept": bool}'},
+        )
+        return
+    try:
+        accepted, msg = state.respond_admin_transfer(
+            client_ip,
+            accept=body["accept"],
+            password=str(body.get("password", "")),
+        )
+    except TransferRateLimitError as exc:
+        handler._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"ok": False, "error": str(exc)})
+        return
+    except PermissionError as exc:
+        handler._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
+        return
+    except ValueError as exc:
+        handler._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+        return
+    handler._send_json(
+        HTTPStatus.OK,
+        {
+            "ok": True,
+            "accepted": accepted,
+            "is_admin": state.is_admin_request(client_ip, handler.headers.get("Cookie", "")),
+            "message": msg,
+        },
+    )
+
+
+def _post_trust(handler: RemoteRequestHandler, _client_ip: str) -> None:
+    body = _parse_json_fields(
+        handler,
+        {"trusted": bool},
+        optional={"mac": str, "ip": str, "label": str},
+        error_hint='Expected JSON {"trusted": bool, ...}',
+    )
+    if body is None:
+        return
+    try:
+        snap = handler.server.state.trust_client(
+            mac=str(body.get("mac") or ""),
+            ip=str(body.get("ip") or ""),
+            trusted=body["trusted"],
+            label=str(body.get("label") or ""),
+        )
+    except ValueError as exc:
+        handler._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+        return
+    handler._send_json(HTTPStatus.OK, {"ok": True, "state": snap})
+
+
+def _post_transfer_direct(handler: RemoteRequestHandler, _client_ip: str) -> None:
+    body = _parse_json_fields(handler, {"ip": str}, error_hint='Expected JSON {"ip": str}')
+    if body is None:
+        return
+    state = handler.server.state
+    target_ip = str(body["ip"])
+
+    def _do_transfer() -> dict[str, Any]:
+        state.transfer_admin(target_ip)
+        return {
+            "caller_is_admin": state.is_admin_request(
+                handler.client_address[0], handler.headers.get("Cookie", "")
+            )
+        }
+
+    _send_admin_mutation(handler, _do_transfer)
+
+
+def _post_client_flag(handler: RemoteRequestHandler, action_kind: str) -> None:
+    field_name = "banned" if action_kind == "ban" else "muted"
+    body = _parse_json_fields(
+        handler,
+        {"ip": str, field_name: bool},
+        error_hint=f'Expected JSON {{"ip": str, "{field_name}": bool}}',
+    )
+    if body is None:
+        return
+    state = handler.server.state
+    target_ip = str(body["ip"])
+    flag_val = bool(body[field_name])
+    _send_admin_mutation(
+        handler,
+        (lambda: state.set_client_banned(target_ip, flag_val))
+        if action_kind == "ban"
+        else (lambda: state.set_client_muted(target_ip, flag_val)),
+    )
+
+
+def _post_bool_or_str_setting(
+    handler: RemoteRequestHandler,
+    *,
+    field: str,
+    field_type: type[Any],
+    error_hint: str,
+    apply_fn: Callable[[Any], Any],
+    result_key: str | None = None,
+) -> None:
+    body = _parse_json_fields(handler, {field: field_type}, error_hint=error_hint)
+    if body is None:
+        return
+    val = body[field]
+    if result_key is not None:
+        _send_admin_mutation(handler, lambda: {result_key: apply_fn(val)})
+    else:
+        _send_admin_mutation(handler, lambda: apply_fn(val))
+
+
+_PUBLIC_ADMIN_POST: dict[tuple[str, ...], Callable[[RemoteRequestHandler, str], None]] = {
+    ("login",): _post_login,
+    ("logout",): _post_logout,
+    ("transfer", "respond"): _post_transfer_respond,
+}
+
+
 def handle_admin_post(handler: RemoteRequestHandler, tail: list[str], client_ip: str) -> None:
     """Handle ``/api/admin/*`` POST endpoints."""
-    state = handler.server.state
-
-    if tail == ["login"]:
-        body = handler._read_json_body()
-        if body is None or not isinstance(body.get("password"), str):
-            handler._send_json(
-                HTTPStatus.BAD_REQUEST, {"ok": False, "error": "'password' must be a string"}
-            )
-            return
-        ok, status, val = state.attempt_admin_login(client_ip, body["password"])
-        if not ok:
-            handler._send_json(status, {"ok": False, "error": val})
-            return
-        handler._send_json(
-            HTTPStatus.OK,
-            {"ok": True, "is_admin": True},
-            extra_headers={"Set-Cookie": handler._admin_cookie_header(val)},
-        )
-        return
-
-    if tail == ["logout"]:
-        state.revoke_admin_session(handler.headers.get("Cookie", ""))
-        handler._send_json(
-            HTTPStatus.OK,
-            {"ok": True},
-            extra_headers={"Set-Cookie": handler._admin_cookie_header("", max_age=0)},
-        )
-        return
-
-    if tail == ["transfer", "respond"]:
-        body = handler._read_json_body()
-        if body is None or not isinstance(body.get("accept"), bool):
-            handler._send_json(
-                HTTPStatus.BAD_REQUEST,
-                {"ok": False, "error": 'Expected JSON {"accept": bool}'},
-            )
-            return
-        password = str(body.get("password", ""))
-        try:
-            accepted, msg = state.respond_admin_transfer(
-                client_ip,
-                accept=body["accept"],
-                password=password,
-            )
-        except TransferRateLimitError as exc:
-            handler._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"ok": False, "error": str(exc)})
-            return
-        except PermissionError as exc:
-            handler._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
-            return
-        except ValueError as exc:
-            handler._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-            return
-        handler._send_json(
-            HTTPStatus.OK,
-            {
-                "ok": True,
-                "accepted": accepted,
-                "is_admin": state.is_admin_request(client_ip, handler.headers.get("Cookie", "")),
-                "message": msg,
-            },
-        )
+    key = tuple(tail)
+    public_handler = _PUBLIC_ADMIN_POST.get(key)
+    if public_handler is not None:
+        public_handler(handler, client_ip)
         return
 
     if not handler._require_admin():
         return
 
-    if tail == ["logs", "clear"]:
-        cleared = state.log_buffer.clear()
-        handler._send_json(HTTPStatus.OK, {"ok": True, "cleared": cleared})
-        return
-
-    if tail == ["shutdown"]:
+    state = handler.server.state
+    if key == ("logs", "clear"):
+        handler._send_json(HTTPStatus.OK, {"ok": True, "cleared": state.log_buffer.clear()})
+    elif key == ("shutdown",):
         handler._send_json(HTTPStatus.OK, {"ok": True, "stopping": True})
         state.request_shutdown()
-        return
-
-    if tail == ["ip-lock", "release"]:
+    elif key == ("ip-lock", "release"):
         prev = state.release_ip_lock()
         handler._send_json(
-            HTTPStatus.OK,
-            {"ok": True, "released": prev, "state": state.get_admin_snapshot()},
+            HTTPStatus.OK, {"ok": True, "released": prev, "state": state.get_admin_snapshot()}
         )
-        return
-
-    if tail == ["ip-lock"]:
-        body = _parse_json_fields(
-            handler, {"lock_ip": bool}, error_hint='Expected JSON {"lock_ip": bool}'
-        )
-        if body is not None:
-            lock_val = bool(body["lock_ip"])
-            _send_admin_mutation(handler, lambda: {"lock_ip": state.set_lock_ip(lock_val)})
-        return
-
-    if tail == ["policy"]:
-        body = _parse_json_fields(
+    elif key == ("ip-lock",):
+        _post_bool_or_str_setting(
             handler,
-            {"policy": str},
+            field="lock_ip",
+            field_type=bool,
+            error_hint='Expected JSON {"lock_ip": bool}',
+            apply_fn=lambda v: state.set_lock_ip(bool(v)),
+            result_key="lock_ip",
+        )
+    elif key == ("policy",):
+        _post_bool_or_str_setting(
+            handler,
+            field="policy",
+            field_type=str,
             error_hint='Expected JSON {"policy": "allow|muted|reject"}',
+            apply_fn=lambda v: state.set_join_policy(str(v)),
+            result_key="join_policy",
         )
-        if body is not None:
-            policy_val = str(body["policy"])
-            _send_admin_mutation(handler, lambda: {"join_policy": state.set_join_policy(policy_val)})
-        return
-
-    if tail == ["mode"]:
-        body = _parse_json_fields(handler, {"mode": str}, error_hint='Expected JSON {"mode": str}')
-        if body is not None:
-            mode_val = str(body["mode"])
-            _send_admin_mutation(handler, lambda: {"mode": state.set_mode(mode_val)})
-        return
-
-    if tail == ["trust"]:
-        body = _parse_json_fields(
+    elif key == ("mode",):
+        _post_bool_or_str_setting(
             handler,
-            {"trusted": bool},
-            optional={"mac": str, "ip": str, "label": str},
-            error_hint='Expected JSON {"trusted": bool, ...}',
+            field="mode",
+            field_type=str,
+            error_hint='Expected JSON {"mode": str}',
+            apply_fn=lambda v: state.set_mode(str(v)),
+            result_key="mode",
         )
-        if body is not None:
-            raw_mac = str(body.get("mac") or "")
-            raw_ip = str(body.get("ip") or "")
-            raw_label = str(body.get("label") or "")
-            try:
-                snap = state.trust_client(
-                    mac=raw_mac,
-                    ip=raw_ip,
-                    trusted=body["trusted"],
-                    label=raw_label,
-                )
-            except ValueError as exc:
-                handler._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-                return
-            handler._send_json(HTTPStatus.OK, {"ok": True, "state": snap})
-        return
-
-    if tail == ["transfer", "request"]:
-        body = _parse_json_fields(handler, {"ip": str}, error_hint='Expected JSON {"ip": str}')
-        if body is not None:
-            target_ip = str(body["ip"])
-            _send_admin_mutation(
-                handler,
-                lambda: {"pending_transfer": state.request_admin_transfer(target_ip, from_ip=client_ip)},
-            )
-        return
-
-    if tail == ["transfer", "cancel"]:
+    elif key == ("trust",):
+        _post_trust(handler, client_ip)
+    elif key == ("transfer", "request"):
+        _post_bool_or_str_setting(
+            handler,
+            field="ip",
+            field_type=str,
+            error_hint='Expected JSON {"ip": str}',
+            apply_fn=lambda v: state.request_admin_transfer(str(v), from_ip=client_ip),
+            result_key="pending_transfer",
+        )
+    elif key == ("transfer", "cancel"):
         state.cancel_admin_transfer()
-        handler._send_json(
-            HTTPStatus.OK,
-            {"ok": True, "state": state.get_admin_snapshot()},
-        )
-        return
-
-    if tail == ["transfer"]:
-        body = _parse_json_fields(handler, {"ip": str}, error_hint='Expected JSON {"ip": str}')
-        if body is not None:
-            target_ip = str(body["ip"])
-
-            def _do_transfer() -> dict[str, Any]:
-                state.transfer_admin(target_ip)
-                return {
-                    "caller_is_admin": state.is_admin_request(
-                        handler.client_address[0], handler.headers.get("Cookie", "")
-                    )
-                }
-
-            _send_admin_mutation(handler, _do_transfer)
-        return
-
-    if tail == ["clients", "mute-all"]:
-        body = _parse_json_fields(handler, {"muted": bool}, error_hint='Expected JSON {"muted": bool}')
-        if body is not None:
-            muted_val = bool(body["muted"])
-            _send_admin_mutation(handler, lambda: state.set_all_clients_muted(muted_val))
-        return
-
-    if tail in (["clients", "ban"], ["clients", "mute"]):
-        action_kind = tail[1]
-        field_name = "banned" if action_kind == "ban" else "muted"
-        body = _parse_json_fields(
+        handler._send_json(HTTPStatus.OK, {"ok": True, "state": state.get_admin_snapshot()})
+    elif key == ("transfer",):
+        _post_transfer_direct(handler, client_ip)
+    elif key == ("clients", "mute-all"):
+        _post_bool_or_str_setting(
             handler,
-            {"ip": str, field_name: bool},
-            error_hint=f'Expected JSON {{"ip": str, "{field_name}": bool}}',
+            field="muted",
+            field_type=bool,
+            error_hint='Expected JSON {"muted": bool}',
+            apply_fn=lambda v: state.set_all_clients_muted(bool(v)),
         )
-        if body is not None:
-            target_ip = str(body["ip"])
-            flag_val = bool(body[field_name])
-            _send_admin_mutation(
-                handler,
-                (lambda: state.set_client_banned(target_ip, flag_val))
-                if action_kind == "ban"
-                else (lambda: state.set_client_muted(target_ip, flag_val)),
-            )
-        return
-
-    handler._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Unknown admin endpoint"})
+    elif key in (("clients", "ban"), ("clients", "mute")):
+        _post_client_flag(handler, key[1])
+    else:
+        handler._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Unknown admin endpoint"})

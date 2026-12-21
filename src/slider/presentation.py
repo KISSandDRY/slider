@@ -258,11 +258,52 @@ class PresentationState:
                 daemon=True,
             ).start()
 
-    def _apply_probe(self, probe: AppSlideProbe) -> None:
-        new_deck: PresentationDeck | None = None
-        evicted_decks: list[PresentationDeck] = []
-        swapped_from_cache = False
+    def _load_or_cached_deck(self, deck_path: Path) -> tuple[PresentationDeck | None, bool]:
+        mtime = _deck_mtime_ns(deck_path)
+        with self._lock:
+            if self._closed:
+                return None, False
+            cached = self._deck_cache.get(deck_path)
+            if cached is not None and cached[0] == mtime and not cached[1].is_closed():
+                return cached[1], True
+        try:
+            return load_deck(deck_path, on_thumbs_ready=self._notify_thumbs_ready), False
+        except DeckError:
+            return None, False
 
+    def _install_probed_deck(
+        self, deck_path: Path, new_deck: PresentationDeck, *, current_slide: int | None
+    ) -> tuple[bool, list[PresentationDeck]]:
+        mtime = _deck_mtime_ns(deck_path)
+        evicted: list[PresentationDeck] = []
+        with self._lock:
+            if self._closed or (self.deck is not None and self._auto_deck_path is None):
+                return False, evicted
+            old_entry = self._deck_cache.get(deck_path)
+            if old_entry is not None and old_entry[1] is not new_deck:
+                evicted.append(old_entry[1])
+            self._deck_cache.pop(deck_path, None)
+            self._deck_cache[deck_path] = (mtime, new_deck)
+            while len(self._deck_cache) > 4:
+                oldest_path, (_mt, oldest_deck) = next(iter(self._deck_cache.items()))
+                if oldest_deck is self.deck or oldest_deck is new_deck:
+                    break
+                self._deck_cache.pop(oldest_path)
+                evicted.append(oldest_deck)
+            new_deck.on_thumbs_ready = self._notify_thumbs_ready
+            self.deck = new_deck
+            self._auto_deck_path = deck_path
+            self.total_slides = new_deck.total_slides
+            if current_slide is not None and current_slide >= 1:
+                self.current_slide = max(1, min(current_slide, self.total_slides))
+                self._needs_visual_sync = False
+            else:
+                self.current_slide = 1
+                self._needs_visual_sync = True
+            self._unmatched_win_key = None
+            return True, evicted
+
+    def _apply_probe(self, probe: AppSlideProbe) -> None:
         with self._lock:
             if self._closed:
                 return
@@ -282,55 +323,16 @@ class PresentationState:
                 self._needs_visual_sync = False
 
         if need_deck and probe.deck_path is not None:
-            mtime = _deck_mtime_ns(probe.deck_path)
-            with self._lock:
-                if self._closed:
-                    return
-                cached = self._deck_cache.get(probe.deck_path)
-                if cached is not None and cached[0] == mtime and not cached[1].is_closed():
-                    new_deck = cached[1]
-                    swapped_from_cache = True
-            if new_deck is None:
-                try:
-                    new_deck = load_deck(
-                        probe.deck_path,
-                        on_thumbs_ready=self._notify_thumbs_ready,
-                    )
-                except DeckError:
-                    new_deck = None
-
-        if new_deck is not None and probe.deck_path is not None:
-            mtime = _deck_mtime_ns(probe.deck_path)
-            with self._lock:
-                if not self._closed and (self.deck is None or self._auto_deck_path is not None):
-                    old_entry = self._deck_cache.get(probe.deck_path)
-                    if old_entry is not None and old_entry[1] is not new_deck:
-                        evicted_decks.append(old_entry[1])
-                    self._deck_cache.pop(probe.deck_path, None)
-                    self._deck_cache[probe.deck_path] = (mtime, new_deck)
-                    while len(self._deck_cache) > 4:
-                        oldest_path, (_mt, oldest_deck) = next(iter(self._deck_cache.items()))
-                        if oldest_deck is self.deck or oldest_deck is new_deck:
-                            break
-                        self._deck_cache.pop(oldest_path)
-                        evicted_decks.append(oldest_deck)
-                    new_deck.on_thumbs_ready = self._notify_thumbs_ready
-                    self.deck = new_deck
-                    self._auto_deck_path = probe.deck_path
-                    self.total_slides = new_deck.total_slides
-                    if probe.current_slide is not None and probe.current_slide >= 1:
-                        self.current_slide = max(1, min(probe.current_slide, self.total_slides))
-                        self._needs_visual_sync = False
-                    else:
-                        self.current_slide = 1
-                        self._needs_visual_sync = True
-                    self._unmatched_win_key = None
-                    new_deck = None
-            for evicted in evicted_decks:
-                if evicted is not self.deck:
-                    evicted.close()
-        if new_deck is not None and not swapped_from_cache:
-            new_deck.close()
+            new_deck, swapped_from_cache = self._load_or_cached_deck(probe.deck_path)
+            if new_deck is not None:
+                installed, evicted_decks = self._install_probed_deck(
+                    probe.deck_path, new_deck, current_slide=probe.current_slide
+                )
+                for evicted in evicted_decks:
+                    if evicted is not self.deck:
+                        evicted.close()
+                if not installed and not swapped_from_cache:
+                    new_deck.close()
 
         with self._lock:
             changed = (

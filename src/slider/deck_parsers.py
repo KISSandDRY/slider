@@ -1028,6 +1028,88 @@ def _can_render_thumbnails(
     return False
 
 
+def _convert_deck_to_pdf_via_soffice(
+    deck_path: Path,
+    deck: PresentationDeck,
+    *,
+    plat: str,
+    which: Callable[[str], str | None],
+    run: Callable[..., subprocess.CompletedProcess[str]],
+) -> Path | None:
+    soffice = _find_soffice(which, platform=plat)
+    thumb_root = deck.get_thumb_dir_path()
+    if not soffice or thumb_root is None:
+        return None
+    try:
+        res = run(
+            [
+                soffice,
+                "--headless",
+                "--convert-to",
+                "pdf",
+                "--outdir",
+                str(thumb_root),
+                str(deck_path.resolve()),
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=45,
+            check=False,
+            **_windows_subprocess_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0 or deck.is_closed():
+        return None
+    converted = thumb_root / f"{deck_path.stem}.pdf"
+    return converted if converted.is_file() else next(thumb_root.glob("*.pdf"), None)
+
+
+def _render_deck_thumbnails_worker(
+    deck_path: Path,
+    suffix: str,
+    deck: PresentationDeck,
+    *,
+    plat: str,
+    which: Callable[[str], str | None],
+    run: Callable[..., subprocess.CompletedProcess[str]],
+    disk_cache_active: bool,
+    resolved_cache_root: Path,
+    cache_key: str | None,
+) -> None:
+    try:
+        if deck._closed.is_set():
+            return
+        rendered = False
+        if suffix == ".pptx" and plat == "win32":
+            rendered = _render_windows_powerpoint_thumbnails(deck_path, deck, which=which, run=run)
+        if not rendered and not deck.is_closed():
+            pdf_for_thumbs = (
+                deck_path
+                if suffix == ".pdf"
+                else _convert_deck_to_pdf_via_soffice(deck_path, deck, plat=plat, which=which, run=run)
+            )
+            if pdf_for_thumbs is not None and not deck.is_closed():
+                if which("pdftoppm"):
+                    rendered = _render_pdf_thumbnails(pdf_for_thumbs, deck, which=which, run=run)
+                if not rendered and plat == "win32" and not deck.is_closed():
+                    _render_windows_winrt_pdf_thumbnails(pdf_for_thumbs, deck, which=which, run=run)
+        if deck.thumbs_ready and not deck.is_closed():
+            deck.get_signatures()
+            if (
+                disk_cache_active
+                and cache_key is not None
+                and _save_cached_deck_artifacts(resolved_cache_root, cache_key, deck)
+            ):
+                deck.release_thumb_dir()
+    finally:
+        deck.thumbs_loading = False
+        if deck.on_thumbs_ready is not None and not deck.is_closed():
+            deck.on_thumbs_ready()
+
+
 def load_deck(
     path: str | Path,
     *,
@@ -1090,72 +1172,31 @@ def load_deck(
 
     if render_thumbnails and _can_render_thumbnails(suffix, which=which, platform=plat):
         deck.thumbs_loading = True
-
-        def _bg_render() -> None:
-            try:
-                if deck._closed.is_set():
-                    return
-                rendered = False
-                if suffix == ".pptx" and plat == "win32":
-                    rendered = _render_windows_powerpoint_thumbnails(
-                        deck_path, deck, which=which, run=run
-                    )
-                if not rendered and not deck.is_closed():
-                    pdf_for_thumbs: Path | None = deck_path if suffix == ".pdf" else None
-                    if pdf_for_thumbs is None:
-                        soffice = _find_soffice(which, platform=plat)
-                        thumb_root = deck.get_thumb_dir_path()
-                        if soffice and thumb_root is not None:
-                            try:
-                                res = run(
-                                    [
-                                        soffice,
-                                        "--headless",
-                                        "--convert-to",
-                                        "pdf",
-                                        "--outdir",
-                                        str(thumb_root),
-                                        str(deck_path.resolve()),
-                                    ],
-                                    stdin=subprocess.DEVNULL,
-                                    capture_output=True,
-                                    text=True,
-                                    errors="replace",
-                                    timeout=45,
-                                    check=False,
-                                    **_windows_subprocess_kwargs(),
-                                )
-                                if res.returncode == 0 and not deck.is_closed():
-                                    converted = thumb_root / f"{deck_path.stem}.pdf"
-                                    if converted.is_file():
-                                        pdf_for_thumbs = converted
-                                    else:
-                                        pdf_for_thumbs = next(thumb_root.glob("*.pdf"), None)
-                            except (OSError, subprocess.SubprocessError):
-                                pdf_for_thumbs = None
-                    if pdf_for_thumbs is not None and not deck.is_closed():
-                        if which("pdftoppm"):
-                            rendered = _render_pdf_thumbnails(pdf_for_thumbs, deck, which=which, run=run)
-                        if not rendered and plat == "win32" and not deck.is_closed():
-                            _render_windows_winrt_pdf_thumbnails(
-                                pdf_for_thumbs, deck, which=which, run=run
-                            )
-                if deck.thumbs_ready and not deck.is_closed():
-                    deck.get_signatures()
-                    if (
-                        disk_cache_active
-                        and key is not None
-                        and _save_cached_deck_artifacts(resolved_cache_root, key, deck)
-                    ):
-                        deck.release_thumb_dir()
-            finally:
-                deck.thumbs_loading = False
-                if deck.on_thumbs_ready is not None and not deck.is_closed():
-                    deck.on_thumbs_ready()
-
         if async_thumbnails:
-            threading.Thread(target=_bg_render, daemon=True).start()
+            threading.Thread(
+                target=_render_deck_thumbnails_worker,
+                args=(deck_path, suffix, deck),
+                kwargs={
+                    "plat": plat,
+                    "which": which,
+                    "run": run,
+                    "disk_cache_active": disk_cache_active,
+                    "resolved_cache_root": resolved_cache_root,
+                    "cache_key": key,
+                },
+                daemon=True,
+            ).start()
         else:
-            _bg_render()
+            _render_deck_thumbnails_worker(
+                deck_path,
+                suffix,
+                deck,
+                plat=plat,
+                which=which,
+                run=run,
+                disk_cache_active=disk_cache_active,
+                resolved_cache_root=resolved_cache_root,
+                cache_key=key,
+            )
 
     return deck

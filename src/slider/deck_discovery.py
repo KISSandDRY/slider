@@ -207,6 +207,55 @@ def _collect_proc_tree_candidates(pid: int, proc_root: Path) -> list[Path]:
     return candidates
 
 
+def _find_named_deck_in_folders(
+    named_file: str,
+    *,
+    priority_cands: list[Path],
+    extra_folders: list[Path],
+) -> Path | None:
+    named_lower = named_file.lower()
+    for cand in priority_cands:
+        if cand.name.lower() == named_lower and cand.is_file():
+            return cand
+    checked: set[Path] = set()
+    for folder in extra_folders:
+        if folder in checked:
+            continue
+        checked.add(folder)
+        probe_path = folder / named_file
+        with contextlib.suppress(OSError):
+            if probe_path.is_file():
+                return probe_path
+    return None
+
+
+def _collect_recent_folder_decks(
+    extra_folders: list[Path],
+    *,
+    exclude: set[Path],
+    limit: int = 30,
+) -> list[Path]:
+    folder_files: list[tuple[int, Path]] = []
+    seen_folders: set[Path] = set()
+    for folder in extra_folders:
+        if folder in seen_folders or not folder.is_dir():
+            continue
+        seen_folders.add(folder)
+        try:
+            entries = list(folder.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.name.lower().endswith(_DECK_EXTENSIONS) or entry in exclude:
+                continue
+            with contextlib.suppress(OSError):
+                st = entry.stat()
+                if entry.is_file():
+                    folder_files.append((st.st_mtime_ns, entry))
+    folder_files.sort(key=lambda item: item[0], reverse=True)
+    return [entry for _mt, entry in folder_files[:limit]]
+
+
 def find_open_deck_for_browser(
     window: WindowInfo,
     *,
@@ -221,66 +270,30 @@ def find_open_deck_for_browser(
     if not title:
         return None
     plat = platform if platform is not None else sys.platform
-    tab_title = _strip_browser_suffix(title)
-    tab_lower = tab_title.lower()
+    tab_lower = _strip_browser_suffix(title).lower()
     if not tab_lower or tab_lower in _GENERIC_BROWSER_TITLES:
         return None
 
-    proc_cands: list[Path] = []
-    if plat.startswith("linux") and window.pid:
-        proc_cands = _collect_proc_tree_candidates(window.pid, proc_root)
+    proc_cands = (
+        _collect_proc_tree_candidates(window.pid, proc_root)
+        if (plat.startswith("linux") and window.pid)
+        else []
+    )
     recent_cands = _recent_xbel_decks(xbel_path)
     extra_folders = [*search_dirs, Path.cwd(), *_user_deck_folders(home_dir)]
 
     named = _DECK_FILENAME_RE.search(title)
     if named:
-        named_file = named.group(1)
-        named_lower = named_file.lower()
-        for cand in [*proc_cands, *recent_cands]:
-            if cand.name.lower() == named_lower and cand.is_file():
-                return cand
-        checked: set[Path] = set()
-        for folder in extra_folders:
-            if folder in checked:
-                continue
-            checked.add(folder)
-            probe_path = folder / named_file
-            try:
-                if probe_path.is_file():
-                    return probe_path
-            except OSError:
-                continue
+        found = _find_named_deck_in_folders(
+            named.group(1),
+            priority_cands=[*proc_cands, *recent_cands],
+            extra_folders=extra_folders,
+        )
+        if found is not None:
+            return found
 
-    recent_pool: list[Path] = []
-    seen_pool: set[Path] = set()
-    for p in [*proc_cands, *recent_cands]:
-        if p not in seen_pool:
-            seen_pool.add(p)
-            recent_pool.append(p)
-
-    folder_files: list[tuple[int, Path]] = []
-    seen_folders: set[Path] = set()
-    for folder in extra_folders:
-        if folder in seen_folders:
-            continue
-        seen_folders.add(folder)
-        if not folder.is_dir():
-            continue
-        try:
-            for entry in folder.iterdir():
-                if not entry.name.lower().endswith(_DECK_EXTENSIONS) or entry in seen_pool:
-                    continue
-                try:
-                    st = entry.stat()
-                    if entry.is_file():
-                        folder_files.append((st.st_mtime_ns, entry))
-                except OSError:
-                    continue
-        except OSError:
-            continue
-    folder_files.sort(key=lambda item: item[0], reverse=True)
-    for _mt, entry in folder_files[:30]:
-        recent_pool.append(entry)
+    recent_pool = list(dict.fromkeys([*proc_cands, *recent_cands]))
+    recent_pool.extend(_collect_recent_folder_decks(extra_folders, exclude=set(recent_pool)))
 
     for cand in recent_pool[:35]:
         if _title_matches_candidate(tab_lower, cand.stem):

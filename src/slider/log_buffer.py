@@ -362,6 +362,101 @@ class LogBufferHandler(logging.Handler):
         finally:
             self._end_read()
 
+    def _slice_from_start(
+        self,
+        hot: list[dict[str, Any]],
+        segs: list[tuple[Path, int]],
+        *,
+        since: int,
+        threshold: int,
+        query_cf: str,
+        capped: int,
+    ) -> tuple[list[dict[str, Any]], bool, bool]:
+        need = capped + 1
+        has_older = False
+        collected: list[dict[str, Any]] = []
+        for entry in self._iter_snapshot_forward(hot, segs):
+            if not _entry_matches(entry, threshold, query_cf):
+                continue
+            if since > 0 and int(entry.get("seq", 0)) <= since:
+                has_older = True
+                continue
+            collected.append(entry)
+            if len(collected) >= need:
+                break
+        return collected[:capped], has_older, len(collected) > capped
+
+    def _slice_before(
+        self,
+        hot: list[dict[str, Any]],
+        segs: list[tuple[Path, int]],
+        *,
+        before: int,
+        threshold: int,
+        query_cf: str,
+        capped: int,
+    ) -> tuple[list[dict[str, Any]], bool, bool]:
+        need = capped + 1
+        collected_rev: list[dict[str, Any]] = []
+        newer_seen = False
+        for entry in self._iter_snapshot_reverse(hot, segs):
+            seq_val = int(entry.get("seq", 0))
+            if seq_val >= before:
+                if not newer_seen and _entry_matches(entry, threshold, query_cf):
+                    newer_seen = True
+                continue
+            if _entry_matches(entry, threshold, query_cf):
+                collected_rev.append(entry)
+                if len(collected_rev) >= need:
+                    break
+        items = collected_rev[:capped]
+        items.reverse()
+        return items, len(collected_rev) > capped, newer_seen
+
+    def _slice_tail(
+        self,
+        hot: list[dict[str, Any]],
+        segs: list[tuple[Path, int]],
+        *,
+        since: int,
+        min_hot_seq: int,
+        spooled_count: int,
+        threshold: int,
+        query_cf: str,
+        capped: int,
+    ) -> tuple[list[dict[str, Any]], bool, bool]:
+        if since > 0 and since >= min_hot_seq - 1:
+            matched_hot = [
+                entry
+                for entry in hot
+                if int(entry["seq"]) > since and _entry_matches(entry, threshold, query_cf)
+            ]
+            if len(matched_hot) > capped:
+                return matched_hot[-capped:], True, False
+            has_older = any(
+                int(e["seq"]) <= since and _entry_matches(e, threshold, query_cf) for e in hot
+            ) or (spooled_count > 0)
+            return matched_hot, has_older, False
+
+        need = capped + 1
+        has_older = False
+        collected_rev: list[dict[str, Any]] = []
+        for entry in self._iter_snapshot_reverse(hot, segs):
+            seq_val = int(entry.get("seq", 0))
+            if since > 0 and seq_val <= since:
+                if _entry_matches(entry, threshold, query_cf):
+                    has_older = True
+                    break
+                continue
+            if _entry_matches(entry, threshold, query_cf):
+                collected_rev.append(entry)
+                if len(collected_rev) >= need:
+                    has_older = True
+                    break
+        items = collected_rev[:capped]
+        items.reverse()
+        return items, has_older, False
+
     def snapshot_page(
         self,
         *,
@@ -376,81 +471,33 @@ class LogBufferHandler(logging.Handler):
         threshold = LOG_LEVEL_VALUES.get(min_level.upper(), logging.NOTSET)
         query_cf = query.strip().lower()
         capped = max(1, min(1000, limit))
-        need = capped + 1
 
         hot, segs, latest, hot_count, spooled_count, total_spool_bytes, generation = (
             self._begin_read_snapshot()
         )
         total_count = hot_count + spooled_count
         min_hot_seq = int(hot[0]["seq"]) if hot else (latest + 1)
-        has_older = False
-        has_newer = False
-        items: list[dict[str, Any]] = []
 
         try:
             if from_start:
-                collected: list[dict[str, Any]] = []
-                for entry in self._iter_snapshot_forward(hot, segs):
-                    if not _entry_matches(entry, threshold, query_cf):
-                        continue
-                    if since > 0 and int(entry.get("seq", 0)) <= since:
-                        has_older = True
-                        continue
-                    collected.append(entry)
-                    if len(collected) >= need:
-                        break
-                has_newer = len(collected) > capped
-                items = collected[:capped]
+                items, has_older, has_newer = self._slice_from_start(
+                    hot, segs, since=since, threshold=threshold, query_cf=query_cf, capped=capped
+                )
             elif before > 0:
-                collected_rev: list[dict[str, Any]] = []
-                newer_seen = False
-                for entry in self._iter_snapshot_reverse(hot, segs):
-                    seq_val = int(entry.get("seq", 0))
-                    if seq_val >= before:
-                        if not newer_seen and _entry_matches(entry, threshold, query_cf):
-                            newer_seen = True
-                        continue
-                    if _entry_matches(entry, threshold, query_cf):
-                        collected_rev.append(entry)
-                        if len(collected_rev) >= need:
-                            break
-                has_older = len(collected_rev) > capped
-                items = collected_rev[:capped]
-                items.reverse()
-                has_newer = newer_seen
-            elif since > 0 and since >= min_hot_seq - 1:
-                matched_hot = [
-                    entry
-                    for entry in hot
-                    if int(entry["seq"]) > since and _entry_matches(entry, threshold, query_cf)
-                ]
-                if len(matched_hot) > capped:
-                    items = matched_hot[-capped:]
-                    has_older = True
-                else:
-                    items = matched_hot
-                    # Reflect store-wide older availability consistently when older entries exist.
-                    has_older = any(
-                        int(e["seq"]) <= since and _entry_matches(e, threshold, query_cf) for e in hot
-                    ) or (spooled_count > 0)
-                has_newer = False
+                items, has_older, has_newer = self._slice_before(
+                    hot, segs, before=before, threshold=threshold, query_cf=query_cf, capped=capped
+                )
             else:
-                collected_rev = []
-                for entry in self._iter_snapshot_reverse(hot, segs):
-                    seq_val = int(entry.get("seq", 0))
-                    if since > 0 and seq_val <= since:
-                        if _entry_matches(entry, threshold, query_cf):
-                            has_older = True
-                            break
-                        continue
-                    if _entry_matches(entry, threshold, query_cf):
-                        collected_rev.append(entry)
-                        if len(collected_rev) >= need:
-                            has_older = True
-                            break
-                items = collected_rev[:capped]
-                items.reverse()
-                has_newer = False
+                items, has_older, has_newer = self._slice_tail(
+                    hot,
+                    segs,
+                    since=since,
+                    min_hot_seq=min_hot_seq,
+                    spooled_count=spooled_count,
+                    threshold=threshold,
+                    query_cf=query_cf,
+                    capped=capped,
+                )
         finally:
             self._end_read()
 

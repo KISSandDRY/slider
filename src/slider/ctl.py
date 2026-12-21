@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import contextlib
 import hashlib
 import http.client
@@ -604,6 +604,172 @@ def _print_log_entry(entry: dict[str, Any], out: IO[str]) -> None:
     print(f"{ts} [{lvl}] {prefix}{msg}", file=out, flush=True)
 
 
+def _ctl_status(
+    client: LoopbackControlClient, sess: LocalSessionInfo, args: argparse.Namespace, stream: IO[str]
+) -> int:
+    snap = client.get_state()
+    if args.json:
+        print(json.dumps(snap, indent=2), file=stream)
+        return 0
+    url = snap.get("invite_url") or sess.invite_url
+    clients = [c for c in snap.get("clients", []) if c.get("role") != "host"]
+    online = sum(1 for c in clients if c.get("online"))
+    ver_label = snap.get("version_full") or snap.get("version")
+    print(f"Slider v{ver_label} (PID {sess.pid})", file=stream)
+    print(f"  Mode:       {snap.get('mode')} | Backend: {snap.get('backend')}", file=stream)
+    print(f"  Remote URL: {url}", file=stream)
+    print(f"  Admin URL:  {str(url).rstrip('/')}/admin", file=stream)
+    print(
+        f"  Clients:    {online} online / {len(clients)} seen (WS: {snap.get('ws_clients', 0)})",
+        file=stream,
+    )
+    lock_txt = (snap.get("authorized_ip") or "Waiting") if snap.get("lock_ip") else "Disabled"
+    print(
+        f"  Security:   IP Lock={lock_txt} | Policy={snap.get('join_policy')} | Admin={snap.get('admin_mode')}",
+        file=stream,
+    )
+    if snap.get("tls_sha256"):
+        print(f"  TLS PIN:    {snap.get('tls_sha256')}", file=stream)
+    return 0
+
+
+def _ctl_qr(
+    client: LoopbackControlClient, sess: LocalSessionInfo, _args: argparse.Namespace, stream: IO[str]
+) -> int:
+    invite = client.get_invite()
+    url = str(invite.get("url") or sess.invite_url)
+    print(f"Remote URL:    {url}", file=stream)
+    print(f"Admin Console: {url.rstrip('/')}/admin", file=stream)
+    qr = render_terminal_qr(url)
+    if qr:
+        print(f"\n{qr}", file=stream)
+    return 0
+
+
+def _ctl_logs(
+    client: LoopbackControlClient, _sess: LocalSessionInfo, args: argparse.Namespace, stream: IO[str]
+) -> int:
+    entries, latest = client.get_logs(since=0, level=args.level, limit=max(1, args.tail))
+    for entry in entries:
+        _print_log_entry(entry, stream)
+    if not args.follow:
+        return 0
+    try:
+        while True:
+            time.sleep(0.4)
+            more, latest = client.get_logs(since=latest, level=args.level, limit=200)
+            for entry in more:
+                _print_log_entry(entry, stream)
+    except KeyboardInterrupt:
+        return 0
+
+
+def _ctl_clients(
+    client: LoopbackControlClient, _sess: LocalSessionInfo, args: argparse.Namespace, stream: IO[str]
+) -> int:
+    snap = client.get_state()
+    clients = snap.get("clients", [])
+    if args.json:
+        print(json.dumps(clients, indent=2), file=stream)
+        return 0
+    if not clients:
+        print("No clients observed yet.", file=stream)
+        return 0
+    for c in clients:
+        flags = (
+            ",".join(
+                f
+                for f in (
+                    "muted" if c.get("muted") else "",
+                    "banned" if c.get("banned") else "",
+                    "trusted" if c.get("trusted") else "",
+                )
+                if f
+            )
+            or "ok"
+        )
+        status = "ws" if c.get("ws") else ("online" if c.get("online") else "left")
+        c_ip = sanitize_terminal_text(str(c.get("ip", "?")))
+        c_host = sanitize_terminal_text(str(c.get("hostname") or "-"))
+        c_mac = sanitize_terminal_text(str(c.get("mac") or "-"))
+        c_role = sanitize_terminal_text(str(c.get("role", "client")))
+        c_last = sanitize_terminal_text(str(c.get("last_action") or ""))
+        print(
+            f"{c_ip:15s} {c_host:16s} {c_mac:17s} {status:6s} {c_role:6s} [{flags}] {c_last}",
+            file=stream,
+        )
+    return 0
+
+
+def _ctl_stop(
+    client: LoopbackControlClient,
+    sess: LocalSessionInfo,
+    *,
+    session_path: Path | None,
+    stream: IO[str],
+    err_stream: IO[str],
+) -> int:
+    try:
+        client.shutdown()
+    except ControlError:
+        terminate_pid(sess.pid)
+    for wait_s, should_signal in ((5.0, False), (2.0, True)):
+        if should_signal and is_pid_alive(sess.pid):
+            terminate_pid(sess.pid)
+        deadline = time.monotonic() + wait_s
+        while is_pid_alive(sess.pid) and time.monotonic() < deadline:
+            time.sleep(0.1)
+    if is_pid_alive(sess.pid):
+        print(
+            f"Slider (PID {sess.pid}) did not exit after stop signal; session file preserved.",
+            file=err_stream,
+        )
+        return 1
+    remove_session_if_pid(sess.pid, path=session_path)
+    print(f"Stopped Slider (PID {sess.pid}).", file=stream)
+    return 0
+
+
+def _dispatch_ctl_command(
+    client: LoopbackControlClient,
+    sess: LocalSessionInfo,
+    args: argparse.Namespace,
+    *,
+    session_path: Path | None,
+    stream: IO[str],
+    err_stream: IO[str],
+) -> int:
+    handlers: dict[
+        str, Callable[[LoopbackControlClient, LocalSessionInfo, argparse.Namespace, IO[str]], int]
+    ] = {
+        "status": _ctl_status,
+        "qr": _ctl_qr,
+        "logs": _ctl_logs,
+        "clients": _ctl_clients,
+    }
+    handler = handlers.get(args.command)
+    if handler is not None:
+        return handler(client, sess, args, stream)
+    if args.command == "mode":
+        print(f"Mode switched to '{client.set_mode(args.target_mode)}'.", file=stream)
+    elif args.command in ("mute", "unmute"):
+        print(client.set_client_muted(args.target, args.command == "mute"), file=stream)
+    elif args.command in ("ban", "unban"):
+        print(client.set_client_banned(args.ip, args.command == "ban"), file=stream)
+    elif args.command == "policy":
+        print(f"Join policy set to '{client.set_join_policy(args.value)}'.", file=stream)
+    elif args.command == "unlock":
+        rel = client.release_ip_lock()
+        print(f"Released IP lock ({rel or 'none'}).", file=stream)
+    elif args.command == "attach":
+        src = HttpDaemonSource(client)
+        if run_tui_loop(src, initial_view=args.view, silence_logging=False):
+            print("Detached from Slider (server still running).", file=stream)
+    elif args.command == "stop":
+        return _ctl_stop(client, sess, session_path=session_path, stream=stream, err_stream=err_stream)
+    return 0
+
+
 def ctl_main(
     argv: Sequence[str],
     *,
@@ -630,148 +796,9 @@ def ctl_main(
 
     client = LoopbackControlClient(sess)
     try:
-        if args.command == "status":
-            snap = client.get_state()
-            if args.json:
-                print(json.dumps(snap, indent=2), file=stream)
-                return 0
-            url = snap.get("invite_url") or sess.invite_url
-            clients = [c for c in snap.get("clients", []) if c.get("role") != "host"]
-            online = sum(1 for c in clients if c.get("online"))
-            ver_label = snap.get("version_full") or snap.get("version")
-            print(f"Slider v{ver_label} (PID {sess.pid})", file=stream)
-            print(f"  Mode:       {snap.get('mode')} | Backend: {snap.get('backend')}", file=stream)
-            print(f"  Remote URL: {url}", file=stream)
-            print(f"  Admin URL:  {str(url).rstrip('/')}/admin", file=stream)
-            print(
-                f"  Clients:    {online} online / {len(clients)} seen (WS: {snap.get('ws_clients', 0)})",
-                file=stream,
-            )
-            lock_txt = (snap.get("authorized_ip") or "Waiting") if snap.get("lock_ip") else "Disabled"
-            print(
-                f"  Security:   IP Lock={lock_txt} | Policy={snap.get('join_policy')} | Admin={snap.get('admin_mode')}",
-                file=stream,
-            )
-            if snap.get("tls_sha256"):
-                print(f"  TLS PIN:    {snap.get('tls_sha256')}", file=stream)
-            return 0
-
-        if args.command == "qr":
-            invite = client.get_invite()
-            url = str(invite.get("url") or sess.invite_url)
-            print(f"Remote URL:    {url}", file=stream)
-            print(f"Admin Console: {url.rstrip('/')}/admin", file=stream)
-            qr = render_terminal_qr(url)
-            if qr:
-                print(f"\n{qr}", file=stream)
-            return 0
-
-        if args.command == "logs":
-            entries, latest = client.get_logs(since=0, level=args.level, limit=max(1, args.tail))
-            for entry in entries:
-                _print_log_entry(entry, stream)
-            if not args.follow:
-                return 0
-            try:
-                while True:
-                    time.sleep(0.4)
-                    more, latest = client.get_logs(since=latest, level=args.level, limit=200)
-                    for entry in more:
-                        _print_log_entry(entry, stream)
-            except KeyboardInterrupt:
-                return 0
-
-        if args.command == "clients":
-            snap = client.get_state()
-            clients = snap.get("clients", [])
-            if args.json:
-                print(json.dumps(clients, indent=2), file=stream)
-                return 0
-            if not clients:
-                print("No clients observed yet.", file=stream)
-                return 0
-            for c in clients:
-                flags = (
-                    ",".join(
-                        f
-                        for f in (
-                            "muted" if c.get("muted") else "",
-                            "banned" if c.get("banned") else "",
-                            "trusted" if c.get("trusted") else "",
-                        )
-                        if f
-                    )
-                    or "ok"
-                )
-                status = "ws" if c.get("ws") else ("online" if c.get("online") else "left")
-                c_ip = sanitize_terminal_text(str(c.get("ip", "?")))
-                c_host = sanitize_terminal_text(str(c.get("hostname") or "-"))
-                c_mac = sanitize_terminal_text(str(c.get("mac") or "-"))
-                c_role = sanitize_terminal_text(str(c.get("role", "client")))
-                c_last = sanitize_terminal_text(str(c.get("last_action") or ""))
-                print(
-                    f"{c_ip:15s} {c_host:16s} {c_mac:17s} {status:6s} {c_role:6s} [{flags}] {c_last}",
-                    file=stream,
-                )
-            return 0
-
-        if args.command == "mode":
-            print(f"Mode switched to '{client.set_mode(args.target_mode)}'.", file=stream)
-            return 0
-
-        if args.command in ("mute", "unmute"):
-            print(client.set_client_muted(args.target, args.command == "mute"), file=stream)
-            return 0
-
-        if args.command in ("ban", "unban"):
-            print(client.set_client_banned(args.ip, args.command == "ban"), file=stream)
-            return 0
-
-        if args.command == "policy":
-            print(f"Join policy set to '{client.set_join_policy(args.value)}'.", file=stream)
-            return 0
-
-        if args.command == "unlock":
-            rel = client.release_ip_lock()
-            print(f"Released IP lock ({rel or 'none'}).", file=stream)
-            return 0
-
-        if args.command == "attach":
-            src = HttpDaemonSource(client)
-            detached = run_tui_loop(src, initial_view=args.view, silence_logging=False)
-            if detached:
-                print("Detached from Slider (server still running).", file=stream)
-            return 0
-
-        if args.command == "stop":
-            try:
-                client.shutdown()
-            except ControlError:
-                terminate_pid(sess.pid)
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline:
-                if not is_pid_alive(sess.pid):
-                    break
-                time.sleep(0.1)
-            if is_pid_alive(sess.pid):
-                terminate_pid(sess.pid)
-                kill_deadline = time.monotonic() + 2.0
-                while time.monotonic() < kill_deadline:
-                    if not is_pid_alive(sess.pid):
-                        break
-                    time.sleep(0.1)
-            if is_pid_alive(sess.pid):
-                print(
-                    f"Slider (PID {sess.pid}) did not exit after stop signal; session file preserved.",
-                    file=err_stream,
-                )
-                return 1
-            remove_session_if_pid(sess.pid, path=session_path)
-            print(f"Stopped Slider (PID {sess.pid}).", file=stream)
-            return 0
-
+        return _dispatch_ctl_command(
+            client, sess, args, session_path=session_path, stream=stream, err_stream=err_stream
+        )
     except ControlError as exc:
         print(f"Control error: {exc}", file=err_stream)
         return 1
-
-    return 0

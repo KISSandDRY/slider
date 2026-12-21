@@ -323,6 +323,139 @@ def _start_tray_frontend(
     return None, None
 
 
+def _create_qr_window(
+    cap: TrayCapability,
+    *,
+    remote_url: str,
+    admin_url: str,
+    mode: str,
+    lock_ip: bool,
+    status_line: Callable[[], str],
+    on_open_url: Callable[[str], None],
+    on_quit: Callable[[], None],
+    hide_on_close: bool,
+    tk_mod: Any,
+) -> TkQrWindow | None:
+    if not (cap.window_ready or tk_mod is not None):
+        return None
+    try:
+        return TkQrWindow(
+            remote_url=remote_url,
+            admin_url=admin_url,
+            mode=mode,
+            lock_ip=lock_ip,
+            get_status_text=status_line,
+            on_open_url=on_open_url,
+            on_quit=on_quit,
+            hide_on_close=hide_on_close,
+            tk_mod=tk_mod,
+        )
+    except Exception as exc:
+        logger.warning("Could not initialize Tk QR window (%s)", exc)
+        return None
+
+
+def _drain_tray_ui_queue(
+    ui_queue: queue.SimpleQueue[str],
+    stop_event: threading.Event,
+    qr_window: TkQrWindow | None,
+) -> None:
+    while not ui_queue.empty():
+        action = ui_queue.get_nowait()
+        if action == "quit":
+            stop_event.set()
+            return
+        if qr_window is None:
+            continue
+        if action == "show":
+            qr_window.show()
+        elif action == "copy":
+            qr_window.copy_url()
+
+
+def _refresh_tray_status(
+    *,
+    qr_window: TkQrWindow | None,
+    appindicator_bridge: _SystemAppIndicatorTray | None,
+    tray_icon: Any,
+    cur_status: str,
+    last_status: str,
+) -> str:
+    if qr_window is not None:
+        qr_window.refresh_status()
+    if cur_status == last_status:
+        return last_status
+    if appindicator_bridge is not None:
+        appindicator_bridge.set_status(cur_status)
+    elif tray_icon is not None:
+        with contextlib.suppress(Exception):
+            tray_icon.update_menu()
+    return cur_status
+
+
+def _cleanup_tray_resources(
+    *,
+    stop_event: threading.Event,
+    server: SliderHTTPServer,
+    server_thread: threading.Thread,
+    appindicator_bridge: _SystemAppIndicatorTray | None,
+    tray_icon: Any,
+    qr_window: TkQrWindow | None,
+) -> None:
+    stop_event.set()
+    with contextlib.suppress(Exception):
+        server.shutdown()
+    server_thread.join(timeout=2.0)
+    if appindicator_bridge is not None:
+        appindicator_bridge.stop()
+    if tray_icon is not None:
+        with contextlib.suppress(Exception):
+            tray_icon.stop()
+    if qr_window is not None:
+        qr_window.destroy()
+
+
+def _run_terminal_fallback_loop(
+    server: SliderHTTPServer,
+    *,
+    main_loop: Callable[[threading.Event, Callable[[], None], Callable[[], None]], Any] | None,
+    stop_event: threading.Event,
+    request_quit: Callable[[], None],
+) -> None:
+    if main_loop is None:
+        server.serve_forever()
+        return
+    srv_thread = threading.Thread(target=server.serve_forever, name="slider-http", daemon=True)
+    srv_thread.start()
+    try:
+        main_loop(stop_event, lambda: None, request_quit)
+    finally:
+        request_quit()
+        srv_thread.join(timeout=2.0)
+
+
+def _dispatch_tray_cmd(
+    cmd: str,
+    *,
+    ui_queue: queue.SimpleQueue[str],
+    qr_window: TkQrWindow | None,
+    remote_url: str,
+    admin_url: str,
+    open_url: Callable[[str], None],
+    request_quit: Callable[[], None],
+) -> None:
+    if cmd == "show":
+        ui_queue.put("show")
+    elif cmd == "admin":
+        open_url(admin_url)
+    elif cmd == "remote":
+        open_url(remote_url)
+    elif cmd == "copy":
+        ui_queue.put("copy") if qr_window is not None else copy_text_to_clipboard(remote_url)
+    elif cmd == "quit":
+        request_quit()
+
+
 def run_server_with_tray(
     server: SliderHTTPServer,
     *,
@@ -351,18 +484,6 @@ def run_server_with_tray(
 
     server.state.on_shutdown_requested = request_quit
 
-    def _run_terminal_fallback() -> None:
-        if main_loop is None:
-            server.serve_forever()
-            return
-        srv_thread = threading.Thread(target=server.serve_forever, name="slider-http", daemon=True)
-        srv_thread.start()
-        try:
-            main_loop(stop_event, lambda: None, request_quit)
-        finally:
-            request_quit()
-            srv_thread.join(timeout=2.0)
-
     if not cap.has_display:
         print(
             "[TRAY] No desktop display session detected (DISPLAY/WAYLAND_DISPLAY unset); "
@@ -370,7 +491,9 @@ def run_server_with_tray(
             file=stream,
             flush=True,
         )
-        _run_terminal_fallback()
+        _run_terminal_fallback_loop(
+            server, main_loop=main_loop, stop_event=stop_event, request_quit=request_quit
+        )
         return
 
     if not cap.tray_ready and not cap.window_ready:
@@ -380,7 +503,9 @@ def run_server_with_tray(
             flush=True,
         )
         print("[TRAY] Continuing in terminal mode.", file=stream, flush=True)
-        _run_terminal_fallback()
+        _run_terminal_fallback_loop(
+            server, main_loop=main_loop, stop_event=stop_event, request_quit=request_quit
+        )
         return
 
     def open_url(target_url: str) -> None:
@@ -399,38 +524,18 @@ def run_server_with_tray(
     tray_mode, ps_mod, icon_img, gi_python, tray_probe_failed = _probe_tray_backend(
         cap, pystray_mod=pystray_mod, pil_modules=pil_modules
     )
-
-    qr_window: TkQrWindow | None = None
-    if cap.window_ready or tk_mod is not None:
-        try:
-            qr_window = TkQrWindow(
-                remote_url=remote_url,
-                admin_url=admin_url,
-                mode=server.state.config.mode,
-                lock_ip=server.state.config.lock_ip,
-                get_status_text=status_line,
-                on_open_url=open_url,
-                on_quit=request_quit,
-                hide_on_close=tray_mode != "none",
-                tk_mod=tk_mod,
-            )
-        except Exception as exc:
-            logger.warning("Could not initialize Tk QR window (%s)", exc)
-
-    def _dispatch_tray_action(cmd: str) -> None:
-        if cmd == "show":
-            ui_queue.put("show")
-        elif cmd == "admin":
-            open_url(admin_url)
-        elif cmd == "remote":
-            open_url(remote_url)
-        elif cmd == "copy":
-            if qr_window is not None:
-                ui_queue.put("copy")
-            else:
-                copy_text_to_clipboard(remote_url)
-        elif cmd == "quit":
-            request_quit()
+    qr_window = _create_qr_window(
+        cap,
+        remote_url=remote_url,
+        admin_url=admin_url,
+        mode=server.state.config.mode,
+        lock_ip=server.state.config.lock_ip,
+        status_line=status_line,
+        on_open_url=open_url,
+        on_quit=request_quit,
+        hide_on_close=tray_mode != "none",
+        tk_mod=tk_mod,
+    )
 
     tray_icon, appindicator_bridge = _start_tray_frontend(
         tray_mode=tray_mode,
@@ -443,7 +548,15 @@ def run_server_with_tray(
         mode=server.state.config.mode,
         qr_window=qr_window,
         status_line=status_line,
-        on_action=_dispatch_tray_action,
+        on_action=lambda cmd: _dispatch_tray_cmd(
+            cmd,
+            ui_queue=ui_queue,
+            qr_window=qr_window,
+            remote_url=remote_url,
+            admin_url=admin_url,
+            open_url=open_url,
+            request_quit=request_quit,
+        ),
         stream=stream,
     )
 
@@ -453,7 +566,9 @@ def run_server_with_tray(
             file=stream,
             flush=True,
         )
-        _run_terminal_fallback()
+        _run_terminal_fallback_loop(
+            server, main_loop=main_loop, stop_event=stop_event, request_quit=request_quit
+        )
         return
 
     server_thread = threading.Thread(target=server.serve_forever, name="slider-http", daemon=True)
@@ -477,30 +592,19 @@ def run_server_with_tray(
 
     def _tick_tray() -> None:
         nonlocal last_refresh_at, last_tray_status
-        while not ui_queue.empty():
-            action = ui_queue.get_nowait()
-            if action == "quit":
-                stop_event.set()
-                break
-            if action == "show" and qr_window is not None:
-                qr_window.show()
-            elif action == "copy" and qr_window is not None:
-                qr_window.copy_url()
+        _drain_tray_ui_queue(ui_queue, stop_event, qr_window)
         if qr_window is not None:
             qr_window.pump_once()
         now = time.monotonic()
         if now - last_refresh_at >= 1.0:
             last_refresh_at = now
-            if qr_window is not None:
-                qr_window.refresh_status()
-            cur_status = status_line()
-            if cur_status != last_tray_status:
-                last_tray_status = cur_status
-                if appindicator_bridge is not None:
-                    appindicator_bridge.set_status(cur_status)
-                elif tray_icon is not None:
-                    with contextlib.suppress(Exception):
-                        tray_icon.update_menu()
+            last_tray_status = _refresh_tray_status(
+                qr_window=qr_window,
+                appindicator_bridge=appindicator_bridge,
+                tray_icon=tray_icon,
+                cur_status=status_line(),
+                last_status=last_tray_status,
+            )
 
     try:
         if main_loop is not None:
@@ -513,14 +617,11 @@ def run_server_with_tray(
         stop_event.set()
         raise
     finally:
-        stop_event.set()
-        with contextlib.suppress(Exception):
-            server.shutdown()
-        server_thread.join(timeout=2.0)
-        if appindicator_bridge is not None:
-            appindicator_bridge.stop()
-        if tray_icon is not None:
-            with contextlib.suppress(Exception):
-                tray_icon.stop()
-        if qr_window is not None:
-            qr_window.destroy()
+        _cleanup_tray_resources(
+            stop_event=stop_event,
+            server=server,
+            server_thread=server_thread,
+            appindicator_bridge=appindicator_bridge,
+            tray_icon=tray_icon,
+            qr_window=qr_window,
+        )

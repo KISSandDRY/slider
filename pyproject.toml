@@ -65,11 +65,14 @@ line-length = 105
 src = ["src", "tests"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "PERF", "S"]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "PERF", "S", "C90"]
 ignore = ["E501", "B027", "S101", "S104", "S105", "S106", "S108", "S110", "S112", "S310", "S314", "S404", "S603", "S607"]
 
+[tool.ruff.lint.mccabe]
+max-complexity = 18
+
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = ["S"]
+"tests/*" = ["S", "C90"]
 "scripts/*" = ["S"]
 
 [tool.ruff.lint.isort]
