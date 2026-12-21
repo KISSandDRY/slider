@@ -1,0 +1,511 @@
+"""Background desktop window watcher, adaptive pointer preview stream, and slide visual sync."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+import logging
+import sys
+import threading
+import time
+from typing import TYPE_CHECKING, Any
+
+from .events import EventBus
+from .presence import PresenceHub
+from .presentation import PresentationState
+from .preview import PreviewCache
+from .window_info import WindowInfo, WindowInspector
+
+if TYPE_CHECKING:
+    from .state import _ModeSnapshot
+
+logger = logging.getLogger(__name__)
+
+POINTER_BOOST_WINDOW_S = 2.2
+POINTER_STREAM_INTERVAL_S = 0.11
+
+
+def _window_fingerprint(win: WindowInfo) -> tuple[str, str, int | None, int | None]:
+    return (win.app_id, win.title, win.parsed_slide, win.parsed_total)
+
+
+class DesktopWatcher:
+    """Zero-idle desktop watcher, adaptive pointer preview broadcaster, and visual slide resync."""
+
+    def __init__(
+        self,
+        *,
+        get_mode_snapshot: Callable[[], _ModeSnapshot],
+        is_preview_enabled: Callable[[], bool],
+        window_inspector: WindowInspector,
+        get_presentation: Callable[[], PresentationState | None],
+        get_preview_cache: Callable[[], PreviewCache | None],
+        event_bus: EventBus,
+        presence: PresenceHub,
+        get_stop_event: Callable[[], threading.Event],
+        get_admin_ip: Callable[[], str | None],
+        get_clients_muted: Callable[[], bool],
+        get_pending_transfer: Callable[[], dict[str, Any] | None],
+    ) -> None:
+        self._get_mode_snapshot = get_mode_snapshot
+        self._is_preview_enabled = is_preview_enabled
+        self._window_inspector = window_inspector
+        self._get_presentation = get_presentation
+        self._get_preview_cache = get_preview_cache
+        self._event_bus = event_bus
+        self._presence = presence
+        self._get_stop_event = get_stop_event
+        self._get_admin_ip = get_admin_ip
+        self._get_clients_muted = get_clients_muted
+        self._get_pending_transfer = get_pending_transfer
+
+        self._timer_lock = threading.Lock()
+        self._watcher_lock = threading.Lock()
+        self._preview_timer: threading.Timer | None = None
+        self._mode_wake_event = threading.Event()
+        self._pointer_activity_event = threading.Event()
+        self._watcher_started = False
+        self._stream_started = False
+        self._last_pointer_activity = 0.0
+        self._last_sse_stream_push = 0.0
+        self._last_win_fp: tuple[str, str, int | None, int | None] | None = None
+        self._last_watcher_grid: tuple[float, ...] | None = None
+
+    @property
+    def _presentation(self) -> PresentationState | None:
+        return self._get_presentation()
+
+    @property
+    def _preview_cache(self) -> PreviewCache | None:
+        return self._get_preview_cache()
+
+    @property
+    def _stop_event(self) -> threading.Event:
+        return self._get_stop_event()
+
+    @staticmethod
+    def is_powerpoint_com_window(win: WindowInfo) -> bool:
+        return sys.platform == "win32" and win.icon_key == "powerpoint"
+
+    def wants_desktop_watcher(self) -> bool:
+        snap = self._get_mode_snapshot()
+        return bool(snap.presentation_hud or (snap.pointer_mode and self._is_preview_enabled()))
+
+    def can_visual_sync(
+        self,
+        win: WindowInfo,
+        *,
+        require_match: bool = True,
+        allow_blacked: bool = False,
+    ) -> bool:
+        """Return True when *win* supports visual NCC slide matching against the active deck."""
+        snap = self._get_mode_snapshot()
+        if not snap.presentation_hud or self._presentation is None:
+            return False
+        if not allow_blacked and self._presentation.is_blacked:
+            return False
+        if win.parsed_slide is not None or self.is_powerpoint_com_window(win):
+            return False
+        return not (require_match and not self._presentation.matches_active_window(win))
+
+    def should_prefer_live_preview(self, win: WindowInfo) -> bool:
+        if self._get_mode_snapshot().pointer_mode:
+            return True
+        return bool(
+            self._preview_cache is not None
+            and self._preview_cache.enabled
+            and self.can_visual_sync(win, require_match=False, allow_blacked=True)
+            and self._presentation is not None
+            and self._presentation.needs_visual_sync
+        )
+
+    def should_invalidate_preview(self, win: WindowInfo, *, use_deck_thumb: bool = False) -> bool:
+        snap = self._get_mode_snapshot()
+        if snap.pointer_mode:
+            return True
+        if snap.presentation_hud and self._presentation is not None:
+            effective_deck = use_deck_thumb and not self.should_prefer_live_preview(win)
+            return self._presentation.is_active_presentation(win) and not effective_deck
+        return False
+
+    def reset_for_mode_switch(self) -> None:
+        with self._timer_lock:
+            if self._preview_timer is not None:
+                self._preview_timer.cancel()
+                self._preview_timer = None
+        with self._watcher_lock:
+            self._last_win_fp = None
+            self._last_watcher_grid = None
+        self._mode_wake_event.set()
+
+    def ensure_started(self) -> None:
+        """Start the lightweight desktop metadata watcher (and adaptive remote stream) when needed."""
+        if not self.wants_desktop_watcher() or self._stop_event.is_set():
+            return
+        start_watcher = False
+        start_stream = False
+        snap = self._get_mode_snapshot()
+        with self._timer_lock:
+            if not self._watcher_started:
+                self._watcher_started = True
+                start_watcher = True
+            if (
+                snap.pointer_mode
+                and self._preview_cache is not None
+                and self._preview_cache.enabled
+                and not self._stream_started
+            ):
+                self._stream_started = True
+                start_stream = True
+        self._mode_wake_event.set()
+        if start_watcher:
+            threading.Thread(target=self.watcher_loop, name="slider-watcher", daemon=True).start()
+        if start_stream:
+            threading.Thread(
+                target=self._pointer_stream_loop, name="slider-preview-stream", daemon=True
+            ).start()
+
+    def record_pointer_activity(self) -> None:
+        if (
+            self._stop_event.is_set()
+            or not self._get_mode_snapshot().pointer_mode
+            or self._preview_cache is None
+            or not self._preview_cache.enabled
+        ):
+            return
+        self._last_pointer_activity = time.monotonic()
+        self._pointer_activity_event.set()
+
+    def notify_pointer_preview(self) -> None:
+        if (
+            self._get_mode_snapshot().pointer_mode
+            and self._preview_cache
+            and self._preview_cache.enabled
+        ):
+            self.notify_state_changed(invalidate_preview=True, delay_preview_s=0.20)
+
+    def _pointer_stream_loop(self) -> None:
+        try:
+            while not self._stop_event.is_set():
+                if not self._pointer_activity_event.wait(timeout=1.0):
+                    continue
+                self._pointer_activity_event.clear()
+                while not self._stop_event.is_set():
+                    if (time.monotonic() - self._last_pointer_activity) >= POINTER_BOOST_WINDOW_S:
+                        break
+                    if (
+                        not self._presence.has_listeners()
+                        or not self._get_mode_snapshot().pointer_mode
+                        or self._preview_cache is None
+                        or not self._preview_cache.enabled
+                    ):
+                        break
+                    win = self._window_inspector.get_active_window()
+                    t0 = time.monotonic()
+                    with self._watcher_lock:
+                        prev_grid = self._last_watcher_grid
+                    frame, changed, new_grid = self._preview_cache.store_if_changed(
+                        win, prev_grid=prev_grid
+                    )
+                    if new_grid is not None:
+                        with self._watcher_lock:
+                            self._last_watcher_grid = new_grid
+                    if changed and frame is not None:
+                        self._presence.broadcast_ws_preview(frame)
+                        now_push = time.monotonic()
+                        if (now_push - self._last_sse_stream_push) >= 0.28:
+                            self._last_sse_stream_push = now_push
+                            self._event_bus.publish("preview", {"preview_version": frame.version})
+                    sleep_s = max(0.05, POINTER_STREAM_INTERVAL_S - (time.monotonic() - t0))
+                    if self._stop_event.wait(sleep_s):
+                        return
+        except Exception:
+            logger.exception("Pointer preview stream loop crashed unexpectedly")
+        finally:
+            with self._timer_lock:
+                self._stream_started = False
+
+    def resync_slide_from_capture(self, win: WindowInfo) -> bool:
+        if (
+            self._presentation is None
+            or self._preview_cache is None
+            or not self._preview_cache.enabled
+            or not self.can_visual_sync(win, allow_blacked=True)
+        ):
+            return False
+        frame, _changed, new_grid = self._preview_cache.store_if_changed(win, prev_grid=None)
+        if new_grid is not None:
+            with self._watcher_lock:
+                self._last_watcher_grid = new_grid
+        if frame is None:
+            return False
+        return self._presentation.identify_slide_from_image(frame.data, frame.content_type) is not None
+
+    def poll_host_visual_update(self, win: WindowInfo, *, now_presenting: bool) -> None:
+        if self._preview_cache is None or not self._preview_cache.enabled:
+            return
+        with self._watcher_lock:
+            prev_grid = self._last_watcher_grid
+        frame, changed, new_grid = self._preview_cache.store_if_changed(win, prev_grid=prev_grid)
+        if new_grid is not None:
+            with self._watcher_lock:
+                self._last_watcher_grid = new_grid
+        if frame is None:
+            return
+
+        slide_changed = False
+        sync_changed = False
+        now_matched = False
+        if (
+            now_presenting
+            and self._presentation is not None
+            and self.can_visual_sync(win, allow_blacked=True)
+        ):
+            now_matched = True
+            if changed or self._presentation.needs_visual_sync:
+                prev_slide = self._presentation.current_slide
+                prev_needed = self._presentation.needs_visual_sync
+                matched = self._presentation.identify_slide_from_image(frame.data, frame.content_type)
+                if matched is not None:
+                    slide_changed = matched != prev_slide
+                    sync_changed = prev_needed
+                elif changed and not self._presentation.looks_like_current_slide(
+                    frame.data, frame.content_type
+                ):
+                    self._presentation.mark_visual_sync_needed()
+                    sync_changed = not prev_needed
+
+        if not (changed or slide_changed or sync_changed):
+            return
+        self._event_bus.publish("state", self.state_event_payload(win, frame.version))
+        if self.should_invalidate_preview(win, use_deck_thumb=now_matched):
+            self._event_bus.publish("preview", {"preview_version": frame.version})
+
+    def _handle_unchanged_window_tick(self, win: WindowInfo) -> None:
+        snap = self._get_mode_snapshot()
+        now_presenting = False
+        if self._presentation is not None and snap.presentation_hud:
+            now_presenting = self._presentation.is_active_presentation(win)
+            if now_presenting:
+                self._presentation.sync_from_window(win)
+        wants_visual_poll = bool(
+            self._preview_cache is not None
+            and self._preview_cache.enabled
+            and (
+                snap.pointer_mode
+                or (
+                    snap.presentation_hud
+                    and now_presenting
+                    and self._presentation is not None
+                    and not self._presentation.is_blacked
+                    and win.parsed_slide is None
+                    and not (
+                        self.is_powerpoint_com_window(win)
+                        and self._presentation.matches_active_window(win)
+                    )
+                )
+            )
+        )
+        if wants_visual_poll:
+            self.poll_host_visual_update(win, now_presenting=now_presenting)
+
+    def _handle_changed_window_tick(self, win: WindowInfo) -> None:
+        snap = self._get_mode_snapshot()
+        now_matched = False
+        if self._presentation is not None and snap.presentation_hud:
+            now_presenting = self._presentation.is_active_presentation(win)
+            if now_presenting or win.icon_key == "browser":
+                self._presentation.sync_from_window(win)
+            now_presenting = self._presentation.is_active_presentation(win)
+            if now_presenting:
+                now_matched = self._presentation.matches_active_window(win)
+                if now_matched and self.can_visual_sync(win, allow_blacked=True):
+                    self.resync_slide_from_capture(win)
+            else:
+                self._presentation.is_blacked = False
+        self.notify_state_changed(
+            invalidate_preview=self.should_invalidate_preview(win, use_deck_thumb=now_matched),
+            delay_preview_s=0.0,
+        )
+
+    def watcher_loop(self) -> None:
+        """Sleep with zero wakeups while idle; poll at 1.0s only when active UI clients watch."""
+        while not self._stop_event.is_set():
+            if not self.wants_desktop_watcher():
+                self._mode_wake_event.clear()
+                if self._stop_event.is_set():
+                    return
+                if not self.wants_desktop_watcher():
+                    self._mode_wake_event.wait()
+                continue
+            if self._event_bus.subscriber_count == 0:
+                self._event_bus.wait_for_subscribers()
+                continue
+            if self._stop_event.wait(1.0):
+                return
+            if not self.wants_desktop_watcher() or self._event_bus.subscriber_count == 0:
+                continue
+
+            win = self._window_inspector.get_active_window(force_refresh=True)
+            fp = _window_fingerprint(win)
+            with self._watcher_lock:
+                fp_unchanged = fp == self._last_win_fp
+                if not fp_unchanged:
+                    self._last_win_fp = fp
+                    self._last_watcher_grid = None
+            if fp_unchanged:
+                self._handle_unchanged_window_tick(win)
+            else:
+                self._handle_changed_window_tick(win)
+
+    def on_presentation_async_update(self) -> None:
+        win = self._window_inspector.get_active_window(force_refresh=True)
+        is_presenting = bool(self._presentation and self._presentation.is_active_presentation(win))
+        matched = bool(
+            is_presenting and self._presentation and self._presentation.matches_active_window(win)
+        )
+        if matched and self.can_visual_sync(win, allow_blacked=True):
+            self.resync_slide_from_capture(win)
+        self.notify_state_changed(
+            invalidate_preview=self.should_invalidate_preview(win, use_deck_thumb=matched),
+            delay_preview_s=0.05,
+        )
+
+    def state_event_payload(self, win: WindowInfo, preview_ver: int) -> dict[str, Any]:
+        pres = self._presentation
+        snap = self._get_mode_snapshot()
+        hud = snap.presentation_hud
+        is_presenting = bool(hud and pres and pres.is_active_presentation(win))
+        deck_matches = bool(is_presenting and pres is not None and pres.window_matches_loaded_deck(win))
+        matched_deck = pres.deck if (deck_matches and pres is not None) else None
+        preview_source = (
+            "deck"
+            if (
+                is_presenting
+                and pres
+                and pres.matches_active_window(win)
+                and not self.should_prefer_live_preview(win)
+            )
+            else "live"
+        )
+        return {
+            "mode": snap.mode,
+            "is_presenting": is_presenting,
+            "is_blacked": bool(hud and pres and pres.is_blacked and is_presenting),
+            "admin_ip": self._get_admin_ip(),
+            "clients_muted": self._get_clients_muted(),
+            "pending_transfer": self._get_pending_transfer(),
+            "preview_version": preview_ver,
+            "preview_source": preview_source,
+            "deck_id": matched_deck.deck_id if matched_deck is not None else 0,
+            "deck_name": matched_deck.source_path.name if matched_deck is not None else None,
+            "current_notes": (pres.get_current_notes(win) if (hud and pres is not None) else ""),
+            "thumbs_ready": bool(matched_deck and matched_deck.thumbs_ready),
+            "thumbs_loading": bool(matched_deck and matched_deck.thumbs_loading),
+            "current_slide": pres.current_slide if (hud and pres) else 1,
+            "total_slides": pres.total_slides if (hud and pres) else None,
+        }
+
+    def _run_delayed_invalidation(
+        self, *, invalidate_preview: bool, verify_slide_on_timer: bool
+    ) -> None:
+        if self._stop_event.is_set() or self._preview_cache is None:
+            return
+        latest_win = self._window_inspector.get_active_window(force_refresh=True)
+        fp = _window_fingerprint(latest_win)
+        with self._watcher_lock:
+            fp_changed = fp != self._last_win_fp
+            if fp_changed:
+                self._last_win_fp = fp
+                self._last_watcher_grid = None
+        snap = self._get_mode_snapshot()
+        if fp_changed and self._presentation is not None and snap.presentation_hud:
+            self._presentation.sync_from_window(latest_win)
+        is_presenting = bool(
+            self._presentation is not None and self._presentation.is_active_presentation(latest_win)
+        )
+        if not snap.pointer_mode and self._presentation is not None and not is_presenting:
+            if self._presentation.is_blacked or fp_changed:
+                self._presentation.is_blacked = False
+                ver = self._preview_cache.version
+                self._event_bus.publish("state", self.state_event_payload(latest_win, ver))
+            return
+
+        if (
+            verify_slide_on_timer
+            and is_presenting
+            and self._presentation is not None
+            and self.can_visual_sync(latest_win)
+        ):
+            frame, changed, new_grid = self._preview_cache.store_if_changed(latest_win, prev_grid=None)
+            if new_grid is not None:
+                with self._watcher_lock:
+                    self._last_watcher_grid = new_grid
+            slide_changed = False
+            if frame is not None:
+                prev_slide = self._presentation.current_slide
+                prev_needed = self._presentation.needs_visual_sync
+                matched = self._presentation.identify_slide_from_image(frame.data, frame.content_type)
+                if matched is not None:
+                    slide_changed = matched != prev_slide or prev_needed
+            if invalidate_preview or slide_changed or (changed and self._presentation.needs_visual_sync):
+                ver = frame.version if frame is not None else self._preview_cache.version
+                self._event_bus.publish("state", self.state_event_payload(latest_win, ver))
+                if invalidate_preview or self.should_prefer_live_preview(latest_win):
+                    self._event_bus.publish("preview", {"preview_version": ver})
+            return
+
+        if invalidate_preview:
+            new_ver = self._preview_cache.invalidate()
+            self._event_bus.publish("state", self.state_event_payload(latest_win, new_ver))
+            self._event_bus.publish("preview", {"preview_version": new_ver})
+
+    def notify_state_changed(
+        self,
+        *,
+        invalidate_preview: bool = False,
+        verify_slide_on_timer: bool = False,
+        delay_preview_s: float = 0.15,
+    ) -> None:
+        """Broadcast a state update immediately and optionally schedule debounced preview/slide sync."""
+        if self._stop_event.is_set():
+            return
+        preview_ver = self._preview_cache.version if self._preview_cache else 0
+        win = self._window_inspector.get_active_window()
+        self._event_bus.publish("state", self.state_event_payload(win, preview_ver))
+        if (
+            (not invalidate_preview and not verify_slide_on_timer)
+            or self._preview_cache is None
+            or not self._preview_cache.enabled
+        ):
+            return
+
+        if delay_preview_s <= 0:
+            if invalidate_preview:
+                new_ver = self._preview_cache.invalidate()
+                self._event_bus.publish("preview", {"preview_version": new_ver})
+            return
+
+        with self._timer_lock:
+            if self._stop_event.is_set():
+                return
+            if self._preview_timer is not None:
+                self._preview_timer.cancel()
+            timer = threading.Timer(
+                delay_preview_s,
+                self._run_delayed_invalidation,
+                kwargs={
+                    "invalidate_preview": invalidate_preview,
+                    "verify_slide_on_timer": verify_slide_on_timer,
+                },
+            )
+            timer.daemon = True
+            self._preview_timer = timer
+            timer.start()
+
+    def close(self) -> None:
+        self._mode_wake_event.set()
+        self._pointer_activity_event.set()
+        with self._timer_lock:
+            if self._preview_timer is not None:
+                self._preview_timer.cancel()
+                self._preview_timer = None
