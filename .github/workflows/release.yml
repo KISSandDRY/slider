@@ -21,8 +21,8 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
       - id: meta
@@ -84,7 +84,7 @@ jobs:
               out.write(f"prerelease={prerelease}\n")
           print(f"Verified version {toml_ver} (prerelease={prerelease})")
           PY
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-notes
           path: release-notes.md
@@ -97,24 +97,26 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
       - name: Install package and dev tools
         run: python -m pip install --upgrade pip && pip install . --group dev
       - if: matrix.os == 'ubuntu-latest'
-        name: Lint, format, typecheck, and JS syntax check
+        name: Lint, format, typecheck, JS lint, and frontend unit tests
         run: |
           ruff check src tests scripts main.py
           ruff format --check src tests scripts main.py
           mypy src scripts
-          node --check src/slider/web/*.js
+          node scripts/lint_js.mjs
+          node --test tests/js/*.test.mjs
       - name: Run unit tests and doctor diagnostics
         run: |
           coverage run -m unittest discover -s tests -v
-          coverage report --skip-covered --fail-under=75
+          coverage report --skip-covered --fail-under=78
           slider --doctor
+          python -c "import json, subprocess; d = json.loads(subprocess.check_output(['slider', '--doctor', '--json'], text=True)); assert d['version'] and d['platform']"
 
   build-binaries:
     needs: [verify-version, verify-release-tests]
@@ -124,8 +126,8 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
       - name: Install package, optional extras, and PyInstaller
@@ -150,7 +152,7 @@ jobs:
             esac
             "$ABS_BIN" --doctor
           )
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binary-${{ matrix.os }}
           path: dist-bin/*
@@ -160,19 +162,20 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-notes
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: binary-*
-          path: dist-binaries
-          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        pattern: binary-*
+        path: dist-binaries
+        merge-multiple: true
       - name: Build sdist and wheel
         run: python -m pip install --upgrade pip build twine && python -m build && twine check dist/*
       - name: Smoke-test installed wheel version outside repo
@@ -195,9 +198,17 @@ jobs:
         run: |
           cp dist-binaries/* dist/
           (cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+      - name: Attest build provenance for release artifacts
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.whl
+            dist/*.tar.gz
+            dist/slider-*
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           name: v${{ needs.verify-version.outputs.version }}
           body_path: release-notes.md

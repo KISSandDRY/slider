@@ -1,7 +1,8 @@
-.PHONY: lint fmt typecheck test test-opt cov js doctor build-dry ci
+.PHONY: lint fmt typecheck test test-opt cov js js-lint js-test doctor build-dry ci
 
 PYTHON ?= .venv/bin/python
 RUFF ?= .venv/bin/ruff
+NODE ?= node
 
 lint:
 	$(RUFF) check src tests scripts main.py
@@ -14,8 +15,13 @@ fmt:
 typecheck:
 	$(PYTHON) -m mypy src scripts
 
-js:
-	@for f in src/slider/web/*.js; do node --check "$$f" || exit 1; done
+js-lint:
+	$(NODE) scripts/lint_js.mjs
+
+js-test:
+	$(NODE) --test tests/js/*.test.mjs
+
+js: js-lint js-test
 
 test:
 	$(PYTHON) -m unittest discover -s tests -v
@@ -25,10 +31,11 @@ test-opt:
 
 cov:
 	$(PYTHON) -m coverage run -m unittest discover -s tests -v
-	$(PYTHON) -m coverage report --skip-covered --fail-under=75
+	$(PYTHON) -m coverage report --skip-covered --fail-under=78
 
 doctor:
 	$(PYTHON) main.py --doctor
+	$(PYTHON) main.py --doctor --json > /dev/null
 
 build-dry:
 	$(PYTHON) scripts/build_exe.py --dry-run --include-version

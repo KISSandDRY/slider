@@ -6,6 +6,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- Added machine-readable `--doctor --json` diagnostics, `slider debug-bundle` (exports a sanitized `0o600` bug-report ZIP with `doctor.json`, token-redacted server state, and logs), and `--trace-events` (SSE/WS frame tracing that never logs raw typed text).
+- Added a zero-dependency `node --test` frontend ES module unit test suite (`tests/js/*.test.mjs`), JS static/security/asset-parity linter (`scripts/lint_js.mjs`), and `biome.json` configuration.
+
+### Security
+- Moved Linux `nmcli` hotspot WPA passphrases out of process `argv` by piping them via `stdin` to `nmcli connection edit` in `hotspot.py` (with `input_text` support in `_priv.py`).
+- Replaced the inline `python -c` Linux AppIndicator helper with a standalone hardened module (`tray_appindicator.py`) launched via `python -I` with `0o700`/`0o600` temporary icon permissions and allowlisted stdout action commands.
+- Pinned all GitHub Actions in `ci.yml` and `release.yml` to verified commit SHAs, added `pip-audit` dependency auditing in CI, and added SLSA build provenance attestations (`actions/attest-build-provenance`) for release wheels, sdists, and standalone binaries.
+
+### Changed
+- Modularized large backend and frontend files into focused collaborators while preserving full backwards compatibility:
+  - `state.py` → `client_access.py`, `desktop_watcher.py`, `state.py`
+  - `tui.py` → `tui_source.py`, `tui_logs.py`, `tui_views.py`, `tui.py`
+  - `tray.py` → `tray_qr.py`, `tray_appindicator.py`, `tray.py`
+  - `cli.py` → `cli_args.py`, `cli_doctor.py`, `cli.py`
+  - `web/presenter.js` → `web/presenter_stage.js`, `web/presenter_drawer.js`, `web/presenter.js`
+  - `web/admin.js` → `web/admin_log_panel.js`, `web/admin_modals.js`, `web/admin.js`
+- Isolated WebSocket binary preview broadcasts in `presence.py` behind per-client bounded async send queues (`maxlen=2`) so one slow mobile client cannot stall frames for other connected phones.
+- Simplified high-complexity functions across the codebase and enabled Ruff `C90` McCabe complexity budgets (`max-complexity = 18`) in `pyproject.toml`.
+- Split monolithic `tests/test_server.py` into `test_server_http.py`, `test_server_auth.py`, `test_server_admin.py`, and `test_server_presentation.py` backed by shared fast helpers (`_server_helpers.py`), reduced full test-suite runtime ~7× (from ~29s to ~4s), raised platform module coverage (`linux_ydotool.py`, `tray_qr.py`, `tray_appindicator.py`, `deck_discovery.py`, `hotspot.py`), and bumped CI coverage threshold to 78%.
+
 ## [1.2.2] - 2026-12-16
 
 ### Fixed

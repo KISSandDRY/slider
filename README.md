@@ -117,8 +117,15 @@ python main.py --config remote.toml
 # Dry-run without pressing real OS keys
 python main.py --backend mock -v
 
-# Check environment, display server, input backend, and firewall status
+# Check environment, display server, input backend, and firewall status (text or machine-readable JSON)
 python main.py --doctor
+python main.py --doctor --json
+
+# Export a sanitized diagnostic ZIP archive (doctor JSON + token-redacted state & logs) for bug reports
+python main.py debug-bundle --output slider-debug.zip
+
+# Trace SSE/WebSocket framing events (never logs raw typed text)
+python main.py --trace-events -v
 
 # Bypass campus/institute Wi-Fi isolation with a temporary hotspot + internet passthrough
 python main.py --hotspot
@@ -161,8 +168,8 @@ python main.py stop                       # Gracefully stop the background serve
 | **Mode & Presentation** | `-m`/`--mode`, `-c`/`--config`, `--title`, `--deck`, `--slides`, `--slide`, `--jump-mode`, `--scroll-mode`, `--no-preview` |
 | **Access & Admin** | `--no-ip-lock`, `--admin-password`, `--join-policy allow\|muted\|reject`, `--transfer-password`, `--transfer-timeout`, `--trust-store`, `--no-trust-store` |
 | **Interface & Daemon** | `--tui`, `--plain`/`--no-tui`, `--view info\|logs\|clients`, `--tray`, `-d`/`--background`, `--no-qr`, `--version` |
-| **Hotspot & Backend** | `--hotspot`, `--hotspot-ssid`, `--hotspot-password`, `--hotspot-ifname`, `--backend`, `--no-ydotoold`, `--doctor` |
-| **Logging** | `-v`/`--verbose`, `--log-level`, `--log-file` |
+| **Hotspot & Backend** | `--hotspot`, `--hotspot-ssid`, `--hotspot-password`, `--hotspot-ifname`, `--backend`, `--no-ydotoold`, `--doctor`, `--json` |
+| **Logging & Debug** | `-v`/`--verbose`, `--log-level`, `--log-file`, `--trace-events`, `debug-bundle` |
 
 ## Custom Config Example (`remote.toml`)
 
@@ -275,54 +282,66 @@ slider/
 ├── pyproject.toml              # Package metadata, optional extras & CLI script entry
 ├── SECURITY.md                 # LAN threat model, TLS/token/Admin security controls
 ├── scripts/
-│   └── build_exe.py            # PyInstaller builder for standalone Windows .exe & Linux binary
+│   ├── build_exe.py            # PyInstaller builder for standalone Windows .exe & Linux binary
+│   └── lint_js.mjs             # Zero-dep JS syntax, security & asset-registration linter
 ├── src/slider/
 │   ├── _priv.py                # Shared privilege-elevation helpers
 │   ├── _security.py            # Constant-time auth, ANSI sanitization, token masking & atomic JSON
 │   ├── admin_policy.py         # Admin auth cookies, brute-force lockouts & role transfers
 │   ├── admin_routes.py         # /api/admin/* GET/POST route handlers
-│   ├── cli.py                  # Argument parsing, --doctor diagnostics, --background & --tray
+│   ├── cli.py                  # Lifecycle runner, signal handling, --background & --tray routing
+│   ├── cli_args.py             # CLI argument parser definitions
+│   ├── cli_doctor.py           # --doctor [--json] diagnostics & sanitized debug-bundle ZIP export
+│   ├── client_access.py        # Client admission, roaming cookies, ban/mute, join policy & trust
 │   ├── client_info.py          # Bounded IP -> hostname, MAC, and User-Agent resolver
 │   ├── config.py               # Built-in modes, validation, TOML/JSON loader
 │   ├── ctl.py                  # Detached background launcher & loopback CLI control subcommands
 │   ├── deck_discovery.py       # OS process, PowerPoint COM & browser deck auto-discovery
 │   ├── deck_parsers.py         # .pptx/.odp/.pdf parsers, LibreOffice/pdftoppm & disk cache
+│   ├── desktop_watcher.py      # Zero-idle desktop watcher, adaptive pointer stream & slide sync
 │   ├── events.py               # Thread-safe EventBus pub/sub with idle wakeup signaling
 │   ├── firewall.py             # Cross-distro Linux, Windows & macOS firewall advisor
-│   ├── hotspot.py              # Temporary Wi-Fi hotspot & AP+STA capability checks
+│   ├── hotspot.py              # Temporary Wi-Fi hotspot (stdin PSK) & AP+STA capability checks
 │   ├── log_buffer.py           # Rotating disk-spooled paged log buffer with token redaction
 │   ├── network.py              # Offline-safe LAN IP & QR helpers
 │   ├── pointer_worker.py       # Coalesced background mouse/scroll input worker
-│   ├── presence.py             # WS/SSE/HTTP presence hub & binary preview framing
+│   ├── presence.py             # WS/SSE/HTTP presence hub & per-client async preview queues
 │   ├── presentation.py         # PresentationState HUD, visual slide matching & jump state
 │   ├── preview.py              # Event-driven live active-window preview capture & Pillow fast path
 │   ├── qr.py                   # Built-in pure-Python QR code encoder
 │   ├── server.py               # ThreadingHTTPServer (HTTP/HTTPS), routing & HTTP hardening
 │   ├── session_file.py         # Atomic 0o600 local session metadata & OS PID supervision
-│   ├── state.py                # Thread-safe ServerState coordinator & watcher loops
+│   ├── state.py                # Thread-safe ServerState coordinator
 │   ├── tls.py                  # Custom PEM & automatic ephemeral LAN HTTPS certificate helpers
-│   ├── tray.py                 # Optional pystray + Pillow tray icon, Tk QR card & TTY commands
+│   ├── tray.py                 # Optional pystray + Pillow tray coordinator & TTY commands
+│   ├── tray_appindicator.py    # Hardened Linux AppIndicator bridge launched via python -I
+│   ├── tray_qr.py              # Tkinter QR card, tray icon renderer & clipboard helper
 │   ├── trust_store.py          # Atomic XDG/AppData JSON persistence for trusted MAC addresses
-│   ├── tui.py                  # Zero-dep cross-platform Interactive Terminal UI (Info/QR, Logs, Clients)
+│   ├── tui.py                  # Zero-dep cross-platform Interactive Terminal UI controller
 │   ├── tui_console.py          # ANSI cell layout, box drawing & cross-platform raw console I/O
+│   ├── tui_logs.py             # Bidirectional paged log window state for TUI Logs
+│   ├── tui_source.py           # TuiDataSource protocol & ServerState adapter
+│   ├── tui_views.py            # TUI Info/QR, Logs, Clients & confirmation dialog renderers
 │   ├── window_info.py          # Cross-platform active window title/icon inspector
 │   ├── ws.py                   # Pure-Python RFC 6455 WebSocket framing helper
 │   ├── ws_handler.py           # WebSocket upgrade handshake, Origin check & message dispatch
 │   ├── backends/               # Windows SendInput, macOS CGEvent, Linux ydotool/xdotool/wtype, Mock
 │   └── web/                    # Modular CSS (tokens/style/presenter/admin) & ES modules + favicon
-└── tests/                      # Automated unit & integration tests
+└── tests/                      # Automated Python unittest & Node (--test) frontend tests
 ```
 
 ## Running Tests & Quality Checks
 
 ```bash
 python -m unittest discover -s tests -v
+node scripts/lint_js.mjs
+node --test tests/js/*.test.mjs
 
 # With dev tooling installed (`pip install -e . --group dev`):
 ruff check src tests scripts main.py
 ruff format --check src tests scripts main.py
 mypy src scripts
-# Or run every local CI check (lint, typecheck, JS syntax, coverage, python -O, doctor):
+# Or run every local CI check (lint, typecheck, JS lint/tests, coverage, python -O, doctor):
 make ci
 ```
 

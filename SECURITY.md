@@ -14,6 +14,7 @@
    - Path verification uses UTF-8-safe constant-time comparison (`const_eq`), and raw tokens are masked as `/<token>` in logs, CLI banners/buffers, and omitted from unauthenticated endpoints.
    - Repeated invalid token attempts from an IP are temporarily rate-limited with `HTTP 429`.
    - Detached background launches pass `--token`, `--admin-password`, `--transfer-password`, and `--hotspot-password` via child environment variables rather than `argv` so secrets do not appear in process tables.
+   - Linux `nmcli` hotspot creation pipes the Wi-Fi passphrase over `stdin` (`nmcli connection edit`) rather than passing `password <psk>` in process `argv`, and the Linux AppIndicator tray helper runs as a standalone module under isolated mode (`python -I`) with `0o700`/`0o600` temp permissions.
 
 2. **First-device IP Lock & Default Join Policy:**
    - By default (`lock_ip = true`), the server automatically locks to the **first non-loopback device** that opens the valid URL, rejecting other LAN devices unless `--no-ip-lock` is enabled or unlocked by the Admin Console.

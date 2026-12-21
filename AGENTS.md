@@ -13,39 +13,49 @@ SECURITY.md                     # LAN threat model, token/TLS/Admin defenses & v
 .github/workflows/ci.yml        # Cross-platform Linux/Windows CI matrix
 .github/workflows/release.yml   # Tag-triggered v* wheel/sdist + standalone exe Release pipeline
 scripts/
-└── build_exe.py                # Cross-platform PyInstaller builder (Windows .exe & Linux ELF)
+├── build_exe.py                # Cross-platform PyInstaller builder (Windows .exe & Linux ELF)
+└── lint_js.mjs                 # Zero-dep JS syntax, XSS/hygiene & asset-registration linter
 src/slider/
 ├── _priv.py                    # Shared privilege-elevation helpers (root/Admin/Polkit/pkexec/sudo)
 ├── _security.py                # Constant-time UTF-8 compare, ANSI sanitization, token masking & atomic JSON
 ├── admin_policy.py             # Admin cookies, brute-force throttles, timed role transfers
 ├── admin_routes.py             # /api/admin/* HTTP GET/POST route handlers
-├── cli.py                      # Argparse CLI, --doctor, --tui, --background & ctl routing
+├── cli.py                      # Lifecycle server runner, signal handling & subcommand routing
+├── cli_args.py                 # Argparse CLI option definitions (--doctor, --trace-events, etc.)
+├── cli_doctor.py               # --doctor [--json] diagnostics & sanitized debug-bundle ZIP export
+├── client_access.py            # Client admission, roaming cookies, ban/mute, join policies & trust
 ├── client_info.py              # Bounded LRU cache for IP -> hostname, MAC & User-Agent
 ├── config.py                   # ActionConfig/RemoteConfig, built-in modes, TOML/JSON loader
 ├── ctl.py                      # Background daemon launcher & TLS-pinned loopback CLI control client
 ├── deck_discovery.py           # OS process / COM / browser / recently-used deck auto-discovery
 ├── deck_parsers.py             # .pptx/.odp/.pdf parsers, LibreOffice/pdftoppm & LRU disk cache
-├── events.py                   # Thread-safe EventBus pub/sub with idle subscriber signaling
+├── desktop_watcher.py          # Zero-idle desktop watcher, adaptive pointer stream & visual slide sync
+├── events.py                   # Thread-safe EventBus pub/sub with idle subscriber signaling & trace hook
 ├── firewall.py                 # Cross-distro Linux, Windows & macOS firewall advisor
-├── hotspot.py                  # Temporary Wi-Fi hotspot w/ internet passthrough & capability checks
+├── hotspot.py                  # Temporary Wi-Fi hotspot (stdin PSK) w/ internet passthrough & checks
 ├── log_buffer.py               # Rotating disk-spooled paged log buffer with token redaction
 ├── network.py                  # Default interface/LAN IP detection (/proc/net/route + fallbacks) & QR
 ├── pointer_worker.py           # Background mouse/scroll coalescing worker for smooth low-latency motion
-├── presence.py                 # WS/SSE/HTTP presence tracking & binary WebSocket preview frames
+├── presence.py                 # WS/SSE/HTTP presence hub & per-client bounded WS preview queues
 ├── presentation.py             # PresentationState HUD, visual NCC slide matching & re-exports
 ├── preview.py                  # Event-driven live window preview capture, ETag cache & Pillow fast path
 ├── qr.py                       # Pure-Python ISO/IEC 18004 QR encoder (Versions 1-9, Unicode/ASCII)
 ├── server.py                   # ThreadingHTTPServer (HTTP/HTTPS), static/API routing & security
 ├── session_file.py             # Owner-only session.json persistence & Win32/POSIX PID supervision
-├── state.py                    # Thread-safe ServerState coordinator & background watcher loops
+├── state.py                    # Thread-safe ServerState coordinator composing focused collaborators
 ├── tls.py                      # Custom PEM & ephemeral openssl self-signed LAN TLS helpers
-├── tray.py                     # Optional pystray + Pillow desktop tray icon, Tk QR card & TTY commands
+├── tray.py                     # Optional pystray + Pillow desktop tray coordinator & TTY commands
+├── tray_appindicator.py        # Hardened standalone Linux AppIndicator bridge launched with python -I
+├── tray_qr.py                  # Tkinter QR popup card, tray icon renderer & clipboard helper
 ├── trust_store.py              # Atomic XDG/AppData JSON persistence for trusted MAC addresses
-├── tui.py                      # Zero-dep cross-platform Interactive Terminal UI (Info/QR, Logs, Clients)
+├── tui.py                      # Zero-dep cross-platform Interactive Terminal UI controller
 ├── tui_console.py              # ANSI display-cell helpers, card drawing & raw POSIX/Win32 console I/O
+├── tui_logs.py                 # Bidirectional paged log window state for TUI Logs tab
+├── tui_source.py               # TuiDataSource protocol & direct ServerState adapter
+├── tui_views.py                # Info/QR, Logs, Clients, footer & confirmation dialog renderers
 ├── window_info.py              # Active window title/app/slide inspector (Linux/Windows/macOS)
 ├── ws.py                       # Pure-Python RFC 6455 WebSocket framing codec
-├── ws_handler.py               # WebSocket upgrade handshake, Origin check & input frame dispatch
+├── ws_handler.py               # WebSocket upgrade handshake, Origin check, trace & frame dispatch
 ├── backends/
 │   ├── base.py                 # InputBackend ABC, BackendError, key normalization, run_input_command
 │   ├── factory.py              # OS / display-server auto-detection
@@ -56,7 +66,7 @@ src/slider/
 │   ├── linux_wtype.py          # Wayland wtype
 │   └── mock.py                 # In-memory dry-run backend for testing
 └── web/                        # Modular CSS (tokens/style/presenter/admin) & ES modules + SVG favicon
-tests/                          # Standard-library unittest suite (zero external test deps required)
+tests/                          # Zero-dep stdlib unittest suite + tests/js/ node --test frontend suite
 ```
 
 ## Core Engineering Rules
@@ -95,7 +105,10 @@ Always run the full test suite and diagnostics check after making changes:
 .venv/bin/python -m unittest discover -s tests -v
 .venv/bin/python -O -m unittest discover -s tests
 .venv/bin/python main.py --doctor
+.venv/bin/python main.py --doctor --json
 .venv/bin/ruff check src tests scripts main.py
 .venv/bin/ruff format --check src tests scripts main.py
 .venv/bin/mypy src scripts
+node scripts/lint_js.mjs
+node --test tests/js/*.test.mjs
 ```
