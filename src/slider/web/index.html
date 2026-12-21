@@ -268,6 +268,9 @@
         </div>
       </div>
       <div class="annotate-stage-wrap">
+        <div id="annotate-overlay-warn" class="overlay-warn-banner" role="status" hidden>
+          Host screen overlay unavailable — drawing on browser canvas only.
+        </div>
         <div class="annotate-stage">
           <img id="annotate-bg-img" class="annotate-bg-img" alt="Current slide background" hidden>
           <canvas id="annotate-canvas" class="annotate-canvas" aria-label="Slide drawing surface"></canvas>
@@ -416,6 +419,7 @@
               <button id="admin-qa-toggle" class="mini-btn" type="button" aria-pressed="false">Live Q&amp;A: Off</button>
               <button id="admin-qa-mod-toggle" class="mini-btn" type="button" aria-pressed="false">Q&amp;A Approval: Off</button>
               <button id="admin-paint-toggle" class="mini-btn" type="button" aria-pressed="false">Client Paint: Off</button>
+              <button id="admin-clipboard-toggle" class="mini-btn" type="button" aria-pressed="false">Clipboard: Off</button>
               <button id="admin-clear-all-paints-btn" class="mini-btn client-action-btn warn" type="button">Clear All Paints</button>
             </div>
           </div>
@@ -597,6 +601,9 @@
   <div id="invite-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="invite-modal-title" hidden>
     <div class="modal-backdrop" data-close="invite-modal"></div>
     <div class="modal-sheet transfer-sheet">
+      <div class="drawer-handle drawer-handle-top" aria-hidden="true">
+        <span class="drawer-handle-pill"></span>
+      </div>
       <div class="modal-header">
         <h2 id="invite-modal-title">Invite Client Device</h2>
         <button class="modal-close" type="button" data-close="invite-modal" aria-label="Close">✕</button>
@@ -614,12 +621,23 @@
         <input id="invite-mdns-input" class="kbd-input invite-url-input" type="text" readonly aria-label="mDNS URL">
         <button id="invite-mdns-copy-btn" class="mini-btn" type="button">Copy .local</button>
       </div>
+      <div id="invite-tls-box" class="settings-group" hidden>
+        <div class="settings-group-title">HTTPS Certificate SHA-256 Fingerprint</div>
+        <div class="invite-url-row">
+          <input id="invite-tls-input" class="kbd-input invite-url-input" type="text" readonly aria-label="TLS SHA-256 fingerprint">
+          <button id="invite-tls-copy-btn" class="mini-btn" type="button">Copy</button>
+        </div>
+        <div class="device-meta">Verify this fingerprint when accepting the self-signed HTTPS warning on your phone.</div>
+      </div>
     </div>
   </div>
 
   <div id="confirm-modal" class="modal" role="alertdialog" aria-modal="true" aria-labelledby="confirm-modal-title" aria-describedby="confirm-modal-desc" hidden>
     <div class="modal-backdrop" id="confirm-modal-backdrop"></div>
     <div class="modal-sheet transfer-sheet">
+      <div class="drawer-handle drawer-handle-top" aria-hidden="true">
+        <span class="drawer-handle-pill"></span>
+      </div>
       <div class="modal-header">
         <h2 id="confirm-modal-title">Confirm action</h2>
       </div>

@@ -27,6 +27,9 @@ export function createAdminModalsController({
   const inviteMdnsRow = document.getElementById("invite-mdns-row");
   const inviteMdnsInput = document.getElementById("invite-mdns-input");
   const inviteMdnsCopyBtn = document.getElementById("invite-mdns-copy-btn");
+  const inviteTlsBox = document.getElementById("invite-tls-box");
+  const inviteTlsInput = document.getElementById("invite-tls-input");
+  const inviteTlsCopyBtn = document.getElementById("invite-tls-copy-btn");
 
   const transferModal = document.getElementById("transfer-modal");
   const transferModalDesc = document.getElementById("transfer-modal-desc");
@@ -67,6 +70,7 @@ export function createAdminModalsController({
   function confirmAction({
     title = "Confirm action",
     description = "",
+    message = "",
     confirmLabel = "Confirm",
     danger = true,
     triggerEl = null,
@@ -82,7 +86,7 @@ export function createAdminModalsController({
       confirmTitleEl.textContent = title;
     }
     if (confirmDescEl) {
-      confirmDescEl.textContent = description;
+      confirmDescEl.textContent = description || message;
     }
     if (confirmOkBtn) {
       confirmOkBtn.textContent = confirmLabel;
@@ -129,6 +133,11 @@ export function createAdminModalsController({
         const mdnsVal = data.mdns_url || "";
         inviteMdnsInput.value = mdnsVal;
         inviteMdnsRow.hidden = !mdnsVal;
+      }
+      if (inviteTlsBox && inviteTlsInput) {
+        const fp = data.tls_sha256 || "";
+        inviteTlsInput.value = fp;
+        inviteTlsBox.hidden = !fp;
       }
       if (inviteQrFrame) {
         inviteQrFrame.replaceChildren();
@@ -341,6 +350,11 @@ export function createAdminModalsController({
   if (inviteMdnsCopyBtn && inviteMdnsInput) {
     inviteMdnsCopyBtn.addEventListener("click", () =>
       copyInputValue(inviteMdnsInput, "mDNS URL copied")
+    );
+  }
+  if (inviteTlsCopyBtn && inviteTlsInput) {
+    inviteTlsCopyBtn.addEventListener("click", () =>
+      copyInputValue(inviteTlsInput, "TLS SHA-256 fingerprint copied")
     );
   }
 

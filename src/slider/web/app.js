@@ -1,5 +1,10 @@
 import { createAdminController } from "./admin.js";
-import { attachSheetSwipeToClose, getFocusableElements, isModalVisible } from "./dom_utils.js";
+import {
+  attachSheetSwipeToClose,
+  enhanceSelectDropdown,
+  getFocusableElements,
+  isModalVisible,
+} from "./dom_utils.js";
 import { createFullscreenController } from "./fullscreen.js";
 import { createPresenterController } from "./presenter.js";
 import { createAnnotateController } from "./presenter_annotate.js";
@@ -23,10 +28,19 @@ const toastEl = document.getElementById("toast");
 const slidesModal = document.getElementById("slides-modal");
 const settingsBtnEl = document.getElementById("settings-btn");
 const settingsModalEl = document.getElementById("settings-modal");
+const settingsMonitorRow = document.getElementById("settings-monitor-row");
+const settingsMonitorSelect = document.getElementById("settings-monitor-select");
+const settingsMonitorDropdown = enhanceSelectDropdown(settingsMonitorSelect);
+const settingsClipboardGroup = document.getElementById("settings-clipboard-group");
+const settingsClipboardInput = document.getElementById("settings-clipboard-input");
+const settingsClipboardSend = document.getElementById("settings-clipboard-send");
+const settingsClipboardPull = document.getElementById("settings-clipboard-pull");
 const adminBtnEl = document.getElementById("admin-btn");
 const adminBackLinkEl = document.getElementById("admin-back-link");
 const adminDeniedBackEl = document.getElementById("admin-denied-back");
 
+const CLIENT_PROTOCOL_VERSION = 2;
+let serverBootEpoch = null;
 let toastTimer = null;
 let clientMuted = false;
 let isBlackScreen = false;
@@ -534,10 +548,83 @@ const fullscreenCtrl = createFullscreenController({
   haptic,
 });
 
+async function refreshMonitorList() {
+  if (!settingsMonitorRow || !settingsMonitorSelect) {
+    return;
+  }
+  try {
+    const resp = await fetch(`${basePath}/api/monitors`);
+    if (!resp.ok) {
+      return;
+    }
+    const data = await resp.json();
+    const list = Array.isArray(data.monitors) ? data.monitors : [];
+    settingsMonitorRow.hidden = list.length <= 1;
+    const frag = document.createDocumentFragment();
+    list.forEach((m) => {
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      opt.textContent = m.label || m.id;
+      frag.appendChild(opt);
+    });
+    settingsMonitorSelect.replaceChildren(frag);
+    settingsMonitorSelect.value = data.selected || "auto";
+    settingsMonitorDropdown.sync();
+  } catch (_) {}
+}
+
+if (settingsMonitorSelect) {
+  settingsMonitorSelect.addEventListener("change", async () => {
+    const mon = settingsMonitorSelect.value || "auto";
+    const res = await postControlJson("/api/monitor", { monitor: mon });
+    if (res) {
+      showToast(`Monitor: ${mon}`);
+    }
+  });
+}
+
+if (settingsClipboardSend && settingsClipboardInput) {
+  settingsClipboardSend.addEventListener("click", async () => {
+    const text = settingsClipboardInput.value;
+    if (!text) {
+      return;
+    }
+    const res = await postControlJson("/api/clipboard", { text });
+    if (res) {
+      settingsClipboardInput.value = "";
+      showToast("Copied to host clipboard");
+    }
+  });
+}
+
+if (settingsClipboardPull) {
+  settingsClipboardPull.addEventListener("click", async () => {
+    try {
+      const resp = await fetch(`${basePath}/api/clipboard`);
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        showToast(data.error || `HTTP ${resp.status}`);
+        return;
+      }
+      const text = String(data.text || "");
+      if (settingsClipboardInput) {
+        settingsClipboardInput.value = text;
+      }
+      if (text && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(text).catch(() => {});
+      }
+      showToast(text ? "Pulled host clipboard" : "Host clipboard is empty");
+    } catch (_) {
+      showToast("Clipboard pull failed");
+    }
+  });
+}
+
 if (settingsBtnEl && settingsModalEl) {
   settingsBtnEl.addEventListener("click", () => {
     haptic();
     openModal(settingsModalEl, settingsBtnEl);
+    refreshMonitorList();
   });
   settingsModalEl.querySelectorAll("[data-media-action]").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -837,6 +924,21 @@ function renderControls(config) {
   lastRenderedConfig = config;
   titleEl.textContent = config.title || "Remote";
   document.title = titleEl.textContent;
+  if (
+    typeof config.protocol_version === "number" &&
+    config.protocol_version !== CLIENT_PROTOCOL_VERSION
+  ) {
+    showToast("Server protocol updated — reloading UI…");
+  }
+  if (typeof config.epoch === "number") {
+    if (serverBootEpoch !== null && serverBootEpoch !== config.epoch) {
+      showToast("Server restarted — session synced");
+    }
+    serverBootEpoch = config.epoch;
+  }
+  if (settingsClipboardGroup) {
+    settingsClipboardGroup.hidden = !(config.clipboard_enabled && !config.client_muted);
+  }
   swipeConfig = config.swipe || { left: null, right: null };
   const clientRole = config.client_role || "";
   const isViewer = clientRole === "viewer";
@@ -1255,5 +1357,26 @@ async function init() {
     showToast(err.message || "Failed to connect");
   }
 }
+
+  window.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key && e.key.toLowerCase() === "x") {
+      if (annotateCtrl) {
+        e.preventDefault();
+        annotateCtrl.clearAll();
+        showToast("Panic-cleared all slide overlays");
+      }
+    }
+  });
+
+  if (
+    typeof navigator !== "undefined" &&
+    navigator.serviceWorker &&
+    typeof navigator.serviceWorker.register === "function" &&
+    (window.location.protocol === "https:" ||
+      window.location.hostname === "localhost" ||
+      window.location.hostname === "127.0.0.1")
+  ) {
+    navigator.serviceWorker.register(`${basePath}/sw.js`, { scope: `${basePath}/` }).catch(() => {});
+  }
 
 init();

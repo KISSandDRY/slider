@@ -169,7 +169,7 @@ def dispatch_ws_message(
                 send_json({"t": "err", "error": str(exc)})
             return
         if kind == "ping":
-            send_json({"t": "pong"})
+            send_json({"t": "pong", "protocol_version": 2, "epoch": state.boot_epoch})
             return
     except BackendError as exc:
         send_json({"t": "err", "error": str(exc)})

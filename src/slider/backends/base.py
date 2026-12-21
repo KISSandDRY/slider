@@ -304,6 +304,61 @@ def copy_text_to_clipboard(
     return res.returncode == 0
 
 
+MAX_CLIPBOARD_LEN = 4096
+
+
+def read_text_from_clipboard(
+    *,
+    max_len: int = MAX_CLIPBOARD_LEN,
+    platform: str | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+    run: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
+) -> str | None:
+    """Read UTF-8 text from the host system clipboard (Windows/macOS/Linux Wayland/X11)."""
+    plat = platform if platform is not None else sys.platform
+    cmd: list[str] | None = None
+    if plat == "win32":
+        ps = which("powershell.exe") or which("powershell")
+        if ps:
+            cmd = [ps, "-NoProfile", "-Command", "Get-Clipboard -Raw"]
+    elif plat == "darwin":
+        pbpaste = which("pbpaste")
+        if pbpaste:
+            cmd = [pbpaste]
+    else:
+        wl_paste = which("wl-paste")
+        xclip = which("xclip")
+        xsel = which("xsel")
+        if os.environ.get("WAYLAND_DISPLAY") and wl_paste:
+            cmd = [wl_paste, "--no-newline"]
+        elif xclip:
+            cmd = [xclip, "-selection", "clipboard", "-o"]
+        elif xsel:
+            cmd = [xsel, "--clipboard", "--output"]
+        elif wl_paste:
+            cmd = [wl_paste, "--no-newline"]
+
+    if cmd is None:
+        return None
+    try:
+        res = run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    text = (res.stdout or b"").decode("utf-8", errors="replace")
+    if len(text) > max_len:
+        text = text[:max_len]
+    return text
+
+
 def try_linux_clipboard_type(
     text: str,
     press_fn: Callable[[Sequence[str]], None],

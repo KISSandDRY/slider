@@ -37,6 +37,7 @@ export function createAnnotateController({
   onEnsureWs,
 }) {
   const modal = document.getElementById("annotate-modal");
+  const overlayWarnEl = document.getElementById("annotate-overlay-warn");
   const canvas = document.getElementById("annotate-canvas");
   const bgImg = document.getElementById("annotate-bg-img");
   const slideLabelEl = document.getElementById("annotate-slide-label");
@@ -396,6 +397,10 @@ export function createAnnotateController({
   function syncFromPresenterState(state) {
     if (!state) {
       return;
+    }
+    if (overlayWarnEl && state.overlay_status) {
+      const ov = state.overlay_status;
+      overlayWarnEl.hidden = !(ov.enabled && ov.failed);
     }
     if (state.annotation_slide_key && state.annotation_slide_key !== currentSlideKey) {
       currentSlideKey = state.annotation_slide_key;

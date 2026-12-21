@@ -54,6 +54,7 @@ _PRESENTATION_APP_ICONS = frozenset({"powerpoint", "impress", "onlyoffice", "key
 _EDITOR_SLIDESHOW_ICONS = frozenset({"powerpoint", "impress", "onlyoffice", "keynote"})
 ADVANCE_GRACE_S = 1.15
 MEDIA_ACTIVITY_GRACE_S = 3.0
+DECK_RELOAD_DEBOUNCE_S = 0.30
 
 
 @dataclass
@@ -67,6 +68,7 @@ class PresentationState:
     deck: PresentationDeck | None = None
     auto_discover: bool = True
     on_change: Callable[[], None] | None = None
+    on_deck_reloaded: Callable[[int, int, int], None] | None = None
     is_blacked: bool = False
     _locked_total: bool = False
     _needs_visual_sync: bool = False
@@ -75,6 +77,7 @@ class PresentationState:
     _deck_cache: dict[Path, tuple[tuple[int, int], PresentationDeck]] = field(default_factory=dict)
     _last_probe_at: float = 0.0
     _last_stamp_check_at: float = 0.0
+    _reload_timer: threading.Timer | None = None
     _last_probe_win_key: tuple[str, int | None] | None = None
     _pending_probe_window: WindowInfo | None = None
     _pending_probe_plat: str = ""
@@ -251,18 +254,59 @@ class PresentationState:
         elif window.icon_key in ("powerpoint", "impress", "onlyoffice", "keynote", "slides"):
             self.jump_mode = "digits_enter"
 
-    def _maybe_schedule_deck_reload_locked(self) -> Path | None:
-        if self.deck is None or self._reloading_deck or self._closed or self._deck_stamp == (0, 0):
+    def _maybe_schedule_deck_reload_locked(self) -> tuple[Path, tuple[int, int]] | None:
+        if (
+            self.deck is None
+            or self._reloading_deck
+            or self._reload_timer is not None
+            or self._closed
+            or self._deck_stamp == (0, 0)
+        ):
             return None
         now_check = time.monotonic()
-        if (now_check - self._last_stamp_check_at) < 1.5:
+        if (now_check - self._last_stamp_check_at) < 1.0:
             return None
         self._last_stamp_check_at = now_check
         cur_stamp = _deck_file_stamp(self.deck.source_path)
         if cur_stamp == (0, 0) or cur_stamp == self._deck_stamp:
             return None
-        self._reloading_deck = True
-        return self.deck.source_path
+        return self.deck.source_path, cur_stamp
+
+    def _schedule_debounced_reload(
+        self, deck_path: Path, expected_stamp: tuple[int, int], *, attempt: int = 0
+    ) -> None:
+        def _fire() -> None:
+            with self._lock:
+                self._reload_timer = None
+                if self._closed or self._reloading_deck or self.deck is None:
+                    return
+                if self.deck.source_path != deck_path:
+                    return
+                cur_stamp = _deck_file_stamp(deck_path)
+                if cur_stamp == (0, 0) or cur_stamp == self._deck_stamp:
+                    return
+                if cur_stamp != expected_stamp and attempt < 4:
+                    # File still being written; wait another settle window.
+                    pass
+                else:
+                    self._reloading_deck = True
+                    threading.Thread(
+                        target=self._reload_modified_deck_async,
+                        args=(deck_path,),
+                        daemon=True,
+                    ).start()
+                    return
+            self._schedule_debounced_reload(deck_path, cur_stamp, attempt=attempt + 1)
+
+        with self._lock:
+            if self._closed or self._reloading_deck:
+                return
+            if self._reload_timer is not None:
+                self._reload_timer.cancel()
+            timer = threading.Timer(DECK_RELOAD_DEBOUNCE_S, _fire)
+            timer.daemon = True
+            self._reload_timer = timer
+            timer.start()
 
     def sync_from_window(
         self,
@@ -277,7 +321,7 @@ class PresentationState:
             return
         plat = platform if platform is not None else sys.platform
         win_key = (window.title, window.pid)
-        reload_path: Path | None = None
+        reload_req: tuple[Path, tuple[int, int]] | None = None
         should_discover = False
         with self._lock:
             self._sync_auto_jump_mode(window)
@@ -297,7 +341,7 @@ class PresentationState:
                     if window.parsed_slide is None:
                         self.current_slide = max(1, min(self.current_slide, self.total_slides))
                     self._unmatched_win_key = None
-                    reload_path = self._maybe_schedule_deck_reload_locked()
+                    reload_req = self._maybe_schedule_deck_reload_locked()
                 elif not deck_matches and (self.deck is not None or self._unmatched_win_key is not None):
                     unmatched_key = (window.title, window.app_id)
                     if unmatched_key != self._unmatched_win_key:
@@ -340,12 +384,8 @@ class PresentationState:
                     self._pending_probe_window = None
                     should_discover = True
 
-        if reload_path is not None:
-            threading.Thread(
-                target=self._reload_modified_deck_async,
-                args=(reload_path,),
-                daemon=True,
-            ).start()
+        if reload_req is not None:
+            self._schedule_debounced_reload(reload_req[0], reload_req[1])
         if should_discover:
             threading.Thread(
                 target=self._discover_async,
@@ -355,6 +395,8 @@ class PresentationState:
 
     def _reload_modified_deck_async(self, deck_path: Path) -> None:
         try:
+            with self._lock:
+                old_deck_id = self.deck.deck_id if self.deck is not None else 0
             new_deck, swapped_from_cache = self._load_or_cached_deck(deck_path)
             if new_deck is None:
                 return
@@ -370,13 +412,16 @@ class PresentationState:
             if not installed and not swapped_from_cache:
                 new_deck.close()
                 return
-            if installed and self.on_change is not None and not self._closed:
-                logger.info(
-                    "Reloaded modified presentation deck %s (%d slides)",
-                    deck_path.name,
-                    new_deck.total_slides,
-                )
-                self.on_change()
+            if installed and not self._closed:
+                if self.on_deck_reloaded is not None and old_deck_id > 0:
+                    self.on_deck_reloaded(old_deck_id, new_deck.deck_id, new_deck.total_slides)
+                if self.on_change is not None:
+                    logger.info(
+                        "Reloaded modified presentation deck %s (%d slides)",
+                        deck_path.name,
+                        new_deck.total_slides,
+                    )
+                    self.on_change()
         finally:
             with self._lock:
                 self._reloading_deck = False
@@ -621,6 +666,9 @@ class PresentationState:
         with self._lock:
             self._closed = True
             self._pending_probe_window = None
+            if self._reload_timer is not None:
+                self._reload_timer.cancel()
+                self._reload_timer = None
             deck = self.deck
             self.deck = None
             cached_decks = [d for _mt, d in self._deck_cache.values()]

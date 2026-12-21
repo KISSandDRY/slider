@@ -74,6 +74,7 @@ STATIC_MIME_TYPES: dict[str, str] = {
     "admin_log_panel.js": "application/javascript; charset=utf-8",
     "admin_modals.js": "application/javascript; charset=utf-8",
     "favicon.svg": "image/svg+xml; charset=utf-8",
+    "sw.js": "application/javascript; charset=utf-8",
 }
 
 MAX_JSON_BODY_BYTES = 4096
@@ -437,6 +438,13 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             logger.debug("Client disconnected during log export (%s)", self.client_address[0])
 
+    def _is_trusted_proxy(self) -> bool:
+        proxies = self.server.state.config.trusted_proxies
+        if not proxies:
+            return False
+        peer = self.client_address[0]
+        return peer in proxies
+
     def is_same_origin(self) -> bool:
         sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
         if sec_fetch and sec_fetch not in ("same-origin", "none"):
@@ -445,8 +453,15 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         if not origin:
             return True
         host_hdr = (self.headers.get("Host") or "").strip()
-        parsed_origin = urlsplit(origin)
         expected_scheme = "https" if self.server.is_tls else "http"
+        if self._is_trusted_proxy():
+            fwd_proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+            if fwd_proto in ("http", "https"):
+                expected_scheme = fwd_proto
+            fwd_host = (self.headers.get("X-Forwarded-Host") or "").split(",")[0].strip()
+            if fwd_host:
+                host_hdr = fwd_host
+        parsed_origin = urlsplit(origin)
         return bool(
             host_hdr
             and parsed_origin.scheme.lower() == expected_scheme
@@ -471,8 +486,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self.send_header("ETag", etag)
             self.send_header("Content-Length", "0")
             self.send_header("Cache-Control", cache_control)
-            self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header("X-Content-Type-Options", "nosniff")
+            self._send_security_headers()
             self.end_headers()
         except (BrokenPipeError, ConnectionResetError, ssl.SSLError, OSError):
             self.close_connection = True
@@ -576,6 +590,44 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self.server.state.unregister_sse(sub)
             sub.close()
 
+    def _handle_misc_api_get(self, subpath: list[str], query: str, *, send_body: bool) -> bool:
+        if subpath == ["api", "annotations"]:
+            qs = parse_qs(query)
+            req_key = qs.get("slide_key", [""])[0].strip() or None
+            snap = self.server.state.get_annotations_snapshot(req_key)
+            snap["ok"] = True
+            self._send_json(HTTPStatus.OK, snap, send_body=send_body)
+            return True
+        if subpath == ["api", "monitors"]:
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "selected": self.server.state.selected_monitor,
+                    "monitors": self.server.state.list_monitors(),
+                },
+                send_body=send_body,
+            )
+            return True
+        if subpath == ["api", "clipboard"]:
+            client_ip = self.client_address[0]
+            cookie_hdr = self.headers.get("Cookie", "")
+            try:
+                text = self.server.state.read_host_clipboard(client_ip, cookie_hdr)
+            except PermissionError as exc:
+                self._send_json(
+                    HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)}, send_body=send_body
+                )
+                return True
+            except RuntimeError as exc:
+                self._send_json(
+                    HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": str(exc)}, send_body=send_body
+                )
+                return True
+            self._send_json(HTTPStatus.OK, {"ok": True, "text": text}, send_body=send_body)
+            return True
+        return False
+
     def _handle_api_get(self, subpath: list[str], query: str, *, send_body: bool) -> None:
         if subpath == ["api", "config"]:
             cookie_hdr = self.headers.get("Cookie", "")
@@ -624,16 +676,11 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self._handle_sse_events()
             return
 
-        if subpath == ["api", "annotations"]:
-            qs = parse_qs(query)
-            req_key = qs.get("slide_key", [""])[0].strip() or None
-            snap = self.server.state.get_annotations_snapshot(req_key)
-            snap["ok"] = True
-            self._send_json(HTTPStatus.OK, snap, send_body=send_body)
-            return
-
         if subpath in (["api", "rehearsal"], ["api", "rehearsal", "export"], ["api", "qa"]):
             self._handle_rehearsal_or_qa_get(subpath, query, send_body=send_body)
+            return
+
+        if self._handle_misc_api_get(subpath, query, send_body=send_body):
             return
 
         if subpath == ["api", "preview"]:
@@ -776,8 +823,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 self.send_header("Location", f"/{self.server.state.config.token}/")
                 self.send_header("Content-Length", "0")
                 self.send_header("Cache-Control", "no-store")
-                self.send_header("Referrer-Policy", "no-referrer")
-                self.send_header("X-Content-Type-Options", "nosniff")
+                self._send_security_headers()
                 self.end_headers()
                 return
             raw_html, gz_html = self.server.state.get_web_asset("index.html")
@@ -802,27 +848,11 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             return
 
         if len(subpath) == 2 and subpath[0] == "admin" and subpath[1] in STATIC_MIME_TYPES:
-            filename = subpath[1]
-            raw_asset, gz_asset = self.server.state.get_web_asset(filename)
-            self._send_bytes(
-                HTTPStatus.OK,
-                raw_asset,
-                STATIC_MIME_TYPES[filename],
-                send_body=send_body,
-                gzip_body=gz_asset,
-            )
+            self._send_static_asset(subpath[1], send_body=send_body)
             return
 
         if len(subpath) == 1 and subpath[0] in STATIC_MIME_TYPES:
-            filename = subpath[0]
-            raw_asset, gz_asset = self.server.state.get_web_asset(filename)
-            self._send_bytes(
-                HTTPStatus.OK,
-                raw_asset,
-                STATIC_MIME_TYPES[filename],
-                send_body=send_body,
-                gzip_body=gz_asset,
-            )
+            self._send_static_asset(subpath[0], send_body=send_body)
             return
 
         self._handle_api_get(subpath, parsed.query, send_body=send_body)
@@ -1216,6 +1246,30 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             return
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Unknown Q&A endpoint"})
 
+    def _send_static_asset(self, filename: str, *, send_body: bool) -> None:
+        etag = self.server.state.get_web_asset_etag(filename)
+        inm = self.headers.get("If-None-Match") or ""
+        cache_ctrl = "private, max-age=0, must-revalidate"
+        if etag and etag in inm:
+            self._send_not_modified(etag, cache_control=cache_ctrl)
+            return
+        raw_asset, gz_asset = self.server.state.get_web_asset(filename)
+        extra = (
+            {"Service-Worker-Allowed": f"/{self.server.state.config.token}/"}
+            if filename == "sw.js"
+            else None
+        )
+        self._send_bytes(
+            HTTPStatus.OK,
+            raw_asset,
+            STATIC_MIME_TYPES[filename],
+            send_body=send_body,
+            gzip_body=gz_asset,
+            cache_control=cache_ctrl,
+            etag=etag or None,
+            extra_headers=extra,
+        )
+
     def _handle_media_post(self, client_ip: str, user_agent: str) -> None:
         payload = self._read_json_body()
         if payload is None:
@@ -1233,6 +1287,38 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
             return
         self._send_json(HTTPStatus.OK, {"ok": True, "action": media_action})
+
+    def _handle_monitor_post(self) -> None:
+        payload = self._read_json_body()
+        if payload is None or not isinstance(payload.get("monitor"), str):
+            self._send_json(
+                HTTPStatus.BAD_REQUEST, {"ok": False, "error": 'Expected JSON {"monitor": str}'}
+            )
+            return
+        selected = self.server.state.set_target_monitor(str(payload["monitor"]))
+        self._send_json(HTTPStatus.OK, {"ok": True, "selected": selected})
+
+    def _handle_clipboard_post(self, client_ip: str) -> None:
+        payload = self._read_json_body()
+        if payload is None or not isinstance(payload.get("text"), str):
+            self._send_json(
+                HTTPStatus.BAD_REQUEST, {"ok": False, "error": 'Expected JSON {"text": str}'}
+            )
+            return
+        try:
+            self.server.state.write_host_clipboard(
+                str(payload["text"]), client_ip, self.headers.get("Cookie", "")
+            )
+        except PermissionError as exc:
+            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
+            return
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            return
+        except RuntimeError as exc:
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": str(exc)})
+            return
+        self._send_json(HTTPStatus.OK, {"ok": True})
 
     def _handle_trigger_post(self, subpath: list[str], client_ip: str, user_agent: str) -> None:
         action_id: str | None = None
@@ -1331,6 +1417,10 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self._handle_rehearsal_post()
         elif subpath == ["api", "media"]:
             self._handle_media_post(client_ip, user_agent)
+        elif subpath == ["api", "monitor"]:
+            self._handle_monitor_post()
+        elif subpath == ["api", "clipboard"]:
+            self._handle_clipboard_post(client_ip)
         else:
             self._handle_trigger_post(subpath, client_ip, user_agent)
 

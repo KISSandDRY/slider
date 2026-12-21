@@ -532,21 +532,147 @@ def _overlay_cursor_on_jpeg(jpeg_bytes: bytes, norm_x: float, norm_y: float) -> 
         return jpeg_bytes
 
 
+def _query_sway_monitors(
+    which: Callable[[str], str | None],
+    run: Callable[..., subprocess.CompletedProcess[str]],
+) -> list[tuple[str, str]]:
+    swaymsg = which("swaymsg")
+    if not swaymsg or not os.environ.get("SWAYSOCK"):
+        return []
+    import json as _json
+
+    try:
+        res = run(
+            [swaymsg, "-t", "get_outputs"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout:
+            return []
+        found: list[tuple[str, str]] = []
+        for out in _json.loads(res.stdout):
+            if isinstance(out, dict) and out.get("active"):
+                name = str(out.get("name") or "")
+                make = str(out.get("make") or "").strip()
+                rect = out.get("rect") or {}
+                dim = f"{rect.get('width', '?')}x{rect.get('height', '?')}"
+                found.append((name, f"{name} ({dim}{', ' + make if make else ''})"))
+        return found
+    except Exception:
+        return []
+
+
+def _query_hyprland_monitors(
+    which: Callable[[str], str | None],
+    run: Callable[..., subprocess.CompletedProcess[str]],
+) -> list[tuple[str, str]]:
+    hyprctl = which("hyprctl")
+    if not hyprctl or not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return []
+    import json as _json
+
+    try:
+        res = run(
+            [hyprctl, "monitors", "-j"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout:
+            return []
+        return [
+            (str(out["name"]), f"{out['name']} ({out.get('width', '?')}x{out.get('height', '?')})")
+            for out in _json.loads(res.stdout)
+            if isinstance(out, dict) and out.get("name")
+        ]
+    except Exception:
+        return []
+
+
+def _query_xrandr_monitors(
+    which: Callable[[str], str | None],
+    run: Callable[..., subprocess.CompletedProcess[str]],
+) -> list[tuple[str, str]]:
+    xrandr = which("xrandr")
+    if not xrandr or not os.environ.get("DISPLAY"):
+        return []
+    try:
+        res = run(
+            [xrandr, "--listactivemonitors"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if res.returncode != 0:
+            return []
+        out: list[tuple[str, str]] = []
+        for line in res.stdout.splitlines()[1:]:
+            parts = line.split()
+            if len(parts) >= 4:
+                out.append((parts[-1], f"{parts[-1]} ({parts[2]})"))
+        return out
+    except Exception:
+        return []
+
+
+def list_available_monitors(
+    *,
+    platform: str | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+    run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> list[dict[str, str]]:
+    """Enumerate active display monitors for explicit preview/overlay targeting."""
+    plat = platform if platform is not None else sys.platform
+    monitors: list[dict[str, str]] = [{"id": "auto", "label": "Auto (Active / Primary)"}]
+    seen: set[str] = {"auto"}
+
+    def _add(mon_id: str, label: str) -> None:
+        clean_id = mon_id.strip()
+        if clean_id and clean_id not in seen:
+            seen.add(clean_id)
+            monitors.append({"id": clean_id, "label": label.strip() or clean_id})
+
+    if plat.startswith("linux"):
+        for query_fn in (_query_sway_monitors, _query_hyprland_monitors, _query_xrandr_monitors):
+            entries = query_fn(which, run)
+            if entries:
+                for mon_id, label in entries:
+                    _add(mon_id, label)
+                break
+    elif plat == "win32":
+        _add("primary", "Primary Monitor")
+    return monitors
+
+
 def _capture_wayland_preview(
     grim: str,
     window: WindowInfo,
     *,
     full_screen: bool,
     include_cursor: bool,
+    target_monitor: str = "auto",
     run: Callable[..., subprocess.CompletedProcess[bytes]],
 ) -> tuple[bytes, str] | None:
+    chosen_output = (
+        target_monitor
+        if (target_monitor and target_monitor not in ("auto", "primary"))
+        else window.output_name
+    )
+
     def _build_cmd(*, with_output: bool) -> list[str]:
         cmd = [grim, "-s", "0.65", "-t", "jpeg", "-q", "80"]
         if include_cursor:
             cmd.append("-c")
         if full_screen:
-            if with_output and window.output_name:
-                cmd.extend(["-o", window.output_name])
+            if with_output and chosen_output:
+                cmd.extend(["-o", chosen_output])
         elif window.rect is not None:
             x, y, w, h = window.rect
             if w > 20 and h > 20:
@@ -564,7 +690,7 @@ def _capture_wayland_preview(
         )
         if res.returncode == 0 and res.stdout:
             return res.stdout, "image/jpeg"
-        if full_screen and window.output_name:
+        if full_screen and chosen_output:
             fallback = run(
                 _build_cmd(with_output=False),
                 stdin=subprocess.DEVNULL,
@@ -584,6 +710,7 @@ def capture_window_preview(
     *,
     full_screen: bool = False,
     include_cursor: bool = False,
+    target_monitor: str = "auto",
     platform: str | None = None,
     which: Callable[[str], str | None] = shutil.which,
     run: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
@@ -637,6 +764,7 @@ def capture_window_preview(
                 window,
                 full_screen=full_screen,
                 include_cursor=include_cursor,
+                target_monitor=target_monitor,
                 run=run,
             )
 
@@ -947,6 +1075,15 @@ class PreviewCache:
         self._dirty = True
         self._latest: PreviewFrame | None = None
         self._last_forced_at = 0.0
+        self.target_monitor: str = "auto"
+
+    def set_target_monitor(self, monitor_id: str) -> str:
+        clean = (monitor_id or "auto").strip()[:64] or "auto"
+        with self._lock:
+            self.target_monitor = clean
+            self._version += 1
+            self._dirty = True
+            return self.target_monitor
 
     def _capture(
         self,
@@ -957,10 +1094,13 @@ class PreviewCache:
     ) -> tuple[bytes, str] | None:
         if self._custom_capturer is not None:
             return self._custom_capturer(window)
+        with self._lock:
+            mon = self.target_monitor
         return capture_window_preview(
             window,
             full_screen=full_screen,
             include_cursor=include_cursor,
+            target_monitor=mon,
         )
 
     @property

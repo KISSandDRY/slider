@@ -90,9 +90,11 @@ class ScreenOverlayController:
         *,
         enabled: bool = True,
         backend_factory: Callable[[], tuple[OverlayBackend | None, str]] | None = None,
+        on_status_change: Callable[[], None] | None = None,
     ) -> None:
         self._enabled = bool(enabled)
         self._backend_factory = backend_factory or _create_default_backend
+        self._on_status_change = on_status_change
         self._lock = threading.Lock()
         self._wakeup = threading.Event()
         self._stop_event = threading.Event()
@@ -187,6 +189,8 @@ class ScreenOverlayController:
                 logger.info(
                     "Native desktop overlay unavailable (%s); continuing with browser canvas.", name
                 )
+                if self._on_status_change is not None:
+                    self._on_status_change()
                 return None
             backend.start()
         except Exception as exc:
@@ -194,6 +198,8 @@ class ScreenOverlayController:
                 self._backend_name = "unavailable"
                 self._failed = True
             logger.warning("Could not start desktop annotation overlay: %s", exc)
+            if self._on_status_change is not None:
+                self._on_status_change()
             return None
 
         with self._lock:
@@ -254,8 +260,18 @@ class ScreenOverlayController:
                                 {"strokes": self._last_snapshot_strokes, "laser": laser_data}
                             )
                     last_push = time.monotonic()
+                    child_proc = getattr(backend, "_proc", None)
+                    if child_proc is not None and child_proc.poll() is not None:
+                        raise RuntimeError("Desktop overlay subprocess exited unexpectedly")
                 except Exception as exc:
-                    logger.debug("Desktop overlay frame push failed: %s", exc)
+                    logger.warning(
+                        "Desktop overlay frame push failed (%s); falling back to browser canvas.", exc
+                    )
+                    with self._lock:
+                        self._failed = True
+                    if self._on_status_change is not None:
+                        self._on_status_change()
+                    break
         finally:
             self._shutdown_backend()
 

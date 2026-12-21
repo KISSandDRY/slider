@@ -115,6 +115,8 @@ def handle_admin_get(
                 "ok": True,
                 "url": invite_url,
                 "mdns_url": state.mdns_url,
+                "tls_sha256": state.tls_sha256,
+                "is_tls": bool(handler.server.is_tls),
                 "qr_svg": qr_svg,
                 "lock_ip": state.config.lock_ip,
                 "hotspot": state.hotspot_info,
@@ -500,6 +502,24 @@ def _post_simple_admin_route(
             error_hint='Expected JSON {"enabled": bool}',
             apply_fn=lambda v: state.set_client_paint_enabled(bool(v)),
             result_key="client_paint_enabled",
+        )
+    elif key == ("clipboard", "toggle"):
+        _post_bool_or_str_setting(
+            handler,
+            field="enabled",
+            field_type=bool,
+            error_hint='Expected JSON {"enabled": bool}',
+            apply_fn=lambda v: state.set_clipboard_enabled(bool(v)),
+            result_key="clipboard_enabled",
+        )
+    elif key == ("monitor",):
+        _post_bool_or_str_setting(
+            handler,
+            field="monitor",
+            field_type=str,
+            error_hint='Expected JSON {"monitor": str}',
+            apply_fn=lambda v: state.set_target_monitor(str(v)),
+            result_key="selected_monitor",
         )
     elif key == ("mode",):
         _post_bool_or_str_setting(

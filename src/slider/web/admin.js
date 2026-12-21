@@ -67,6 +67,7 @@ export function createAdminController({
   const adminQaToggleBtn = document.getElementById("admin-qa-toggle");
   const adminQaModToggleBtn = document.getElementById("admin-qa-mod-toggle");
   const adminPaintToggleBtn = document.getElementById("admin-paint-toggle");
+  const adminClipboardToggleBtn = document.getElementById("admin-clipboard-toggle");
   const adminClearAllPaintsBtn = document.getElementById("admin-clear-all-paints-btn");
   const adminQaPendingSection = document.getElementById("admin-qa-pending-section");
   const adminQaPendingTitle = document.getElementById("admin-qa-pending-title");
@@ -97,6 +98,7 @@ export function createAdminController({
   let currentQaEnabled = false;
   let currentQaModEnabled = false;
   let currentClientPaintEnabled = false;
+  let currentClipboardEnabled = false;
   let lastPendingQaSig = "";
   let trustStoreEnabled = true;
   let cachedTrustedDevices = [];
@@ -297,6 +299,7 @@ export function createAdminController({
     currentQaEnabled = Boolean(data.qa && data.qa.enabled);
     currentQaModEnabled = Boolean(data.qa && data.qa.moderation_required);
     currentClientPaintEnabled = Boolean(data.client_paint_enabled);
+    currentClipboardEnabled = Boolean(data.clipboard_enabled);
     if (adminRehearsalToggleBtn) {
       adminRehearsalToggleBtn.textContent = currentRehearsalEnabled ? "Rehearsal: On" : "Rehearsal: Off";
       adminRehearsalToggleBtn.classList.toggle("primary", currentRehearsalEnabled);
@@ -323,6 +326,11 @@ export function createAdminController({
       adminPaintToggleBtn.textContent = currentClientPaintEnabled ? "Client Paint: On" : "Client Paint: Off";
       adminPaintToggleBtn.classList.toggle("primary", currentClientPaintEnabled);
       adminPaintToggleBtn.setAttribute("aria-pressed", String(currentClientPaintEnabled));
+    }
+    if (adminClipboardToggleBtn) {
+      adminClipboardToggleBtn.textContent = currentClipboardEnabled ? "Clipboard: On" : "Clipboard: Off";
+      adminClipboardToggleBtn.classList.toggle("primary", currentClipboardEnabled);
+      adminClipboardToggleBtn.setAttribute("aria-pressed", String(currentClipboardEnabled));
     }
     renderAdminPendingQa(data.qa);
 
@@ -644,6 +652,18 @@ export function createAdminController({
         { enabled: next },
         next ? "Client slide drawing enabled" : "Client slide drawing disabled",
         adminPaintToggleBtn
+      );
+    });
+  }
+
+  if (adminClipboardToggleBtn) {
+    adminClipboardToggleBtn.addEventListener("click", () => {
+      const next = !currentClipboardEnabled;
+      postAdmin(
+        "clipboard/toggle",
+        { enabled: next },
+        next ? "Host clipboard sync enabled" : "Host clipboard sync disabled",
+        adminClipboardToggleBtn
       );
     });
   }

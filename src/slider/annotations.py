@@ -353,6 +353,34 @@ class AnnotationState:
                 self._strokes_version += 1
         return removed
 
+    def migrate_deck_strokes(self, old_deck_id: int, new_deck_id: int, max_slides: int) -> int:
+        """Preserve valid-slide strokes across same-file deck hot-reloads and drop out-of-range ones."""
+        if old_deck_id <= 0 or new_deck_id <= 0 or old_deck_id == new_deck_id:
+            return self.prune_invalid_slides(str(max(0, new_deck_id)), max_slides)
+        old_prefix = f"{old_deck_id}:"
+        migrated = 0
+        with self._lock:
+            for key in list(self._slides):
+                if not key.startswith(old_prefix):
+                    continue
+                tail = key[len(old_prefix) :]
+                strokes = self._slides.pop(key, [])
+                if tail.isdigit() and 1 <= int(tail) <= max_slides:
+                    new_key = f"{new_deck_id}:{int(tail)}"
+                    self._slides[new_key] = strokes
+                    migrated += len(strokes)
+                else:
+                    dropped_pts = sum(len(s["points"]) for s in strokes)
+                    self._total_points = max(0, self._total_points - dropped_pts)
+            if self._active_slide_key.startswith(old_prefix):
+                tail = self._active_slide_key[len(old_prefix) :]
+                if tail.isdigit():
+                    clamped = max(1, min(int(tail), max(1, max_slides)))
+                    self._active_slide_key = f"{new_deck_id}:{clamped}"
+            self._version += 1
+            self._strokes_version += 1
+        return migrated
+
     def clear_slide(self, slide_key: str | None = None) -> bool:
         """Clear all strokes on *slide_key* while preserving other slides' ink."""
         with self._lock:

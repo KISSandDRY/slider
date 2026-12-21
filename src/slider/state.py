@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 import gzip
+import hashlib
 from importlib import resources
 import ipaddress
 import logging
@@ -26,7 +27,12 @@ from .admin_policy import (
     _record_window_failure,
 )
 from .annotations import AnnotationState, make_slide_key
-from .backends.base import BackendError, InputBackend
+from .backends.base import (
+    BackendError,
+    InputBackend,
+    copy_text_to_clipboard,
+    read_text_from_clipboard,
+)
 from .client_access import ClientAccessManager
 from .client_info import ClientResolver
 from .config import (
@@ -45,7 +51,7 @@ from .overlay import ScreenOverlayController
 from .pointer_worker import PointerCoalescer
 from .presence import HTTP_PRESENCE_TTL_S, PresenceHub
 from .presentation import PresentationState
-from .preview import PreviewCache, PreviewFrame
+from .preview import PreviewCache, PreviewFrame, list_available_monitors
 from .qa import QaInbox
 from .rehearsal import RehearsalTracker
 from .trust_store import TrustStore
@@ -62,6 +68,8 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
+
+PROTOCOL_VERSION = 2
 
 WEB_ASSET_FILES: tuple[str, ...] = (
     "index.html",
@@ -85,6 +93,7 @@ WEB_ASSET_FILES: tuple[str, ...] = (
     "admin_log_panel.js",
     "admin_modals.js",
     "favicon.svg",
+    "sw.js",
 )
 
 
@@ -167,8 +176,10 @@ class ServerState:
     _laser_owner_ip: str | None = field(default=None, init=False)
     client_paint_enabled: bool = field(default=False, init=False)
     clipboard_enabled: bool = field(default=False, init=False)
+    selected_monitor: str = field(default="auto", init=False)
     _assets: dict[str, bytes] = field(init=False)
     _assets_gz: dict[str, bytes] = field(init=False)
+    _asset_etags: dict[str, str] = field(init=False)
     admin_policy: AdminAuthPolicy = field(init=False)
     presence: PresenceHub = field(init=False)
     access: ClientAccessManager = field(init=False)
@@ -189,7 +200,10 @@ class ServerState:
         if self.preview_cache is None:
             self.preview_cache = PreviewCache(enabled=self.config.enable_preview)
         if self.overlay is None:
-            self.overlay = ScreenOverlayController(enabled=self.config.enable_overlay)
+            self.overlay = ScreenOverlayController(
+                enabled=self.config.enable_overlay,
+                on_status_change=lambda: self.notify_state_changed(invalidate_preview=False),
+            )
         self.rehearsal = RehearsalTracker(
             enabled=bool(self.config.rehearsal_mode),
             target_minutes=self.config.target_minutes,
@@ -204,6 +218,10 @@ class ServerState:
         self._assets = {name: _load_web_asset(name) for name in WEB_ASSET_FILES}
         self._assets_gz = {
             name: gzip.compress(raw, compresslevel=6) for name, raw in self._assets.items()
+        }
+        self._asset_etags = {
+            name: f'"slider-{__version__}-{hashlib.sha256(raw).hexdigest()[:10]}"'
+            for name, raw in self._assets.items()
         }
         self.admin_policy = AdminAuthPolicy(
             config=self.config,
@@ -242,6 +260,7 @@ class ServerState:
             on_slide_observed=self._on_slide_observed,
         )
         self.presentation.on_change = self.watcher.on_presentation_async_update
+        self.presentation.on_deck_reloaded = self._on_deck_reloaded
         self.pointer = PointerCoalescer(
             backend=self.backend,
             client_resolver=self.client_resolver,
@@ -340,6 +359,18 @@ class ServerState:
     def get_web_asset(self, filename: str) -> tuple[bytes, bytes]:
         return self._assets[filename], self._assets_gz[filename]
 
+    def get_web_asset_etag(self, filename: str) -> str:
+        return self._asset_etags.get(filename, "")
+
+    def _on_deck_reloaded(self, old_deck_id: int, new_deck_id: int, max_slides: int) -> None:
+        """Preserve valid-slide ink strokes when a presentation file hot-reloads on disk."""
+        migrated = self.annotations.migrate_deck_strokes(old_deck_id, new_deck_id, max_slides)
+        if migrated > 0:
+            snap = self.annotations.snapshot()
+            if self.overlay is not None and self.overlay.can_render:
+                self.overlay.push_snapshot(snap)
+            self.event_bus.publish("annotation", snap)
+
     def get_public_config(self, *, client_ip: str = "", is_admin: bool | None = None) -> dict[str, Any]:
         """Serialize UI-facing configuration atomically from the active ``_ModeSnapshot``."""
         snap = self._mode_snapshot
@@ -350,6 +381,9 @@ class ServerState:
         payload["pointer_mode"] = snap.pointer_mode
         payload["actions"] = [action.to_public_dict() for action in snap.actions]
         payload["swipe"] = {"left": snap.swipe_left_action, "right": snap.swipe_right_action}
+        payload["protocol_version"] = PROTOCOL_VERSION
+        payload["epoch"] = self.boot_epoch
+        payload["selected_monitor"] = self.selected_monitor
         return payload
 
     def can_visual_sync(
@@ -508,6 +542,46 @@ class ServerState:
         logger.info("Client painting %s by admin", "enabled" if enabled else "disabled")
         self.notify_state_changed(invalidate_preview=False)
         return self.client_paint_enabled
+
+    def set_clipboard_enabled(self, enabled: bool) -> bool:
+        self.clipboard_enabled = bool(enabled)
+        self.config.clipboard_enabled = self.clipboard_enabled
+        logger.info("Host clipboard sync %s by admin", "enabled" if enabled else "disabled")
+        self.notify_state_changed(invalidate_preview=False)
+        return self.clipboard_enabled
+
+    def read_host_clipboard(self, client_ip: str, cookie_header: str = "") -> str:
+        if not self.clipboard_enabled:
+            raise PermissionError("Clipboard sync is disabled on this server.")
+        if self.is_client_muted(client_ip, cookie_header):
+            raise PermissionError("Clipboard sync is unavailable for muted/viewer clients.")
+        text = read_text_from_clipboard()
+        if text is None:
+            raise RuntimeError("Host clipboard utility unavailable.")
+        return text
+
+    def write_host_clipboard(self, text: str, client_ip: str, cookie_header: str = "") -> None:
+        if not self.clipboard_enabled:
+            raise PermissionError("Clipboard sync is disabled on this server.")
+        if self.is_client_muted(client_ip, cookie_header):
+            raise PermissionError("Clipboard sync is unavailable for muted/viewer clients.")
+        if not isinstance(text, str) or len(text) > 4096:
+            raise ValueError("Clipboard text must be a string up to 4096 characters.")
+        if not copy_text_to_clipboard(text):
+            raise RuntimeError("Host clipboard utility unavailable.")
+        self.client_resolver.touch_fast(client_ip, action_id="clipboard:write")
+
+    def list_monitors(self) -> list[dict[str, str]]:
+        return list_available_monitors()
+
+    def set_target_monitor(self, monitor_id: str) -> str:
+        clean = (monitor_id or "auto").strip()[:64] or "auto"
+        self.selected_monitor = clean
+        if self.preview_cache is not None:
+            self.preview_cache.set_target_monitor(clean)
+        logger.info("Target display monitor set to %s", clean)
+        self.notify_state_changed(invalidate_preview=True, delay_preview_s=0.05)
+        return clean
 
     def set_client_viewer(self, target_ip: str, is_viewer: bool) -> None:
         self.access.set_client_viewer(target_ip, is_viewer)
@@ -1157,10 +1231,17 @@ class ServerState:
                 "window": window.to_public_dict(),
             }
         payload["mode"] = snap.mode
+        payload["protocol_version"] = PROTOCOL_VERSION
         payload["seq"] = self.event_bus.version
         payload["epoch"] = self.boot_epoch
         payload["state_version"] = self.event_bus.version
         payload["preview_version"] = self.preview_cache.version if self.preview_cache else 0
+        payload["selected_monitor"] = self.selected_monitor
+        payload["overlay_status"] = (
+            self.overlay.status_dict()
+            if self.overlay is not None
+            else {"enabled": False, "active": False, "backend": "disabled", "failed": False}
+        )
         payload["annotation_slide_key"] = self.annotations.active_slide_key
         payload["rehearsal"] = self.get_rehearsal_snapshot()
         qa_snap = self.qa.snapshot()

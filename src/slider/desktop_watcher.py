@@ -395,7 +395,12 @@ class DesktopWatcher:
         matched = bool(
             is_presenting and self._presentation and self._presentation.matches_active_window(win)
         )
-        if matched and self.can_visual_sync(win, allow_blacked=True):
+        if (
+            matched
+            and self._presentation is not None
+            and not self._presentation.is_blacked
+            and self.can_visual_sync(win, allow_blacked=False)
+        ):
             self.resync_slide_from_capture(win)
         self.notify_state_changed(
             invalidate_preview=self.should_invalidate_preview(win, use_deck_thumb=matched),
