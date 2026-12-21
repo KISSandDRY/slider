@@ -917,7 +917,71 @@
   width: 44px;
   height: 4px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.34);
+  background: var(--border);
+}
+
+.laser-tuning-bar {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.laser-colors {
+  display: inline-flex;
+  gap: 6px;
+}
+
+.qa-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.qa-tag-bar {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.qa-card-tags {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.qa-tag-pill {
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border: 1px solid var(--accent-border);
+}
+
+.rehearsal-pill.is-wrapup {
+  border-color: rgba(245, 158, 11, 0.75);
+  color: var(--warn);
+  animation: sliderWrapPulse 1.4s ease-in-out infinite;
+}
+
+.rehearsal-pill.is-overtime {
+  border-color: rgba(239, 68, 68, 0.8);
+  color: var(--err);
+  animation: sliderWrapPulse 1s ease-in-out infinite;
+}
+
+@keyframes sliderWrapPulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.62; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rehearsal-pill.is-wrapup,
+  .rehearsal-pill.is-overtime {
+    animation: none;
+  }
 }
 
 @media (pointer: coarse) {

@@ -359,6 +359,78 @@ export function createPointerController({
       });
   }
 
+  const laserColorsEl = document.getElementById("laser-colors");
+  const laserSizesEl = document.getElementById("laser-sizes");
+  const laserTrailBtn = document.getElementById("laser-trail-btn");
+
+  let laserColor = safeStorageGet(localStorage, "slider_laser_color") || "#ef4444";
+  let laserSize = Number.parseFloat(safeStorageGet(localStorage, "slider_laser_size") || "1.0");
+  if (!Number.isFinite(laserSize) || laserSize < 0.5 || laserSize > 2.2) laserSize = 1.0;
+  let laserTrailMs = Number.parseInt(safeStorageGet(localStorage, "slider_laser_trail_ms") || "350", 10);
+  if (!Number.isFinite(laserTrailMs) || laserTrailMs < 0) laserTrailMs = 350;
+
+  function syncLaserTuningUi() {
+    if (laserColorsEl) {
+      for (const sw of laserColorsEl.querySelectorAll("[data-laser-color]")) {
+        const col = sw.getAttribute("data-laser-color");
+        sw.style.backgroundColor = col;
+        const active = col === laserColor;
+        sw.classList.toggle("active", active);
+        sw.setAttribute("aria-pressed", String(active));
+      }
+    }
+    if (laserSizesEl) {
+      for (const btn of laserSizesEl.querySelectorAll("[data-laser-size]")) {
+        const sz = Number.parseFloat(btn.getAttribute("data-laser-size") || "1");
+        const active = Math.abs(sz - laserSize) < 0.05;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-pressed", String(active));
+      }
+    }
+    if (laserTrailBtn) {
+      const on = laserTrailMs > 0;
+      laserTrailBtn.textContent = on ? "Trail: On" : "Trail: Off";
+      laserTrailBtn.classList.toggle("primary", on);
+      laserTrailBtn.setAttribute("aria-pressed", String(on));
+    }
+    if (laserReticle) {
+      const px = Math.round(28 * laserSize);
+      laserReticle.style.width = `${px}px`;
+      laserReticle.style.height = `${px}px`;
+      laserReticle.style.margin = `${-px / 2}px 0 0 ${-px / 2}px`;
+      laserReticle.style.background = `radial-gradient(circle, #fff5f5 0%, ${laserColor} 38%, rgba(239,68,68,0) 78%)`;
+    }
+  }
+  syncLaserTuningUi();
+  if (laserColorsEl) {
+    laserColorsEl.addEventListener("click", (e) => {
+      const sw = e.target && e.target.closest ? e.target.closest("[data-laser-color]") : null;
+      if (!sw) return;
+      laserColor = sw.getAttribute("data-laser-color") || "#ef4444";
+      safeStorageSet(localStorage, "slider_laser_color", laserColor);
+      syncLaserTuningUi();
+    });
+  }
+  if (laserSizesEl) {
+    laserSizesEl.addEventListener("click", (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest("[data-laser-size]") : null;
+      if (!btn) return;
+      const val = Number.parseFloat(btn.getAttribute("data-laser-size") || "1.0");
+      if (Number.isFinite(val)) {
+        laserSize = val;
+        safeStorageSet(localStorage, "slider_laser_size", String(val));
+        syncLaserTuningUi();
+      }
+    });
+  }
+  if (laserTrailBtn) {
+    laserTrailBtn.addEventListener("click", () => {
+      laserTrailMs = laserTrailMs > 0 ? 0 : 350;
+      safeStorageSet(localStorage, "slider_laser_trail_ms", String(laserTrailMs));
+      syncLaserTuningUi();
+    });
+  }
+
   function sendVisualLaser(active, { force = false } = {}) {
     const nextActive = Boolean(active);
     visualLaserActive = nextActive;
@@ -379,7 +451,9 @@ export function createPointerController({
       active: nextActive,
       x: Number(laserX.toFixed(5)),
       y: Number(laserY.toFixed(5)),
-      color: "#ef4444",
+      color: laserColor,
+      size: laserSize,
+      trail_ms: laserTrailMs,
     };
     if (isWsOpen() && sendWs(msg)) {
       return;
@@ -390,6 +464,8 @@ export function createPointerController({
       x: msg.x,
       y: msg.y,
       color: msg.color,
+      size: msg.size,
+      trail_ms: msg.trail_ms,
       fast: true,
     });
   }

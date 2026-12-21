@@ -22,6 +22,13 @@
       <h1 id="remote-title">Remote</h1>
     </div>
     <div class="topbar-actions">
+      <button id="net-pill" class="text-pill net-pill" type="button" title="LAN transport & latency diagnostics" hidden>
+        <span id="net-pill-text">WS</span>
+      </button>
+      <button id="handoff-pill" class="text-pill handoff-pill" type="button" title="Presenter Handoff & Stage Queue" hidden>
+        <span aria-hidden="true">🎤</span>
+        <span id="handoff-pill-text">Stage</span>
+      </button>
       <button id="rehearsal-pill" class="text-pill rehearsal-pill" type="button" title="Rehearsal pacing analytics" hidden>
         <span class="rehearsal-dot" aria-hidden="true"></span>
         <span id="rehearsal-pill-text">00:00</span>
@@ -54,6 +61,55 @@
   <div id="muted-banner" class="muted-banner" role="status" hidden>
     View-only mode — input muted by admin
   </div>
+
+  <div id="handoff-banner" class="handoff-banner" role="status" hidden>
+    <span id="handoff-banner-text"></span>
+    <div id="handoff-banner-actions" class="handoff-banner-actions"></div>
+  </div>
+
+  <div id="reactions-bar" class="reactions-bar" role="region" aria-label="Audience reactions" hidden>
+    <button class="reaction-btn" type="button" data-reaction="thumbs_up" title="Agree / Good">👍 <span class="reaction-count" data-reaction-count="thumbs_up">0</span></button>
+    <button class="reaction-btn" type="button" data-reaction="question" title="Question / Confused">❓ <span class="reaction-count" data-reaction-count="question">0</span></button>
+    <button class="reaction-btn" type="button" data-reaction="speed_up" title="Speed up">⏩ <span class="reaction-count" data-reaction-count="speed_up">0</span></button>
+    <button class="reaction-btn" type="button" data-reaction="slow_down" title="Slow down">🐢 <span class="reaction-count" data-reaction-count="slow_down">0</span></button>
+  </div>
+
+  <section id="confidence-view" class="confidence-view" hidden>
+    <div class="confidence-header">
+      <div class="confidence-clock-wrap">
+        <div id="confidence-clock" class="confidence-clock">00:00</div>
+        <span id="confidence-clock-badge" class="confidence-clock-badge" hidden>Wrap up soon!</span>
+      </div>
+      <div id="confidence-next-speaker" class="confidence-next-speaker" hidden></div>
+    </div>
+    <div class="confidence-grid">
+      <div class="confidence-card">
+        <div class="stage-pane-header"><span>Current Slide</span><span id="confidence-slide-badge" class="notes-slide-badge">Slide 1</span></div>
+        <div class="confidence-frame"><img id="confidence-cur-img" class="confidence-img" alt="Current slide"></div>
+      </div>
+      <div class="confidence-card">
+        <div class="stage-pane-header"><span>Next Slide</span><span id="confidence-next-badge" class="notes-slide-badge">Slide 2</span></div>
+        <div class="confidence-frame"><img id="confidence-next-img" class="confidence-img" alt="Next slide" hidden><div id="confidence-next-empty" class="preview-empty" hidden>End of deck</div></div>
+      </div>
+    </div>
+    <div class="confidence-notes-card">
+      <div class="stage-pane-header"><span data-i18n="notes">Notes</span></div>
+      <div id="confidence-notes-body" class="speaker-notes-body rtl-auto is-empty">No speaker notes on this slide.</div>
+    </div>
+  </section>
+
+  <section id="captions-view" class="captions-view" hidden>
+    <div class="stage-pane-header">
+      <span data-i18n="captions_notes">Captions &amp; Notes</span>
+      <div class="notes-readability-bar">
+        <button id="captions-font-dec" class="mini-btn" type="button">A−</button>
+        <button id="captions-font-inc" class="mini-btn" type="button">A+</button>
+        <button id="captions-oled-btn" class="mini-btn" type="button" aria-pressed="false">OLED</button>
+        <span id="captions-slide-badge" class="notes-slide-badge">Slide 1</span>
+      </div>
+    </div>
+    <div id="captions-notes-body" class="speaker-notes-body captions-body rtl-auto is-empty">No speaker notes on this slide.</div>
+  </section>
 
   <section id="presenter-bar" class="presenter-bar" hidden>
     <div class="window-meta">
@@ -229,12 +285,24 @@
         <h2 id="laser-modal-title">Laser Pointer</h2>
         <button class="modal-close" type="button" data-close="laser-modal" aria-label="Close">✕</button>
       </div>
-      <div class="pointer-settings">
+      <div class="pointer-settings laser-tuning-bar">
         <label class="speed-bar">
           <span>Speed</span>
           <input id="laser-speed" type="range" min="0.5" max="3.0" step="0.25" value="1.5">
           <span id="laser-speed-val">1.5x</span>
         </label>
+        <div id="laser-colors" class="annotate-colors laser-colors" role="group" aria-label="Laser color">
+          <button class="color-swatch active" type="button" aria-pressed="true" aria-label="Red laser" data-laser-color="#ef4444"></button>
+          <button class="color-swatch" type="button" aria-pressed="false" aria-label="Green laser" data-laser-color="#22c55e"></button>
+          <button class="color-swatch" type="button" aria-pressed="false" aria-label="Cyan laser" data-laser-color="#38bdf8"></button>
+          <button class="color-swatch" type="button" aria-pressed="false" aria-label="Amber laser" data-laser-color="#facc15"></button>
+        </div>
+        <div id="laser-sizes" class="segmented" role="group" aria-label="Laser size">
+          <button class="seg-btn" type="button" aria-pressed="false" data-laser-size="0.7">S</button>
+          <button class="seg-btn active" type="button" aria-pressed="true" data-laser-size="1.0">M</button>
+          <button class="seg-btn" type="button" aria-pressed="false" data-laser-size="1.5">L</button>
+        </div>
+        <button id="laser-trail-btn" class="mini-btn primary" type="button" aria-pressed="true" title="Toggle fade trail">Trail: On</button>
       </div>
       <div id="laser-surface" class="pointer-surface laser-surface">
         <span id="laser-reticle" class="laser-reticle" aria-hidden="true" hidden></span>
@@ -320,10 +388,16 @@
           <span>Target (min)</span>
           <input id="rehearsal-target-input" type="number" min="0.5" max="360" step="0.5" placeholder="e.g. 15">
         </label>
+        <label class="field-group">
+          <span>Slide warn (s)</span>
+          <input id="rehearsal-warn-input" type="number" min="10" max="3600" step="10" placeholder="e.g. 90">
+        </label>
         <button id="rehearsal-target-btn" class="mini-btn" type="button">Set</button>
+        <button id="rehearsal-freeze-qa-btn" class="mini-btn" type="button" aria-pressed="false" title="Pause talk timer while Q&A is active">Freeze in Q&amp;A: Off</button>
         <a id="rehearsal-export-csv" class="mini-btn admin-nav-link" href="api/rehearsal/export?format=csv" download="slider-rehearsal.csv">CSV</a>
         <a id="rehearsal-export-json" class="mini-btn admin-nav-link" href="api/rehearsal/export?format=json" download="slider-rehearsal.json">JSON</a>
       </div>
+      <div id="rehearsal-wrapup-banner" class="overlay-warn-banner" role="status" hidden>Wrap up soon!</div>
       <div id="rehearsal-summary" class="rehearsal-summary"></div>
       <div id="rehearsal-bars" class="rehearsal-bars"></div>
     </div>
@@ -345,13 +419,21 @@
         </div>
       </div>
       <form id="qa-form" class="qa-form">
-        <textarea id="qa-text-input" class="kbd-input qa-textarea" rows="2" maxlength="1024" placeholder="Ask the presenter a question…" aria-label="Question text" required></textarea>
+        <textarea id="qa-text-input" class="kbd-input qa-textarea rtl-auto" dir="auto" rows="2" maxlength="1024" placeholder="Ask a question… (use #topic tags)" aria-label="Question text" required></textarea>
         <div class="qa-form-row">
           <span id="qa-identity-pill" class="qa-identity-pill" hidden></span>
           <span id="qa-char-count" class="qa-char-count" aria-live="polite">0 / 1024</span>
-          <button id="qa-submit-btn" class="mini-btn primary" type="submit">Send</button>
+          <button id="qa-submit-btn" class="mini-btn primary" type="submit" data-i18n="send">Send</button>
         </div>
       </form>
+      <div class="qa-toolbar">
+        <div id="qa-sort-seg" class="segmented" role="group" aria-label="Sort questions">
+          <button class="seg-btn active" type="button" aria-pressed="true" data-qa-sort="votes" data-i18n="sort_votes">Top Voted</button>
+          <button class="seg-btn" type="button" aria-pressed="false" data-qa-sort="newest" data-i18n="sort_newest">Newest</button>
+        </div>
+        <button id="qa-anon-mod-btn" class="mini-btn" type="button" aria-pressed="false" hidden data-i18n="anonymous_mods">Anon to Mods: Off</button>
+      </div>
+      <div id="qa-tag-bar" class="qa-tag-bar" hidden></div>
       <div id="qa-participants-bar" class="qa-participants-bar" hidden></div>
       <div id="qa-list" class="qa-list"></div>
     </div>
@@ -418,8 +500,13 @@
               <button id="admin-rehearsal-toggle" class="mini-btn" type="button" aria-pressed="false">Rehearsal: Off</button>
               <button id="admin-qa-toggle" class="mini-btn" type="button" aria-pressed="false">Live Q&amp;A: Off</button>
               <button id="admin-qa-mod-toggle" class="mini-btn" type="button" aria-pressed="false">Q&amp;A Approval: Off</button>
+              <button id="admin-reactions-toggle" class="mini-btn" type="button" aria-pressed="true">Reactions: On</button>
               <button id="admin-paint-toggle" class="mini-btn" type="button" aria-pressed="false">Client Paint: Off</button>
               <button id="admin-clipboard-toggle" class="mini-btn" type="button" aria-pressed="false">Clipboard: Off</button>
+              <button id="admin-mdns-toggle" class="mini-btn" type="button" aria-pressed="true">mDNS: On</button>
+              <button id="admin-mod-delegate-toggle" class="mini-btn" type="button" aria-pressed="true">Mod Mute/Ban: On</button>
+              <button id="admin-privacy-audio-btn" class="mini-btn" type="button" aria-pressed="false">Mute Host Audio</button>
+              <button id="admin-privacy-dnd-btn" class="mini-btn" type="button" aria-pressed="false">Host DND</button>
               <button id="admin-clear-all-paints-btn" class="mini-btn client-action-btn warn" type="button">Clear All Paints</button>
             </div>
           </div>
@@ -522,6 +609,50 @@
         <button class="modal-close" type="button" data-close="settings-modal" aria-label="Close">✕</button>
       </div>
       <div class="settings-scroll">
+        <div id="settings-appearance-group" class="settings-group">
+          <div class="settings-group-title" data-i18n="theme">Theme &amp; Language</div>
+          <div class="settings-row">
+            <span data-i18n="theme">Theme</span>
+            <div id="settings-theme-seg" class="segmented" role="group" aria-label="Color theme">
+              <button class="seg-btn active" type="button" aria-pressed="true" data-theme-choice="dark" data-i18n="theme_dark">Dark</button>
+              <button class="seg-btn" type="button" aria-pressed="false" data-theme-choice="light" data-i18n="theme_light">Light</button>
+              <button class="seg-btn" type="button" aria-pressed="false" data-theme-choice="system" data-i18n="theme_system">System</button>
+            </div>
+          </div>
+          <div class="settings-row">
+            <span data-i18n="language">Language</span>
+            <select id="settings-lang-select" aria-label="Interface language">
+              <option value="en">English</option>
+              <option value="es">Español</option>
+              <option value="de">Deutsch</option>
+              <option value="fr">Français</option>
+              <option value="uk">Українська</option>
+              <option value="ar">العربية (RTL)</option>
+              <option value="he">עברית (RTL)</option>
+            </select>
+          </div>
+        </div>
+        <div id="settings-handoff-group" class="settings-group">
+          <div class="settings-group-title">Stage Handoff &amp; Queue</div>
+          <div id="settings-handoff-status" class="device-meta">Active presenter: Host</div>
+          <div class="settings-row">
+            <button id="settings-handoff-req-btn" class="mini-btn primary" type="button" data-i18n="request_control">Request Control</button>
+            <button id="settings-handoff-cancel-btn" class="mini-btn" type="button" hidden data-i18n="cancel_request">Cancel Request</button>
+          </div>
+          <div id="settings-handoff-queue" class="handoff-queue-list"></div>
+        </div>
+        <div id="settings-diagnostics-group" class="settings-group">
+          <div class="settings-group-title">LAN Diagnostics &amp; Telemetry</div>
+          <div class="settings-row">
+            <span id="settings-net-summary" class="device-meta">Transport: WebSocket</span>
+            <button id="settings-test-conn-btn" class="mini-btn primary" type="button" data-i18n="test_connection">Test Connection</button>
+          </div>
+          <div id="settings-test-conn-result" class="device-meta" hidden></div>
+          <details class="admin-raw-wrap">
+            <summary>Dev Telemetry</summary>
+            <pre id="settings-telemetry-pre" class="admin-content">No samples yet.</pre>
+          </details>
+        </div>
         <div id="settings-media-group" class="settings-group">
           <div class="settings-group-title">Media Controls</div>
           <div class="media-controls-grid">
@@ -611,6 +742,15 @@
       <div id="invite-lock-banner" class="invite-lock-banner" hidden>
         <span>IP lock is ON — extra phones will be blocked until unlocked.</span>
         <button id="invite-unlock-btn" class="mini-btn client-action-btn warn" type="button">Allow Multi-Device</button>
+      </div>
+      <div id="invite-preset-bar" class="invite-preset-bar" role="group" aria-label="Invite view or role link">
+        <button class="filter-chip active" type="button" data-invite-kind="preset" data-invite-val="presenter">Presenter</button>
+        <button class="filter-chip" type="button" data-invite-kind="preset" data-invite-val="qa">Q&amp;A Only</button>
+        <button class="filter-chip" type="button" data-invite-kind="preset" data-invite-val="confidence">Confidence</button>
+        <button class="filter-chip" type="button" data-invite-kind="preset" data-invite-val="captions">Captions/Notes</button>
+        <button class="filter-chip" type="button" data-invite-kind="role" data-invite-val="presenter">Role: Co-Presenter</button>
+        <button class="filter-chip" type="button" data-invite-kind="role" data-invite-val="moderator">Role: Moderator</button>
+        <button class="filter-chip" type="button" data-invite-kind="role" data-invite-val="viewer">Role: Viewer</button>
       </div>
       <div id="invite-qr-frame" class="invite-qr-frame"></div>
       <div class="invite-url-row">

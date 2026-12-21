@@ -154,13 +154,27 @@ export function createAnnotateController({
     }
 
     if (laserState.active) {
+      const sizeMul = Math.max(0.5, Math.min(2.2, Number(laserState.size) || 1.0));
+      const r = Math.max(9, scale * 0.028 * sizeMul);
+      const col = laserState.color || "#ef4444";
+      const trail = Array.isArray(laserState.trail) ? laserState.trail : [];
+      ctx.save();
+      for (let i = 0; i < trail.length - 1; i += 1) {
+        const pt = trail[i];
+        if (!Array.isArray(pt) || pt.length < 2) continue;
+        const alpha = pt.length >= 3 ? Number(pt[2]) : (i + 1) / Math.max(1, trail.length);
+        ctx.globalAlpha = Math.max(0.06, Math.min(0.55, alpha * 0.45));
+        ctx.fillStyle = col;
+        ctx.beginPath();
+        ctx.arc(pt[0] * w, pt[1] * h, Math.max(3, r * 0.45 * alpha), 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
       const lx = laserState.x * w;
       const ly = laserState.y * h;
-      const r = Math.max(10, scale * 0.028);
-      ctx.save();
       const grad = ctx.createRadialGradient(lx, ly, 1, lx, ly, r);
       grad.addColorStop(0, "rgba(255,245,245,0.98)");
-      grad.addColorStop(0.3, laserState.color || "#ef4444");
+      grad.addColorStop(0.3, col);
       grad.addColorStop(1, "rgba(239,68,68,0)");
       ctx.fillStyle = grad;
       ctx.beginPath();

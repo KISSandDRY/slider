@@ -23,6 +23,7 @@ export function createPresenterController({
   onPresenterStateChange,
   onRehearsalUpdate,
   onQaUpdate,
+  onReactionsUpdate,
 }) {
   const checkAdminRoute =
     typeof isAdminRoute === "function" ? isAdminRoute : () => Boolean(isAdminRoute);
@@ -397,6 +398,17 @@ export function createPresenterController({
           const data = JSON.parse(evt.data);
           if (onQaUpdate) {
             onQaUpdate(data);
+          }
+        } catch (_) {}
+      });
+      es.addEventListener("reactions", (evt) => {
+        try {
+          if (checkAdminRoute()) {
+            return;
+          }
+          const data = JSON.parse(evt.data);
+          if (onReactionsUpdate) {
+            onReactionsUpdate(data);
           }
         } catch (_) {}
       });

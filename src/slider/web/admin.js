@@ -66,8 +66,13 @@ export function createAdminController({
   const adminRehearsalToggleBtn = document.getElementById("admin-rehearsal-toggle");
   const adminQaToggleBtn = document.getElementById("admin-qa-toggle");
   const adminQaModToggleBtn = document.getElementById("admin-qa-mod-toggle");
+  const adminReactionsToggleBtn = document.getElementById("admin-reactions-toggle");
   const adminPaintToggleBtn = document.getElementById("admin-paint-toggle");
   const adminClipboardToggleBtn = document.getElementById("admin-clipboard-toggle");
+  const adminMdnsToggleBtn = document.getElementById("admin-mdns-toggle");
+  const adminModDelegateToggleBtn = document.getElementById("admin-mod-delegate-toggle");
+  const adminPrivacyAudioBtn = document.getElementById("admin-privacy-audio-btn");
+  const adminPrivacyDndBtn = document.getElementById("admin-privacy-dnd-btn");
   const adminClearAllPaintsBtn = document.getElementById("admin-clear-all-paints-btn");
   const adminQaPendingSection = document.getElementById("admin-qa-pending-section");
   const adminQaPendingTitle = document.getElementById("admin-qa-pending-title");
@@ -97,8 +102,13 @@ export function createAdminController({
   let currentRehearsalEnabled = false;
   let currentQaEnabled = false;
   let currentQaModEnabled = false;
+  let currentReactionsEnabled = true;
   let currentClientPaintEnabled = false;
   let currentClipboardEnabled = false;
+  let currentMdnsActive = true;
+  let currentModDelegated = true;
+  let currentPrivacyAudio = false;
+  let currentPrivacyDnd = false;
   let lastPendingQaSig = "";
   let trustStoreEnabled = true;
   let cachedTrustedDevices = [];
@@ -298,8 +308,13 @@ export function createAdminController({
     currentRehearsalEnabled = Boolean(data.rehearsal && data.rehearsal.enabled);
     currentQaEnabled = Boolean(data.qa && data.qa.enabled);
     currentQaModEnabled = Boolean(data.qa && data.qa.moderation_required);
+    currentReactionsEnabled = data.reactions_enabled !== false;
     currentClientPaintEnabled = Boolean(data.client_paint_enabled);
     currentClipboardEnabled = Boolean(data.clipboard_enabled);
+    currentMdnsActive = Boolean(data.mdns && data.mdns.active);
+    currentModDelegated = data.moderator_can_moderate_clients !== false;
+    currentPrivacyAudio = Boolean(data.privacy_guard && data.privacy_guard.audio_muted);
+    currentPrivacyDnd = Boolean(data.privacy_guard && data.privacy_guard.dnd_active);
     if (adminRehearsalToggleBtn) {
       adminRehearsalToggleBtn.textContent = currentRehearsalEnabled ? "Rehearsal: On" : "Rehearsal: Off";
       adminRehearsalToggleBtn.classList.toggle("primary", currentRehearsalEnabled);
@@ -331,6 +346,32 @@ export function createAdminController({
       adminClipboardToggleBtn.textContent = currentClipboardEnabled ? "Clipboard: On" : "Clipboard: Off";
       adminClipboardToggleBtn.classList.toggle("primary", currentClipboardEnabled);
       adminClipboardToggleBtn.setAttribute("aria-pressed", String(currentClipboardEnabled));
+    }
+    if (adminReactionsToggleBtn) {
+      adminReactionsToggleBtn.textContent = currentReactionsEnabled ? "Reactions: On" : "Reactions: Off";
+      adminReactionsToggleBtn.classList.toggle("primary", currentReactionsEnabled);
+      adminReactionsToggleBtn.setAttribute("aria-pressed", String(currentReactionsEnabled));
+    }
+    if (adminMdnsToggleBtn) {
+      const mHost = data.mdns && data.mdns.hostname ? data.mdns.hostname : "slider.local";
+      adminMdnsToggleBtn.textContent = currentMdnsActive ? `mDNS: ${mHost}` : "mDNS: Off";
+      adminMdnsToggleBtn.classList.toggle("primary", currentMdnsActive);
+      adminMdnsToggleBtn.setAttribute("aria-pressed", String(currentMdnsActive));
+    }
+    if (adminModDelegateToggleBtn) {
+      adminModDelegateToggleBtn.textContent = currentModDelegated ? "Mod Mute/Ban: On" : "Mod Mute/Ban: Off";
+      adminModDelegateToggleBtn.classList.toggle("primary", currentModDelegated);
+      adminModDelegateToggleBtn.setAttribute("aria-pressed", String(currentModDelegated));
+    }
+    if (adminPrivacyAudioBtn) {
+      adminPrivacyAudioBtn.textContent = currentPrivacyAudio ? "Host Audio: Muted" : "Mute Host Audio";
+      adminPrivacyAudioBtn.classList.toggle("primary", currentPrivacyAudio);
+      adminPrivacyAudioBtn.setAttribute("aria-pressed", String(currentPrivacyAudio));
+    }
+    if (adminPrivacyDndBtn) {
+      adminPrivacyDndBtn.textContent = currentPrivacyDnd ? "Host DND: On" : "Host DND";
+      adminPrivacyDndBtn.classList.toggle("primary", currentPrivacyDnd);
+      adminPrivacyDndBtn.setAttribute("aria-pressed", String(currentPrivacyDnd));
     }
     renderAdminPendingQa(data.qa);
 
@@ -664,6 +705,66 @@ export function createAdminController({
         { enabled: next },
         next ? "Host clipboard sync enabled" : "Host clipboard sync disabled",
         adminClipboardToggleBtn
+      );
+    });
+  }
+
+  if (adminReactionsToggleBtn) {
+    adminReactionsToggleBtn.addEventListener("click", () => {
+      const next = !currentReactionsEnabled;
+      postAdmin(
+        "reactions/toggle",
+        { enabled: next },
+        next ? "Audience reactions enabled" : "Audience reactions disabled",
+        adminReactionsToggleBtn
+      );
+    });
+  }
+
+  if (adminMdnsToggleBtn) {
+    adminMdnsToggleBtn.addEventListener("click", () => {
+      const next = !currentMdnsActive;
+      postAdmin(
+        "mdns/toggle",
+        { enabled: next },
+        next ? "mDNS discovery enabled" : "mDNS discovery disabled (enterprise mode)",
+        adminMdnsToggleBtn
+      );
+    });
+  }
+
+  if (adminModDelegateToggleBtn) {
+    adminModDelegateToggleBtn.addEventListener("click", () => {
+      const next = !currentModDelegated;
+      postAdmin(
+        "clients/moderator-delegation",
+        { enabled: next },
+        next ? "Moderators can mute/kick/ban" : "Moderator client moderation disabled",
+        adminModDelegateToggleBtn
+      );
+    });
+  }
+
+  if (adminPrivacyAudioBtn) {
+    adminPrivacyAudioBtn.addEventListener("click", () => {
+      const next = !currentPrivacyAudio;
+      postAdmin(
+        "privacy",
+        { mute_audio: next },
+        next ? "Host desktop audio muted" : "Host desktop audio restored",
+        adminPrivacyAudioBtn
+      );
+    });
+  }
+
+  if (adminPrivacyDndBtn) {
+    adminPrivacyDndBtn.addEventListener("click", () => {
+      const next = !currentPrivacyDnd;
+      postAdmin(
+        "privacy",
+        { dnd: next },
+        next ? "Host Do-Not-Disturb enabled" : "Host Do-Not-Disturb restored",
+        adminPrivacyDndBtn
       );
     });
   }

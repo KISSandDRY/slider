@@ -21,6 +21,7 @@ export function createAdminModalsController({
   const inviteModal = document.getElementById("invite-modal");
   const inviteLockBanner = document.getElementById("invite-lock-banner");
   const inviteUnlockBtn = document.getElementById("invite-unlock-btn");
+  const invitePresetBar = document.getElementById("invite-preset-bar");
   const inviteQrFrame = document.getElementById("invite-qr-frame");
   const inviteUrlInput = document.getElementById("invite-url-input");
   const inviteCopyBtn = document.getElementById("invite-copy-btn");
@@ -112,12 +113,19 @@ export function createAdminModalsController({
     confirmOkBtn.addEventListener("click", () => settleConfirm(true));
   }
 
-  async function openInviteModal() {
+  let activeInviteKind = "preset";
+  let activeInviteVal = "presenter";
+
+  async function loadInvitePayload({ open = false } = {}) {
     if (!inviteModal || !checkIsAdmin()) {
       return;
     }
+    const qs =
+      activeInviteKind === "role"
+        ? `?role=${encodeURIComponent(activeInviteVal)}`
+        : `?preset=${encodeURIComponent(activeInviteVal)}`;
     try {
-      const resp = await fetch(`${basePath}/api/admin/invite`);
+      const resp = await fetch(`${basePath}/api/admin/invite${qs}`);
       const data = await resp.json().catch(() => ({}));
       if (!checkAdminRoute() || !checkIsAdmin()) {
         return;
@@ -156,14 +164,37 @@ export function createAdminModalsController({
       if (inviteLockBanner) {
         inviteLockBanner.hidden = !data.lock_ip;
       }
-      if (openModal) {
-        openModal(inviteModal, adminInviteBtn);
-      } else {
-        inviteModal.hidden = false;
+      if (open) {
+        if (openModal) {
+          openModal(inviteModal, adminInviteBtn);
+        } else {
+          inviteModal.hidden = false;
+        }
       }
     } catch (_) {
       showToast("Failed to load invite QR");
     }
+  }
+
+  async function openInviteModal() {
+    await loadInvitePayload({ open: true });
+  }
+
+  if (invitePresetBar) {
+    invitePresetBar.addEventListener("click", (ev) => {
+      const btn = ev.target && ev.target.closest ? ev.target.closest("[data-invite-kind]") : null;
+      if (!btn) return;
+      activeInviteKind = btn.getAttribute("data-invite-kind") || "preset";
+      activeInviteVal = btn.getAttribute("data-invite-val") || "presenter";
+      for (const chip of invitePresetBar.querySelectorAll("[data-invite-kind]")) {
+        const active =
+          chip.getAttribute("data-invite-kind") === activeInviteKind &&
+          chip.getAttribute("data-invite-val") === activeInviteVal;
+        chip.classList.toggle("active", active);
+        chip.setAttribute("aria-pressed", String(active));
+      }
+      loadInvitePayload({ open: false });
+    });
   }
 
   function closeAllAdminModals() {

@@ -195,8 +195,14 @@ function buildClientBadges(client) {
     badges.appendChild(el("span", { className: "device-badge is-trusted", text: "Trusted" }));
   }
   if (client.role && client.role !== "client") {
-    const roleText =
-      client.role === "host" ? "Host" : client.role === "admin" ? "Admin" : "Viewer";
+    const roleLabelMap = {
+      host: "Host",
+      admin: "Admin",
+      moderator: "Moderator",
+      presenter: "Presenter",
+      viewer: "Viewer",
+    };
+    const roleText = roleLabelMap[client.role] || client.role;
     badges.appendChild(
       el("span", {
         className: `device-badge role-${client.role}`,
@@ -204,8 +210,14 @@ function buildClientBadges(client) {
       })
     );
   }
-  if (client.muted && client.role !== "viewer") {
-    badges.appendChild(el("span", { className: "device-badge is-muted", text: "Muted" }));
+  if (client.muted && client.role !== "viewer" && client.role !== "moderator") {
+    const remM = Number(client.mute_remaining_s) || 0;
+    badges.appendChild(
+      el("span", {
+        className: "device-badge is-muted",
+        text: remM > 0 ? `Muted ${remM}s` : "Muted",
+      })
+    );
   }
   if ((Number(client.action_rate) || 0) >= 30) {
     badges.appendChild(
@@ -213,7 +225,13 @@ function buildClientBadges(client) {
     );
   }
   if (client.banned) {
-    badges.appendChild(el("span", { className: "device-badge is-banned", text: "Banned" }));
+    const remB = Number(client.ban_remaining_s) || 0;
+    badges.appendChild(
+      el("span", {
+        className: "device-badge is-banned",
+        text: remB > 0 ? `Banned ${remB}s` : "Banned",
+      })
+    );
   }
   badges.appendChild(el("span", { className: "device-badge", text: client.device || "Browser" }));
   return badges;
@@ -228,7 +246,11 @@ function buildClientCard(
     : client.hostname
       ? `${client.hostname} (${client.ip})`
       : client.ip;
-  const isManageable = client.role === "client" || client.role === "viewer";
+  const isManageable =
+    client.role === "client" ||
+    client.role === "presenter" ||
+    client.role === "moderator" ||
+    client.role === "viewer";
   const strokeCount = Number(client.paint_strokes) || 0;
   const card = el(
     "div",
@@ -253,23 +275,32 @@ function buildClientCard(
     const actionsRow = el("div", { className: "device-actions" });
 
     if (isManageable) {
-      const isViewer = client.role === "viewer";
-      const viewerBtn = el("button", {
-        type: "button",
-        className: `mini-btn client-action-btn${isViewer ? " primary" : ""}`,
-        text: isViewer ? "Make Member" : "Viewer",
-      });
-      viewerBtn.addEventListener("click", () => {
-        postAdmin(
-          "clients/viewer",
-          { ip: client.ip, viewer: !isViewer },
-          `${client.display_name || client.ip} set to ${isViewer ? "member" : "viewer"}`,
-          viewerBtn
-        );
-      });
-      actionsRow.appendChild(viewerBtn);
+      const curRole =
+        client.role === "moderator" || client.role === "viewer" ? client.role : "presenter";
+      const roleCycle = [
+        ["presenter", "Presenter"],
+        ["moderator", "Mod"],
+        ["viewer", "Viewer"],
+      ];
+      for (const [rKey, rLabel] of roleCycle) {
+        if (rKey === curRole) continue;
+        const rBtn = el("button", {
+          type: "button",
+          className: `mini-btn client-action-btn${rKey === "moderator" ? " primary" : ""}`,
+          text: `→ ${rLabel}`,
+        });
+        rBtn.addEventListener("click", () => {
+          postAdmin(
+            "clients/role",
+            { ip: client.ip, role: rKey },
+            `${client.display_name || client.ip} set to ${rKey}`,
+            rBtn
+          );
+        });
+        actionsRow.appendChild(rBtn);
+      }
 
-      if (!isViewer) {
+      if (curRole === "presenter") {
         const muteBtn = el("button", {
           type: "button",
           className: `mini-btn client-action-btn${client.muted ? "" : " warn"}`,
@@ -284,6 +315,28 @@ function buildClientCard(
           );
         });
         actionsRow.appendChild(muteBtn);
+
+        if (!client.muted) {
+          for (const [mins, label] of [
+            [2, "Mute 2m"],
+            [5, "Mute 5m"],
+          ]) {
+            const tmpBtn = el("button", {
+              type: "button",
+              className: "mini-btn client-action-btn warn",
+              text: label,
+            });
+            tmpBtn.addEventListener("click", () => {
+              postAdmin(
+                "clients/mute",
+                { ip: client.ip, muted: true, duration_s: mins * 60 },
+                `Muted ${client.display_name || client.ip} for ${mins}m`,
+                tmpBtn
+              );
+            });
+            actionsRow.appendChild(tmpBtn);
+          }
+        }
       }
 
       if (strokeCount > 0) {
@@ -303,7 +356,7 @@ function buildClientCard(
         actionsRow.appendChild(clearPaintBtn);
       }
 
-      if (adminMode === "first" && !client.banned && !isViewer) {
+      if (adminMode === "first" && !client.banned && client.role !== "viewer") {
         const makeAdminBtn = el("button", {
           type: "button",
           className: "mini-btn client-action-btn",
@@ -410,7 +463,9 @@ function clientCardStateSig(client, pendingTransferState, adminMode, trustStoreE
     client.ws ? 1 : 0,
     client.trusted ? 1 : 0,
     client.muted ? 1 : 0,
+    Number(client.mute_remaining_s) || 0,
     client.banned ? 1 : 0,
+    Number(client.ban_remaining_s) || 0,
     Number(client.paint_strokes) || 0,
     (Number(client.action_rate) || 0) >= 30 ? 1 : 0,
     adminMode,

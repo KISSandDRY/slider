@@ -135,6 +135,35 @@ export function buildStatusSections(
     ["Trusted MACs", trustStoreEnabled ? trustedCount : "Disabled"],
     ["WS Clients", data.ws_clients ?? 0],
     ["SSE Clients", data.sse_subscribers ?? 0],
+    ...(data.telemetry &&
+    data.telemetry.rtt_ms &&
+    data.telemetry.rtt_ms.p50 !== null &&
+    data.telemetry.rtt_ms.p50 !== undefined
+      ? [
+          [
+            "LAN RTT (p50/p95)",
+            `${data.telemetry.rtt_ms.p50}ms / ${data.telemetry.rtt_ms.p95 ?? "—"}ms`,
+          ],
+        ]
+      : []),
+    ...(data.mdns
+      ? [
+          [
+            "mDNS",
+            data.mdns.active
+              ? `${data.mdns.hostname}${data.mdns.conflict_count ? ` (renamed ×${data.mdns.conflict_count})` : ""}`
+              : "Off",
+          ],
+        ]
+      : []),
+    ...(data.stage_handoff && (data.stage_handoff.active_name || data.stage_handoff.next_name)
+      ? [
+          [
+            "Stage",
+            `${data.stage_handoff.active_name || "Host"}${data.stage_handoff.next_name ? ` → Next: ${data.stage_handoff.next_name}` : ""}`,
+          ],
+        ]
+      : []),
     ["Muted / Banned", `${data.muted_count ?? 0} / ${data.banned_count ?? 0}`],
     ["Log Lines", data.log_count ?? 0],
   ];

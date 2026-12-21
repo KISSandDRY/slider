@@ -63,6 +63,7 @@ STATIC_MIME_TYPES: dict[str, str] = {
     "app.js": "application/javascript; charset=utf-8",
     "dom_utils.js": "application/javascript; charset=utf-8",
     "i18n.js": "application/javascript; charset=utf-8",
+    "stage_ui.js": "application/javascript; charset=utf-8",
     "fullscreen.js": "application/javascript; charset=utf-8",
     "remote_pad.js": "application/javascript; charset=utf-8",
     "presenter.js": "application/javascript; charset=utf-8",

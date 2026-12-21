@@ -53,7 +53,10 @@ export function createQaRehearsalController({
   const rehearsalToggleBtn = document.getElementById("rehearsal-toggle-btn");
   const rehearsalResetBtn = document.getElementById("rehearsal-reset-btn");
   const rehearsalTargetInput = document.getElementById("rehearsal-target-input");
+  const rehearsalWarnInput = document.getElementById("rehearsal-warn-input");
   const rehearsalTargetBtn = document.getElementById("rehearsal-target-btn");
+  const rehearsalFreezeQaBtn = document.getElementById("rehearsal-freeze-qa-btn");
+  const rehearsalWrapupBanner = document.getElementById("rehearsal-wrapup-banner");
   const rehearsalExportCsv = document.getElementById("rehearsal-export-csv");
   const rehearsalExportJson = document.getElementById("rehearsal-export-json");
   const rehearsalSummaryEl = document.getElementById("rehearsal-summary");
@@ -66,6 +69,9 @@ export function createQaRehearsalController({
   const qaTextInput = document.getElementById("qa-text-input");
   const qaIdentityPill = document.getElementById("qa-identity-pill");
   const qaCharCount = document.getElementById("qa-char-count");
+  const qaSortSeg = document.getElementById("qa-sort-seg");
+  const qaAnonModBtn = document.getElementById("qa-anon-mod-btn");
+  const qaTagBar = document.getElementById("qa-tag-bar");
   const qaParticipantsBar = document.getElementById("qa-participants-bar");
   const qaSubmitBtn = document.getElementById("qa-submit-btn");
   const qaListEl = document.getElementById("qa-list");
@@ -79,9 +85,14 @@ export function createQaRehearsalController({
   let qaState = { enabled: false, total: 0, open_count: 0, starred_count: 0, items: [] };
   const upvotedIds = new Set();
   let isAdmin = false;
+  let isModerator = false;
+  let qaSortMode = "votes";
+  let qaActiveTag = "";
   let presentationHud = false;
   let tickTimer = null;
   let lastRehearsalBarsSig = "";
+
+  const canModerateQa = () => isAdmin || isModerator;
 
   function liveRehearsalElapsed() {
     if (!rehearsalState) {
@@ -89,7 +100,7 @@ export function createQaRehearsalController({
     }
     const baseTotal = Number(rehearsalState.elapsed_s) || 0;
     const baseSlide = Number(rehearsalState.current_slide_elapsed_s) || 0;
-    if (!rehearsalState.running || rehearsalState.paused) {
+    if (!rehearsalState.running || rehearsalState.paused || rehearsalState.qa_frozen) {
       return { total: baseTotal, slide: baseSlide };
     }
     const extra = Math.max(0, (Date.now() - rehearsalSyncedAt) / 1000);
@@ -106,13 +117,48 @@ export function createQaRehearsalController({
       return;
     }
     const elapsed = liveRehearsalElapsed();
-    const targetTxt = rehearsalState.target_s ? ` / ${formatDuration(rehearsalState.target_s)}` : "";
+    const targetS = typeof rehearsalState.target_s === "number" ? rehearsalState.target_s : null;
+    const isOver = Boolean(targetS !== null && elapsed.total > targetS);
+    const wrapWindow = Number(rehearsalState.wrap_up_seconds) || 60;
+    const isWrap = Boolean(
+      rehearsalState.running &&
+        !rehearsalState.paused &&
+        !rehearsalState.qa_frozen &&
+        targetS !== null &&
+        (isOver || targetS - elapsed.total <= wrapWindow)
+    );
     if (rehearsalPillText) {
-      rehearsalPillText.textContent = `${formatDuration(elapsed.total)}${targetTxt}`;
+      if (isOver && targetS !== null) {
+        rehearsalPillText.textContent = `+${formatDuration(elapsed.total - targetS)} OT`;
+      } else {
+        const targetTxt = targetS !== null ? ` / ${formatDuration(targetS)}` : "";
+        rehearsalPillText.textContent = `${formatDuration(elapsed.total)}${targetTxt}`;
+      }
+      if (rehearsalState.qa_frozen) {
+        rehearsalPillText.textContent += " ❄";
+      }
     }
     const pace = formatPaceSummary(rehearsalState);
-    rehearsalPill.classList.remove("pace-on_track", "pace-ahead", "pace-behind", "pace-idle");
+    rehearsalPill.classList.remove(
+      "pace-on_track",
+      "pace-ahead",
+      "pace-behind",
+      "pace-idle",
+      "is-wrapup",
+      "is-overtime"
+    );
     rehearsalPill.classList.add(`pace-${pace.status}`);
+    if (isOver) {
+      rehearsalPill.classList.add("is-overtime");
+    } else if (isWrap) {
+      rehearsalPill.classList.add("is-wrapup");
+    }
+    if (rehearsalWrapupBanner) {
+      rehearsalWrapupBanner.hidden = !(isWrap || isOver);
+      rehearsalWrapupBanner.textContent = isOver
+        ? `Overtime +${formatDuration(elapsed.total - targetS)}`
+        : "Wrap up soon!";
+    }
   }
 
   function renderRehearsalModal({ tickOnly = false } = {}) {
@@ -148,6 +194,18 @@ export function createQaRehearsalController({
           rehearsalTargetInput.value = saved || "";
         }
       }
+      if (rehearsalWarnInput && document.activeElement !== rehearsalWarnInput) {
+        rehearsalWarnInput.value =
+          rehearsalState.slide_warn_seconds !== null && rehearsalState.slide_warn_seconds !== undefined
+            ? String(rehearsalState.slide_warn_seconds)
+            : "";
+      }
+      if (rehearsalFreezeQaBtn) {
+        const frz = Boolean(rehearsalState.freeze_during_qa);
+        rehearsalFreezeQaBtn.textContent = frz ? "Freeze in Q&A: On" : "Freeze in Q&A: Off";
+        rehearsalFreezeQaBtn.classList.toggle("primary", frz);
+        rehearsalFreezeQaBtn.setAttribute("aria-pressed", String(frz));
+      }
       if (rehearsalExportCsv) {
         rehearsalExportCsv.href = `${basePath}/api/rehearsal/export?format=csv`;
       }
@@ -156,10 +214,16 @@ export function createQaRehearsalController({
       }
     }
 
+    const slideWarnS =
+      typeof rehearsalState.slide_warn_seconds === "number" ? rehearsalState.slide_warn_seconds : null;
+    const slideWarnLabel =
+      slideWarnS !== null && elapsed.slide >= slideWarnS
+        ? `${formatDuration(elapsed.slide)} ⚠`
+        : formatDuration(elapsed.slide);
     const slowest = rehearsalState.slowest_slide;
     const cards = [
       ["Elapsed", formatDuration(elapsed.total)],
-      ["This Slide", formatDuration(elapsed.slide)],
+      ["This Slide", slideWarnLabel],
       ["Pace", pace.text],
       ["Avg / Slide", formatDuration(rehearsalState.avg_seconds_per_slide || 0)],
       [
@@ -353,6 +417,46 @@ export function createQaRehearsalController({
     if (!qaListEl) {
       return;
     }
+    if (qaAdminBar) {
+      qaAdminBar.hidden = !canModerateQa();
+    }
+    if (qaAnonModBtn) {
+      qaAnonModBtn.hidden = !canModerateQa();
+      const anonOn = Boolean(qaState.anonymous_to_moderators);
+      qaAnonModBtn.textContent = anonOn ? "Anon to Mods: On" : "Anon to Mods: Off";
+      qaAnonModBtn.classList.toggle("primary", anonOn);
+      qaAnonModBtn.setAttribute("aria-pressed", String(anonOn));
+    }
+    if (qaTagBar) {
+      const availTags = Array.isArray(qaState.available_tags) ? qaState.available_tags : [];
+      qaTagBar.hidden = availTags.length === 0;
+      if (availTags.length > 0) {
+        const tFrag = document.createDocumentFragment();
+        const allBtn = el("button", {
+          type: "button",
+          className: `filter-chip${qaActiveTag === "" ? " active" : ""}`,
+          text: "All Topics",
+        });
+        allBtn.addEventListener("click", () => {
+          qaActiveTag = "";
+          fetchQa();
+        });
+        tFrag.appendChild(allBtn);
+        for (const tag of availTags) {
+          const btn = el("button", {
+            type: "button",
+            className: `filter-chip${qaActiveTag === tag ? " active" : ""}`,
+            text: `#${tag}`,
+          });
+          btn.addEventListener("click", () => {
+            qaActiveTag = qaActiveTag === tag ? "" : tag;
+            fetchQa();
+          });
+          tFrag.appendChild(btn);
+        }
+        qaTagBar.replaceChildren(tFrag);
+      }
+    }
     if (qaParticipantsBar) {
       const participants = Array.isArray(qaState.participants) ? qaState.participants : [];
       qaParticipantsBar.hidden = participants.length === 0;
@@ -369,6 +473,7 @@ export function createQaRehearsalController({
       return;
     }
 
+    const firstOpenApproved = items.find((it) => it && it.status === "approved" && !it.answered) || null;
     const frag = document.createDocumentFragment();
     items.forEach((item) => {
       const isPending = item.status === "pending";
@@ -379,14 +484,26 @@ export function createQaRehearsalController({
       const body = document.createElement("div");
       body.className = "qa-card-body";
       const textEl = document.createElement("div");
-      textEl.className = "qa-card-text";
+      textEl.className = "qa-card-text rtl-auto";
+      textEl.setAttribute("dir", "auto");
       textEl.textContent = item.text;
       body.appendChild(textEl);
+
+      if (Array.isArray(item.tags) && item.tags.length > 0) {
+        const tagWrap = document.createElement("div");
+        tagWrap.className = "qa-card-tags";
+        for (const tg of item.tags) {
+          tagWrap.appendChild(el("span", { className: "qa-tag-pill", text: `#${tg}` }));
+        }
+        body.appendChild(tagWrap);
+      }
 
       const meta = document.createElement("div");
       meta.className = "qa-card-meta";
       const author = item.author ? item.author : "Audience";
       const tags = [author];
+      if (item.slide_num) tags.push(`Slide #${item.slide_num}`);
+      if (item.merged_count > 0) tags.push(`+${item.merged_count} merged`);
       if (isPending) tags.push("Awaiting approval");
       if (isDeclined) tags.push("Declined");
       if (item.starred) tags.push("★ Featured");
@@ -414,7 +531,7 @@ export function createQaRehearsalController({
         actions.appendChild(upBtn);
       }
 
-      if (isAdmin) {
+      if (canModerateQa()) {
         if (isPending || isDeclined) {
           const approveBtn = document.createElement("button");
           approveBtn.type = "button";
@@ -468,6 +585,37 @@ export function createQaRehearsalController({
             })
           );
           actions.appendChild(ansBtn);
+
+          if (!item.answered && item.slide_num) {
+            const jumpBtn = document.createElement("button");
+            jumpBtn.type = "button";
+            jumpBtn.className = "mini-btn qa-mod-btn";
+            jumpBtn.title = `Mark answered and jump to slide ${item.slide_num}`;
+            jumpBtn.textContent = `✓→#${item.slide_num}`;
+            jumpBtn.addEventListener("click", () =>
+              postQaRequest("/api/admin/qa/update", {
+                id: item.id,
+                action: "answer",
+                jump_slide: true,
+              })
+            );
+            actions.appendChild(jumpBtn);
+          }
+
+          if (!item.answered && firstOpenApproved && firstOpenApproved.id !== item.id) {
+            const mergeBtn = document.createElement("button");
+            mergeBtn.type = "button";
+            mergeBtn.className = "mini-btn qa-mod-btn";
+            mergeBtn.title = "Merge duplicate into top question";
+            mergeBtn.textContent = "Merge";
+            mergeBtn.addEventListener("click", () =>
+              postQaRequest("/api/admin/qa/merge", {
+                source_id: item.id,
+                target_id: firstOpenApproved.id,
+              })
+            );
+            actions.appendChild(mergeBtn);
+          }
         }
 
         const dropBtn = document.createElement("button");
@@ -538,11 +686,51 @@ export function createQaRehearsalController({
 
   async function fetchQa() {
     try {
-      const resp = await fetch(`${basePath}/api/qa`);
+      const qs = new URLSearchParams({ sort: qaSortMode });
+      if (qaActiveTag) qs.set("tag", qaActiveTag);
+      const resp = await fetch(`${basePath}/api/qa?${qs.toString()}`);
       if (resp.ok) {
         applyQaState(await resp.json(), { personal: true });
       }
     } catch (_) {}
+  }
+
+  if (qaSortSeg) {
+    qaSortSeg.addEventListener("click", (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest("[data-qa-sort]") : null;
+      if (!btn) return;
+      qaSortMode = btn.getAttribute("data-qa-sort") || "votes";
+      for (const b of qaSortSeg.querySelectorAll("[data-qa-sort]")) {
+        const active = b.getAttribute("data-qa-sort") === qaSortMode;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-pressed", String(active));
+      }
+      fetchQa();
+    });
+  }
+  if (qaAnonModBtn) {
+    qaAnonModBtn.addEventListener("click", () => {
+      postQaRequest("/api/admin/qa/anonymous", {
+        enabled: !Boolean(qaState.anonymous_to_moderators),
+      });
+    });
+  }
+  if (rehearsalFreezeQaBtn) {
+    rehearsalFreezeQaBtn.addEventListener("click", () => {
+      const next = !(rehearsalState && rehearsalState.freeze_during_qa);
+      postRehearsalAction({ action: "configure", freeze_during_qa: next });
+    });
+  }
+  if (rehearsalWarnInput) {
+    rehearsalWarnInput.addEventListener("change", () => {
+      const raw = rehearsalWarnInput.value.trim();
+      const val = raw === "" ? null : Number.parseFloat(raw);
+      if (raw !== "" && (!Number.isFinite(val) || val < 10 || val > 3600)) {
+        showToast("Slide warn must be 10..3600 seconds");
+        return;
+      }
+      postRehearsalAction({ action: "configure", slide_warn_seconds: val });
+    });
   }
 
   if (rehearsalPill) {
@@ -683,6 +871,7 @@ export function createQaRehearsalController({
     applyConfig(config) {
       presentationHud = Boolean(config && config.presentation_hud);
       isAdmin = Boolean(config && config.is_admin);
+      isModerator = Boolean(config && config.client_role === "moderator");
       myDisplayName = config && config.client_name ? String(config.client_name) : "";
       if (qaIdentityPill) {
         qaIdentityPill.hidden = !myDisplayName;
@@ -722,6 +911,9 @@ export function createQaRehearsalController({
       if (state.is_admin !== undefined) {
         isAdmin = Boolean(state.is_admin);
       }
+      if (state.client_role !== undefined) {
+        isModerator = state.client_role === "moderator";
+      }
       if (state.rehearsal) {
         applyRehearsalState(state.rehearsal);
       }
@@ -729,6 +921,15 @@ export function createQaRehearsalController({
         applyQaSummary(state.qa_summary);
       }
     },
+    openQaInline() {
+      if (qaModal) {
+        openModal(qaModal, qaOpenBtn);
+        fetchQa();
+        renderQaList();
+      }
+    },
+    getRehearsalState: () => rehearsalState,
+    liveRehearsalElapsed,
     applyRehearsalState,
     applyQaState,
     hideAll() {

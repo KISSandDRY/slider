@@ -10,11 +10,14 @@ import { createPresenterController } from "./presenter.js";
 import { createAnnotateController } from "./presenter_annotate.js";
 import { createQaRehearsalController } from "./presenter_qa_rehearsal.js";
 import { createPointerController } from "./remote_pad.js";
+import { createStageUiController } from "./stage_ui.js";
 
 const isAdminPathname = (pathname) => /\/admin\/?$/.test(pathname || "");
 let currentRouteIsAdmin = isAdminPathname(window.location.pathname);
 const getIsAdminRoute = () => currentRouteIsAdmin;
-const basePath = window.location.pathname.replace(/\/admin\/?$/, "").replace(/\/+$/, "");
+const basePath = window.location.pathname
+  .replace(/\/(?:admin|qa|confidence|captions)\/?$/, "")
+  .replace(/\/+$/, "");
 
 const controlsEl = document.getElementById("controls");
 const titleEl = document.getElementById("remote-title");
@@ -66,17 +69,23 @@ function setBlackScreenState(active) {
   }
 }
 
+let lastKnownClientIp = "";
+
 function setMutedState(muted, role = "") {
   clientMuted = Boolean(muted);
   const isViewer = role === "viewer";
+  const isModerator = role === "moderator";
   if (mutedBannerEl) {
-    mutedBannerEl.hidden = !(clientMuted || isViewer);
+    mutedBannerEl.hidden = !(clientMuted || isViewer || isModerator);
     mutedBannerEl.textContent = isViewer
       ? "Viewer mode — live preview, drawings & Q&A"
-      : "View-only mode — input muted by admin";
+      : isModerator
+        ? "Moderator mode — Q&A & paint triage active"
+        : "View-only mode — input muted by admin";
   }
   document.body.classList.toggle("is-client-muted", clientMuted);
   document.body.classList.toggle("is-viewer-role", isViewer);
+  document.body.classList.toggle("is-moderator-role", isModerator);
 }
 let controlWs = null;
 let wsReconnectTimer = null;
@@ -459,11 +468,17 @@ const presenterCtrl = createPresenterController({
     }
   },
   onPresenterStateChange(state) {
+    if (state && state.client_ip) {
+      lastKnownClientIp = state.client_ip;
+    }
     if (annotateCtrl) {
       annotateCtrl.syncFromPresenterState(state);
     }
     if (qaRehearsalCtrl) {
       qaRehearsalCtrl.syncFromPresenterState(state);
+    }
+    if (stageUiCtrl) {
+      stageUiCtrl.syncFromState(state);
     }
   },
   onRehearsalUpdate(snap) {
@@ -476,11 +491,17 @@ const presenterCtrl = createPresenterController({
       qaRehearsalCtrl.applyQaState(snap);
     }
   },
+  onReactionsUpdate(snap) {
+    if (stageUiCtrl) {
+      stageUiCtrl.renderReactions(snap);
+    }
+  },
 });
 
 let lastRenderedConfig = null;
 let annotateCtrl = null;
 let qaRehearsalCtrl = null;
+let stageUiCtrl = null;
 
 function wantsControlSocket() {
   return Boolean(
@@ -519,6 +540,35 @@ qaRehearsalCtrl = createQaRehearsalController({
   closeModal,
   showToast,
   haptic,
+});
+
+stageUiCtrl = createStageUiController({
+  basePath,
+  isAdminRoute: getIsAdminRoute,
+  isWsOpen,
+  hasEventSource: () => presenterCtrl.hasEventSource(),
+  showToast,
+  haptic,
+  openSettings: (triggerEl) => {
+    if (settingsModalEl) {
+      openModal(settingsModalEl, triggerEl || settingsBtnEl);
+      refreshMonitorList();
+    }
+  },
+  openQaInline: () => {
+    if (qaRehearsalCtrl) {
+      qaRehearsalCtrl.openQaInline();
+    }
+  },
+  getMyClientIp: () => lastKnownClientIp,
+  getIsAdmin: () => Boolean(adminCtrl && adminCtrl.isAdmin()),
+  getRehearsalLive: () =>
+    qaRehearsalCtrl
+      ? {
+          state: qaRehearsalCtrl.getRehearsalState(),
+          elapsed: qaRehearsalCtrl.liveRehearsalElapsed(),
+        }
+      : null,
 });
 
 const pointerCtrl = createPointerController({
@@ -691,6 +741,9 @@ adminCtrl = createAdminController({
     if (qaRehearsalCtrl) {
       qaRehearsalCtrl.hideAll();
     }
+    if (stageUiCtrl) {
+      stageUiCtrl.hideForAdmin();
+    }
   },
   onAdminAuthChange(isAdmin) {
     if (isAdmin) {
@@ -723,12 +776,20 @@ function connectControlSocket() {
     }
     wsOpenedOnce = true;
     wsRetryMs = 800;
+    let lastWsRttMs = null;
     clearInterval(wsPingTimer);
+    sendWs({ t: "ping", ts: Date.now() });
     wsPingTimer = setInterval(() => {
       if (controlWs === ws && ws.readyState === WebSocket.OPEN) {
-        sendWs({ t: "ping" });
+        sendWs({ t: "ping", ts: Date.now(), ...(lastWsRttMs !== null ? { rtt_ms: lastWsRttMs } : {}) });
       }
-    }, 20000);
+    }, 15000);
+    ws._setLastRtt = (v) => {
+      lastWsRttMs = v;
+    };
+    if (stageUiCtrl) {
+      stageUiCtrl.updateNetworkIndicator({ transport: "ws" });
+    }
     setStatus("connected");
   };
   ws.onerror = () => {
@@ -749,6 +810,16 @@ function connectControlSocket() {
     }
     try {
       const msg = JSON.parse(evt.data);
+      if (msg && msg.t === "pong" && typeof msg.ts === "number") {
+        const rtt = Math.max(0, Date.now() - msg.ts);
+        if (typeof ws._setLastRtt === "function") {
+          ws._setLastRtt(rtt);
+        }
+        if (stageUiCtrl) {
+          stageUiCtrl.updateNetworkIndicator({ rttMs: rtt, transport: "ws" });
+        }
+        return;
+      }
       if (msg && msg.t === "err" && msg.error) {
         if (msg.error.toLowerCase().includes("muted")) {
           setMutedState(true);
@@ -766,9 +837,17 @@ function connectControlSocket() {
     controlWs = null;
     if (!wsOpenedOnce && !wsFallbackNoticeShown && wantsControlSocket()) {
       wsFallbackNoticeShown = true;
-      if (window.location.protocol === "https:") {
-        showToast("Using fast HTTP pointer mode (browser blocked WSS)");
-      }
+      showToast("Switched to SSE/HTTP fallback (WebSocket upgrade unavailable)");
+      fetch(`${basePath}/api/telemetry`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ transport: presenterCtrl.hasEventSource() ? "sse" : "poll", fallback: true }),
+      }).catch(() => {});
+    }
+    if (stageUiCtrl) {
+      stageUiCtrl.updateNetworkIndicator({
+        transport: presenterCtrl.hasEventSource() ? "sse" : "poll",
+      });
     }
     if (wantsControlSocket() && document.visibilityState === "visible") {
       wsReconnectTimer = setTimeout(connectControlSocket, wsRetryMs);
@@ -940,6 +1019,9 @@ function renderControls(config) {
     settingsClipboardGroup.hidden = !(config.clipboard_enabled && !config.client_muted);
   }
   swipeConfig = config.swipe || { left: null, right: null };
+  if (config.client_ip) {
+    lastKnownClientIp = config.client_ip;
+  }
   const clientRole = config.client_role || "";
   const isViewer = clientRole === "viewer";
   setMutedState(Boolean(config.client_muted), clientRole);
@@ -949,6 +1031,9 @@ function renderControls(config) {
   adminCtrl.applyRemoteConfig(config);
   if (qaRehearsalCtrl) {
     qaRehearsalCtrl.applyConfig(config);
+  }
+  if (stageUiCtrl) {
+    stageUiCtrl.applyConfig(config);
   }
   if (annotateCtrl && (!config.presentation_hud || config.pointer_mode || isViewer || config.can_paint === false)) {
     annotateCtrl.close();
