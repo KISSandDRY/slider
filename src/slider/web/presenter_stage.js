@@ -1,15 +1,15 @@
 // Live preview image/binary WS decoder, window app icon, and automatic tablet 3-pane stage
 
-export const ICON_SPECS = {
-  powerpoint: { color: "#d24726", label: "P" },
-  impress: { color: "#e65100", label: "I" },
-  onlyoffice: { color: "#ea580c", label: "O" },
-  keynote: { color: "#0284c7", label: "K" },
-  slides: { color: "#eab308", label: "S" },
+const ICON_SPECS = {
+  powerpoint: { color: "#c2391b", label: "P" },
+  impress: { color: "#c2410c", label: "I" },
+  onlyoffice: { color: "#c2410c", label: "O" },
+  keynote: { color: "#0369a1", label: "K" },
+  slides: { color: "#eab308", label: "S", text: "#111827" },
   pdf: { color: "#dc2626", label: "PDF" },
-  browser: { color: "#2563eb", label: "W" },
-  terminal: { color: "#16a34a", label: ">_" },
-  editor: { color: "#7c3aed", label: "{}" },
+  browser: { color: "#1d4ed8", label: "W" },
+  terminal: { color: "#15803d", label: ">_" },
+  editor: { color: "#6d28d9", label: "{}" },
   window: { color: "#475569", label: "□" },
 };
 
@@ -179,7 +179,7 @@ export function createPresenterStageController({ basePath, getFlags }) {
     text.setAttribute("x", "12");
     text.setAttribute("y", "16");
     text.setAttribute("text-anchor", "middle");
-    text.setAttribute("fill", "#ffffff");
+    text.setAttribute("fill", spec.text || "#ffffff");
     text.setAttribute("font-family", "sans-serif");
     text.setAttribute("font-weight", "700");
     text.setAttribute("font-size", spec.label.length > 2 ? "8.5" : "11");
@@ -244,6 +244,8 @@ export function createPresenterStageController({ basePath, getFlags }) {
       const deckQuery = resolvedDeckId ? `?d=${encodeURIComponent(resolvedDeckId)}` : "";
       img.src = `${basePath}/api/slides/${deckSlide}/thumb${deckQuery}`;
       if (img.complete && img.naturalWidth > 0) {
+        img.hidden = false;
+        previewEmpty.hidden = true;
         previewCard.classList.remove("is-loading");
         previewCard.classList.add("is-loaded");
         if (previewSpinner) {
@@ -273,6 +275,8 @@ export function createPresenterStageController({ basePath, getFlags }) {
     revokeActiveBlob();
     img.src = `${basePath}/api/preview?${qs}`;
     if (img.complete && img.naturalWidth > 0) {
+      img.hidden = false;
+      previewEmpty.hidden = true;
       previewCard.classList.remove("is-loading");
       previewCard.classList.add("is-loaded");
       if (previewSpinner) {
@@ -327,6 +331,9 @@ export function createPresenterStageController({ basePath, getFlags }) {
         previewImg.removeAttribute("src");
       }
       previewCard.classList.remove("is-loading", "is-loaded");
+      if (previewSpinner) {
+        previewSpinner.hidden = true;
+      }
       syncTabletStage(f.latestState);
       return;
     }
@@ -399,6 +406,10 @@ export function createPresenterStageController({ basePath, getFlags }) {
       lastPreviewKey = "";
       lastPreviewVersion = -1;
       revokeActiveBlob();
+    },
+    resetPreviewVersion() {
+      lastPreviewVersion = -1;
+      lastPreviewKey = "";
     },
     hideAll() {
       previewToggleBtn.hidden = true;

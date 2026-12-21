@@ -27,6 +27,7 @@ export function createAdminLogPanelController({
   const adminLogsFeedEl = document.getElementById("admin-logs-feed");
 
   let lastLogSeq = 0;
+  let loadedOnce = false;
   let logGeneration = -1;
   let logTotalCount = 0;
   let logHasOlder = false;
@@ -246,6 +247,7 @@ export function createAdminLogPanelController({
         return await load({ reset: true });
       }
       logGeneration = gen;
+      loadedOnce = true;
       if (typeof data.latest_seq === "number") {
         lastLogSeq = Math.max(lastLogSeq, data.latest_seq);
       }
@@ -398,8 +400,32 @@ export function createAdminLogPanelController({
     }
   });
 
+  function resetSession() {
+    clearTimeout(logSearchDebounce);
+    logSearchDebounce = null;
+    logSearchPending = false;
+    logRequestSeq += 1;
+    if (logAbortController) {
+      logAbortController.abort();
+      logAbortController = null;
+    }
+    logLoading = false;
+    loadedOnce = false;
+    lastLogSeq = 0;
+    logGeneration = -1;
+    logTotalCount = 0;
+    logHasOlder = false;
+    logHasNewer = false;
+    cachedLogs = [];
+    if (adminLogsFeedEl) {
+      adminLogsFeedEl.replaceChildren();
+    }
+    updateLogsMetaBar();
+  }
+
   return {
     load,
-    hasLoadedOnce: () => lastLogSeq > 0,
+    resetSession,
+    hasLoadedOnce: () => loadedOnce,
   };
 }

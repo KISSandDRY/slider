@@ -1,6 +1,6 @@
 // Unified Slides/Notes modal drawer, slide grid, jump controls, and X/Y touch swipe gestures
 
-import { bindTablistKeyboard, isModalVisible } from "./dom_utils.js";
+import { bindTablistKeyboard, isModalVisible, syncRovingTabindex } from "./dom_utils.js";
 
 export function extractSlideNotes(state) {
   if (!state) {
@@ -50,12 +50,24 @@ export function createPresenterDrawerController({
 
   function setDrawerPane(pane) {
     activeDrawerPane = pane === "notes" ? "notes" : "slides";
+    if (slidesModal) {
+      slidesModal.setAttribute(
+        "aria-labelledby",
+        activeDrawerPane === "notes" ? "drawer-tab-notes" : "drawer-tab-slides"
+      );
+    }
     if (slidesDrawerTabs) {
-      slidesDrawerTabs.querySelectorAll("[data-drawer-pane]").forEach((btn) => {
+      const tabBtns = Array.from(slidesDrawerTabs.querySelectorAll("[data-drawer-pane]"));
+      let activeBtn = null;
+      tabBtns.forEach((btn) => {
         const selected = btn.getAttribute("data-drawer-pane") === activeDrawerPane;
         btn.classList.toggle("active", selected);
         btn.setAttribute("aria-selected", String(selected));
+        if (selected) {
+          activeBtn = btn;
+        }
       });
+      syncRovingTabindex(tabBtns, activeBtn);
     }
     if (slidesPagerTrack) {
       slidesPagerTrack.style.transition = "";
@@ -118,7 +130,13 @@ export function createPresenterDrawerController({
     if (slidesGrid.dataset.deckSig === deckSig && slidesGrid.children.length === slides.length) {
       Array.from(slidesGrid.children).forEach((card, idx) => {
         const num = slides[idx] ? slides[idx].number : idx + 1;
-        card.classList.toggle("current", num === cur);
+        const isCurrent = num === cur;
+        card.classList.toggle("current", isCurrent);
+        if (isCurrent) {
+          card.setAttribute("aria-current", "true");
+        } else if (typeof card.removeAttribute === "function") {
+          card.removeAttribute("aria-current");
+        }
       });
       return;
     }
@@ -129,7 +147,11 @@ export function createPresenterDrawerController({
     slides.forEach((slide, idx) => {
       const card = document.createElement("button");
       card.type = "button";
-      card.className = `slide-card${slide.number === cur ? " current" : ""}`;
+      const isCurrent = slide.number === cur;
+      card.className = `slide-card${isCurrent ? " current" : ""}`;
+      if (isCurrent) {
+        card.setAttribute("aria-current", "true");
+      }
       card.style.setProperty("--stagger", String(Math.min(idx, 11)));
 
       if (slide.has_thumbnail || thumbsLoading) {
@@ -169,8 +191,10 @@ export function createPresenterDrawerController({
       card.appendChild(title);
 
       card.addEventListener("click", async () => {
-        await onJumpToSlide(slide.number, jumpModeSelect.value);
-        closeModal(slidesModal);
+        const ok = await onJumpToSlide(slide.number, jumpModeSelect.value);
+        if (ok !== false) {
+          closeModal(slidesModal);
+        }
       });
       frag.appendChild(card);
     });
@@ -366,8 +390,10 @@ export function createPresenterDrawerController({
     if (!jumpInput) {
       return;
     }
-    await onJumpToSlide(jumpInput.value, jumpModeSelect ? jumpModeSelect.value : undefined);
-    closeIfOpen();
+    const ok = await onJumpToSlide(jumpInput.value, jumpModeSelect ? jumpModeSelect.value : undefined);
+    if (ok !== false) {
+      closeIfOpen();
+    }
   }
 
   if (jumpGoBtn) {
@@ -390,7 +416,6 @@ export function createPresenterDrawerController({
   return {
     setDrawerPane,
     syncNotesUi,
-    renderSlidesGrid,
     resetDeckIfChanged,
     syncSlideControls,
     open,

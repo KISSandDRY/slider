@@ -119,6 +119,7 @@ export function buildStatusSections(
         muteAllOverviewBtn.dataset.ovAction = "mute";
         muteAllOverviewBtn.className = `mini-btn client-action-btn${clientsMuted ? " primary" : " warn"}`;
         muteAllOverviewBtn.textContent = clientsMuted ? "Unmute All" : "Mute All";
+        muteAllOverviewBtn.setAttribute("aria-pressed", String(Boolean(clientsMuted)));
         muteAllOverviewBtn.addEventListener("click", () => onToggleMuteAll(muteAllOverviewBtn));
         overviewActions.appendChild(muteAllOverviewBtn);
 
@@ -148,6 +149,7 @@ export function buildStatusSections(
         if (muteBtn) {
           muteBtn.className = `mini-btn client-action-btn${clientsMuted ? " primary" : " warn"}`;
           muteBtn.textContent = clientsMuted ? "Unmute All" : "Mute All";
+          muteBtn.setAttribute("aria-pressed", String(Boolean(clientsMuted)));
         }
         const trustedBtn = secEl.querySelector('[data-ov-action="trusted"]');
         if (trustedBtn) {

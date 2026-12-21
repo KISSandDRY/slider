@@ -17,7 +17,7 @@
 <body>
   <header class="topbar">
     <div class="title-wrap">
-      <span id="status-dot" class="status-dot connecting" aria-hidden="true"></span>
+      <span id="status-dot" class="status-dot" aria-hidden="true"></span>
       <span id="status-text" class="sr-only" aria-live="polite">Connecting</span>
       <h1 id="remote-title">Remote</h1>
     </div>
@@ -27,11 +27,12 @@
         <span id="rehearsal-pill-text">00:00</span>
       </button>
       <button id="qa-open-btn" class="text-pill qa-pill" type="button" title="Live Q&A" hidden>
-        <span>💬 Q&amp;A</span>
+        <span aria-hidden="true">💬</span>
+        <span>Q&amp;A</span>
         <span id="qa-badge" class="qa-badge" hidden>0</span>
       </button>
       <button id="preview-toggle-btn" class="text-pill" type="button" aria-pressed="false" hidden>Preview</button>
-      <button id="kbd-toggle-btn" class="text-pill" type="button" aria-pressed="false" hidden>⌨ Keys</button>
+      <button id="kbd-toggle-btn" class="text-pill" type="button" aria-pressed="false" hidden><span aria-hidden="true">⌨</span> Keys</button>
       <button id="fullscreen-btn" class="icon-pill fullscreen-btn" type="button" title="Enter fullscreen" aria-label="Enter fullscreen" aria-pressed="false" hidden>
         <svg class="fs-icon fs-icon-enter" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M3 7.5V3h4.5M12.5 3H17v4.5M17 12.5V17h-4.5M7.5 17H3v-4.5"/>
@@ -62,7 +63,7 @@
     </button>
   </section>
 
-  <div id="workspace-shell" class="workspace-shell">
+  <div class="workspace-shell">
   <section id="presenter-stage" class="presenter-stage" hidden>
     <section id="preview-card" class="preview-card" hidden>
       <div id="preview-empty" class="preview-empty" hidden>Preview unavailable for current window</div>
@@ -130,7 +131,7 @@
     <div id="mouse-buttons" class="mouse-buttons">
       <button id="mouse-left-btn" class="mouse-btn" type="button">Left</button>
       <button id="mouse-drag-btn" class="mouse-btn drag-btn" type="button" aria-pressed="false" title="Toggle left-button drag lock">Drag</button>
-      <button id="mouse-mid-btn" class="mouse-btn mid" type="button">Mid</button>
+      <button id="mouse-mid-btn" class="mouse-btn" type="button">Mid</button>
       <button id="mouse-right-btn" class="mouse-btn" type="button">Right</button>
     </div>
     <div class="pointer-settings">
@@ -141,8 +142,8 @@
       </label>
       <button id="mouse-btns-toggle-btn" class="mini-btn mouse-btns-toggle active" type="button" aria-pressed="true" title="Show or hide physical mouse buttons">Buttons</button>
       <div class="segmented" role="group" aria-label="Scroll direction">
-        <button id="scroll-natural-btn" class="seg-btn active" type="button" aria-pressed="true" data-scroll-mode="natural">Natural</button>
-        <button id="scroll-regular-btn" class="seg-btn" type="button" aria-pressed="false" data-scroll-mode="regular">Regular</button>
+        <button id="scroll-natural-btn" class="seg-btn active" type="button" aria-pressed="true">Natural</button>
+        <button id="scroll-regular-btn" class="seg-btn" type="button" aria-pressed="false">Regular</button>
       </div>
     </div>
   </section>
@@ -155,8 +156,8 @@
     <div class="modal-sheet slides-sheet">
       <div class="modal-header">
         <div id="slides-drawer-tabs" class="segmented drawer-tabs" role="tablist" aria-label="Presenter drawer view">
-          <button id="drawer-tab-slides" class="seg-btn active" type="button" role="tab" aria-selected="true" aria-controls="drawer-pane-slides" data-drawer-pane="slides">All Slides</button>
-          <button id="drawer-tab-notes" class="seg-btn drawer-notes-tab" type="button" role="tab" aria-selected="false" aria-controls="drawer-pane-notes" data-drawer-pane="notes">
+          <button id="drawer-tab-slides" class="seg-btn active" type="button" role="tab" tabindex="0" aria-selected="true" aria-controls="drawer-pane-slides" data-drawer-pane="slides">All Slides</button>
+          <button id="drawer-tab-notes" class="seg-btn drawer-notes-tab" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="drawer-pane-notes" data-drawer-pane="notes">
             <span>Notes</span>
             <span id="notes-tab-dot" class="notes-btn-dot" hidden aria-hidden="true"></span>
           </button>
@@ -217,7 +218,7 @@
           <span>Release finger to hide laser • Swipe up at bottom to close</span>
         </div>
       </div>
-      <div id="laser-drag-handle" class="drawer-handle">
+      <div class="drawer-handle">
         <span class="drawer-handle-pill" aria-hidden="true"></span>
         <span>Swipe up to close</span>
       </div>
@@ -249,9 +250,9 @@
       </div>
       <div class="annotate-toolbar">
         <div id="annotate-tools" class="segmented annotate-tool-seg" role="group" aria-label="Annotation tool">
-          <button class="seg-btn" type="button" aria-pressed="false" data-annotate-tool="laser">◉ Laser</button>
-          <button class="seg-btn active" type="button" aria-pressed="true" data-annotate-tool="pen">✎ Pen</button>
-          <button class="seg-btn" type="button" aria-pressed="false" data-annotate-tool="highlighter">🖍 Highlight</button>
+          <button class="seg-btn" type="button" aria-pressed="false" data-annotate-tool="laser"><span aria-hidden="true">◉</span> Laser</button>
+          <button class="seg-btn active" type="button" aria-pressed="true" data-annotate-tool="pen"><span aria-hidden="true">✎</span> Pen</button>
+          <button class="seg-btn" type="button" aria-pressed="false" data-annotate-tool="highlighter"><span aria-hidden="true">🖍</span> Highlight</button>
         </div>
         <div id="annotate-colors" class="annotate-colors" role="group" aria-label="Ink color">
           <button class="color-swatch active" type="button" aria-pressed="true" aria-label="Red" data-annotate-color="#ef4444"></button>
@@ -266,7 +267,7 @@
             <button class="seg-btn size-dot-btn active" type="button" aria-pressed="true" aria-label="Medium stroke" data-annotate-size="1"><span class="size-dot size-dot-md" aria-hidden="true"></span></button>
             <button class="seg-btn size-dot-btn" type="button" aria-pressed="false" aria-label="Large stroke" data-annotate-size="2"><span class="size-dot size-dot-lg" aria-hidden="true"></span></button>
           </div>
-          <button id="annotate-undo-btn" class="mini-btn" type="button" title="Undo last stroke">↶ Undo</button>
+          <button id="annotate-undo-btn" class="mini-btn" type="button" title="Undo last stroke"><span aria-hidden="true">↶</span> Undo</button>
           <button id="annotate-clear-slide-btn" class="mini-btn" type="button" title="Clear current slide">Clear Slide</button>
           <button id="annotate-clear-all-btn" class="mini-btn danger-outline" type="button" title="Clear all slides">Clear All</button>
         </div>
@@ -360,9 +361,9 @@
           </div>
         </div>
         <div class="segmented admin-tabs" role="tablist" aria-label="Admin Console sections">
-          <button id="admin-tab-btn-status" class="seg-btn active" type="button" role="tab" aria-selected="true" aria-controls="admin-tab-status" data-admin-tab="status">Status</button>
-          <button id="admin-tab-btn-clients" class="seg-btn" type="button" role="tab" aria-selected="false" aria-controls="admin-tab-clients" data-admin-tab="clients">Clients</button>
-          <button id="admin-tab-btn-logs" class="seg-btn" type="button" role="tab" aria-selected="false" aria-controls="admin-tab-logs" data-admin-tab="logs">Logs</button>
+          <button id="admin-tab-btn-status" class="seg-btn active" type="button" role="tab" tabindex="0" aria-selected="true" aria-controls="admin-tab-status" data-admin-tab="status">Status</button>
+          <button id="admin-tab-btn-clients" class="seg-btn" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="admin-tab-clients" data-admin-tab="clients">Clients</button>
+          <button id="admin-tab-btn-logs" class="seg-btn" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="admin-tab-logs" data-admin-tab="logs">Logs</button>
         </div>
         <div id="admin-tab-status" class="admin-tab-pane" role="tabpanel" aria-labelledby="admin-tab-btn-status">
           <div class="join-policy-row mode-switch-row">
@@ -447,7 +448,7 @@
             <button id="admin-logs-export-btn" class="mini-btn" type="button">Download</button>
             <button id="admin-logs-clear-btn" class="mini-btn" type="button">Clear</button>
           </div>
-          <div id="admin-logs-meta" class="logs-meta-bar">
+          <div class="logs-meta-bar">
             <span id="admin-logs-count" class="logs-count-label"></span>
             <div class="logs-meta-actions">
               <button id="admin-logs-older-btn" class="mini-btn" type="button" hidden>Load older</button>
@@ -482,7 +483,7 @@
 
   <div id="invite-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="invite-modal-title" hidden>
     <div class="modal-backdrop" data-close="invite-modal"></div>
-    <div class="modal-sheet transfer-sheet invite-sheet">
+    <div class="modal-sheet transfer-sheet">
       <div class="modal-header">
         <h2 id="invite-modal-title">Invite Client Device</h2>
         <button class="modal-close" type="button" data-close="invite-modal" aria-label="Close">✕</button>
@@ -505,7 +506,7 @@
 
   <div id="confirm-modal" class="modal" role="alertdialog" aria-modal="true" aria-labelledby="confirm-modal-title" aria-describedby="confirm-modal-desc" hidden>
     <div class="modal-backdrop" id="confirm-modal-backdrop"></div>
-    <div class="modal-sheet transfer-sheet confirm-sheet">
+    <div class="modal-sheet transfer-sheet">
       <div class="modal-header">
         <h2 id="confirm-modal-title">Confirm action</h2>
       </div>

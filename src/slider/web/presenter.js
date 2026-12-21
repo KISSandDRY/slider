@@ -5,6 +5,7 @@ import { createPresenterStageController } from "./presenter_stage.js";
 
 export function createPresenterController({
   basePath,
+  isAdminRoute = () => false,
   openModal,
   closeModal,
   postJson,
@@ -23,6 +24,8 @@ export function createPresenterController({
   onRehearsalUpdate,
   onQaUpdate,
 }) {
+  const checkAdminRoute =
+    typeof isAdminRoute === "function" ? isAdminRoute : () => Boolean(isAdminRoute);
   const presenterBar = document.getElementById("presenter-bar");
   const windowTitleEl = document.getElementById("window-title");
   const windowAppEl = document.getElementById("window-app");
@@ -61,7 +64,7 @@ export function createPresenterController({
     const slideNum = Number.parseInt(targetSlide, 10);
     if (!Number.isFinite(slideNum) || slideNum < 1) {
       showToast("Enter a valid slide number");
-      return;
+      return false;
     }
     haptic();
     const data = await postJson("/api/jump", {
@@ -70,7 +73,9 @@ export function createPresenterController({
     });
     if (data) {
       renderPresenterState(data);
+      return true;
     }
+    return false;
   }
 
   async function updateSlideSettings(payload) {
@@ -91,7 +96,7 @@ export function createPresenterController({
   });
 
   function renderPresenterState(state) {
-    if (!state) {
+    if (!state || checkAdminRoute()) {
       return;
     }
     if (
@@ -221,6 +226,12 @@ export function createPresenterController({
   }
 
   function handleStateEventPayload(data) {
+    if (checkAdminRoute()) {
+      if (onAdminStateChanged) {
+        onAdminStateChanged();
+      }
+      return;
+    }
     if (data && data.mode && currentMode && data.mode !== currentMode) {
       if (onConfigChanged) {
         onConfigChanged(data.mode);
@@ -289,10 +300,18 @@ export function createPresenterController({
       eventSource = es;
       es.onopen = () => {
         sseReconnectDelayMs = 1000;
+        lastAppliedStateVersion = -1;
+        stage.resetPreviewVersion();
         setStatus("connected");
       };
       es.addEventListener("config", (evt) => {
         try {
+          if (checkAdminRoute()) {
+            if (onAdminStateChanged) {
+              onAdminStateChanged();
+            }
+            return;
+          }
           const data = JSON.parse(evt.data);
           if (data && data.mode && data.mode !== currentMode && onConfigChanged) {
             onConfigChanged(data.mode);
@@ -307,7 +326,7 @@ export function createPresenterController({
       });
       es.addEventListener("preview", (evt) => {
         try {
-          if (!stage.canShowPreview()) {
+          if (checkAdminRoute() || !stage.canShowPreview()) {
             return;
           }
           const data = JSON.parse(evt.data);
@@ -319,6 +338,9 @@ export function createPresenterController({
       });
       es.addEventListener("annotation", (evt) => {
         try {
+          if (checkAdminRoute()) {
+            return;
+          }
           const data = JSON.parse(evt.data);
           if (onAnnotationUpdate) {
             onAnnotationUpdate(data);
@@ -327,6 +349,12 @@ export function createPresenterController({
       });
       es.addEventListener("rehearsal", (evt) => {
         try {
+          if (checkAdminRoute()) {
+            if (onAdminStateChanged) {
+              onAdminStateChanged();
+            }
+            return;
+          }
           const data = JSON.parse(evt.data);
           if (onRehearsalUpdate) {
             onRehearsalUpdate(data);
@@ -335,6 +363,12 @@ export function createPresenterController({
       });
       es.addEventListener("qa", (evt) => {
         try {
+          if (checkAdminRoute()) {
+            if (onAdminStateChanged) {
+              onAdminStateChanged();
+            }
+            return;
+          }
           const data = JSON.parse(evt.data);
           if (onQaUpdate) {
             onQaUpdate(data);
@@ -354,7 +388,13 @@ export function createPresenterController({
             sseReconnectTimer = null;
             if (!eventSource && document.visibilityState !== "hidden") {
               connectEvents();
-              fetchState();
+              if (checkAdminRoute()) {
+                if (onAdminStateChanged) {
+                  onAdminStateChanged();
+                }
+              } else {
+                fetchState();
+              }
             }
           }, delay);
         }
@@ -427,9 +467,16 @@ export function createPresenterController({
     openSlidesModal: () => openSlidesModal(slidesOpenBtn),
     getLatestState: () => latestState,
     hideAll() {
+      currentMode = "";
+      presentationHud = false;
+      pointerMode = false;
+      previewEnabled = false;
       isPresenting = false;
+      isBlacked = false;
+      lastAppliedStateVersion = -1;
       presenterBar.hidden = true;
       slidesOpenBtn.hidden = true;
+      drawer.closeIfOpen();
       stage.hideAll();
     },
   };

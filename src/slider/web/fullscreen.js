@@ -22,7 +22,7 @@ export function isFullscreenSupported(doc = document) {
   return true;
 }
 
-export function isFullscreenActive(doc = document) {
+function isFullscreenActive(doc = document) {
   return Boolean(doc && (doc.fullscreenElement || doc.webkitFullscreenElement));
 }
 

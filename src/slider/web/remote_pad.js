@@ -44,6 +44,7 @@ export function createPointerController({
   isWsOpen,
   postJson,
   postFastMouse,
+  postFastLaser = null,
   setStatus,
   haptic,
   openModal,
@@ -87,6 +88,8 @@ export function createPointerController({
   let laserX = 0.5;
   let laserY = 0.5;
   let lastLaserSentAt = 0;
+  let laserHttpInFlight = false;
+  let queuedLaserHttpPayload = null;
   let pinchActive = false;
   let pinchBaseDist = 0;
   let lastPinchScale = 1.0;
@@ -198,6 +201,25 @@ export function createPointerController({
     await postJson(`/api/mouse/${endpoint}`, payload);
   }
 
+  function pumpVisualLaserHttp(payload) {
+    if (laserHttpInFlight) {
+      queuedLaserHttpPayload = payload;
+      return;
+    }
+    laserHttpInFlight = true;
+    const req = postFastLaser ? postFastLaser(payload) : postJson("/api/annotate", payload);
+    Promise.resolve(req)
+      .catch(() => {})
+      .finally(() => {
+        laserHttpInFlight = false;
+        if (queuedLaserHttpPayload) {
+          const next = queuedLaserHttpPayload;
+          queuedLaserHttpPayload = null;
+          pumpVisualLaserHttp(next);
+        }
+      });
+  }
+
   function sendVisualLaser(active, { force = false } = {}) {
     const nextActive = Boolean(active);
     visualLaserActive = nextActive;
@@ -223,7 +245,7 @@ export function createPointerController({
     if (isWsOpen() && sendWs(msg)) {
       return;
     }
-    postJson("/api/annotate", {
+    pumpVisualLaserHttp({
       op: "laser",
       active: msg.active,
       x: msg.x,
@@ -294,6 +316,7 @@ export function createPointerController({
     let scrollAccumX = 0;
     let scrollAccumY = 0;
     let twoFingerActive = false;
+    let suppressMoveAfterTwoFinger = false;
     let lastCentroidX = 0;
     let lastCentroidY = 0;
     let lastPinchDist = 0;
@@ -342,6 +365,7 @@ export function createPointerController({
       scrollAccumX = 0;
       scrollAccumY = 0;
       tapDragArmed = false;
+      suppressMoveAfterTwoFinger = false;
       resetTwoFingerState();
       releaseDragState({ releaseLock: true });
       clearTimeout(flushTimer);
@@ -532,6 +556,7 @@ export function createPointerController({
             const t0 = e.touches[0];
             startTime = now;
             movedTotal = 0;
+            suppressMoveAfterTwoFinger = false;
             resetTwoFingerState();
             if (!dragLocked && isDoubleTapCandidate(lastSingleTap, t0.clientX, t0.clientY, now)) {
               tapDragArmed = true;
@@ -541,6 +566,7 @@ export function createPointerController({
             }
           } else if (activeFingers >= 2) {
             tapDragArmed = false;
+            suppressMoveAfterTwoFinger = true;
             if (tapDragging) {
               releaseDragState({ releaseLock: false });
             }
@@ -566,6 +592,9 @@ export function createPointerController({
           }
           if (twoFingerActive) {
             resetTwoFingerState();
+          }
+          if (suppressMoveAfterTwoFinger) {
+            return;
           }
           const t =
             Array.from(e.touches).find((item) => item.identifier === primaryTouchId) || e.touches[0];
@@ -625,6 +654,7 @@ export function createPointerController({
               lastSingleTap = { at: 0, x: 0, y: 0 };
             }
             tapDragArmed = false;
+            suppressMoveAfterTwoFinger = false;
             resetTwoFingerState();
             activeFingers = 0;
             maxFingers = 0;
@@ -651,6 +681,7 @@ export function createPointerController({
       let laserTouchId = null;
       let prevLx = 0;
       let prevLy = 0;
+      let laserRect = { width: 320, height: 320 };
 
       surfaceEl.addEventListener(
         "touchstart",
@@ -661,6 +692,9 @@ export function createPointerController({
           }
           if (e.touches.length === 0) {
             return;
+          }
+          if (typeof surfaceEl.getBoundingClientRect === "function") {
+            laserRect = surfaceEl.getBoundingClientRect() || laserRect;
           }
           const t = e.touches[0];
           laserTouchId = t.identifier;
@@ -690,12 +724,8 @@ export function createPointerController({
           const dy = t.clientY - prevLy;
           prevLx = t.clientX;
           prevLy = t.clientY;
-          const rect =
-            typeof surfaceEl.getBoundingClientRect === "function"
-              ? surfaceEl.getBoundingClientRect()
-              : { width: 320, height: 320 };
-          const w = Math.max(120, rect.width || 320);
-          const h = Math.max(120, rect.height || 320);
+          const w = Math.max(120, laserRect.width || 320);
+          const h = Math.max(120, laserRect.height || 320);
           laserX = Math.min(1, Math.max(0, laserX + (dx / w) * currentSpeed));
           laserY = Math.min(1, Math.max(0, laserY + (dy / h) * currentSpeed));
           sendVisualLaser(true);
@@ -994,11 +1024,12 @@ export function createPointerController({
       kbdToggleBtn.hidden = !canShowTouchpad;
       if (!canShowTouchpad) {
         kbdDrawer.hidden = true;
+        kbdToggleBtn.classList.remove("active");
         kbdToggleBtn.setAttribute("aria-pressed", "false");
         releaseDragState({ releaseLock: true });
       }
       pointerPanel.hidden = !canShowTouchpad;
-      if (pointerMode && laserModal && !laserModal.hidden) {
+      if ((pointerMode || !config.presentation_hud) && laserModal && !laserModal.hidden) {
         closeModal(laserModal);
       }
     },
@@ -1016,7 +1047,6 @@ export function createPointerController({
     releaseDrag() {
       releaseDragState({ releaseLock: true });
     },
-    setMouseButtonsVisible,
     isMouseButtonsVisible: () => mouseBtnsVisible,
     isDragging: () => dragLocked || tapDragging,
     isEnabled: () => canUseTouchPointer() || isModalVisible(laserModal),
@@ -1024,6 +1054,9 @@ export function createPointerController({
     modalElement: laserModal,
     hideAll() {
       releaseDragState({ releaseLock: true });
+      kbdDrawer.hidden = true;
+      kbdToggleBtn.classList.remove("active");
+      kbdToggleBtn.setAttribute("aria-pressed", "false");
       kbdToggleBtn.hidden = true;
       pointerPanel.hidden = true;
       if (laserModal && !laserModal.hidden) {

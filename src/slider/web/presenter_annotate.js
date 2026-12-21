@@ -2,12 +2,12 @@
 
 import { isModalVisible } from "./dom_utils.js";
 
-export const PALETTE_COLORS = ["#ef4444", "#facc15", "#38bdf8", "#4ade80", "#ffffff"];
+const PALETTE_COLORS = ["#ef4444", "#facc15", "#38bdf8", "#4ade80", "#ffffff"];
 
 const SIZE_LEVELS = [
-  { id: "S", label: "S", pen: 0.0035, highlighter: 0.02 },
-  { id: "M", label: "M", pen: 0.006, highlighter: 0.032 },
-  { id: "L", label: "L", pen: 0.011, highlighter: 0.048 },
+  { id: "S", pen: 0.0035, highlighter: 0.02 },
+  { id: "M", pen: 0.006, highlighter: 0.032 },
+  { id: "L", pen: 0.011, highlighter: 0.048 },
 ];
 
 export function normalizeCanvasPoint(clientX, clientY, rect) {
@@ -62,14 +62,30 @@ export function createAnnotateController({
   let flushTimer = null;
   let lastLaserSentAt = 0;
   let strokeSeq = 0;
+  let cachedCanvasRect = null;
+  let drawRafId = null;
+  let laserHttpInFlight = false;
+  let queuedLaserHttpPayload = null;
+  let lastBgSrc = "";
 
   const isOpen = () => isModalVisible(modal);
+
+  function refreshCanvasRect() {
+    cachedCanvasRect =
+      canvas && typeof canvas.getBoundingClientRect === "function"
+        ? canvas.getBoundingClientRect()
+        : null;
+    return cachedCanvasRect;
+  }
 
   function resizeCanvas() {
     if (!canvas || typeof canvas.getBoundingClientRect !== "function") {
       return;
     }
-    const rect = canvas.getBoundingClientRect();
+    const rect = cachedCanvasRect || refreshCanvasRect();
+    if (!rect) {
+      return;
+    }
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const targetW = Math.max(1, Math.round(rect.width * dpr));
     const targetH = Math.max(1, Math.round(rect.height * dpr));
@@ -79,7 +95,37 @@ export function createAnnotateController({
     }
   }
 
+  function drawSingleStroke(ctx, stroke, w, h, scale) {
+    const pts = stroke.points || [];
+    if (pts.length === 0) {
+      return;
+    }
+    const isHl = stroke.tool === "highlighter";
+    ctx.save();
+    ctx.globalAlpha = isHl ? 0.36 : 0.95;
+    ctx.strokeStyle = stroke.color || "#ef4444";
+    ctx.fillStyle = stroke.color || "#ef4444";
+    const lw = Math.max(2, (stroke.width || 0.005) * scale);
+    ctx.lineWidth = lw;
+    const x0 = pts[0][0] * w;
+    const y0 = pts[0][1] * h;
+    if (pts.length === 1) {
+      ctx.beginPath();
+      ctx.arc(x0, y0, lw / 2, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.beginPath();
+      ctx.moveTo(x0, y0);
+      for (let i = 1; i < pts.length; i += 1) {
+        ctx.lineTo(pts[i][0] * w, pts[i][1] * h);
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
   function drawCanvas() {
+    drawRafId = null;
     if (!canvas || typeof canvas.getContext !== "function") {
       return;
     }
@@ -95,37 +141,15 @@ export function createAnnotateController({
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
 
-    const ordered = [
-      ...strokes.filter((s) => s.tool === "highlighter"),
-      ...strokes.filter((s) => s.tool !== "highlighter"),
-    ];
-    for (const stroke of ordered) {
-      const pts = stroke.points || [];
-      if (pts.length === 0) {
-        continue;
+    for (let i = 0; i < strokes.length; i += 1) {
+      if (strokes[i].tool === "highlighter") {
+        drawSingleStroke(ctx, strokes[i], w, h, scale);
       }
-      const isHl = stroke.tool === "highlighter";
-      ctx.save();
-      ctx.globalAlpha = isHl ? 0.36 : 0.95;
-      ctx.strokeStyle = stroke.color || "#ef4444";
-      ctx.fillStyle = stroke.color || "#ef4444";
-      const lw = Math.max(2, (stroke.width || 0.005) * scale);
-      ctx.lineWidth = lw;
-      const x0 = pts[0][0] * w;
-      const y0 = pts[0][1] * h;
-      if (pts.length === 1) {
-        ctx.beginPath();
-        ctx.arc(x0, y0, lw / 2, 0, Math.PI * 2);
-        ctx.fill();
-      } else {
-        ctx.beginPath();
-        ctx.moveTo(x0, y0);
-        for (let i = 1; i < pts.length; i += 1) {
-          ctx.lineTo(pts[i][0] * w, pts[i][1] * h);
-        }
-        ctx.stroke();
+    }
+    for (let i = 0; i < strokes.length; i += 1) {
+      if (strokes[i].tool !== "highlighter") {
+        drawSingleStroke(ctx, strokes[i], w, h, scale);
       }
-      ctx.restore();
     }
 
     if (laserState.active) {
@@ -145,6 +169,38 @@ export function createAnnotateController({
     }
   }
 
+  function scheduleDraw() {
+    if (typeof requestAnimationFrame !== "function") {
+      drawCanvas();
+      return;
+    }
+    if (drawRafId === null) {
+      drawRafId = requestAnimationFrame(drawCanvas);
+    }
+  }
+
+  function pumpLaserHttp(payload) {
+    if (laserHttpInFlight) {
+      queuedLaserHttpPayload = payload;
+      return;
+    }
+    laserHttpInFlight = true;
+    fetch(`${basePath}/api/annotate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    })
+      .catch(() => {})
+      .finally(() => {
+        laserHttpInFlight = false;
+        if (queuedLaserHttpPayload) {
+          const next = queuedLaserHttpPayload;
+          queuedLaserHttpPayload = null;
+          pumpLaserHttp(next);
+        }
+      });
+  }
+
   function sendAnnotate(payload, { fast = false } = {}) {
     const wsPayload = { t: "an", ...payload };
     if (isWsOpen && isWsOpen() && sendWs && sendWs(wsPayload)) {
@@ -160,7 +216,7 @@ export function createAnnotateController({
       y: y !== undefined ? y : laserState.y,
       color: activeColor,
     };
-    drawCanvas();
+    scheduleDraw();
     const now = performance.now();
     if (active && now - lastLaserSentAt < 16) {
       return;
@@ -170,7 +226,7 @@ export function createAnnotateController({
     if (isWsOpen && isWsOpen() && sendWs && sendWs(msg)) {
       return;
     }
-    postJson("/api/annotate", {
+    pumpLaserHttp({
       op: "laser",
       active: laserState.active,
       x: laserState.x,
@@ -238,6 +294,9 @@ export function createAnnotateController({
     if (tool !== "laser" && tool !== "pen" && tool !== "highlighter") {
       return;
     }
+    if (activePointerId !== null) {
+      finishPointer();
+    }
     activeTool = tool;
     if (tool === "highlighter" && activeColor === "#ef4444") {
       activeColor = "#facc15";
@@ -250,11 +309,6 @@ export function createAnnotateController({
       return;
     }
     activeColor = color;
-    syncToolbarUi();
-  }
-
-  function cycleSize() {
-    sizeIdx = (sizeIdx + 1) % SIZE_LEVELS.length;
     syncToolbarUi();
   }
 
@@ -286,19 +340,36 @@ export function createAnnotateController({
     if (!snap) {
       return;
     }
+    const prevKey = currentSlideKey;
     if (snap.active_slide_key) {
       currentSlideKey = snap.active_slide_key;
     } else if (snap.slide_key) {
       currentSlideKey = snap.slide_key;
     }
+    const sameSlide = currentSlideKey === prevKey;
+    const activeLocal =
+      sameSlide && activeStrokeId ? strokes.find((s) => s.id === activeStrokeId) : null;
+
     if (Array.isArray(snap.strokes)) {
-      strokes = snap.strokes.map((s) => ({
-        id: s.id,
-        tool: s.tool,
-        color: s.color,
-        width: s.width,
-        points: Array.isArray(s.points) ? s.points.map((pt) => [pt[0], pt[1]]) : [],
-      }));
+      const nextStrokes = snap.strokes.map((s) => {
+        if (activeLocal && s.id === activeLocal.id) {
+          const incomingPts = Array.isArray(s.points) ? s.points : [];
+          if (activeLocal.points.length >= incomingPts.length) {
+            return activeLocal;
+          }
+        }
+        return {
+          id: s.id,
+          tool: s.tool,
+          color: s.color,
+          width: s.width,
+          points: Array.isArray(s.points) ? s.points.map((pt) => [pt[0], pt[1]]) : [],
+        };
+      });
+      if (activeLocal && !nextStrokes.some((s) => s.id === activeLocal.id)) {
+        nextStrokes.push(activeLocal);
+      }
+      strokes = nextStrokes;
     }
     if (snap.laser) {
       laserState = {
@@ -308,7 +379,7 @@ export function createAnnotateController({
         color: snap.laser.color || activeColor,
       };
     }
-    drawCanvas();
+    scheduleDraw();
   }
 
   async function fetchAnnotations() {
@@ -340,14 +411,21 @@ export function createAnnotateController({
     if (bgImg && isOpen()) {
       const deckId = state.deck_id || 0;
       const cur = state.current_slide || 1;
+      let nextSrc = "";
       if (state.preview_source === "deck" && state.thumbs_ready && deckId > 0) {
-        bgImg.src = `${basePath}/api/slides/${cur}/thumb?d=${deckId}`;
-        bgImg.hidden = false;
+        nextSrc = `${basePath}/api/slides/${cur}/thumb?d=${deckId}`;
       } else if (state.preview_available) {
         const ver = state.preview_version || 0;
-        bgImg.src = `${basePath}/api/preview?v=${ver}`;
+        nextSrc = `${basePath}/api/preview?v=${ver}`;
+      }
+      if (nextSrc) {
+        if (nextSrc !== lastBgSrc) {
+          lastBgSrc = nextSrc;
+          bgImg.src = nextSrc;
+        }
         bgImg.hidden = false;
       } else {
+        lastBgSrc = "";
         bgImg.hidden = true;
       }
     }
@@ -361,7 +439,7 @@ export function createAnnotateController({
     if (onEnsureWs) {
       onEnsureWs();
     }
-    const pt = normalizeCanvasPoint(e.clientX, e.clientY, canvas.getBoundingClientRect());
+    const pt = normalizeCanvasPoint(e.clientX, e.clientY, refreshCanvasRect());
     if (!pt) {
       return;
     }
@@ -382,7 +460,7 @@ export function createAnnotateController({
     const stroke = { id: sid, tool: activeTool, color: activeColor, width, points: [pt] };
     strokes.push(stroke);
     pendingPoints = [];
-    drawCanvas();
+    scheduleDraw();
     sendAnnotate(
       {
         op: "begin",
@@ -403,7 +481,7 @@ export function createAnnotateController({
       return;
     }
     e.preventDefault();
-    const pt = normalizeCanvasPoint(e.clientX, e.clientY, canvas.getBoundingClientRect());
+    const pt = normalizeCanvasPoint(e.clientX, e.clientY, cachedCanvasRect || refreshCanvasRect());
     if (!pt) {
       return;
     }
@@ -421,7 +499,7 @@ export function createAnnotateController({
     }
     current.points.push(pt);
     pendingPoints.push(pt);
-    drawCanvas();
+    scheduleDraw();
     if (pendingPoints.length >= 12) {
       flushPendingPoints();
     } else {
@@ -594,7 +672,8 @@ export function createAnnotateController({
   }
   window.addEventListener("resize", () => {
     if (isOpen()) {
-      drawCanvas();
+      refreshCanvasRect();
+      scheduleDraw();
     }
   });
 
@@ -605,15 +684,20 @@ export function createAnnotateController({
       if (!modal) {
         return;
       }
+      lastBgSrc = "";
       openModal(modal, triggerEl);
       if (onEnsureWs) {
         onEnsureWs();
       }
       syncFromPresenterState(latestState);
       fetchAnnotations();
-      requestAnimationFrame(() => drawCanvas());
+      requestAnimationFrame(() => {
+        refreshCanvasRect();
+        drawCanvas();
+      });
       setTimeout(() => {
         if (isOpen()) {
+          refreshCanvasRect();
           drawCanvas();
         }
       }, 300);
@@ -638,7 +722,6 @@ export function createAnnotateController({
     setTool,
     setColor,
     setSize,
-    cycleSize,
     undo,
     clearSlide,
     clearAll,

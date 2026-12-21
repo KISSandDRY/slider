@@ -36,11 +36,14 @@ export function formatPaceSummary(rehearsal) {
 
 export function createQaRehearsalController({
   basePath,
+  isAdminRoute = () => false,
   openModal,
   closeModal,
   showToast,
   haptic,
 }) {
+  const checkAdminRoute =
+    typeof isAdminRoute === "function" ? isAdminRoute : () => Boolean(isAdminRoute);
   const rehearsalPill = document.getElementById("rehearsal-pill");
   const rehearsalPillText = document.getElementById("rehearsal-pill-text");
   const rehearsalModal = document.getElementById("rehearsal-modal");
@@ -67,9 +70,11 @@ export function createQaRehearsalController({
   let rehearsalState = null;
   let rehearsalSyncedAt = 0;
   let qaState = { enabled: false, total: 0, open_count: 0, starred_count: 0, items: [] };
+  const upvotedIds = new Set();
   let isAdmin = false;
   let presentationHud = false;
   let tickTimer = null;
+  let lastRehearsalBarsSig = "";
 
   function liveRehearsalElapsed() {
     if (!rehearsalState) {
@@ -88,7 +93,7 @@ export function createQaRehearsalController({
     if (!rehearsalPill) {
       return;
     }
-    const show = Boolean(presentationHud && rehearsalState && rehearsalState.enabled);
+    const show = Boolean(!checkAdminRoute() && presentationHud && rehearsalState && rehearsalState.enabled);
     rehearsalPill.hidden = !show;
     if (!show) {
       return;
@@ -103,7 +108,7 @@ export function createQaRehearsalController({
     rehearsalPill.classList.add(`pace-${pace.status}`);
   }
 
-  function renderRehearsalModal() {
+  function renderRehearsalModal({ tickOnly = false } = {}) {
     if (!rehearsalState || !rehearsalSummaryEl || !rehearsalBarsEl) {
       return;
     }
@@ -118,17 +123,19 @@ export function createQaRehearsalController({
         rehearsalToggleBtn.textContent = "Start";
       }
     }
-    if (rehearsalTargetInput && document.activeElement !== rehearsalTargetInput) {
-      rehearsalTargetInput.value =
-        rehearsalState.target_minutes !== null && rehearsalState.target_minutes !== undefined
-          ? String(rehearsalState.target_minutes)
-          : "";
-    }
-    if (rehearsalExportCsv) {
-      rehearsalExportCsv.href = `${basePath}/api/rehearsal/export?format=csv`;
-    }
-    if (rehearsalExportJson) {
-      rehearsalExportJson.href = `${basePath}/api/rehearsal/export?format=json`;
+    if (!tickOnly) {
+      if (rehearsalTargetInput && document.activeElement !== rehearsalTargetInput) {
+        rehearsalTargetInput.value =
+          rehearsalState.target_minutes !== null && rehearsalState.target_minutes !== undefined
+            ? String(rehearsalState.target_minutes)
+            : "";
+      }
+      if (rehearsalExportCsv) {
+        rehearsalExportCsv.href = `${basePath}/api/rehearsal/export?format=csv`;
+      }
+      if (rehearsalExportJson) {
+        rehearsalExportJson.href = `${basePath}/api/rehearsal/export?format=json`;
+      }
     }
 
     const slowest = rehearsalState.slowest_slide;
@@ -142,20 +149,41 @@ export function createQaRehearsalController({
         slowest ? `#${slowest.slide} (${formatDuration(slowest.seconds)})` : "—",
       ],
     ];
-    const summaryFrag = document.createDocumentFragment();
-    for (const [label, val] of cards) {
-      summaryFrag.appendChild(
-        el(
-          "div",
-          { className: "rehearsal-stat" },
-          el("span", { className: "rehearsal-stat-k", text: label }),
-          el("strong", { className: "rehearsal-stat-v", text: val })
-        )
-      );
+    const existingVals = rehearsalSummaryEl.querySelectorAll(".rehearsal-stat-v");
+    if (existingVals.length === cards.length) {
+      cards.forEach(([_label, val], idx) => {
+        if (existingVals[idx].textContent !== val) {
+          existingVals[idx].textContent = val;
+        }
+      });
+    } else {
+      const summaryFrag = document.createDocumentFragment();
+      for (const [label, val] of cards) {
+        summaryFrag.appendChild(
+          el(
+            "div",
+            { className: "rehearsal-stat" },
+            el("span", { className: "rehearsal-stat-k", text: label }),
+            el("strong", { className: "rehearsal-stat-v", text: val })
+          )
+        );
+      }
+      rehearsalSummaryEl.replaceChildren(summaryFrag);
     }
-    rehearsalSummaryEl.replaceChildren(summaryFrag);
+
+    if (tickOnly && lastRehearsalBarsSig) {
+      return;
+    }
 
     const rows = Array.isArray(rehearsalState.slides) ? rehearsalState.slides : [];
+    const barsSig = `${rehearsalState.current_slide || 0}|${rows
+      .map((r) => `${r.slide}:${r.seconds}:${r.visits}:${r.title || ""}`)
+      .join("|")}`;
+    if (barsSig === lastRehearsalBarsSig && rehearsalBarsEl.children.length > 0) {
+      return;
+    }
+    lastRehearsalBarsSig = barsSig;
+
     const maxSec = rows.reduce((acc, r) => Math.max(acc, Number(r.seconds) || 0), 1);
     if (rows.length === 0) {
       const empty = document.createElement("div");
@@ -192,12 +220,22 @@ export function createQaRehearsalController({
   }
 
   function syncTicker() {
-    const needsTick = Boolean(rehearsalState && rehearsalState.running && !rehearsalState.paused);
+    const needsTick = Boolean(
+      !checkAdminRoute() &&
+        presentationHud &&
+        rehearsalState &&
+        rehearsalState.enabled &&
+        rehearsalState.running &&
+        !rehearsalState.paused
+    );
     if (needsTick && tickTimer === null) {
       tickTimer = setInterval(() => {
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+          return;
+        }
         updateRehearsalPill();
         if (isModalVisible(rehearsalModal)) {
-          renderRehearsalModal();
+          renderRehearsalModal({ tickOnly: true });
         }
       }, 1000);
     } else if (!needsTick && tickTimer !== null) {
@@ -250,7 +288,7 @@ export function createQaRehearsalController({
     if (!qaOpenBtn) {
       return;
     }
-    const enabled = Boolean(qaState && qaState.enabled);
+    const enabled = Boolean(!checkAdminRoute() && qaState && qaState.enabled);
     qaOpenBtn.hidden = !enabled;
     if (qaBadgeEl) {
       const count = qaState ? Number(qaState.open_count) || 0 : 0;
@@ -262,7 +300,7 @@ export function createQaRehearsalController({
     }
   }
 
-  async function postQaRequest(path, payload) {
+  async function postQaRequest(path, payload, { personal = false } = {}) {
     try {
       const resp = await fetch(`${basePath}${path}`, {
         method: "POST",
@@ -275,7 +313,7 @@ export function createQaRehearsalController({
         return null;
       }
       if (data.qa) {
-        applyQaState(data.qa);
+        applyQaState(data.qa, { personal });
       }
       return data;
     } catch (_) {
@@ -325,10 +363,14 @@ export function createQaRehearsalController({
       upBtn.type = "button";
       upBtn.className = `mini-btn qa-upvote-btn${item.upvoted ? " active" : ""}`;
       upBtn.setAttribute("aria-pressed", String(Boolean(item.upvoted)));
+      upBtn.setAttribute(
+        "aria-label",
+        `${item.upvoted ? "Remove upvote" : "Upvote question"} (${item.upvotes || 0})`
+      );
       upBtn.textContent = `▲ ${item.upvotes || 0}`;
       upBtn.addEventListener("click", () => {
         haptic();
-        postQaRequest("/api/qa/upvote", { id: item.id });
+        postQaRequest("/api/qa/upvote", { id: item.id }, { personal: true });
       });
       actions.appendChild(upBtn);
 
@@ -337,6 +379,8 @@ export function createQaRehearsalController({
         starBtn.type = "button";
         starBtn.className = `mini-btn qa-mod-btn${item.starred ? " active" : ""}`;
         starBtn.title = item.starred ? "Unstar" : "Star question";
+        starBtn.setAttribute("aria-label", item.starred ? "Unstar question" : "Star question");
+        starBtn.setAttribute("aria-pressed", String(Boolean(item.starred)));
         starBtn.textContent = "★";
         starBtn.addEventListener("click", () =>
           postQaRequest("/api/admin/qa/update", {
@@ -350,6 +394,8 @@ export function createQaRehearsalController({
         ansBtn.type = "button";
         ansBtn.className = `mini-btn qa-mod-btn${item.answered ? " active" : ""}`;
         ansBtn.title = item.answered ? "Reopen" : "Mark answered";
+        ansBtn.setAttribute("aria-label", item.answered ? "Reopen question" : "Mark question answered");
+        ansBtn.setAttribute("aria-pressed", String(Boolean(item.answered)));
         ansBtn.textContent = "✓";
         ansBtn.addEventListener("click", () =>
           postQaRequest("/api/admin/qa/update", {
@@ -363,6 +409,7 @@ export function createQaRehearsalController({
         dropBtn.type = "button";
         dropBtn.className = "mini-btn qa-mod-btn danger-outline";
         dropBtn.title = "Dismiss question";
+        dropBtn.setAttribute("aria-label", "Dismiss question");
         dropBtn.textContent = "✕";
         dropBtn.addEventListener("click", () =>
           postQaRequest("/api/admin/qa/update", { id: item.id, action: "dismiss" })
@@ -376,11 +423,35 @@ export function createQaRehearsalController({
     qaListEl.replaceChildren(frag);
   }
 
-  function applyQaState(snap) {
+  function applyQaState(snap, { personal = false } = {}) {
     if (!snap) {
       return;
     }
-    qaState = snap;
+    const rawItems = Array.isArray(snap.items) ? snap.items : [];
+    if (personal) {
+      upvotedIds.clear();
+      for (const item of rawItems) {
+        if (item && item.id && item.upvoted) {
+          upvotedIds.add(item.id);
+        }
+      }
+      qaState = snap;
+    } else {
+      const liveIds = new Set();
+      const mergedItems = rawItems.map((item) => {
+        if (!item || !item.id) {
+          return item;
+        }
+        liveIds.add(item.id);
+        return { ...item, upvoted: Boolean(item.upvoted || upvotedIds.has(item.id)) };
+      });
+      for (const existingId of Array.from(upvotedIds)) {
+        if (!liveIds.has(existingId)) {
+          upvotedIds.delete(existingId);
+        }
+      }
+      qaState = { ...snap, items: mergedItems };
+    }
     updateQaBadge();
     if (isModalVisible(qaModal)) {
       renderQaList();
@@ -404,7 +475,7 @@ export function createQaRehearsalController({
     try {
       const resp = await fetch(`${basePath}/api/qa`);
       if (resp.ok) {
-        applyQaState(await resp.json());
+        applyQaState(await resp.json(), { personal: true });
       }
     } catch (_) {}
   }
@@ -465,10 +536,14 @@ export function createQaRehearsalController({
         qaSubmitBtn.disabled = true;
       }
       try {
-        const res = await postQaRequest("/api/qa/submit", {
-          text,
-          author: qaAuthorInput ? qaAuthorInput.value.trim() : "",
-        });
+        const res = await postQaRequest(
+          "/api/qa/submit",
+          {
+            text,
+            author: qaAuthorInput ? qaAuthorInput.value.trim() : "",
+          },
+          { personal: true }
+        );
         if (res) {
           qaTextInput.value = "";
           showToast("Question submitted");
@@ -490,6 +565,9 @@ export function createQaRehearsalController({
     applyConfig(config) {
       presentationHud = Boolean(config && config.presentation_hud);
       isAdmin = Boolean(config && config.is_admin);
+      if (!presentationHud && isModalVisible(rehearsalModal)) {
+        closeModal(rehearsalModal);
+      }
       if (config && config.qa_enabled !== undefined) {
         applyQaSummary({
           enabled: Boolean(config.qa_enabled),
@@ -505,6 +583,7 @@ export function createQaRehearsalController({
       if (config && config.qa_enabled) {
         fetchQa();
       }
+      syncTicker();
     },
     setAdminStatus(flag) {
       isAdmin = Boolean(flag);
@@ -530,6 +609,7 @@ export function createQaRehearsalController({
     applyRehearsalState,
     applyQaState,
     hideAll() {
+      presentationHud = false;
       if (rehearsalPill) rehearsalPill.hidden = true;
       if (qaOpenBtn) qaOpenBtn.hidden = true;
       if (rehearsalModal && !rehearsalModal.hidden) closeModal(rehearsalModal);

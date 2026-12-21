@@ -66,6 +66,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 5px;
 }
 
 .text-pill.active {
@@ -226,16 +227,13 @@
   cursor: pointer;
 }
 
-.mouse-btn.drag-btn.active,
-.mini-btn.drag-pill.active,
 .mini-btn.mouse-btns-toggle.active {
   background: var(--accent-soft);
   border-color: var(--accent-border);
   color: var(--accent-text);
 }
 
-.mouse-btn.drag-btn.active,
-.mini-btn.drag-pill.active {
+.mouse-btn.drag-btn.active {
   background: var(--accent);
   border-color: var(--accent);
   color: var(--text-on-accent);
@@ -635,20 +633,13 @@
 }
 
 body.is-client-muted .controls,
-body.is-client-muted .pointer-panel,
-body.is-client-muted .jump-options {
+body.is-client-muted .pointer-panel {
   opacity: 0.55;
 }
 
 @media (pointer: coarse) {
-  .text-pill,
   .kbd-chip {
     min-height: 44px;
-  }
-
-  .icon-pill {
-    width: 44px;
-    height: 44px;
   }
 
   .topbar .text-pill {
@@ -739,6 +730,11 @@ body.is-client-muted .jump-options {
   body:has(#pointer-panel:not([hidden])) .pointer-panel {
     height: 100%;
     min-height: 0;
+  }
+
+  body:has(#controls[data-mode="remote"]:not(.compact-footer)) .preview-card,
+  body:has(#controls[data-mode="remote"]:not(.compact-footer)) .preview-img {
+    max-height: min(46dvh, 420px);
   }
 }
 

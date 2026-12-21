@@ -15,7 +15,6 @@
   --accent-hover: #2563eb;
   --accent-soft: rgba(59, 130, 246, 0.18);
   --accent-border: rgba(59, 130, 246, 0.52);
-  --accent-ring: rgba(59, 130, 246, 0.35);
   --accent-text: #93c5fd;
   --focus-ring: #93c5fd;
   --overlay-scrim: rgba(0, 0, 0, 0.65);
@@ -65,7 +64,6 @@ body {
   font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
   touch-action: manipulation;
   overscroll-behavior: none;
-  overscroll-behavior-y: none;
   user-select: none;
   -webkit-user-select: none;
 }
@@ -73,6 +71,7 @@ body {
 button,
 input,
 select,
+textarea,
 summary {
   font-family: inherit;
 }
@@ -81,6 +80,7 @@ a:focus-visible,
 button:focus-visible,
 input:focus-visible,
 select:focus-visible,
+textarea:focus-visible,
 summary:focus-visible,
 [tabindex]:focus-visible {
   outline: 2px solid var(--focus-ring);
@@ -89,7 +89,8 @@ summary:focus-visible,
 
 button:disabled,
 input:disabled,
-select:disabled {
+select:disabled,
+textarea:disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }

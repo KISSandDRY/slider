@@ -1,5 +1,5 @@
 import { createAdminController } from "./admin.js";
-import { isModalVisible } from "./dom_utils.js";
+import { getFocusableElements, isModalVisible } from "./dom_utils.js";
 import { createFullscreenController } from "./fullscreen.js";
 import { createPresenterController } from "./presenter.js";
 import { createAnnotateController } from "./presenter_annotate.js";
@@ -64,7 +64,9 @@ let wsFallbackNoticeShown = false;
 let configReloadInFlight = false;
 let configReloadPending = false;
 let wakeLockSentinel = null;
+let wakeLockInFlight = false;
 let pendingHistoryBack = 0;
+let navSeq = 0;
 
 function disconnectControlSocket() {
   clearTimeout(wsReconnectTimer);
@@ -113,7 +115,7 @@ let swipeConfig = { left: null, right: null };
 let touchStartX = null;
 let touchStartY = null;
 let lastSwipeAt = 0;
-let lastFocusedTrigger = null;
+const modalTriggers = new WeakMap();
 const modalCloseTimers = new WeakMap();
 
 function setStatus(state) {
@@ -208,6 +210,28 @@ async function postFastMouse(endpoint, payload) {
   }
 }
 
+async function postFastLaser(payload) {
+  try {
+    const resp = await fetch(`${basePath}/api/annotate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (resp.ok) {
+      if (clientMuted) {
+        setMutedState(false);
+      }
+      return true;
+    }
+    if (resp.status === 423) {
+      setMutedState(true);
+    }
+    return false;
+  } catch (_) {
+    return false;
+  }
+}
+
 function getAllModalElements() {
   return [
     adminCtrl ? adminCtrl.confirmModalElement : null,
@@ -231,9 +255,22 @@ function dismissActiveModal(activeModal, opts = {}) {
   if (adminCtrl && activeModal === adminCtrl.confirmModalElement) {
     adminCtrl.closeConfirmModal(opts);
   } else if (adminCtrl && activeModal === adminCtrl.transferModalElement) {
-    adminCtrl.closeTransferPrompt(opts);
+    adminCtrl.closeTransferPrompt({ ...opts, dismissed: true });
   } else {
     closeModal(activeModal, opts);
+  }
+}
+
+function restoreTriggerFocus(modalEl) {
+  const trigger = modalTriggers.get(modalEl);
+  modalTriggers.delete(modalEl);
+  if (
+    !getActiveModal() &&
+    trigger &&
+    trigger.isConnected !== false &&
+    typeof trigger.focus === "function"
+  ) {
+    trigger.focus();
   }
 }
 
@@ -244,7 +281,7 @@ function openModal(modalEl, triggerEl) {
     modalCloseTimers.delete(modalEl);
   }
   const wasClosed = modalEl.hidden || modalEl.classList.contains("is-closing");
-  lastFocusedTrigger = triggerEl || document.activeElement;
+  modalTriggers.set(modalEl, triggerEl || document.activeElement);
   modalEl.classList.remove("is-closing");
   modalEl.hidden = false;
   if (wasClosed && modalEl.id) {
@@ -259,17 +296,18 @@ function openModal(modalEl, triggerEl) {
     void sheet.offsetHeight;
   }
   modalEl.classList.add("is-open");
-  const firstFocusable = sheet
-    ? sheet.querySelector('button, [href], input, select, textarea, summary, [tabindex]:not([tabindex="-1"])')
-    : null;
-  if (firstFocusable && typeof firstFocusable.focus === "function") {
-    firstFocusable.focus();
+  const focusables = getFocusableElements(sheet || modalEl);
+  if (focusables.length > 0 && typeof focusables[0].focus === "function") {
+    focusables[0].focus();
   }
 }
 
-function closeModal(modalEl, { fromDrag = false, fromPopstate = false } = {}) {
+function closeModal(modalEl, { fromDrag = false, fromPopstate = false, suppressFocusRestore = false } = {}) {
   if (modalEl.hidden || modalEl.classList.contains("is-closing")) {
     return;
+  }
+  if (suppressFocusRestore) {
+    modalTriggers.delete(modalEl);
   }
   if (!fromPopstate && modalEl.id && history.state && history.state.psModal === modalEl.id) {
     pendingHistoryBack += 1;
@@ -295,14 +333,7 @@ function closeModal(modalEl, { fromDrag = false, fromPopstate = false } = {}) {
     if (isLaserModal || isAnnotateModal) {
       syncPointerSocket();
     }
-    const laserClosed = !pointerCtrl || !pointerCtrl.isModalOpen();
-    const adminClosed = !adminCtrl || !adminCtrl.isModalOpen();
-    const annotateClosed = !annotateCtrl || !annotateCtrl.isOpen();
-    if (slidesModal.hidden && laserClosed && adminClosed && annotateClosed && lastFocusedTrigger && typeof lastFocusedTrigger.focus === "function") {
-      const target = lastFocusedTrigger;
-      lastFocusedTrigger = null;
-      target.focus();
-    }
+    restoreTriggerFocus(modalEl);
     return;
   }
 
@@ -333,20 +364,14 @@ function closeModal(modalEl, { fromDrag = false, fromPopstate = false } = {}) {
     if (isLaserModal || isAnnotateModal) {
       syncPointerSocket();
     }
-    const stillLaserClosed = !pointerCtrl || !pointerCtrl.isModalOpen();
-    const stillAdminClosed = !adminCtrl || !adminCtrl.isModalOpen();
-    const stillAnnotateClosed = !annotateCtrl || !annotateCtrl.isOpen();
-    if (slidesModal.hidden && stillLaserClosed && stillAdminClosed && stillAnnotateClosed && lastFocusedTrigger && typeof lastFocusedTrigger.focus === "function") {
-      const target = lastFocusedTrigger;
-      lastFocusedTrigger = null;
-      target.focus();
-    }
+    restoreTriggerFocus(modalEl);
   }, 230);
   modalCloseTimers.set(modalEl, timer);
 }
 
 const presenterCtrl = createPresenterController({
   basePath,
+  isAdminRoute: getIsAdminRoute,
   openModal,
   closeModal,
   postJson: postControlJson,
@@ -444,6 +469,7 @@ annotateCtrl = createAnnotateController({
 
 qaRehearsalCtrl = createQaRehearsalController({
   basePath,
+  isAdminRoute: getIsAdminRoute,
   openModal,
   closeModal,
   showToast,
@@ -455,6 +481,7 @@ const pointerCtrl = createPointerController({
   isWsOpen,
   postJson: postControlJson,
   postFastMouse,
+  postFastLaser,
   setStatus,
   haptic,
   openModal,
@@ -520,22 +547,31 @@ function connectControlSocket() {
   controlWs = ws;
 
   ws.onopen = () => {
+    if (controlWs !== ws) {
+      return;
+    }
     wsOpenedOnce = true;
     wsRetryMs = 800;
     clearInterval(wsPingTimer);
     wsPingTimer = setInterval(() => {
-      if (ws.readyState === WebSocket.OPEN) {
+      if (controlWs === ws && ws.readyState === WebSocket.OPEN) {
         sendWs({ t: "ping" });
       }
     }, 20000);
     setStatus("connected");
   };
   ws.onerror = () => {
+    if (controlWs !== ws) {
+      return;
+    }
     try {
       ws.close();
     } catch (_) {}
   };
   ws.onmessage = (evt) => {
+    if (controlWs !== ws) {
+      return;
+    }
     if (evt.data instanceof ArrayBuffer) {
       presenterCtrl.handleBinaryPreview(evt.data);
       return;
@@ -551,11 +587,12 @@ function connectControlSocket() {
     } catch (_) {}
   };
   ws.onclose = () => {
+    if (controlWs !== ws) {
+      return;
+    }
     clearInterval(wsPingTimer);
     wsPingTimer = null;
-    if (controlWs === ws) {
-      controlWs = null;
-    }
+    controlWs = null;
     if (!wsOpenedOnce && !wsFallbackNoticeShown && wantsControlSocket()) {
       wsFallbackNoticeShown = true;
       if (window.location.protocol === "https:") {
@@ -600,6 +637,7 @@ function makeLaserToggleButton() {
 
   const iconSpan = document.createElement("span");
   iconSpan.className = "btn-icon";
+  iconSpan.setAttribute("aria-hidden", "true");
   iconSpan.textContent = "◉";
   btn.appendChild(iconSpan);
 
@@ -626,6 +664,7 @@ function makeAnnotateToggleButton() {
 
   const iconSpan = document.createElement("span");
   iconSpan.className = "btn-icon";
+  iconSpan.setAttribute("aria-hidden", "true");
   iconSpan.textContent = "✎";
   btn.appendChild(iconSpan);
 
@@ -663,6 +702,7 @@ function makeButton(action) {
   if (action.icon) {
     const iconSpan = document.createElement("span");
     iconSpan.className = "btn-icon";
+    iconSpan.setAttribute("aria-hidden", "true");
     iconSpan.textContent = action.icon;
     btn.appendChild(iconSpan);
   }
@@ -722,6 +762,9 @@ function renderControls(config) {
   if (qaRehearsalCtrl) {
     qaRehearsalCtrl.applyConfig(config);
   }
+  if (annotateCtrl && (!config.presentation_hud || config.pointer_mode)) {
+    annotateCtrl.close();
+  }
   controlsEl.classList.toggle("compact-footer", pointerCtrl.isEnabled());
 
   controlsEl.replaceChildren();
@@ -766,19 +809,32 @@ function renderControls(config) {
 }
 
 async function requestWakeLock() {
-  if (currentRouteIsAdmin || wakeLockSentinel || document.visibilityState !== "visible") {
+  if (
+    currentRouteIsAdmin ||
+    wakeLockSentinel ||
+    wakeLockInFlight ||
+    document.visibilityState !== "visible"
+  ) {
     return;
   }
   if (navigator.wakeLock && typeof navigator.wakeLock.request === "function") {
+    wakeLockInFlight = true;
     try {
       const sentinel = await navigator.wakeLock.request("screen");
+      if (currentRouteIsAdmin || document.visibilityState !== "visible") {
+        await sentinel.release().catch(() => {});
+        return;
+      }
       wakeLockSentinel = sentinel;
       sentinel.addEventListener("release", () => {
         if (wakeLockSentinel === sentinel) {
           wakeLockSentinel = null;
         }
       });
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      wakeLockInFlight = false;
+    }
   }
 }
 
@@ -815,6 +871,9 @@ document.querySelectorAll("[data-close]").forEach((el) => {
 function reconnectAfterNetworkOrResume() {
   refreshHealth();
   if (currentRouteIsAdmin) {
+    if (adminCtrl.isAdmin() && !presenterCtrl.hasEventSource()) {
+      presenterCtrl.connectEvents();
+    }
     adminCtrl.refreshIfOpen();
     return;
   }
@@ -837,6 +896,9 @@ document.addEventListener("visibilitychange", () => {
     if (pointerCtrl && typeof pointerCtrl.releaseDrag === "function") {
       pointerCtrl.releaseDrag();
     }
+    if (annotateCtrl && typeof annotateCtrl.onModalClosed === "function") {
+      annotateCtrl.onModalClosed();
+    }
     return;
   }
   if (document.visibilityState === "visible") {
@@ -852,19 +914,24 @@ let allowTouchMovePrevent = false;
 document.addEventListener(
   "touchstart",
   (e) => {
-    if (currentRouteIsAdmin || pointerCtrl.isEnabled() || getActiveModal()) {
+    if (currentRouteIsAdmin || pointerCtrl.isEnabled() || getActiveModal() || e.touches.length !== 1) {
+      touchStartX = null;
+      touchStartY = null;
       allowTouchMovePrevent = false;
       return;
     }
-    if (e.touches.length === 1) {
-      touchStartX = e.touches[0].clientX;
-      touchStartY = e.touches[0].clientY;
-      const inScrollable =
-        e.target instanceof Element &&
-        Boolean(e.target.closest(".admin-page, .modal-sheet, .log-feed, .slides-grid, .speaker-notes-body"));
-      allowTouchMovePrevent =
-        !inScrollable && document.documentElement.scrollHeight <= window.innerHeight + 2;
+    const inScrollable =
+      e.target instanceof Element &&
+      Boolean(e.target.closest(".admin-page, .modal-sheet, .log-feed, .slides-grid, .speaker-notes-body"));
+    if (inScrollable) {
+      touchStartX = null;
+      touchStartY = null;
+      allowTouchMovePrevent = false;
+      return;
     }
+    touchStartX = e.touches[0].clientX;
+    touchStartY = e.touches[0].clientY;
+    allowTouchMovePrevent = document.documentElement.scrollHeight <= window.innerHeight + 2;
   },
   { passive: true }
 );
@@ -946,8 +1013,9 @@ document.addEventListener("touchcancel", () => {
 
 function closeAllModalsForRouteChange() {
   for (const modalEl of getAllModalElements()) {
+    modalTriggers.delete(modalEl);
     if (isModalVisible(modalEl)) {
-      dismissActiveModal(modalEl, { fromPopstate: true });
+      dismissActiveModal(modalEl, { fromPopstate: true, suppressFocusRestore: true });
     }
   }
 }
@@ -977,19 +1045,33 @@ async function applyRouteConfig(toAdmin, config) {
 
 async function navigateRoute(toAdmin, { pushHistory = true } = {}) {
   const targetAdmin = Boolean(toAdmin);
+  const reqSeq = ++navSeq;
   closeAllModalsForRouteChange();
   const targetUrl = targetAdmin ? `${basePath}/admin` : `${basePath}/`;
-  if (pushHistory && isAdminPathname(window.location.pathname) !== targetAdmin) {
-    history.pushState({ psRoute: targetAdmin ? "admin" : "remote" }, "", targetUrl);
-  }
   try {
     const resp = await fetch(`${basePath}/api/config`);
+    if (reqSeq !== navSeq) {
+      return;
+    }
     if (!resp.ok) {
       throw new Error(`Config load failed (${resp.status})`);
     }
     const config = await resp.json();
+    if (reqSeq !== navSeq) {
+      return;
+    }
+    if (pushHistory && isAdminPathname(window.location.pathname) !== targetAdmin) {
+      history.pushState({ psRoute: targetAdmin ? "admin" : "remote" }, "", targetUrl);
+    }
     await applyRouteConfig(targetAdmin, config);
   } catch (err) {
+    if (reqSeq !== navSeq) {
+      return;
+    }
+    if (!pushHistory && isAdminPathname(window.location.pathname) !== currentRouteIsAdmin) {
+      const currentUrl = currentRouteIsAdmin ? `${basePath}/admin` : `${basePath}/`;
+      history.replaceState({ psRoute: currentRouteIsAdmin ? "admin" : "remote" }, "", currentUrl);
+    }
     setStatus("error");
     showToast(err.message || "Failed to switch view");
   }
@@ -1037,11 +1119,8 @@ document.addEventListener("keydown", (e) => {
       return;
     }
     if (e.key === "Tab") {
-      const focusables = Array.from(
-        activeModal.querySelectorAll(
-          '.modal-sheet button:not([disabled]), .modal-sheet a[href], .modal-sheet input:not([disabled]), .modal-sheet select:not([disabled]), .modal-sheet textarea:not([disabled]), .modal-sheet summary, .modal-sheet [tabindex]:not([tabindex="-1"])'
-        )
-      ).filter((el) => el.offsetParent !== null && !el.closest("[inert]"));
+      const sheet = activeModal.querySelector(".modal-sheet") || activeModal;
+      const focusables = getFocusableElements(sheet);
       if (focusables.length > 0) {
         const first = focusables[0];
         const last = focusables[focusables.length - 1];
@@ -1057,7 +1136,7 @@ document.addEventListener("keydown", (e) => {
     }
     return;
   }
-  if (currentRouteIsAdmin) {
+  if (currentRouteIsAdmin || e.altKey || e.ctrlKey || e.metaKey) {
     return;
   }
   if (e.target instanceof HTMLElement && e.target.closest("input, select, textarea")) {

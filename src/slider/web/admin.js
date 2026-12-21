@@ -20,6 +20,7 @@ import {
   bindTablistKeyboard,
   safeStorageGet,
   safeStorageSet,
+  syncRovingTabindex,
 } from "./dom_utils.js";
 
 const ADMIN_TAB_KEY = "slider_admin_tab";
@@ -101,6 +102,22 @@ export function createAdminController({
     activeAdminTab = savedTab;
   }
 
+  function clearSensitiveAdminDom() {
+    lastAdminStateData = null;
+    cachedClients = [];
+    cachedTrustedDevices = [];
+    lastStatusLayoutKey = "";
+    lastTrustedSig = "";
+    if (adminStatusCardsEl) adminStatusCardsEl.replaceChildren();
+    if (adminClientsListEl) adminClientsListEl.replaceChildren();
+    if (adminTrustedList) adminTrustedList.replaceChildren();
+    if (adminRawEl) adminRawEl.textContent = "";
+    if (adminLoginError) {
+      adminLoginError.hidden = true;
+      adminLoginError.textContent = "";
+    }
+  }
+
   function setAdminStatus(isAdmin) {
     const next = Boolean(isAdmin);
     if (next === isCurrentAdmin) {
@@ -114,6 +131,9 @@ export function createAdminController({
       }
     } else if (!isCurrentAdmin) {
       stopPolling();
+      modals.closeAllAdminModals();
+      logPanel.resetSession();
+      clearSensitiveAdminDom();
       if (onAdminAuthChange) {
         onAdminAuthChange(false);
       }
@@ -146,11 +166,6 @@ export function createAdminController({
       }
       if (data.caller_is_admin === false) {
         setAdminStatus(false);
-        if (checkAdminRoute()) {
-          adminPageHost.hidden = true;
-          adminDeniedCard.hidden = false;
-          stopPolling();
-        }
       } else if (data.state) {
         stateRequestSeq += 1;
         renderAdminState(data.state);
@@ -174,6 +189,7 @@ export function createAdminController({
   const modals = createAdminModalsController({
     basePath,
     isAdminRoute: checkAdminRoute,
+    isAdmin: () => isCurrentAdmin,
     openModal,
     closeModal,
     showToast,
@@ -361,11 +377,17 @@ export function createAdminController({
   function setAdminTab(tabName) {
     activeAdminTab = tabName;
     safeStorageSet(typeof sessionStorage !== "undefined" ? sessionStorage : null, ADMIN_TAB_KEY, tabName);
-    adminConsolePanel.querySelectorAll("[data-admin-tab]").forEach((btn) => {
+    const tabBtns = Array.from(adminConsolePanel.querySelectorAll("[data-admin-tab]"));
+    let activeBtn = null;
+    tabBtns.forEach((btn) => {
       const selected = btn.getAttribute("data-admin-tab") === tabName;
       btn.classList.toggle("active", selected);
       btn.setAttribute("aria-selected", String(selected));
+      if (selected) {
+        activeBtn = btn;
+      }
     });
+    syncRovingTabindex(tabBtns, activeBtn);
     document.getElementById("admin-tab-status").hidden = tabName !== "status";
     document.getElementById("admin-tab-clients").hidden = tabName !== "clients";
     document.getElementById("admin-tab-logs").hidden = tabName !== "logs";
@@ -403,6 +425,10 @@ export function createAdminController({
     adminPage.hidden = false;
     adminBackLink.href = `${basePath}/`;
     adminDeniedBack.href = `${basePath}/`;
+    if (adminLoginError) {
+      adminLoginError.hidden = true;
+      adminLoginError.textContent = "";
+    }
 
     if (isCurrentAdmin) {
       adminLoginCard.hidden = true;
@@ -419,6 +445,9 @@ export function createAdminController({
     }
 
     stopPolling();
+    modals.closeAllAdminModals();
+    logPanel.resetSession();
+    clearSensitiveAdminDom();
     if (onAdminAuthChange) {
       onAdminAuthChange(false);
     }
@@ -624,6 +653,9 @@ export function createAdminController({
         return;
       }
       stopPolling();
+      modals.closeAllAdminModals();
+      logPanel.resetSession();
+      clearSensitiveAdminDom();
       if (onAdminAuthChange) {
         onAdminAuthChange(false);
       }
@@ -643,6 +675,8 @@ export function createAdminController({
   return {
     applyRemoteConfig(config) {
       stopPolling();
+      modals.closeAllAdminModals();
+      logPanel.resetSession();
       isCurrentAdmin = Boolean(config.is_admin);
       adminMode = config.admin_mode || "first";
       myClientIp = config.client_ip || "";
@@ -651,11 +685,11 @@ export function createAdminController({
       adminPage.hidden = true;
       controlsEl.hidden = false;
     },
+    isAdmin: () => isCurrentAdmin,
     setAdminStatus,
     handleTransferPrompt: modals.handleTransferPrompt,
     closeTransferPrompt: modals.closeTransferPrompt,
     closeConfirmModal: modals.closeConfirmModal,
-    confirmAction: modals.confirmAction,
     renderAdminRoute,
     stopPolling,
     isModalOpen: modals.isModalOpen,

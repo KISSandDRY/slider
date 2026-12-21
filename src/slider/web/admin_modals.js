@@ -5,6 +5,7 @@ import { isModalVisible } from "./dom_utils.js";
 export function createAdminModalsController({
   basePath,
   isAdminRoute,
+  isAdmin = () => true,
   openModal,
   closeModal,
   showToast,
@@ -14,6 +15,7 @@ export function createAdminModalsController({
 }) {
   const checkAdminRoute =
     typeof isAdminRoute === "function" ? isAdminRoute : () => Boolean(isAdminRoute);
+  const checkIsAdmin = typeof isAdmin === "function" ? isAdmin : () => Boolean(isAdmin);
 
   const adminInviteBtn = document.getElementById("admin-invite-btn");
   const inviteModal = document.getElementById("invite-modal");
@@ -42,6 +44,7 @@ export function createAdminModalsController({
   const confirmOkBtn = document.getElementById("confirm-ok-btn");
 
   let activePromptTransferId = null;
+  let dismissedTransferId = null;
   let transferCountdownTimer = null;
   let transferExpiresAtMs = 0;
   let pendingConfirmResolve = null;
@@ -106,12 +109,15 @@ export function createAdminModalsController({
   }
 
   async function openInviteModal() {
-    if (!inviteModal) {
+    if (!inviteModal || !checkIsAdmin()) {
       return;
     }
     try {
       const resp = await fetch(`${basePath}/api/admin/invite`);
       const data = await resp.json().catch(() => ({}));
+      if (!checkAdminRoute() || !checkIsAdmin()) {
+        return;
+      }
       if (!resp.ok) {
         showToast(data.error || `HTTP ${resp.status}`);
         return;
@@ -151,9 +157,26 @@ export function createAdminModalsController({
     }
   }
 
-  function closeTransferPrompt({ fromPopstate = false } = {}) {
+  function closeAllAdminModals() {
+    settleConfirm(false, { fromPopstate: true });
+    if (inviteModal && !inviteModal.hidden) {
+      if (closeModal) {
+        closeModal(inviteModal, { fromPopstate: true });
+      } else {
+        inviteModal.hidden = true;
+      }
+    }
+    if (inviteUrlInput) inviteUrlInput.value = "";
+    if (inviteMdnsInput) inviteMdnsInput.value = "";
+    if (inviteQrFrame) inviteQrFrame.replaceChildren();
+  }
+
+  function closeTransferPrompt({ fromPopstate = false, dismissed = false } = {}) {
     clearInterval(transferCountdownTimer);
     transferCountdownTimer = null;
+    if (dismissed && activePromptTransferId !== null) {
+      dismissedTransferId = activePromptTransferId;
+    }
     activePromptTransferId = null;
     if (transferModal && !transferModal.hidden) {
       if (closeModal) {
@@ -184,11 +207,21 @@ export function createAdminModalsController({
       pending && (pending.for_me || (myClientIp && pending.target_ip === myClientIp))
     );
     if (!isForMe) {
+      dismissedTransferId = null;
       closeTransferPrompt();
       return;
     }
-    transferExpiresAtMs = Date.now() + (pending.expires_in_s || 20) * 1000;
+    const expiresSec = typeof pending.expires_in_s === "number" ? pending.expires_in_s : 20;
+    if (expiresSec <= 0) {
+      closeTransferPrompt();
+      return;
+    }
+    if (dismissedTransferId !== null && dismissedTransferId === pending.id) {
+      return;
+    }
+    transferExpiresAtMs = Date.now() + expiresSec * 1000;
     if (activePromptTransferId !== pending.id) {
+      dismissedTransferId = null;
       activePromptTransferId = pending.id;
       if (transferModalDesc) {
         transferModalDesc.textContent = `${pending.from_ip || "Current Admin"} wants to transfer Admin rights to your device (${pending.target_ip}).`;
@@ -324,9 +357,9 @@ export function createAdminModalsController({
   }
 
   return {
-    openInviteModal,
     handleTransferPrompt,
     closeTransferPrompt,
+    closeAllAdminModals,
     confirmAction,
     closeConfirmModal: (opts) => settleConfirm(false, opts),
     isModalOpen: () =>

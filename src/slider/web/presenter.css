@@ -361,7 +361,6 @@
 
 .drawer-handle-top {
   padding: 6px 0 2px;
-  cursor: grab;
 }
 
 .annotate-header {
@@ -379,6 +378,7 @@
 .annotate-stage-wrap {
   flex: 1;
   min-height: 0;
+  container-type: size;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -391,7 +391,8 @@
 
 .annotate-stage {
   position: relative;
-  width: min(100%, calc((100dvh - 156px) * 16 / 9));
+  width: min(100cqw, calc(100cqh * 16 / 9));
+  height: auto;
   max-width: 100%;
   max-height: 100%;
   aspect-ratio: 16 / 9;
@@ -630,7 +631,13 @@
 }
 
 .qa-card.is-answered {
-  opacity: 0.62;
+  border-color: rgba(255, 255, 255, 0.08);
+  background: var(--bg);
+}
+
+.qa-card.is-answered .qa-card-text {
+  color: var(--muted);
+  text-decoration: line-through;
 }
 
 .qa-card-body {
@@ -726,7 +733,7 @@
   height: 76vh;
   height: 76dvh;
   max-height: 86vh;
-  min-height: 360px;
+  min-height: min(360px, 86dvh);
 }
 
 .drawer-tabs {
@@ -861,14 +868,13 @@
   font-size: 0.76rem;
   color: var(--muted);
   touch-action: none;
-  cursor: pointer;
 }
 
 .drawer-handle-pill {
   width: 44px;
   height: 4px;
   border-radius: 999px;
-  background: var(--border);
+  background: rgba(255, 255, 255, 0.34);
 }
 
 @media (pointer: coarse) {
@@ -918,7 +924,9 @@
   }
 
   .preview-card,
-  .preview-img {
+  .preview-img,
+  body:has(#pointer-panel:not([hidden])) .preview-card {
+    height: auto;
     max-height: 82px;
   }
 }

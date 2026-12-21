@@ -58,6 +58,33 @@ export function isModalVisible(modalEl) {
   );
 }
 
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), a[href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
+
+export function getFocusableElements(container) {
+  if (!container || typeof container.querySelectorAll !== "function") {
+    return [];
+  }
+  return Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR)).filter((node) => {
+    if (node.hidden || node.disabled) {
+      return false;
+    }
+    if (node.offsetParent === null) {
+      return false;
+    }
+    if (typeof node.closest === "function" && node.closest("[hidden], [inert]")) {
+      return false;
+    }
+    return true;
+  });
+}
+
+export function syncRovingTabindex(buttons, activeBtn) {
+  Array.from(buttons || []).forEach((btn) => {
+    btn.tabIndex = btn === activeBtn ? 0 : -1;
+  });
+}
+
 export function bindTablistKeyboard(buttons, onSelect) {
   const list = Array.from(buttons || []);
   list.forEach((btn, idx) => {
