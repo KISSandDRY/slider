@@ -28,7 +28,7 @@ from .deck_parsers import (
     DeckError,
     PresentationDeck,
     SlideInfo,
-    _deck_mtime_ns,
+    _deck_file_stamp,
     _find_soffice,
     load_deck,
 )
@@ -68,13 +68,16 @@ class PresentationState:
     _locked_total: bool = False
     _needs_visual_sync: bool = False
     _auto_deck_path: Path | None = None
-    _deck_cache: dict[Path, tuple[int, PresentationDeck]] = field(default_factory=dict)
+    _deck_stamp: tuple[int, int] = (0, 0)
+    _deck_cache: dict[Path, tuple[tuple[int, int], PresentationDeck]] = field(default_factory=dict)
     _last_probe_at: float = 0.0
+    _last_stamp_check_at: float = 0.0
     _last_probe_win_key: tuple[str, int | None] | None = None
     _pending_probe_window: WindowInfo | None = None
     _pending_probe_plat: str = ""
     _unmatched_win_key: tuple[str, str] | None = None
     _probing: bool = False
+    _reloading_deck: bool = False
     _closed: bool = False
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -86,6 +89,7 @@ class PresentationState:
         if self.deck is not None:
             self.total_slides = self.deck.total_slides
             self._locked_total = True
+            self._deck_stamp = _deck_file_stamp(self.deck.source_path)
             self.deck.on_thumbs_ready = self._notify_thumbs_ready
             if self.jump_mode_auto and self.deck.deck_type == "pdf":
                 self.jump_mode = "relative_steps"
@@ -133,6 +137,19 @@ class PresentationState:
         elif window.icon_key in ("powerpoint", "impress", "onlyoffice", "keynote", "slides"):
             self.jump_mode = "digits_enter"
 
+    def _maybe_schedule_deck_reload_locked(self) -> Path | None:
+        if self.deck is None or self._reloading_deck or self._closed or self._deck_stamp == (0, 0):
+            return None
+        now_check = time.monotonic()
+        if (now_check - self._last_stamp_check_at) < 1.5:
+            return None
+        self._last_stamp_check_at = now_check
+        cur_stamp = _deck_file_stamp(self.deck.source_path)
+        if cur_stamp == (0, 0) or cur_stamp == self._deck_stamp:
+            return None
+        self._reloading_deck = True
+        return self.deck.source_path
+
     def sync_from_window(
         self,
         window: WindowInfo,
@@ -146,6 +163,8 @@ class PresentationState:
             return
         plat = platform if platform is not None else sys.platform
         win_key = (window.title, window.pid)
+        reload_path: Path | None = None
+        should_discover = False
         with self._lock:
             self._sync_auto_jump_mode(window)
             deck_matches = self.deck is not None and self._window_matches_deck_context(
@@ -164,6 +183,7 @@ class PresentationState:
                     if window.parsed_slide is None:
                         self.current_slide = max(1, min(self.current_slide, self.total_slides))
                     self._unmatched_win_key = None
+                    reload_path = self._maybe_schedule_deck_reload_locked()
                 elif not deck_matches and (self.deck is not None or self._unmatched_win_key is not None):
                     unmatched_key = (window.title, window.app_id)
                     if unmatched_key != self._unmatched_win_key:
@@ -175,35 +195,70 @@ class PresentationState:
                         self._needs_visual_sync = False
 
             is_win_ppt = plat == "win32" and window.icon_key == "powerpoint"
-            if not self.auto_discover or (
+            explicit_deck = (
                 self._locked_total
                 and self.deck is not None
                 and self._auto_deck_path is None
                 and not is_win_ppt
-            ):
-                return
+            )
+            if self.auto_discover and not explicit_deck:
+                now = time.monotonic()
+                window_switched = win_key != self._last_probe_win_key or (
+                    is_presenting and not deck_matches
+                )
+                if self._probing:
+                    if win_key != self._last_probe_win_key:
+                        self._pending_probe_window = window
+                        self._pending_probe_plat = plat
+                elif (window_switched or (now - self._last_probe_at) >= 0.8) and (
+                    is_presenting or window_switched
+                ):
+                    self._probing = True
+                    self._last_probe_at = now
+                    self._last_probe_win_key = win_key
+                    self._pending_probe_window = None
+                    should_discover = True
 
-            now = time.monotonic()
-            window_switched = win_key != self._last_probe_win_key or (is_presenting and not deck_matches)
-            if self._probing:
-                if win_key != self._last_probe_win_key:
-                    self._pending_probe_window = window
-                    self._pending_probe_plat = plat
-                return
-            if not window_switched and (now - self._last_probe_at) < 0.8:
-                return
-            if is_browser_candidate and not is_presenting and not window_switched:
-                return
-            self._probing = True
-            self._last_probe_at = now
-            self._last_probe_win_key = win_key
-            self._pending_probe_window = None
+        if reload_path is not None:
+            threading.Thread(
+                target=self._reload_modified_deck_async,
+                args=(reload_path,),
+                daemon=True,
+            ).start()
+        if should_discover:
+            threading.Thread(
+                target=self._discover_async,
+                args=(window, plat),
+                daemon=True,
+            ).start()
 
-        threading.Thread(
-            target=self._discover_async,
-            args=(window, plat),
-            daemon=True,
-        ).start()
+    def _reload_modified_deck_async(self, deck_path: Path) -> None:
+        try:
+            new_deck, swapped_from_cache = self._load_or_cached_deck(deck_path)
+            if new_deck is None:
+                return
+            installed, evicted_decks = self._install_probed_deck(
+                deck_path,
+                new_deck,
+                current_slide=None,
+                allow_explicit_reload=True,
+            )
+            for evicted in evicted_decks:
+                if evicted is not self.deck:
+                    evicted.close()
+            if not installed and not swapped_from_cache:
+                new_deck.close()
+                return
+            if installed and self.on_change is not None and not self._closed:
+                logger.info(
+                    "Reloaded modified presentation deck %s (%d slides)",
+                    deck_path.name,
+                    new_deck.total_slides,
+                )
+                self.on_change()
+        finally:
+            with self._lock:
+                self._reloading_deck = False
 
     def _discover_async(self, window: WindowInfo, plat: str) -> None:
         next_req: tuple[WindowInfo, str] | None = None
@@ -259,12 +314,17 @@ class PresentationState:
             ).start()
 
     def _load_or_cached_deck(self, deck_path: Path) -> tuple[PresentationDeck | None, bool]:
-        mtime = _deck_mtime_ns(deck_path)
+        stamp = _deck_file_stamp(deck_path)
         with self._lock:
             if self._closed:
                 return None, False
             cached = self._deck_cache.get(deck_path)
-            if cached is not None and cached[0] == mtime and not cached[1].is_closed():
+            if (
+                cached is not None
+                and stamp != (0, 0)
+                and cached[0] == stamp
+                and not cached[1].is_closed()
+            ):
                 return cached[1], True
         try:
             return load_deck(deck_path, on_thumbs_ready=self._notify_thumbs_ready), False
@@ -272,31 +332,49 @@ class PresentationState:
             return None, False
 
     def _install_probed_deck(
-        self, deck_path: Path, new_deck: PresentationDeck, *, current_slide: int | None
+        self,
+        deck_path: Path,
+        new_deck: PresentationDeck,
+        *,
+        current_slide: int | None,
+        allow_explicit_reload: bool = False,
     ) -> tuple[bool, list[PresentationDeck]]:
-        mtime = _deck_mtime_ns(deck_path)
+        stamp = _deck_file_stamp(deck_path)
         evicted: list[PresentationDeck] = []
         with self._lock:
-            if self._closed or (self.deck is not None and self._auto_deck_path is None):
+            is_explicit_deck = self.deck is not None and self._auto_deck_path is None
+            same_explicit = (
+                is_explicit_deck and self.deck is not None and self.deck.source_path == deck_path
+            )
+            if self._closed or (is_explicit_deck and not (allow_explicit_reload and same_explicit)):
                 return False, evicted
+            prev_deck = self.deck
+            same_path = prev_deck is not None and prev_deck.source_path == deck_path
             old_entry = self._deck_cache.get(deck_path)
             if old_entry is not None and old_entry[1] is not new_deck:
                 evicted.append(old_entry[1])
+            if prev_deck is not None and prev_deck is not new_deck and same_path:
+                evicted.append(prev_deck)
             self._deck_cache.pop(deck_path, None)
-            self._deck_cache[deck_path] = (mtime, new_deck)
+            self._deck_cache[deck_path] = (stamp, new_deck)
             while len(self._deck_cache) > 4:
-                oldest_path, (_mt, oldest_deck) = next(iter(self._deck_cache.items()))
+                oldest_path, (_st, oldest_deck) = next(iter(self._deck_cache.items()))
                 if oldest_deck is self.deck or oldest_deck is new_deck:
                     break
                 self._deck_cache.pop(oldest_path)
                 evicted.append(oldest_deck)
             new_deck.on_thumbs_ready = self._notify_thumbs_ready
             self.deck = new_deck
-            self._auto_deck_path = deck_path
+            self._deck_stamp = stamp
+            if not same_explicit:
+                self._auto_deck_path = deck_path
             self.total_slides = new_deck.total_slides
             if current_slide is not None and current_slide >= 1:
                 self.current_slide = max(1, min(current_slide, self.total_slides))
                 self._needs_visual_sync = False
+            elif same_path:
+                self.current_slide = max(1, min(self.current_slide, self.total_slides))
+                self._needs_visual_sync = True
             else:
                 self.current_slide = 1
                 self._needs_visual_sync = True
@@ -307,8 +385,17 @@ class PresentationState:
         with self._lock:
             if self._closed:
                 return
-            prev_state = (self.current_slide, self.total_slides, self._auto_deck_path)
-            deck_changed = probe.deck_path is not None and probe.deck_path != self._auto_deck_path
+            prev_deck_id = self.deck.deck_id if self.deck is not None else 0
+            prev_state = (self.current_slide, self.total_slides, self._auto_deck_path, prev_deck_id)
+            same_auto_modified = (
+                probe.deck_path is not None
+                and probe.deck_path == self._auto_deck_path
+                and self._deck_stamp != (0, 0)
+                and _deck_file_stamp(probe.deck_path) not in ((0, 0), self._deck_stamp)
+            )
+            deck_changed = probe.deck_path is not None and (
+                probe.deck_path != self._auto_deck_path or same_auto_modified
+            )
             need_deck = (
                 probe.deck_path is not None
                 and deck_changed
@@ -335,9 +422,11 @@ class PresentationState:
                     new_deck.close()
 
         with self._lock:
+            cur_deck_id = self.deck.deck_id if self.deck is not None else 0
             changed = (
                 not self._closed
-                and (self.current_slide, self.total_slides, self._auto_deck_path) != prev_state
+                and (self.current_slide, self.total_slides, self._auto_deck_path, cur_deck_id)
+                != prev_state
             )
         if changed and self.on_change is not None:
             self.on_change()

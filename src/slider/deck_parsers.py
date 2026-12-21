@@ -64,6 +64,36 @@ def _deck_mtime_ns(path: Path) -> int:
         return 0
 
 
+def _deck_file_stamp(path: Path) -> tuple[int, int]:
+    """Return a cheap ``(mtime_ns, size)`` freshness stamp for *path*."""
+    try:
+        st = path.stat()
+    except OSError:
+        return (0, 0)
+    return (int(st.st_mtime_ns), int(st.st_size))
+
+
+_MAX_FULL_HASH_BYTES = 32 * 1024 * 1024
+_PARTIAL_HASH_SLICE_BYTES = 128 * 1024
+
+
+def _hash_deck_content(resolved: Path, size: int) -> str:
+    """Compute a fast SHA-256 content digest (full <= 32 MiB, 3-point sample if larger)."""
+    digest = hashlib.sha256()
+    with resolved.open("rb") as fh:
+        if size <= _MAX_FULL_HASH_BYTES:
+            while chunk := fh.read(65536):
+                digest.update(chunk)
+        else:
+            digest.update(fh.read(_PARTIAL_HASH_SLICE_BYTES))
+            mid = max(0, (size // 2) - (_PARTIAL_HASH_SLICE_BYTES // 2))
+            fh.seek(mid)
+            digest.update(fh.read(_PARTIAL_HASH_SLICE_BYTES))
+            fh.seek(max(0, size - _PARTIAL_HASH_SLICE_BYTES))
+            digest.update(fh.read(_PARTIAL_HASH_SLICE_BYTES))
+    return digest.hexdigest()[:16]
+
+
 def default_deck_cache_dir() -> Path:
     """Return the XDG/LocalAppData directory used for cached slide thumbnails and signatures."""
     override = os.environ.get("SLIDER_CACHE_DIR", "").strip()
@@ -77,13 +107,14 @@ def default_deck_cache_dir() -> Path:
 
 
 def deck_cache_key(path: Path) -> str | None:
-    """Compute a stable content-freshness key for *path* based on path, mtime, and size."""
+    """Compute a content-addressed freshness key for *path* (path, mtime, size, and SHA-256 digest)."""
     try:
         resolved = path.resolve()
         st = resolved.stat()
+        content_hash = _hash_deck_content(resolved, int(st.st_size))
     except OSError:
         return None
-    raw = f"{resolved}|{st.st_mtime_ns}|{st.st_size}".encode()
+    raw = f"{resolved}|{st.st_mtime_ns}|{st.st_size}|{content_hash}".encode()
     return hashlib.sha256(raw).hexdigest()[:24]
 
 

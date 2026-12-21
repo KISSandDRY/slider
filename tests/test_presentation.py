@@ -1038,6 +1038,83 @@ class PresentationTests(unittest.TestCase):
         self.assertEqual(http_probe.total_slides, 5)
         self.assertIsNone(http_probe.deck_path)
 
+    def test_deck_cache_key_detects_same_name_content_edit_and_hot_reloads_live_deck(self) -> None:
+        import os
+
+        from slider.deck_parsers import deck_cache_key
+        from slider.presentation import AppSlideProbe
+
+        def _write_pptx(dest: Path, slide_titles: list[str]) -> None:
+            with zipfile.ZipFile(dest, "w") as zf:
+                for idx, title in enumerate(slide_titles, start=1):
+                    zf.writestr(
+                        f"ppt/slides/slide{idx}.xml",
+                        f'<p:sld xmlns:p="http://p" xmlns:a="http://a"><a:t>{title}</a:t></p:sld>',
+                    )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            deck_path = Path(tmp) / "same_name.pptx"
+            _write_pptx(deck_path, ["Intro", "Agenda"])
+            st_before = deck_path.stat()
+            key_v1 = deck_cache_key(deck_path)
+            self.assertIsNotNone(key_v1)
+
+            # Edit slide content with same filename AND force identical mtime to test content hashing.
+            _write_pptx(deck_path, ["Intro", "Changed"])
+            os.utime(deck_path, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+            key_v2 = deck_cache_key(deck_path)
+            self.assertIsNotNone(key_v2)
+            self.assertNotEqual(key_v1, key_v2)
+
+            # Live same-file hot-reload for auto-discovered deck when new slides are added.
+            changes = threading.Event()
+            pres = PresentationState(auto_discover=False, on_change=changes.set)
+            with patch(
+                "slider.presentation.load_deck",
+                side_effect=lambda p, **kw: load_deck(p, render_thumbnails=False, use_disk_cache=False),
+            ):
+                pres._apply_probe(AppSlideProbe(deck_path=deck_path, current_slide=2))
+                self.assertIsNotNone(pres.deck)
+                assert pres.deck is not None
+                first_id = pres.deck.deck_id
+                self.assertEqual(pres.total_slides, 2)
+                self.assertEqual(pres.current_slide, 2)
+
+                # Save a 3rd slide to the exact same filename (size + mtime change).
+                changes.clear()
+                _write_pptx(deck_path, ["Intro", "Changed", "Brand New Slide"])
+                st_after = deck_path.stat()
+                os.utime(deck_path, ns=(st_after.st_atime_ns, st_after.st_mtime_ns + 5_000_000))
+
+                pres._apply_probe(AppSlideProbe(deck_path=deck_path))
+                self.assertIsNotNone(pres.deck)
+                assert pres.deck is not None
+                self.assertNotEqual(pres.deck.deck_id, first_id)
+                self.assertEqual(pres.total_slides, 3)
+                # Keeps presenter's current slide clamped instead of resetting back to slide 1.
+                self.assertEqual(pres.current_slide, 2)
+                self.assertTrue(changes.is_set())
+
+                # Also verify explicit --deck hot-reloads via sync_from_window when modified on disk.
+                explicit_deck = load_deck(deck_path, render_thumbnails=False, use_disk_cache=False)
+                explicit_changed = threading.Event()
+                explicit_pres = PresentationState(
+                    deck=explicit_deck, auto_discover=False, on_change=explicit_changed.set
+                )
+                prev_explicit_id = explicit_deck.deck_id
+                _write_pptx(deck_path, ["Intro", "Changed", "Brand New Slide", "Slide Four"])
+                st_four = deck_path.stat()
+                os.utime(deck_path, ns=(st_four.st_atime_ns, st_four.st_mtime_ns + 10_000_000))
+                explicit_pres._last_stamp_check_at = 0.0
+                win = WindowInfo(title="same_name.pptx — LibreOffice Impress", icon_key="impress")
+                explicit_pres.sync_from_window(win)
+                self.assertTrue(explicit_changed.wait(timeout=3.0))
+                assert explicit_pres.deck is not None
+                self.assertNotEqual(explicit_pres.deck.deck_id, prev_explicit_id)
+                self.assertEqual(explicit_pres.total_slides, 4)
+                explicit_pres.close()
+            pres.close()
+
 
 if __name__ == "__main__":
     unittest.main()
