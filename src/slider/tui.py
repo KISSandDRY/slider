@@ -1,37 +1,27 @@
-"""Zero-dependency cross-platform Interactive Terminal UI (Info/QR, Logs, Clients, Commands)."""
+"""Zero-dependency cross-platform Interactive Terminal UI (controller and event loop)."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
 import contextlib
-from dataclasses import dataclass
 import shlex
 import time
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import Any
 import webbrowser
 
 from . import format_version
 from ._security import sanitize_terminal_text
-from .config import MODE_ALIASES
-from .log_buffer import LOG_LEVEL_BADGES, LOG_LEVELS
+from .log_buffer import LOG_LEVELS
 from .network import render_terminal_qr, supports_unicode_blocks
 from .tray import copy_text_to_clipboard
 from .tui_console import (
     _ANSI_RE,
     _BG_ACCENT,
     _BG_BADGE_GREEN,
-    _BG_BADGE_RED,
-    _BG_BADGE_YELLOW,
-    _BG_ROW_SEL,
     _BG_TAB,
-    _BLUE,
     _BOLD,
-    _BRIGHT_CYAN,
-    _BRIGHT_GREEN,
     _CYAN,
     _DIM,
-    _GREEN,
-    _RED,
     _RESET,
     _SGR_TOKEN_RE,
     _YELLOW,
@@ -47,9 +37,20 @@ from .tui_console import (
     _strip_ansi,
     _wrap_cells,
 )
-
-if TYPE_CHECKING:
-    from .server import SliderHTTPServer
+from .tui_logs import TUI_LOG_PAGE_SIZE, TUI_LOG_WINDOW_SIZE, _PagedLogWindow
+from .tui_source import DirectStateSource, TuiDataSource
+from .tui_views import (
+    _TAB_HOTKEYS,
+    _TAB_ORDER,
+    _TABS,
+    _ConfirmPrompt,
+    build_logs_header,
+    format_log_entry,
+    overlay_confirm_dialog,
+    render_clients_view,
+    render_footer_prompt,
+    render_info_view,
+)
 
 __all__ = [
     "TUI_LOG_PAGE_SIZE",
@@ -73,232 +74,6 @@ __all__ = [
     "_wrap_cells",
     "run_tui_loop",
 ]
-
-
-@dataclass(frozen=True, slots=True)
-class _TabSpec:
-    tab_id: str
-    title: str
-    keys: tuple[str, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class _ConfirmPrompt:
-    title: str
-    message: str
-    confirm_label: str
-    action: Callable[[], str]
-
-
-_TABS: tuple[_TabSpec, ...] = (
-    _TabSpec("info", "1 Info/QR", ("1", "i", "I")),
-    _TabSpec("logs", "2 Logs", ("2",)),
-    _TabSpec("clients", "3 Clients", ("3", "c", "C")),
-)
-_TAB_ORDER: tuple[str, ...] = tuple(t.tab_id for t in _TABS)
-_TAB_HOTKEYS: dict[str, str] = {k: spec.tab_id for spec in _TABS for k in spec.keys}
-
-
-def _overlay_confirm_dialog(
-    body_lines: list[str],
-    draw_w: int,
-    prompt: _ConfirmPrompt,
-    *,
-    unicode_box: bool,
-) -> list[str]:
-    """Render a crisp centered confirmation dialog box cleanly over *body_lines*."""
-    dialog_w = min(
-        draw_w,
-        max(40, min(68, max(_display_width(prompt.title) + 10, _display_width(prompt.message) + 8))),
-    )
-    inner_w = max(20, dialog_w - 4)
-    msg_rows = _wrap_cells(prompt.message, inner_w)
-    btn_line = (
-        f"{_BG_BADGE_RED}{_BOLD} [y] {prompt.confirm_label} {_RESET}   "
-        f"{_BG_TAB} [n / Esc] Cancel {_RESET}"
-    )
-    dialog_rows = _box_card(
-        prompt.title,
-        [*msg_rows, "", btn_line],
-        dialog_w,
-        unicode_box=unicode_box,
-        border_color=_YELLOW,
-        title_color=_YELLOW,
-    )
-    out = list(body_lines)
-    top_row = max(0, (len(out) - len(dialog_rows)) // 2)
-    left_col = max(0, (draw_w - dialog_w) // 2)
-    margin = " " * left_col
-    for idx, dline in enumerate(dialog_rows):
-        row_idx = top_row + idx
-        if row_idx < len(out):
-            out[row_idx] = _clip_line(margin + dline, draw_w)
-    return out
-
-
-class TuiDataSource(Protocol):
-    """Unified interface for both in-process server TUI and detached daemon ``attach`` TUI."""
-
-    @property
-    def supports_detach(self) -> bool: ...
-
-    @property
-    def remote_url(self) -> str: ...
-
-    @property
-    def admin_url(self) -> str: ...
-
-    @property
-    def no_qr(self) -> bool: ...
-
-    @property
-    def hotspot_ssid(self) -> str: ...
-
-    @property
-    def hotspot_password(self) -> str: ...
-
-    def get_snapshot(self) -> dict[str, Any]: ...
-
-    def get_logs(
-        self, *, since: int = 0, min_level: str = "ALL", limit: int = 300
-    ) -> tuple[list[dict[str, Any]], int]: ...
-
-    def get_logs_page(
-        self,
-        *,
-        since: int = 0,
-        before: int = 0,
-        from_start: bool = False,
-        min_level: str = "ALL",
-        query: str = "",
-        limit: int = 250,
-    ) -> dict[str, Any]: ...
-
-    def clear_logs(self) -> int: ...
-
-    def set_mode(self, mode: str) -> str: ...
-
-    def set_join_policy(self, policy: str) -> str: ...
-
-    def set_client_muted(self, target: str, muted: bool) -> str: ...
-
-    def set_client_banned(self, ip: str, banned: bool) -> str: ...
-
-    def release_ip_lock(self) -> str | None: ...
-
-    def request_shutdown(self) -> None: ...
-
-
-class DirectStateSource:
-    """In-process ``TuiDataSource`` wrapping a running ``SliderHTTPServer``."""
-
-    def __init__(
-        self,
-        server: SliderHTTPServer,
-        *,
-        remote_url: str,
-        tls_fingerprint: str = "",
-        no_qr: bool = False,
-        hotspot_ssid: str = "",
-        hotspot_password: str = "",
-        on_quit: Callable[[], None] | None = None,
-    ) -> None:
-        self._server = server
-        self._remote_url = remote_url
-        self._tls_fingerprint = tls_fingerprint
-        self._no_qr = no_qr
-        self._hotspot_ssid = hotspot_ssid
-        self._hotspot_password = hotspot_password
-        self._on_quit = on_quit
-
-    @property
-    def supports_detach(self) -> bool:
-        return False
-
-    @property
-    def remote_url(self) -> str:
-        return self._remote_url
-
-    @property
-    def admin_url(self) -> str:
-        return f"{self._remote_url.rstrip('/')}/admin"
-
-    @property
-    def no_qr(self) -> bool:
-        return self._no_qr
-
-    @property
-    def hotspot_ssid(self) -> str:
-        return self._hotspot_ssid
-
-    @property
-    def hotspot_password(self) -> str:
-        return self._hotspot_password
-
-    def get_snapshot(self) -> dict[str, Any]:
-        snap = self._server.state.get_admin_snapshot()
-        if self._tls_fingerprint and not snap.get("tls_sha256"):
-            snap["tls_sha256"] = self._tls_fingerprint
-        return snap
-
-    def get_logs_page(
-        self,
-        *,
-        since: int = 0,
-        before: int = 0,
-        from_start: bool = False,
-        min_level: str = "ALL",
-        query: str = "",
-        limit: int = 250,
-    ) -> dict[str, Any]:
-        return dict(
-            self._server.state.log_buffer.snapshot_page(
-                since=since,
-                before=before,
-                from_start=from_start,
-                min_level=min_level,
-                query=query,
-                limit=limit,
-            )
-        )
-
-    def get_logs(
-        self, *, since: int = 0, min_level: str = "ALL", limit: int = 300
-    ) -> tuple[list[dict[str, Any]], int]:
-        return self._server.state.log_buffer.snapshot(since=since, min_level=min_level, limit=limit)
-
-    def clear_logs(self) -> int:
-        return self._server.state.log_buffer.clear()
-
-    def set_mode(self, mode: str) -> str:
-        resolved = MODE_ALIASES.get(mode.strip().lower(), mode.strip().lower())
-        return self._server.state.set_mode(resolved)
-
-    def set_join_policy(self, policy: str) -> str:
-        return self._server.state.set_join_policy(policy.strip().lower())
-
-    def set_client_muted(self, target: str, muted: bool) -> str:
-        cleaned = target.strip()
-        if cleaned.lower() == "all":
-            self._server.state.set_all_clients_muted(muted)
-            return f"All clients {'muted' if muted else 'unmuted'}"
-        self._server.state.set_client_muted(cleaned, muted)
-        return f"{cleaned} {'muted' if muted else 'unmuted'}"
-
-    def set_client_banned(self, ip: str, banned: bool) -> str:
-        cleaned = ip.strip()
-        self._server.state.set_client_banned(cleaned, banned)
-        return f"{cleaned} {'banned' if banned else 'unbanned'}"
-
-    def release_ip_lock(self) -> str | None:
-        return self._server.state.release_ip_lock()
-
-    def request_shutdown(self) -> None:
-        if self._on_quit is not None:
-            self._server.state.stop_event.set()
-            self._on_quit()
-        else:
-            self._server.state.request_shutdown()
 
 
 class SliderTUI:
@@ -370,15 +145,15 @@ class SliderTUI:
         query = self.log_query.strip().lower()
         if not query:
             return logs
-        out: list[dict[str, Any]] = []
-        for entry in logs:
-            haystack = (
+        return [
+            entry
+            for entry in logs
+            if query
+            in (
                 f"{entry.get('ts', '')} {entry.get('level', '')} "
                 f"{entry.get('logger', '')} {entry.get('message', '')}"
             ).lower()
-            if query in haystack:
-                out.append(entry)
-        return out
+        ]
 
     def _get_qr_lines(self, url: str) -> list[str]:
         if not url or self.source.no_qr:
@@ -388,6 +163,102 @@ class SliderTUI:
             self._cached_qr_url = url
             self._cached_qr_lines = rendered.splitlines() if rendered else []
         return self._cached_qr_lines
+
+    def _dispatch_view_command(self, cmd: str, args: list[str]) -> str | None:
+        if cmd in ("help", "h", "?"):
+            return (
+                "Commands: info|qr, logs [lvl], filter <txt>, clients, mode <m>, "
+                "mute/unmute <ip|all>, ban/unban <ip>, policy <p>, unlock, wrap|nowrap, "
+                "open, admin, copy, clear, quit (append '!' to skip confirm)"
+            )
+        if cmd in ("info", "qr"):
+            self.view = "info"
+            return "Switched to Info & QR view."
+        if cmd in ("logs", "log"):
+            self.view = "logs"
+            self.log_scroll_offset = 0
+            if args:
+                lvl = args[0].upper()
+                if lvl not in LOG_LEVELS:
+                    return f"Unknown log level {args[0]!r}."
+                self.log_level = lvl
+            return f"Showing Logs view ({self.log_level})."
+        if cmd in ("filter", "search"):
+            self.log_query = " ".join(args).strip()
+            self.view = "logs"
+            self.log_scroll_offset = 0
+            return (
+                f"Filtering logs for {self.log_query!r}."
+                if self.log_query
+                else "Cleared log search filter."
+            )
+        if cmd in ("clients", "devices"):
+            self.view = "clients"
+            return "Showing Clients view."
+        if cmd in ("wrap", "nowrap"):
+            self.log_wrap = cmd == "wrap"
+            self.log_x_offset = 0
+            self.log_scroll_offset = 0
+            self.view = "logs"
+            return f"Log line wrap: {'ON' if self.log_wrap else 'OFF'}."
+        return None
+
+    def _dispatch_control_command(self, cmd: str, args: list[str]) -> str | None:
+        if cmd == "status":
+            snap = self.source.get_snapshot()
+            clients = [c for c in snap.get("clients", []) if c.get("online") and c.get("role") != "host"]
+            lock_status = snap.get("authorized_ip") or ("Waiting" if snap.get("lock_ip") else "Off")
+            return (
+                f"Mode: {snap.get('mode')} | Online: {len(clients)} "
+                f"(WS {snap.get('ws_clients', 0)}) | Lock: {lock_status}"
+            )
+        if cmd == "mode":
+            if not args:
+                return "Usage: mode <presentation|remote|media|navigation|simple>"
+            return f"Mode switched to '{self.source.set_mode(args[0])}'."
+        if cmd == "policy":
+            if not args:
+                return "Usage: policy <allow|muted|reject>"
+            return f"Join policy set to '{self.source.set_join_policy(args[0])}'."
+        if cmd in ("mute", "unmute"):
+            return (
+                self.source.set_client_muted(args[0], cmd == "mute")
+                if args
+                else f"Usage: {cmd} <ip|all>"
+            )
+        if cmd in ("ban", "unban"):
+            return self.source.set_client_banned(args[0], cmd == "ban") if args else f"Usage: {cmd} <ip>"
+        if cmd == "unlock":
+            return f"Released IP lock ({self.source.release_ip_lock() or 'none'})."
+        if cmd in ("open", "remote"):
+            self._browser_opener(self.source.remote_url)
+            return f"Opened {self.source.remote_url}"
+        if cmd == "admin":
+            self._browser_opener(self.source.admin_url)
+            return f"Opened {self.source.admin_url}"
+        if cmd == "copy":
+            return (
+                "Copied Remote URL to clipboard."
+                if self._clipboard_fn(self.source.remote_url)
+                else "Clipboard helper unavailable."
+            )
+        if cmd == "clear":
+            cleared = self.source.clear_logs()
+            self.log_scroll_offset = 0
+            self.log_x_offset = 0
+            self.log_has_older = False
+            self.log_has_newer = False
+            self._log_nav_request = "live"
+            return f"Cleared {cleared} log entries."
+        if cmd in ("detach", "d"):
+            if not self.source.supports_detach:
+                return "Detach only applies to 'slider attach'; use 'quit' to stop server."
+            self._detached = True
+            self._should_exit = True
+            return "Detaching TUI (server continues running)."
+        if cmd in ("q", "quit", "exit", "stop"):
+            return self._run_quit_action()
+        return None
 
     def execute_command(self, raw_line: str) -> str:
         """Execute a host/control command entered in the command bar or CLI."""
@@ -400,108 +271,18 @@ class SliderTUI:
             return f"Parse error: {exc}"
         if not parts:
             return ""
-        cmd = parts[0].lower()
-        args = parts[1:]
-
+        cmd, args = parts[0].lower(), parts[1:]
         try:
-            if cmd in ("help", "h", "?"):
-                return (
-                    "Commands: info|qr, logs [lvl], filter <txt>, clients, mode <m>, "
-                    "mute/unmute <ip|all>, ban/unban <ip>, policy <p>, unlock, wrap|nowrap, "
-                    "open, admin, copy, clear, quit (append '!' to skip confirm)"
-                )
-            if cmd in ("info", "qr"):
-                self.view = "info"
-                return "Switched to Info & QR view."
-            if cmd in ("logs", "log"):
-                self.view = "logs"
-                self.log_scroll_offset = 0
-                if args:
-                    lvl = args[0].upper()
-                    if lvl in LOG_LEVELS:
-                        self.log_level = lvl
-                    else:
-                        return f"Unknown log level {args[0]!r}."
-                return f"Showing Logs view ({self.log_level})."
-            if cmd in ("filter", "search"):
-                self.log_query = " ".join(args).strip()
-                self.view = "logs"
-                self.log_scroll_offset = 0
-                if not self.log_query:
-                    return "Cleared log search filter."
-                return f"Filtering logs for {self.log_query!r}."
-            if cmd in ("clients", "devices"):
-                self.view = "clients"
-                return "Showing Clients view."
-            if cmd == "status":
-                snap = self.source.get_snapshot()
-                clients = [
-                    c for c in snap.get("clients", []) if c.get("online") and c.get("role") != "host"
-                ]
-                lock_status = snap.get("authorized_ip") or ("Waiting" if snap.get("lock_ip") else "Off")
-                return (
-                    f"Mode: {snap.get('mode')} | Online: {len(clients)} "
-                    f"(WS {snap.get('ws_clients', 0)}) | Lock: {lock_status}"
-                )
-            if cmd == "mode":
-                if not args:
-                    return "Usage: mode <presentation|remote|media|navigation|simple>"
-                updated = self.source.set_mode(args[0])
-                return f"Mode switched to '{updated}'."
-            if cmd == "policy":
-                if not args:
-                    return "Usage: policy <allow|muted|reject>"
-                updated = self.source.set_join_policy(args[0])
-                return f"Join policy set to '{updated}'."
-            if cmd in ("mute", "unmute"):
-                if not args:
-                    return f"Usage: {cmd} <ip|all>"
-                return self.source.set_client_muted(args[0], cmd == "mute")
-            if cmd in ("ban", "unban"):
-                if not args:
-                    return f"Usage: {cmd} <ip>"
-                return self.source.set_client_banned(args[0], cmd == "ban")
-            if cmd == "unlock":
-                prev = self.source.release_ip_lock()
-                return f"Released IP lock ({prev or 'none'})."
-            if cmd in ("open", "remote"):
-                self._browser_opener(self.source.remote_url)
-                return f"Opened {self.source.remote_url}"
-            if cmd == "admin":
-                self._browser_opener(self.source.admin_url)
-                return f"Opened {self.source.admin_url}"
-            if cmd == "copy":
-                ok = self._clipboard_fn(self.source.remote_url)
-                return "Copied Remote URL to clipboard." if ok else "Clipboard helper unavailable."
-            if cmd == "clear":
-                cleared = self.source.clear_logs()
-                self.log_scroll_offset = 0
-                self.log_x_offset = 0
-                self.log_has_older = False
-                self.log_has_newer = False
-                self._log_nav_request = "live"
-                return f"Cleared {cleared} log entries."
-            if cmd in ("wrap", "nowrap"):
-                self.log_wrap = cmd == "wrap"
-                self.log_x_offset = 0
-                self.log_scroll_offset = 0
-                self.view = "logs"
-                return f"Log line wrap: {'ON' if self.log_wrap else 'OFF'}."
-            if cmd in ("detach", "d"):
-                if not self.source.supports_detach:
-                    return "Detach only applies to 'slider attach'; use 'quit' to stop server."
-                self._detached = True
-                self._should_exit = True
-                return "Detaching TUI (server continues running)."
-            if cmd in ("q", "quit", "exit", "stop"):
-                self._should_exit = True
-                self.source.request_shutdown()
-                return "Stopping server..."
+            res = self._dispatch_view_command(cmd, args)
+            if res is not None:
+                return res
+            res = self._dispatch_control_command(cmd, args)
+            if res is not None:
+                return res
         except ValueError as exc:
             return f"Error: {exc}"
         except Exception as exc:
             return f"Command failed: {exc}"
-
         return f"Unknown command {cmd!r}. Type 'help'."
 
     def _ask_confirm(
@@ -542,112 +323,207 @@ class SliderTUI:
         cmd = raw_cmd[:-1] if forced else raw_cmd
         args = parts[1:]
 
-        if not forced:
-            if cmd in ("quit", "q", "exit", "stop"):
-                target_desc = (
-                    "Stop background Slider server and exit?"
-                    if self.source.supports_detach
-                    else "Stop Slider server and disconnect all clients?"
+        if not forced and self._queue_destructive_confirm(cmd, args):
+            return ""
+        normalized = " ".join([cmd, *(shlex.quote(a) for a in args)])
+        return self.execute_command(normalized)
+
+    def _queue_destructive_confirm(self, cmd: str, args: list[str]) -> bool:
+        if cmd in ("quit", "q", "exit", "stop"):
+            target_desc = (
+                "Stop background Slider server and exit?"
+                if self.source.supports_detach
+                else "Stop Slider server and disconnect all clients?"
+            )
+            return self._ask_confirm(
+                title="Confirm Stop Server",
+                message=target_desc,
+                confirm_label="Stop server",
+                action=self._run_quit_action,
+            )
+        if cmd == "ban" and args:
+            ip = args[0]
+            return self._ask_confirm(
+                title="Confirm Ban",
+                message=f"Ban client {ip} and drop its active connections?",
+                confirm_label="Ban IP",
+                action=lambda: self.execute_command(f"ban {shlex.quote(ip)}"),
+            )
+        if cmd == "clear":
+            return self._ask_confirm(
+                title="Confirm Clear Logs",
+                message="Clear all buffered server log entries?",
+                confirm_label="Clear logs",
+                action=lambda: self.execute_command("clear"),
+            )
+        if cmd == "mute" and args and args[0].lower() == "all":
+            return self._ask_confirm(
+                title="Confirm Mute All",
+                message="Mute input from all non-admin connected clients?",
+                confirm_label="Mute all",
+                action=lambda: self.execute_command("mute all"),
+            )
+        if cmd == "unlock":
+            return self._ask_confirm(
+                title="Confirm Release IP Lock",
+                message="Release the current first-device IP lock so another phone can claim it?",
+                confirm_label="Release lock",
+                action=lambda: self.execute_command("unlock"),
+            )
+        return False
+
+    def _handle_confirm_key(self, key: str) -> bool:
+        prompt = self.pending_confirm
+        if prompt is None:
+            return False
+        if key in ("y", "Y"):
+            self.pending_confirm = None
+            try:
+                msg = prompt.action()
+                if msg:
+                    self.set_toast(msg)
+            except Exception as exc:
+                self.set_toast(f"Action failed: {exc}")
+            return True
+        if key in ("n", "N", "ESC"):
+            self.pending_confirm = None
+            self.set_toast("Action cancelled.", ttl_s=3.0)
+            return True
+        return False
+
+    def _handle_input_key(self, key: str) -> bool:
+        if key == "ESC":
+            self.command_active = False
+            self.search_active = False
+            self.command_buf = ""
+            return True
+        if key == "ENTER":
+            raw = self.command_buf
+            was_search = self.search_active
+            self.command_active = False
+            self.search_active = False
+            self.command_buf = ""
+            if was_search:
+                self.log_query = raw.strip()
+                self.view = "logs"
+                self.log_scroll_offset = 0
+                self._log_nav_request = "live"
+                self.set_toast(
+                    f"Log filter: {self.log_query!r}" if self.log_query else "Cleared log search filter."
                 )
-                self._ask_confirm(
-                    title="Confirm Stop Server",
-                    message=target_desc,
-                    confirm_label="Stop server",
-                    action=self._run_quit_action,
-                )
-                return ""
-            if cmd == "ban" and args:
-                ip = args[0]
-                self._ask_confirm(
+                return True
+            msg = self._submit_command_bar(raw)
+            if msg:
+                self.set_toast(msg)
+            return True
+        if key == "BACKSPACE":
+            self.command_buf = self.command_buf[:-1]
+            return True
+        if len(key) == 1 and key.isprintable():
+            self.command_buf += key
+            return True
+        return False
+
+    def _handle_logs_key(self, key: str) -> bool:
+        if key in ("f", "F"):
+            idx = LOG_LEVELS.index(self.log_level) if self.log_level in LOG_LEVELS else 0
+            self.log_level = LOG_LEVELS[(idx + 1) % len(LOG_LEVELS)]
+            self.log_scroll_offset = 0
+            self.set_toast(f"Log filter: {self.log_level}")
+            return True
+        if key in ("w", "W"):
+            self.log_wrap = not self.log_wrap
+            self.log_x_offset = 0
+            self.log_scroll_offset = 0
+            self.set_toast(f"Log wrap: {'ON' if self.log_wrap else 'OFF'}")
+            return True
+        if key == "[":
+            if not self.log_wrap and self.log_x_offset > 0:
+                self.log_x_offset = max(0, self.log_x_offset - 16)
+                return True
+            return False
+        if key == "]":
+            self.log_wrap = False
+            self.log_x_offset += 16
+            return True
+        if key in ("x", "X"):
+            return self._ask_confirm(
+                title="Confirm Clear Logs",
+                message="Clear all buffered server log entries?",
+                confirm_label="Clear logs",
+                action=lambda: self.execute_command("clear"),
+            )
+        scroll_deltas = {
+            "UP": 1,
+            "k": 1,
+            "DOWN": -1,
+            "j": -1,
+            "PGUP": 10,
+            "K": 10,
+            "CTRL_U": 10,
+            "PGDN": -10,
+            "J": -10,
+            "CTRL_D": -10,
+            "CTRL_B": 20,
+            "CTRL_F": -20,
+        }
+        if key in scroll_deltas:
+            self.log_scroll_offset = max(0, self.log_scroll_offset + scroll_deltas[key])
+            return True
+        if key in ("HOME", "g"):
+            self.log_scroll_offset = 10**9
+            if self.log_has_older:
+                self._log_nav_request = "top"
+            return True
+        if key in ("END", "G"):
+            self._reset_log_scroll()
+            return True
+        return False
+
+    def _handle_clients_key(
+        self, key: str, *, clients_count: int, selected_client: dict[str, Any] | None
+    ) -> bool:
+        if clients_count > 0:
+            if key in ("UP", "k"):
+                self.selected_client_idx = max(0, self.selected_client_idx - 1)
+                return True
+            if key in ("DOWN", "j"):
+                self.selected_client_idx = min(clients_count - 1, self.selected_client_idx + 1)
+                return True
+            if key in ("HOME", "g"):
+                self.selected_client_idx = 0
+                return True
+            if key in ("END", "G"):
+                self.selected_client_idx = clients_count - 1
+                return True
+        if not selected_client or not selected_client.get("ip"):
+            return False
+        ip = str(selected_client["ip"])
+        if key in ("m", "M"):
+            cmd_name = "unmute" if selected_client.get("muted") else "mute"
+            self.set_toast(self.execute_command(f"{cmd_name} {shlex.quote(ip)}"))
+            return True
+        if key in ("x", "X"):
+            if not selected_client.get("banned"):
+                safe_ip = sanitize_terminal_text(ip)
+                return self._ask_confirm(
                     title="Confirm Ban",
-                    message=f"Ban client {ip} and drop its active connections?",
+                    message=f"Ban client {safe_ip} and drop its active connections?",
                     confirm_label="Ban IP",
                     action=lambda: self.execute_command(f"ban {shlex.quote(ip)}"),
                 )
-                return ""
-            if cmd == "clear":
-                self._ask_confirm(
-                    title="Confirm Clear Logs",
-                    message="Clear all buffered server log entries?",
-                    confirm_label="Clear logs",
-                    action=lambda: self.execute_command("clear"),
-                )
-                return ""
-            if cmd == "mute" and args and args[0].lower() == "all":
-                self._ask_confirm(
-                    title="Confirm Mute All",
-                    message="Mute input from all non-admin connected clients?",
-                    confirm_label="Mute all",
-                    action=lambda: self.execute_command("mute all"),
-                )
-                return ""
-            if cmd == "unlock":
-                self._ask_confirm(
-                    title="Confirm Release IP Lock",
-                    message="Release the current first-device IP lock so another phone can claim it?",
-                    confirm_label="Release lock",
-                    action=lambda: self.execute_command("unlock"),
-                )
-                return ""
-
-        normalized = " ".join([cmd, *(shlex.quote(a) for a in args)])
-        return self.execute_command(normalized)
+            self.set_toast(self.execute_command(f"unban {shlex.quote(ip)}"))
+            return True
+        return False
 
     def handle_key(
         self, key: str, *, clients_count: int = 0, selected_client: dict[str, Any] | None = None
     ) -> bool:
         """Process a single keystroke; return True when an immediate redraw is needed."""
         if self.pending_confirm is not None:
-            if key in ("y", "Y"):
-                prompt = self.pending_confirm
-                self.pending_confirm = None
-                try:
-                    msg = prompt.action()
-                    if msg:
-                        self.set_toast(msg)
-                except Exception as exc:
-                    self.set_toast(f"Action failed: {exc}")
-                return True
-            if key in ("n", "N", "ESC"):
-                self.pending_confirm = None
-                self.set_toast("Action cancelled.", ttl_s=3.0)
-                return True
-            return False
-
+            return self._handle_confirm_key(key)
         if self.command_active or self.search_active:
-            if key == "ESC":
-                self.command_active = False
-                self.search_active = False
-                self.command_buf = ""
-                return True
-            if key == "ENTER":
-                raw = self.command_buf
-                was_search = self.search_active
-                self.command_active = False
-                self.search_active = False
-                self.command_buf = ""
-                if was_search:
-                    self.log_query = raw.strip()
-                    self.view = "logs"
-                    self.log_scroll_offset = 0
-                    self._log_nav_request = "live"
-                    self.set_toast(
-                        f"Log filter: {self.log_query!r}"
-                        if self.log_query
-                        else "Cleared log search filter."
-                    )
-                    return True
-                msg = self._submit_command_bar(raw)
-                if msg:
-                    self.set_toast(msg)
-                return True
-            if key == "BACKSPACE":
-                self.command_buf = self.command_buf[:-1]
-                return True
-            if len(key) == 1 and key.isprintable():
-                self.command_buf += key
-                return True
-            return False
+            return self._handle_input_key(key)
 
         if key == ":":
             self.command_active = True
@@ -666,7 +542,6 @@ class SliderTUI:
             self.set_toast("Cleared log search filter.")
             return True
 
-        # Tab navigation via Arrows, Tab/Shift-Tab, Vim h/l, or number/letter direct keys
         if key in ("LEFT", "SHIFT_TAB", "h", "H"):
             return self._step_tab(-1)
         if key in ("RIGHT", "TAB", "l", "L"):
@@ -677,14 +552,9 @@ class SliderTUI:
                 self._reset_log_scroll()
             return True
 
-        if key in ("o", "O"):
-            self.set_toast(self.execute_command("open"))
-            return True
-        if key in ("a", "A"):
-            self.set_toast(self.execute_command("admin"))
-            return True
-        if key in ("u", "U"):
-            self.set_toast(self.execute_command("copy"))
+        quick_cmds = {"o": "open", "O": "open", "a": "admin", "A": "admin", "u": "copy", "U": "copy"}
+        if key in quick_cmds:
+            self.set_toast(self.execute_command(quick_cmds[key]))
             return True
         if key in ("q", "Q"):
             if self.source.supports_detach:
@@ -703,494 +573,53 @@ class SliderTUI:
             return True
 
         if self.view == "logs":
-            if key in ("f", "F"):
-                idx = LOG_LEVELS.index(self.log_level) if self.log_level in LOG_LEVELS else 0
-                self.log_level = LOG_LEVELS[(idx + 1) % len(LOG_LEVELS)]
-                self.log_scroll_offset = 0
-                self.set_toast(f"Log filter: {self.log_level}")
-                return True
-            if key in ("w", "W"):
-                self.log_wrap = not self.log_wrap
-                self.log_x_offset = 0
-                self.log_scroll_offset = 0
-                self.set_toast(f"Log wrap: {'ON' if self.log_wrap else 'OFF'}")
-                return True
-            if key == "[":
-                if not self.log_wrap and self.log_x_offset > 0:
-                    self.log_x_offset = max(0, self.log_x_offset - 16)
-                    return True
-                return False
-            if key == "]":
-                self.log_wrap = False
-                self.log_x_offset += 16
-                return True
-            if key in ("x", "X"):
-                return self._ask_confirm(
-                    title="Confirm Clear Logs",
-                    message="Clear all buffered server log entries?",
-                    confirm_label="Clear logs",
-                    action=lambda: self.execute_command("clear"),
-                )
-            if key in ("UP", "k"):
-                self.log_scroll_offset += 1
-                return True
-            if key in ("DOWN", "j"):
-                self.log_scroll_offset = max(0, self.log_scroll_offset - 1)
-                return True
-            if key in ("PGUP", "K", "CTRL_U"):
-                self.log_scroll_offset += 10
-                return True
-            if key in ("PGDN", "J", "CTRL_D"):
-                self.log_scroll_offset = max(0, self.log_scroll_offset - 10)
-                return True
-            if key == "CTRL_B":
-                self.log_scroll_offset += 20
-                return True
-            if key == "CTRL_F":
-                self.log_scroll_offset = max(0, self.log_scroll_offset - 20)
-                return True
-            if key in ("HOME", "g"):
-                self.log_scroll_offset = 10**9
-                if self.log_has_older:
-                    self._log_nav_request = "top"
-                return True
-            if key in ("END", "G"):
-                self._reset_log_scroll()
-                return True
-
+            return self._handle_logs_key(key)
         if self.view == "clients":
-            if key in ("UP", "k") and clients_count > 0:
-                self.selected_client_idx = max(0, self.selected_client_idx - 1)
-                return True
-            if key in ("DOWN", "j") and clients_count > 0:
-                self.selected_client_idx = min(clients_count - 1, self.selected_client_idx + 1)
-                return True
-            if key in ("HOME", "g") and clients_count > 0:
-                self.selected_client_idx = 0
-                return True
-            if key in ("END", "G") and clients_count > 0:
-                self.selected_client_idx = clients_count - 1
-                return True
-            if key in ("m", "M") and selected_client and selected_client.get("ip"):
-                ip = str(selected_client["ip"])
-                target_muted = not bool(selected_client.get("muted"))
-                cmd_name = "mute" if target_muted else "unmute"
-                self.set_toast(self.execute_command(f"{cmd_name} {shlex.quote(ip)}"))
-                return True
-            if key in ("x", "X") and selected_client and selected_client.get("ip"):
-                ip = str(selected_client["ip"])
-                target_banned = not bool(selected_client.get("banned"))
-                if target_banned:
-                    safe_ip = sanitize_terminal_text(ip)
-                    return self._ask_confirm(
-                        title="Confirm Ban",
-                        message=f"Ban client {safe_ip} and drop its active connections?",
-                        confirm_label="Ban IP",
-                        action=lambda: self.execute_command(f"ban {shlex.quote(ip)}"),
-                    )
-                self.set_toast(self.execute_command(f"unban {shlex.quote(ip)}"))
-                return True
-
+            return self._handle_clients_key(
+                key, clients_count=clients_count, selected_client=selected_client
+            )
         return False
-
-    def render_frame(
-        self,
-        *,
-        width: int,
-        height: int,
-        snap: dict[str, Any],
-        logs: list[dict[str, Any]],
-    ) -> str:
-        """Render one complete ANSI screen frame sized to *width* x *height*."""
-        # Leave a crisp 2-column safety cushion so borders/hints never clip on rightmost cells.
-        draw_w = max(36, width - 2)
-        h = "─" if self._unicode else "-"
-        dot_on = "*"
-        dot_off = "o"
-        clients = [c for c in snap.get("clients", []) if isinstance(c, dict)]
-        online_remote = sum(1 for c in clients if c.get("online") and c.get("role") != "host")
-        ws_count = int(snap.get("ws_clients", 0))
-        locked_ip = str(snap.get("authorized_ip") or "")
-
-        # Surface automatic connect notices without stealing the Info/QR screen
-        if self._last_locked_ip != locked_ip and locked_ip:
-            self.set_toast(f"Device connected & locked: {locked_ip}", ttl_s=6.0)
-        elif self._last_client_count >= 0 and online_remote > self._last_client_count:
-            self.set_toast(f"Client connected ({online_remote} online)", ttl_s=4.0)
-        self._last_locked_ip = locked_ip
-        self._last_client_count = online_remote
-
-        lines: list[str] = []
-        mode_name = str(snap.get("mode", "?")).upper()
-        backend_name = str(snap.get("backend", "?"))
-        if online_remote:
-            conn_badge = (
-                f"{_BG_BADGE_GREEN}{_BOLD} {dot_on} {online_remote} ONLINE (WS {ws_count}) {_RESET}"
-            )
-        else:
-            conn_badge = f"{_DIM}{dot_off} Waiting (0 online){_RESET}"
-
-        top_title = (
-            f"{_BG_ACCENT}{_BOLD} Slider v{format_version()} {_RESET} "
-            f"{_CYAN}{_BOLD}[{mode_name}]{_RESET} "
-            f"{_DIM}|{_RESET} {backend_name}  "
-            f"{conn_badge}"
-        )
-        lines.append(_clip_line(top_title, draw_w))
-
-        def _tab(tab_id: str, label: str) -> str:
-            if self.view == tab_id:
-                return f"{_BG_ACCENT}{_BOLD} {label} {_RESET}"
-            return f"{_BG_TAB} {label} {_RESET}"
-
-        log_count = snap.get("log_count", len(logs))
-        tab_labels = {
-            "info": "1 Info/QR",
-            "logs": f"2 Logs ({log_count})" if not self.log_query else f"2 Logs ({log_count}|/)",
-            "clients": f"3 Clients ({len(clients)})",
-        }
-        tabs_left = "  ".join(_tab(spec.tab_id, tab_labels[spec.tab_id]) for spec in _TABS)
-        tab_cue = f"{_DIM}< h/Left  Tabs  l/Right >{_RESET}"
-        gap = draw_w - _ansi_len(tabs_left) - _ansi_len(tab_cue)
-        if gap >= 2:
-            lines.append(tabs_left + (" " * gap) + tab_cue)
-        else:
-            lines.append(_clip_line(tabs_left, draw_w))
-        lines.append(_DIM + (h * draw_w) + _RESET)
-
-        now = time.monotonic()
-        active_toast = (
-            self.status_message if (self.status_message and now < self.status_expires_at) else ""
-        )
-        footer_rows = 3 if active_toast else 2
-        body_height = max(4, height - len(lines) - footer_rows)
-
-        if self.view == "info":
-            body_lines = self._render_info_view(draw_w, body_height, snap)
-        elif self.view == "logs":
-            body_lines = self._render_logs_view(draw_w, body_height, logs)
-        else:
-            body_lines = self._render_clients_view(draw_w, body_height, clients)
-
-        while len(body_lines) < body_height:
-            body_lines.append("")
-        body_lines = body_lines[:body_height]
-        if self.pending_confirm is not None:
-            body_lines = _overlay_confirm_dialog(
-                body_lines,
-                draw_w,
-                self.pending_confirm,
-                unicode_box=self._unicode,
-            )
-        lines.extend(body_lines)
-
-        lines.append(_DIM + (h * draw_w) + _RESET)
-        if active_toast:
-            safe_toast = sanitize_terminal_text(active_toast)
-            lines.append(_clip_line(f"{_YELLOW}{_BOLD}{dot_on} {safe_toast}{_RESET}", draw_w))
-
-        cursor = "\x1b[7m \x1b[0m"
-        if self.pending_confirm is not None:
-            lines.append(
-                _clip_line(
-                    f"{_YELLOW}{_BOLD}Confirmation required:{_RESET} [y] {self.pending_confirm.confirm_label} | [n / Esc] Cancel",
-                    draw_w,
-                )
-            )
-        elif self.command_active:
-            left_p = f"{_BOLD}{_CYAN}:{_RESET} {self.command_buf}{cursor}"
-            right_p = f"{_DIM}Enter Run | Esc Cancel | :help{_RESET}"
-            p_gap = draw_w - _ansi_len(left_p) - _ansi_len(right_p)
-            lines.append(left_p + (" " * p_gap) + right_p if p_gap >= 2 else _clip_line(left_p, draw_w))
-        elif self.search_active:
-            left_p = f"{_BOLD}{_YELLOW}/{_RESET} {self.command_buf}{cursor}"
-            right_p = f"{_DIM}Enter Filter Logs | Esc Cancel{_RESET}"
-            p_gap = draw_w - _ansi_len(left_p) - _ansi_len(right_p)
-            lines.append(left_p + (" " * p_gap) + right_p if p_gap >= 2 else _clip_line(left_p, draw_w))
-        else:
-            detach_hint = " | [d/q] Detach" if self.source.supports_detach else " | [q] Quit"
-            if self.view == "logs":
-                wrap_lbl = "Wrap:ON" if self.log_wrap else f"Pan:+{self.log_x_offset}"
-                hints = (
-                    f"[h/l <-/->] Tabs | [j/k] Scroll | [g/G] Top/Live | [w] {wrap_lbl} | [[/]] Pan | "
-                    f"[f] Lvl:{self.log_level} | [/] Search | [x] Clear{detach_hint}"
-                )
-            elif self.view == "clients":
-                hints = (
-                    f"[h/l <-/->] Tabs | [j/k] Select | [g/G] Top/End | [m] Mute | [x] Ban | "
-                    f"[:] Cmd{detach_hint}"
-                )
-            else:
-                hints = (
-                    f"[h/l <-/->] Tabs | [1-3] Jump | [o] Open | [a] Admin | [u] Copy URL | "
-                    f"[:] Cmd | [/] Logs{detach_hint}"
-                )
-            lines.append(_clip_line(f"{_DIM}{hints}{_RESET}", draw_w))
-
-        return "\x1b[H" + "\n".join(f"{line}\x1b[K" for line in lines[:height]) + "\x1b[J"
-
-    def _build_session_info_lines(self, snap: dict[str, Any]) -> list[str]:
-        remote_url = str(snap.get("invite_url") or self.source.remote_url)
-        admin_url = f"{remote_url.rstrip('/')}/admin"
-        lock_enabled = bool(snap.get("lock_ip", True))
-        locked_ip = str(snap.get("authorized_ip") or "")
-        if lock_enabled and locked_ip:
-            lock_str = f"{_GREEN}* Locked to {locked_ip}{_RESET}"
-        elif lock_enabled:
-            lock_str = f"{_YELLOW}~ Waiting for 1st phone{_RESET}"
-        else:
-            lock_str = f"{_CYAN}+ Multi-device (--no-ip-lock){_RESET}"
-
-        tls_fp = str(snap.get("tls_sha256") or "")
-        join_policy = snap.get("join_policy", "allow")
-        admin_mode = snap.get("admin_mode", "first")
-        out: list[str] = [
-            f"{_BOLD}Remote URL:{_RESET}  {_BRIGHT_CYAN}{remote_url}{_RESET}",
-            f"{_BOLD}Admin URL:{_RESET}   {_BLUE}{admin_url}{_RESET}",
-            f"{_BOLD}IP Lock:{_RESET}     {lock_str}",
-            f"{_BOLD}Access:{_RESET}      Join={join_policy}  |  Admin={admin_mode}",
-        ]
-        if tls_fp:
-            out.append(f"{_BOLD}TLS SHA-256:{_RESET} {_DIM}{tls_fp}{_RESET}")
-        hs = snap.get("hotspot") or (
-            {"ssid": self.source.hotspot_ssid, "password": self.source.hotspot_password}
-            if self.source.hotspot_ssid
-            else None
-        )
-        if isinstance(hs, dict) and hs.get("ssid"):
-            hs_ssid = sanitize_terminal_text(str(hs.get("ssid", "")))
-            hs_ap = sanitize_terminal_text(str(hs.get("ap_ip", "")))
-            out.append(f"{_BOLD}Hotspot:{_RESET}     SSID={hs_ssid}  |  AP={hs_ap}")
-
-        pres = snap.get("presentation")
-        win = snap.get("window") or {}
-        if isinstance(pres, dict):
-            s_tot = pres.get("total_slides")
-            s_cur = pres.get("current_slide", 1)
-            slide_info = f"Slide {s_cur}/{s_tot}" if s_tot else f"Slide {s_cur}"
-            win_title = sanitize_terminal_text(str(win.get("title") or pres.get("deck") or "")).strip()
-            dash = "—" if self._unicode else "-"
-            focus_txt = f"{slide_info} {dash} {win_title}" if win_title else slide_info
-            out.append(f"{_BOLD}Deck/Focus:{_RESET}  {focus_txt}")
-        return out
-
-    def _render_info_view(self, width: int, body_height: int, snap: dict[str, Any]) -> list[str]:
-        remote_url = str(snap.get("invite_url") or self.source.remote_url)
-        info_lines = self._build_session_info_lines(snap)
-        qr_lines = self._get_qr_lines(remote_url)
-
-        if self.source.no_qr:
-            card = _box_card(
-                "Connection & Session",
-                [*info_lines, "", f"{_DIM}QR display disabled (--no-qr).{_RESET}"],
-                width,
-                unicode_box=self._unicode,
-            )
-            return card
-
-        if not qr_lines:
-            card = _box_card(
-                "Connection & Session",
-                [
-                    *info_lines,
-                    "",
-                    f"{_YELLOW}QR unavailable (URL exceeds encoder capacity).{_RESET}",
-                ],
-                width,
-                unicode_box=self._unicode,
-            )
-            return card
-
-        qr_inner_w = max(len(line) for line in qr_lines)
-        qr_card_w = qr_inner_w + 4
-        # Side-by-side cards only when left card can show the full Remote URL cleanly without clipping
-        min_left_w = max(56, len(remote_url) + 18)
-        if width >= qr_card_w + min_left_w + 2 and body_height >= len(qr_lines) + 2:
-            left_w = width - qr_card_w - 2
-            left_card = _box_card(
-                "Connection & Session",
-                info_lines,
-                left_w,
-                unicode_box=self._unicode,
-            )
-            right_card = _box_card(
-                "Scan on Phone",
-                qr_lines,
-                qr_card_w,
-                unicode_box=self._unicode,
-                title_color=_GREEN,
-            )
-            action_rows = [
-                f"{_BOLD}[<-/-> h/l]{_RESET} Switch Tabs  {_BOLD}[1..3]{_RESET} Jump Tab",
-                f"{_BOLD}[o]{_RESET} Open Remote        {_BOLD}[a]{_RESET} Open Admin",
-                f"{_BOLD}[u]{_RESET} Copy URL           {_BOLD}[/]{_RESET} Search Logs",
-                f"{_BOLD}[:]{_RESET} Run Command        {_BOLD}[{'d/q' if self.source.supports_detach else 'q'}]{_RESET} {'Detach' if self.source.supports_detach else 'Quit'}",
-            ]
-            if len(right_card) >= len(left_card) + len(action_rows) + 3:
-                left_card.append("")
-                left_card.extend(
-                    _box_card(
-                        "Quick Actions",
-                        action_rows,
-                        left_w,
-                        unicode_box=self._unicode,
-                        title_color=_YELLOW,
-                    )
-                )
-            rows = max(len(left_card), len(right_card))
-            combined: list[str] = []
-            blank_left = " " * left_w
-            for r in range(rows):
-                l_part = _pad_ansi(left_card[r], left_w) if r < len(left_card) else blank_left
-                r_part = right_card[r] if r < len(right_card) else ""
-                combined.append(f"{l_part}  {r_part}".rstrip())
-            return combined
-
-        avail_qr_rows = max(0, body_height - (len(info_lines) + 4))
-        if avail_qr_rows < len(qr_lines):
-            hint = (
-                f"Terminal height too small for full QR ({len(qr_lines)} rows needed) — press [o] Open"
-            )
-            card_title = (
-                f"Connection & Session · {hint}"
-                if len(info_lines) + 2 >= body_height
-                else "Connection & Session"
-            )
-            out = _box_card(
-                card_title,
-                info_lines,
-                width,
-                unicode_box=self._unicode,
-            )
-            if len(out) < body_height:
-                out.append(_clip_line(f"{_YELLOW}{hint}{_RESET}", width))
-            return out
-
-        out = _box_card(
-            "Connection & Session",
-            info_lines,
-            width,
-            unicode_box=self._unicode,
-        )
-
-        qr_box = _box_card(
-            "Scan QR Code",
-            qr_lines,
-            min(width, qr_card_w),
-            unicode_box=self._unicode,
-            title_color=_GREEN,
-        )
-        left_pad = " " * max(0, (width - min(width, qr_card_w)) // 2)
-        for qline in qr_box:
-            out.append(_clip_line(f"{left_pad}{qline}", width))
-        return out
-
-    def _format_log_entry(self, entry: dict[str, Any], width: int, mod_col_w: int) -> list[str]:
-        level_colors = {
-            "DEBUG": _DIM,
-            "INFO": _GREEN,
-            "WARNING": _YELLOW,
-            "ERROR": _RED,
-            "CRITICAL": _RED,
-        }
-        ts = sanitize_terminal_text(str(entry.get("ts", "")))
-        lvl = sanitize_terminal_text(str(entry.get("level", "INFO")))
-        mod = sanitize_terminal_text(str(entry.get("logger", "") or "-"))
-        msg = sanitize_terminal_text(str(entry.get("message", "")))
-        clr = level_colors.get(lvl, "")
-        lvl_tag = f"[{lvl[:5]:5s}]"
-        mod_pad = mod + (" " * max(0, mod_col_w - _display_width(mod)))
-        prefix = f"{_DIM}{ts:8s}{_RESET} {clr}{lvl_tag}{_RESET} {_CYAN}{mod_pad}{_RESET} "
-        prefix_w = _ansi_len(prefix)
-
-        if not self.log_wrap:
-            msg_w = max(8, width - prefix_w)
-            if width - prefix_w < 16:
-                return [
-                    _clip_line(prefix.rstrip(), width),
-                    "  " + _slice_cells(msg, self.log_x_offset, max(8, width - 2)),
-                ]
-            return [_clip_line(prefix + _slice_cells(msg, self.log_x_offset, msg_w), width)]
-
-        out_lines: list[str] = []
-        msg_avail = width - prefix_w
-        if msg_avail >= 24:
-            wrapped = _wrap_cells(msg, msg_avail)
-            cont_indent = (" " * min(17, prefix_w)) + f"{_DIM}|{_RESET} "
-            cont_avail = max(12, width - _ansi_len(cont_indent))
-            out_lines.append(_clip_line(prefix + wrapped[0], width))
-            if len(wrapped) > 1:
-                rest_text = " ".join(wrapped[1:]) if "\n" not in msg else "\n".join(wrapped[1:])
-                out_lines.extend(
-                    _clip_line(cont_indent + cont, width) for cont in _wrap_cells(rest_text, cont_avail)
-                )
-        else:
-            out_lines.append(_clip_line(prefix.rstrip(), width))
-            out_lines.extend(
-                _clip_line("  " + cont, width) for cont in _wrap_cells(msg, max(12, width - 2))
-            )
-        return out_lines
 
     def count_entry_rows(self, entries: list[dict[str, Any]]) -> int:
         """Count wrapped visual lines *entries* would occupy at the latest log viewport width."""
         return sum(
-            len(self._format_log_entry(e, self._last_log_width, self._last_log_mod_w)) for e in entries
+            len(
+                format_log_entry(
+                    e,
+                    width=self._last_log_width,
+                    mod_col_w=self._last_log_mod_w,
+                    log_wrap=self.log_wrap,
+                    log_x_offset=self.log_x_offset,
+                )
+            )
+            for e in entries
         )
 
     def _render_logs_view(self, width: int, body_height: int, logs: list[dict[str, Any]]) -> list[str]:
         filtered = self._filter_logs(logs)
-        pills = []
-        for lvl in LOG_LEVELS:
-            short = LOG_LEVEL_BADGES[lvl]
-            if lvl == self.log_level:
-                pills.append(f"{_BG_ACCENT}{_BOLD} {short} {_RESET}")
-            else:
-                pills.append(f"{_DIM}[{short}]{_RESET}")
-        lvl_bar = " ".join(pills)
-        query_chip = f"  {_BG_BADGE_YELLOW} /{self.log_query} {_RESET}" if self.log_query else ""
-        if self.log_scroll_offset == 0 and not self.log_has_newer:
-            tail_badge = f"{_BRIGHT_GREEN}[LIVE]{_RESET}"
-        elif self.log_has_newer:
-            tail_badge = f"{_YELLOW}[HIST +{self.log_scroll_offset}]{_RESET}"
-        elif self.log_has_older:
-            tail_badge = f"{_YELLOW}[+{self.log_scroll_offset} ^more]{_RESET}"
-        else:
-            tail_badge = f"{_YELLOW}[+{self.log_scroll_offset}]{_RESET}"
-        mode_badge = (
-            f"{_DIM}WRAP{_RESET}"
-            if self.log_wrap
-            else (
-                f"{_YELLOW}PAN+{self.log_x_offset}{_RESET}"
-                if self.log_x_offset
-                else f"{_DIM}1-LINE{_RESET}"
-            )
+        header = build_logs_header(
+            width=width,
+            filtered_count=len(filtered),
+            total_count=self.log_total_count,
+            log_level=self.log_level,
+            log_query=self.log_query,
+            log_scroll_offset=self.log_scroll_offset,
+            log_has_older=self.log_has_older,
+            log_has_newer=self.log_has_newer,
+            log_wrap=self.log_wrap,
+            log_x_offset=self.log_x_offset,
         )
-        total_hint = (
-            f"{len(filtered)}/{self.log_total_count}"
-            if self.log_total_count > len(filtered)
-            else f"{len(filtered)}"
-        )
-        left_hdr = (
-            f"{_BOLD}Server Logs{_RESET}  {lvl_bar}{query_chip}  "
-            f"{_DIM}({total_hint}){_RESET}  {mode_badge}"
-        )
-        hdr_gap = width - _ansi_len(left_hdr) - _ansi_len(tail_badge)
-        header = (
-            left_hdr + (" " * hdr_gap) + tail_badge
-            if hdr_gap >= 2
-            else _clip_line(f"{left_hdr} {tail_badge}", width)
-        )
-
         list_rows = max(1, body_height - 1)
         self._last_log_width = width
         self._last_log_list_rows = list_rows
         if not filtered:
             self._last_log_total_rows = 0
             self._last_entry_row_counts = {}
-            if self.log_query:
-                empty_msg = f"No log entries matching level={self.log_level!r} and /{self.log_query}. Press [Esc] to clear search."
-            else:
-                empty_msg = f"No log entries matching '{self.log_level}' yet."
+            empty_msg = (
+                f"No log entries matching level={self.log_level!r} and /{self.log_query}. Press [Esc] to clear search."
+                if self.log_query
+                else f"No log entries matching '{self.log_level}' yet."
+            )
             return [header, f"{_DIM}{empty_msg}{_RESET}"]
 
         mod_col_w = min(
@@ -1200,7 +629,13 @@ class SliderTUI:
         visual_lines: list[str] = []
         row_counts: dict[int, int] = {}
         for entry in filtered:
-            lines_for_entry = self._format_log_entry(entry, width, mod_col_w)
+            lines_for_entry = format_log_entry(
+                entry,
+                width=width,
+                mod_col_w=mod_col_w,
+                log_wrap=self.log_wrap,
+                log_x_offset=self.log_x_offset,
+            )
             seq_key = int(entry.get("seq", entry.get("id", 0)) or 0)
             if seq_key:
                 row_counts[seq_key] = len(lines_for_entry)
@@ -1215,187 +650,114 @@ class SliderTUI:
         start_idx = max(0, end_idx - list_rows)
         return [header, *visual_lines[start_idx:end_idx]]
 
-    def _render_clients_view(
-        self, width: int, body_height: int, clients: list[dict[str, Any]]
-    ) -> list[str]:
-        muted_n = sum(1 for c in clients if c.get("muted"))
-        banned_n = sum(1 for c in clients if c.get("banned"))
-        header = _clip_line(
-            f"{_BOLD}Clients ({len(clients)}){_RESET}  "
-            f"{_YELLOW}muted:{muted_n}{_RESET}  {_RED}banned:{banned_n}{_RESET}  "
-            f"{_DIM}| j/k/Up/Down Select | m Mute | x Ban{_RESET}",
-            width,
-        )
-        if not clients:
-            return [header, f"{_DIM}No connected or observed clients yet.{_RESET}"]
-
-        h_line = "─" if self._unicode else "-"
-        col_hdr = _clip_line(
-            f"{_DIM}  {'IP Address':15s} {'Hostname':14s} {'MAC Address':17s} "
-            f"{'Link':5s} {'Role':6s} {'Flags':11s} {'Last Action'}{_RESET}",
-            width,
-        )
-        list_rows = max(1, body_height - 3)
-        self.selected_client_idx = max(0, min(self.selected_client_idx, len(clients) - 1))
-        start_idx = max(0, self.selected_client_idx - list_rows + 1)
-        end_idx = min(len(clients), start_idx + list_rows)
-        out = [header, col_hdr, _DIM + (h_line * min(width, 90)) + _RESET]
-        arrow = ">"
-        for idx in range(start_idx, end_idx):
-            c = clients[idx]
-            is_sel = idx == self.selected_client_idx
-            prefix = arrow if is_sel else " "
-            ip = sanitize_terminal_text(str(c.get("ip", "?")))
-            host = sanitize_terminal_text(str(c.get("hostname") or "-"))
-            mac = sanitize_terminal_text(str(c.get("mac") or "-"))
-            role = sanitize_terminal_text(str(c.get("role", "client")))
-            online = bool(c.get("online"))
-            tx = "WS" if c.get("ws") else ("HTTP" if online else "Left")
-            flags = []
-            if c.get("muted"):
-                flags.append("MUTED")
-            if c.get("banned"):
-                flags.append("BANNED")
-            if c.get("trusted"):
-                flags.append("TRUSTED")
-            flag_str = ",".join(flags) if flags else "OK"
-            last_act = sanitize_terminal_text(str(c.get("last_action") or "-"))
-            row = f"{prefix} {ip:15s} {host[:14]:14s} {mac:17s} {tx:5s} {role:6s} {flag_str:11s} {last_act}"
-            if is_sel:
-                out.append(_clip_line(f"{_BG_ROW_SEL}{_BOLD}{row}{_RESET}", width))
-            elif c.get("banned"):
-                out.append(_clip_line(f"{_RED}{row}{_RESET}", width))
-            elif c.get("muted"):
-                out.append(_clip_line(f"{_YELLOW}{row}{_RESET}", width))
-            elif online:
-                out.append(_clip_line(f"{_GREEN}{row}{_RESET}", width))
-            else:
-                out.append(_clip_line(f"{_DIM}{row}{_RESET}", width))
-        return out
-
-
-TUI_LOG_WINDOW_SIZE = 500
-TUI_LOG_PAGE_SIZE = 250
-
-
-class _PagedLogWindow:
-    """Bounded sliding log window that lazily pages older/newer history into constant TUI RAM."""
-
-    def __init__(
+    def render_frame(
         self,
         *,
-        window_size: int = TUI_LOG_WINDOW_SIZE,
-        page_size: int = TUI_LOG_PAGE_SIZE,
-    ) -> None:
-        self.window_size = max(20, window_size)
-        self.page_size = max(10, min(self.window_size, page_size))
-        self.entries: list[dict[str, Any]] = []
-        self.has_older = False
-        self.has_newer = False
-        self.total_count = 0
-        self.latest_seq = 0
-        self.generation = -1
-        self._level = ""
-        self._query = ""
+        width: int,
+        height: int,
+        snap: dict[str, Any],
+        logs: list[dict[str, Any]],
+    ) -> str:
+        """Render one complete ANSI screen frame sized to *width* x *height*."""
+        draw_w = max(36, width - 2)
+        h = "─" if self._unicode else "-"
+        clients = [c for c in snap.get("clients", []) if isinstance(c, dict)]
+        online_remote = sum(1 for c in clients if c.get("online") and c.get("role") != "host")
+        ws_count = int(snap.get("ws_clients", 0))
+        locked_ip = str(snap.get("authorized_ip") or "")
 
-    def _apply_reset_page(self, page: dict[str, Any], *, level: str, query: str) -> None:
-        self.entries = list(page.get("entries") or [])[-self.window_size :]
-        self.has_older = bool(page.get("has_older", False))
-        self.has_newer = bool(page.get("has_newer", False))
-        self.total_count = int(page.get("total_count", len(self.entries)))
-        self.latest_seq = int(page.get("latest_seq", 0))
-        self.generation = int(page.get("generation", 0))
-        self._level = level
-        self._query = query
+        if self._last_locked_ip != locked_ip and locked_ip:
+            self.set_toast(f"Device connected & locked: {locked_ip}", ttl_s=6.0)
+        elif self._last_client_count >= 0 and online_remote > self._last_client_count:
+            self.set_toast(f"Client connected ({online_remote} online)", ttl_s=4.0)
+        self._last_locked_ip = locked_ip
+        self._last_client_count = online_remote
 
-    def sync(self, source: TuiDataSource, tui: SliderTUI) -> list[dict[str, Any]]:
-        """Update bounded log slice for *tui* via incremental tailing or bidirectional paging."""
-        page_fn = getattr(source, "get_logs_page", None)
-        if not callable(page_fn):
-            rows, _ = source.get_logs(since=0, min_level=tui.log_level, limit=self.window_size)
-            self.entries = list(rows)[-self.window_size :]
-            tui.log_has_older = False
-            tui.log_has_newer = False
-            tui.log_total_count = len(self.entries)
-            return self.entries
+        mode_name = str(snap.get("mode", "?")).upper()
+        backend_name = str(snap.get("backend", "?"))
+        conn_badge = (
+            f"{_BG_BADGE_GREEN}{_BOLD} * {online_remote} ONLINE (WS {ws_count}) {_RESET}"
+            if online_remote
+            else f"{_DIM}o Waiting (0 online){_RESET}"
+        )
+        top_title = (
+            f"{_BG_ACCENT}{_BOLD} Slider v{format_version()} {_RESET} "
+            f"{_CYAN}{_BOLD}[{mode_name}]{_RESET} {_DIM}|{_RESET} {backend_name}  {conn_badge}"
+        )
 
-        level = tui.log_level
-        query = tui.log_query
-        nav = tui._log_nav_request
-        tui._log_nav_request = None
-
-        if nav == "top":
-            page = page_fn(from_start=True, min_level=level, query=query, limit=self.page_size)
-            self._apply_reset_page(page, level=level, query=query)
-            tui.log_scroll_offset = 10**9
-        elif nav == "live" or level != self._level or query != self._query or self.generation < 0:
-            page = page_fn(since=0, min_level=level, query=query, limit=self.page_size)
-            self._apply_reset_page(page, level=level, query=query)
-        elif (
-            self.has_older
-            and self.entries
-            and tui.log_scroll_offset > 0
-            and (tui._last_log_total_rows - tui.log_scroll_offset - tui._last_log_list_rows) <= 15
-        ):
-            oldest_seq = int(self.entries[0].get("seq", 0))
-            page = page_fn(before=oldest_seq, min_level=level, query=query, limit=self.page_size)
-            older = list(page.get("entries") or [])
-            self.has_older = bool(page.get("has_older", False))
-            self.total_count = int(page.get("total_count", self.total_count))
-            if older:
-                self.entries = older + self.entries
-                if len(self.entries) > self.window_size:
-                    dropped = self.entries[self.window_size :]
-                    self.entries = self.entries[: self.window_size]
-                    self.has_newer = True
-                    dropped_rows = sum(
-                        tui._last_entry_row_counts.get(int(e.get("seq", 0)), 1) for e in dropped
-                    )
-                    tui.log_scroll_offset = max(0, tui.log_scroll_offset - dropped_rows)
-        elif self.has_newer and self.entries and tui.log_scroll_offset <= 15:
-            newest_seq = int(self.entries[-1].get("seq", 0))
-            page = page_fn(
-                since=newest_seq,
-                from_start=True,
-                min_level=level,
-                query=query,
-                limit=self.page_size,
+        log_count = snap.get("log_count", len(logs))
+        tab_labels = {
+            "info": "1 Info/QR",
+            "logs": f"2 Logs ({log_count})" if not self.log_query else f"2 Logs ({log_count}|/)",
+            "clients": f"3 Clients ({len(clients)})",
+        }
+        tabs_left = "  ".join(
+            (
+                f"{_BG_ACCENT}{_BOLD} {tab_labels[spec.tab_id]} {_RESET}"
+                if self.view == spec.tab_id
+                else f"{_BG_TAB} {tab_labels[spec.tab_id]} {_RESET}"
             )
-            newer = list(page.get("entries") or [])
-            self.has_newer = bool(page.get("has_newer", False))
-            self.total_count = int(page.get("total_count", self.total_count))
-            self.latest_seq = max(self.latest_seq, int(page.get("latest_seq", self.latest_seq)))
-            if newer:
-                added_rows = tui.count_entry_rows(newer)
-                self.entries.extend(newer)
-                tui.log_scroll_offset += added_rows
-                if len(self.entries) > self.window_size:
-                    self.entries = self.entries[-self.window_size :]
-                    self.has_older = True
-        elif not self.has_newer:
-            page = page_fn(since=self.latest_seq, min_level=level, query=query, limit=self.page_size)
-            gen = int(page.get("generation", self.generation))
-            if gen != self.generation:
-                reset_page = page_fn(since=0, min_level=level, query=query, limit=self.page_size)
-                self._apply_reset_page(reset_page, level=level, query=query)
-                tui.log_scroll_offset = 0
-            else:
-                last_seq = int(self.entries[-1].get("seq", 0)) if self.entries else 0
-                new_entries = [e for e in (page.get("entries") or []) if int(e.get("seq", 0)) > last_seq]
-                self.total_count = int(page.get("total_count", self.total_count))
-                self.latest_seq = max(self.latest_seq, int(page.get("latest_seq", self.latest_seq)))
-                if new_entries:
-                    if tui.log_scroll_offset > 0:
-                        tui.log_scroll_offset += tui.count_entry_rows(new_entries)
-                    self.entries.extend(new_entries)
-                    if len(self.entries) > self.window_size:
-                        self.entries = self.entries[-self.window_size :]
-                        self.has_older = True
+            for spec in _TABS
+        )
+        tab_cue = f"{_DIM}< h/Left  Tabs  l/Right >{_RESET}"
+        gap = draw_w - _ansi_len(tabs_left) - _ansi_len(tab_cue)
+        tabs_line = tabs_left + (" " * gap) + tab_cue if gap >= 2 else _clip_line(tabs_left, draw_w)
+        lines: list[str] = [_clip_line(top_title, draw_w), tabs_line, _DIM + (h * draw_w) + _RESET]
 
-        tui.log_has_older = self.has_older
-        tui.log_has_newer = self.has_newer
-        tui.log_total_count = self.total_count
-        return self.entries
+        now = time.monotonic()
+        active_toast = (
+            self.status_message if (self.status_message and now < self.status_expires_at) else ""
+        )
+        body_height = max(4, height - len(lines) - (3 if active_toast else 2))
+
+        if self.view == "info":
+            remote_url = str(snap.get("invite_url") or self.source.remote_url)
+            body_lines = render_info_view(
+                self.source,
+                width=draw_w,
+                body_height=body_height,
+                snap=snap,
+                qr_lines=self._get_qr_lines(remote_url),
+                unicode_box=self._unicode,
+            )
+        elif self.view == "logs":
+            body_lines = self._render_logs_view(draw_w, body_height, logs)
+        else:
+            body_lines, self.selected_client_idx = render_clients_view(
+                width=draw_w,
+                body_height=body_height,
+                clients=clients,
+                selected_idx=self.selected_client_idx,
+                unicode_box=self._unicode,
+            )
+
+        while len(body_lines) < body_height:
+            body_lines.append("")
+        body_lines = body_lines[:body_height]
+        if self.pending_confirm is not None:
+            body_lines = overlay_confirm_dialog(
+                body_lines, draw_w, self.pending_confirm, unicode_box=self._unicode
+            )
+        lines.extend(body_lines)
+        lines.append(_DIM + (h * draw_w) + _RESET)
+        if active_toast:
+            safe_toast = sanitize_terminal_text(active_toast)
+            lines.append(_clip_line(f"{_YELLOW}{_BOLD}* {safe_toast}{_RESET}", draw_w))
+        lines.append(
+            render_footer_prompt(
+                draw_w=draw_w,
+                view=self.view,
+                supports_detach=self.source.supports_detach,
+                pending_confirm=self.pending_confirm,
+                command_active=self.command_active,
+                search_active=self.search_active,
+                command_buf=self.command_buf,
+                log_wrap=self.log_wrap,
+                log_x_offset=self.log_x_offset,
+                log_level=self.log_level,
+            )
+        )
+        return "\x1b[H" + "\n".join(f"{line}\x1b[K" for line in lines[:height]) + "\x1b[J"
 
 
 def run_tui_loop(
@@ -1442,8 +804,7 @@ def run_tui_loop(
                         break
                 last_refresh = now
                 w, h = term.terminal_size()
-                frame = tui.render_frame(width=w, height=h, snap=cached_snap, logs=cached_logs)
-                term.out.write(frame)
+                term.out.write(tui.render_frame(width=w, height=h, snap=cached_snap, logs=cached_logs))
                 term.out.flush()
                 dirty = False
 
