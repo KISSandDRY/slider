@@ -1,4 +1,4 @@
-// Admin Console UI: /admin auth route, status/clients/logs tabs, transfers, and QR invite
+// Admin Console coordinator: /admin auth route, status/clients/logs tabs, and policy controls
 
 import {
   FILTER_CONFLICTS,
@@ -6,12 +6,8 @@ import {
   renderTrustedDevices,
   syncClientFilterButtons,
 } from "./admin_clients.js";
-import {
-  MAX_WEB_LOG_WINDOW,
-  appendLogsIncremental,
-  prependLogsWithAnchor,
-  renderFilteredLogs,
-} from "./admin_logs.js";
+import { createAdminLogPanelController } from "./admin_log_panel.js";
+import { createAdminModalsController } from "./admin_modals.js";
 import {
   buildStatusSections,
   syncJoinPolicyUi,
@@ -49,22 +45,11 @@ export function createAdminController({
   const adminClientFiltersEl = document.getElementById("admin-client-filters");
   const adminClientSearchEl = document.getElementById("admin-client-search");
   const adminMuteAllBtn = document.getElementById("admin-mute-all-btn");
-  const adminLogLevelEl = document.getElementById("admin-log-level");
-  const adminLogSearchEl = document.getElementById("admin-log-search");
-  const adminLogsExportBtn = document.getElementById("admin-logs-export-btn");
-  const adminLogsClearBtn = document.getElementById("admin-logs-clear-btn");
-  const adminLogsCountEl = document.getElementById("admin-logs-count");
-  const adminLogsOlderBtn = document.getElementById("admin-logs-older-btn");
-  const adminLogsTopBtn = document.getElementById("admin-logs-top-btn");
-  const adminLogsNewerBtn = document.getElementById("admin-logs-newer-btn");
-  const adminLogsLiveBtn = document.getElementById("admin-logs-live-btn");
-  const adminLogsFeedEl = document.getElementById("admin-logs-feed");
   const adminSummaryEl = document.getElementById("admin-status-summary");
   const adminStatusCardsEl = document.getElementById("admin-status-cards");
   const adminRawEl = document.getElementById("admin-raw");
   const adminRawWrapEl = adminRawEl ? adminRawEl.closest("details") : null;
   const adminRefreshBtn = document.getElementById("admin-refresh-btn");
-  const adminInviteBtn = document.getElementById("admin-invite-btn");
   const adminModeSwitchEl = document.getElementById("admin-mode-switch");
   const adminJoinPolicyEl = document.getElementById("admin-join-policy");
   const adminTrustedSection = document.getElementById("admin-trusted-section");
@@ -75,32 +60,8 @@ export function createAdminController({
   const trustLabelInput = document.getElementById("trust-label-input");
   const trustMacSubmit = document.getElementById("trust-mac-submit");
   const adminTrustedList = document.getElementById("admin-trusted-list");
-  const inviteModal = document.getElementById("invite-modal");
-  const inviteLockBanner = document.getElementById("invite-lock-banner");
-  const inviteUnlockBtn = document.getElementById("invite-unlock-btn");
-  const inviteQrFrame = document.getElementById("invite-qr-frame");
-  const inviteUrlInput = document.getElementById("invite-url-input");
-  const inviteCopyBtn = document.getElementById("invite-copy-btn");
-  const transferModal = document.getElementById("transfer-modal");
-  const transferModalDesc = document.getElementById("transfer-modal-desc");
-  const transferAcceptForm = document.getElementById("transfer-accept-form");
-  const transferPassInput = document.getElementById("transfer-pass-input");
-  const transferError = document.getElementById("transfer-error");
-  const transferAcceptBtn = document.getElementById("transfer-accept-btn");
-  const transferDeclineBtn = document.getElementById("transfer-decline-btn");
 
   let adminPollTimer = null;
-  let adminLastLogSeq = 0;
-  let adminLogGeneration = -1;
-  let adminLogTotalCount = 0;
-  let adminLogHasOlder = false;
-  let adminLogHasNewer = false;
-  let adminLogLoading = false;
-  let logRequestSeq = 0;
-  let logAbortController = null;
-  let suppressLogScroll = false;
-  let logSearchPending = false;
-  let logSearchDebounce = null;
   let stateRequestSeq = 0;
   let lastAdminStateData = null;
   let activeAdminTab = "status";
@@ -114,11 +75,7 @@ export function createAdminController({
   let cachedTrustedDevices = [];
   let pendingTransferState = null;
   let lastOutcomeKey = "";
-  let activePromptTransferId = null;
-  let transferCountdownTimer = null;
-  let transferExpiresAtMs = 0;
   let cachedClients = [];
-  let cachedLogs = [];
   let lastStatusLayoutKey = "";
   let lastTrustedSig = "";
   let adminPollInFlight = false;
@@ -201,6 +158,23 @@ export function createAdminController({
     }
   }
 
+  const logPanel = createAdminLogPanelController({
+    basePath,
+    showToast,
+    onAuthRevoked: () => setAdminStatus(false),
+  });
+
+  const modals = createAdminModalsController({
+    basePath,
+    isAdminRoute,
+    openModal,
+    closeModal,
+    showToast,
+    postAdmin,
+    onAdminAccepted: () => setAdminStatus(true),
+    getMyClientIp: () => myClientIp,
+  });
+
   function refreshClientsView() {
     renderFilteredClients({
       listEl: adminClientsListEl,
@@ -212,59 +186,6 @@ export function createAdminController({
       trustStoreEnabled,
       postAdmin,
     });
-  }
-
-  function updateLogsMetaBar() {
-    if (adminLogsCountEl) {
-      const shown = cachedLogs.length;
-      const total = Math.max(shown, adminLogTotalCount);
-      const qActive = Boolean((adminLogSearchEl.value || "").trim());
-      if (total === 0 && shown === 0) {
-        adminLogsCountEl.textContent = "0 logs";
-      } else if (qActive) {
-        adminLogsCountEl.textContent = `Showing ${shown} matches (${total} total logs)`;
-      } else if (adminLogHasNewer) {
-        adminLogsCountEl.textContent = `History window: ${shown} of ${total} logs`;
-      } else {
-        adminLogsCountEl.textContent = `Showing ${shown} of ${total} logs`;
-      }
-    }
-    if (adminLogsOlderBtn) {
-      adminLogsOlderBtn.hidden = !adminLogHasOlder;
-      adminLogsOlderBtn.disabled = adminLogLoading;
-    }
-    if (adminLogsTopBtn) {
-      adminLogsTopBtn.hidden = !adminLogHasOlder;
-      adminLogsTopBtn.disabled = adminLogLoading;
-    }
-    if (adminLogsNewerBtn) {
-      adminLogsNewerBtn.hidden = !adminLogHasNewer;
-      adminLogsNewerBtn.disabled = adminLogLoading;
-    }
-    if (adminLogsLiveBtn) {
-      adminLogsLiveBtn.hidden = !adminLogHasNewer;
-      adminLogsLiveBtn.disabled = adminLogLoading;
-    }
-  }
-
-  function withSuppressedLogScroll(fn) {
-    suppressLogScroll = true;
-    try {
-      fn();
-    } finally {
-      requestAnimationFrame(() => {
-        suppressLogScroll = false;
-      });
-    }
-  }
-
-  function refreshLogsView() {
-    renderFilteredLogs({
-      feedEl: adminLogsFeedEl,
-      searchEl: adminLogSearchEl,
-      logs: cachedLogs,
-    });
-    updateLogsMetaBar();
   }
 
   function renderAdminState(data) {
@@ -349,191 +270,6 @@ export function createAdminController({
     });
   }
 
-  async function loadAdminLogs({ reset = false, before = 0, after = 0, fromStart = false } = {}) {
-    const isLivePoll = !reset && !fromStart && before === 0 && after === 0;
-    if (isLivePoll && (adminLogLoading || adminLogHasNewer || logSearchPending)) {
-      return;
-    }
-    if (adminLogLoading && (before > 0 || after > 0)) {
-      return;
-    }
-    if (reset || fromStart) {
-      clearTimeout(logSearchDebounce);
-      logSearchPending = false;
-      if (logAbortController) {
-        logAbortController.abort();
-      }
-      adminLastLogSeq = 0;
-      cachedLogs = [];
-      adminLogHasOlder = false;
-      adminLogHasNewer = false;
-    }
-    const reqSeq = ++logRequestSeq;
-    const controller = typeof AbortController === "function" ? new AbortController() : null;
-    logAbortController = controller;
-    adminLogLoading = true;
-    updateLogsMetaBar();
-    try {
-      const level = encodeURIComponent(adminLogLevelEl.value || "ALL");
-      const queryText = encodeURIComponent((adminLogSearchEl.value || "").trim());
-      const useFromStart = fromStart || after > 0;
-      const sinceParam = after > 0 ? after : reset || fromStart || before > 0 ? 0 : adminLastLogSeq;
-      const url =
-        `${basePath}/api/admin/logs?since=${sinceParam}&before=${before}` +
-        `&from_start=${useFromStart ? "1" : "0"}&level=${level}&q=${queryText}&limit=250`;
-      const fetchOpts = controller ? { signal: controller.signal } : undefined;
-      const resp = await fetch(url, fetchOpts);
-      if (reqSeq !== logRequestSeq) {
-        return;
-      }
-      const data = await resp.json().catch(() => ({}));
-      if (reqSeq !== logRequestSeq) {
-        return;
-      }
-      if (!resp.ok) {
-        if (resp.status === 403) {
-          setAdminStatus(false);
-          showToast(data.error || "Admin session expired");
-          return;
-        }
-        if (reset || fromStart) {
-          adminLogsFeedEl.textContent = data.error || `HTTP ${resp.status}`;
-        }
-        return;
-      }
-
-      const gen = typeof data.generation === "number" ? data.generation : adminLogGeneration;
-      if (!reset && !fromStart && adminLogGeneration >= 0 && gen !== adminLogGeneration) {
-        adminLogGeneration = gen;
-        adminLogLoading = false;
-        return await loadAdminLogs({ reset: true });
-      }
-      adminLogGeneration = gen;
-      if (typeof data.latest_seq === "number") {
-        adminLastLogSeq = Math.max(adminLastLogSeq, data.latest_seq);
-      }
-      if (typeof data.total_count === "number") {
-        adminLogTotalCount = data.total_count;
-      }
-
-      const entries = Array.isArray(data.entries) ? data.entries : [];
-      if (before > 0) {
-        adminLogHasOlder = Boolean(data.has_older);
-        if (entries.length > 0) {
-          const oldestSeq = cachedLogs.length ? Number(cachedLogs[0].seq || 0) : Infinity;
-          const older = entries.filter((e) => Number(e.seq || 0) < oldestSeq);
-          if (older.length > 0) {
-            cachedLogs = [...older, ...cachedLogs];
-            if (cachedLogs.length > MAX_WEB_LOG_WINDOW) {
-              cachedLogs = cachedLogs.slice(0, MAX_WEB_LOG_WINDOW);
-              adminLogHasNewer = true;
-            }
-            withSuppressedLogScroll(() => {
-              if (!(adminLogSearchEl.value || "").trim()) {
-                const trimmed = prependLogsWithAnchor({
-                  feedEl: adminLogsFeedEl,
-                  olderEntries: older,
-                  maxDomNodes: MAX_WEB_LOG_WINDOW,
-                });
-                if (trimmed > 0) {
-                  adminLogHasNewer = true;
-                }
-              } else {
-                refreshLogsView();
-              }
-            });
-          }
-        }
-        updateLogsMetaBar();
-      } else if (after > 0) {
-        adminLogHasNewer = Boolean(data.has_newer);
-        if (entries.length > 0) {
-          const newestSeq = cachedLogs.length ? Number(cachedLogs[cachedLogs.length - 1].seq || 0) : 0;
-          const newer = entries.filter((e) => Number(e.seq || 0) > newestSeq);
-          if (newer.length > 0) {
-            cachedLogs.push(...newer);
-            if (cachedLogs.length > MAX_WEB_LOG_WINDOW) {
-              cachedLogs = cachedLogs.slice(-MAX_WEB_LOG_WINDOW);
-              adminLogHasOlder = true;
-            }
-            withSuppressedLogScroll(() => {
-              if (!(adminLogSearchEl.value || "").trim()) {
-                const trimmed = appendLogsIncremental({
-                  feedEl: adminLogsFeedEl,
-                  newEntries: newer,
-                  maxDomNodes: MAX_WEB_LOG_WINDOW,
-                  autoScroll: false,
-                });
-                if (trimmed > 0) {
-                  adminLogHasOlder = true;
-                }
-              } else {
-                refreshLogsView();
-              }
-              adminLogsFeedEl.scrollTop = adminLogsFeedEl.scrollHeight;
-            });
-          }
-        }
-        updateLogsMetaBar();
-      } else if (fromStart) {
-        cachedLogs = entries;
-        adminLogHasOlder = Boolean(data.has_older);
-        adminLogHasNewer = Boolean(data.has_newer);
-        withSuppressedLogScroll(() => {
-          refreshLogsView();
-          adminLogsFeedEl.scrollTop = 0;
-        });
-      } else if (reset) {
-        cachedLogs = entries.slice(-MAX_WEB_LOG_WINDOW);
-        adminLogHasOlder = Boolean(data.has_older);
-        adminLogHasNewer = false;
-        withSuppressedLogScroll(() => {
-          refreshLogsView();
-          adminLogsFeedEl.scrollTop = adminLogsFeedEl.scrollHeight;
-        });
-      } else {
-        if (entries.length > 0) {
-          const prevMaxSeq = cachedLogs.length ? Number(cachedLogs[cachedLogs.length - 1].seq || 0) : 0;
-          const fresh = entries.filter((e) => Number(e.seq || 0) > prevMaxSeq);
-          if (fresh.length > 0) {
-            cachedLogs.push(...fresh);
-            if (cachedLogs.length > MAX_WEB_LOG_WINDOW) {
-              cachedLogs = cachedLogs.slice(-MAX_WEB_LOG_WINDOW);
-              adminLogHasOlder = true;
-            }
-            withSuppressedLogScroll(() => {
-              if (!(adminLogSearchEl.value || "").trim()) {
-                appendLogsIncremental({
-                  feedEl: adminLogsFeedEl,
-                  newEntries: fresh,
-                  maxDomNodes: MAX_WEB_LOG_WINDOW,
-                });
-              } else {
-                refreshLogsView();
-              }
-            });
-          }
-        }
-        updateLogsMetaBar();
-      }
-    } catch (err) {
-      if (err && err.name === "AbortError") {
-        return;
-      }
-      if (reqSeq === logRequestSeq && (reset || fromStart)) {
-        adminLogsFeedEl.textContent = "Failed to load logs.";
-      }
-    } finally {
-      if (reqSeq === logRequestSeq) {
-        adminLogLoading = false;
-        if (logAbortController === controller) {
-          logAbortController = null;
-        }
-        updateLogsMetaBar();
-      }
-    }
-  }
-
   function toggleMuteAll(triggerBtn = null) {
     const target = !clientsMuted;
     return postAdmin(
@@ -586,7 +322,7 @@ export function createAdminController({
       adminPollInFlight = false;
     }
     if (isCurrentAdmin && (includeLogs || activeAdminTab === "logs")) {
-      await loadAdminLogs({ reset: adminLastLogSeq === 0 });
+      await logPanel.load({ reset: !logPanel.hasLoadedOnce() });
     }
   }
 
@@ -604,7 +340,7 @@ export function createAdminController({
     document.getElementById("admin-tab-clients").hidden = tabName !== "clients";
     document.getElementById("admin-tab-logs").hidden = tabName !== "logs";
     if (tabName === "logs") {
-      loadAdminLogs({ reset: adminLastLogSeq === 0 });
+      logPanel.load({ reset: !logPanel.hasLoadedOnce() });
     }
   }
 
@@ -725,90 +461,6 @@ export function createAdminController({
   if (adminClientSearchEl) {
     adminClientSearchEl.addEventListener("input", refreshClientsView);
   }
-  adminLogLevelEl.addEventListener("change", () => loadAdminLogs({ reset: true }));
-  adminLogSearchEl.addEventListener("input", () => {
-    logSearchPending = true;
-    refreshLogsView();
-    clearTimeout(logSearchDebounce);
-    logSearchDebounce = setTimeout(() => {
-      logSearchPending = false;
-      loadAdminLogs({ reset: true });
-    }, 200);
-  });
-  adminLogsExportBtn.addEventListener("click", () => {
-    const level = encodeURIComponent(adminLogLevelEl.value || "ALL");
-    const q = encodeURIComponent((adminLogSearchEl.value || "").trim());
-    const link = document.createElement("a");
-    link.href = `${basePath}/api/admin/logs/export?level=${level}&q=${q}`;
-    link.download = `slider-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.log`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-  });
-  if (adminLogsOlderBtn) {
-    adminLogsOlderBtn.addEventListener("click", () => {
-      if (adminLogHasOlder && cachedLogs.length > 0) {
-        loadAdminLogs({ before: Number(cachedLogs[0].seq || 0) });
-      }
-    });
-  }
-  if (adminLogsTopBtn) {
-    adminLogsTopBtn.addEventListener("click", () => loadAdminLogs({ fromStart: true }));
-  }
-  if (adminLogsNewerBtn) {
-    adminLogsNewerBtn.addEventListener("click", () => {
-      if (adminLogHasNewer && cachedLogs.length > 0) {
-        const newestSeq = Number(cachedLogs[cachedLogs.length - 1].seq || 0);
-        if (newestSeq > 0) {
-          loadAdminLogs({ after: newestSeq });
-        }
-      }
-    });
-  }
-  if (adminLogsLiveBtn) {
-    adminLogsLiveBtn.addEventListener("click", () => loadAdminLogs({ reset: true }));
-  }
-  if (adminLogsFeedEl) {
-    adminLogsFeedEl.addEventListener(
-      "scroll",
-      () => {
-        if (suppressLogScroll || logSearchPending || adminLogLoading) {
-          return;
-        }
-        if (adminLogsFeedEl.scrollTop <= 24 && adminLogHasOlder && cachedLogs.length > 0) {
-          loadAdminLogs({ before: Number(cachedLogs[0].seq || 0) });
-        }
-      },
-      { passive: true }
-    );
-  }
-
-  adminLogsClearBtn.addEventListener("click", async () => {
-    clearTimeout(logSearchDebounce);
-    logSearchPending = false;
-    logRequestSeq += 1;
-    if (logAbortController) {
-      logAbortController.abort();
-      logAbortController = null;
-    }
-    adminLogLoading = false;
-    try {
-      const resp = await fetch(`${basePath}/api/admin/logs/clear`, { method: "POST" });
-      if (resp.ok) {
-        adminLastLogSeq = 0;
-        adminLogTotalCount = 0;
-        adminLogHasOlder = false;
-        adminLogHasNewer = false;
-        cachedLogs = [];
-        refreshLogsView();
-      } else {
-        const data = await resp.json().catch(() => ({}));
-        showToast(data.error || `HTTP ${resp.status}`);
-      }
-    } catch (_) {
-      showToast("Failed to clear logs");
-    }
-  });
 
   if (adminModeSwitchEl) {
     adminModeSwitchEl.querySelectorAll("[data-mode]").forEach((btn) => {
@@ -831,80 +483,6 @@ export function createAdminController({
         }
         postAdmin("policy", { policy }, `New joiners policy: ${policy}`, btn);
       });
-    });
-  }
-
-  async function openInviteModal() {
-    if (!inviteModal) {
-      return;
-    }
-    try {
-      const resp = await fetch(`${basePath}/api/admin/invite`);
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        showToast(data.error || `HTTP ${resp.status}`);
-        return;
-      }
-      if (inviteUrlInput) {
-        inviteUrlInput.value = data.url || "";
-      }
-      if (inviteQrFrame) {
-        inviteQrFrame.replaceChildren();
-        if (data.qr_svg) {
-          const qrImg = document.createElement("img");
-          qrImg.id = "invite-qr-img";
-          qrImg.className = "invite-qr-img";
-          qrImg.alt = "QR code to join remote";
-          qrImg.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(data.qr_svg)}`;
-          inviteQrFrame.appendChild(qrImg);
-          inviteQrFrame.hidden = false;
-        } else {
-          inviteQrFrame.hidden = true;
-        }
-      }
-      if (inviteLockBanner) {
-        inviteLockBanner.hidden = !data.lock_ip;
-      }
-      if (openModal) {
-        openModal(inviteModal, adminInviteBtn);
-      } else {
-        inviteModal.hidden = false;
-      }
-    } catch (_) {
-      showToast("Failed to load invite QR");
-    }
-  }
-
-  if (adminInviteBtn) {
-    adminInviteBtn.addEventListener("click", openInviteModal);
-  }
-  if (inviteUnlockBtn) {
-    inviteUnlockBtn.addEventListener("click", async () => {
-      const res = await postAdmin("ip-lock", { lock_ip: false }, "Multi-device access enabled", inviteUnlockBtn);
-      if (res && inviteLockBanner) {
-        inviteLockBanner.hidden = Boolean(res.lock_ip);
-      }
-    });
-  }
-  if (inviteCopyBtn && inviteUrlInput) {
-    inviteCopyBtn.addEventListener("click", async () => {
-      const val = inviteUrlInput.value;
-      if (!val) return;
-      try {
-        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-          await navigator.clipboard.writeText(val);
-          showToast("Invite URL copied");
-        } else {
-          inviteUrlInput.focus();
-          inviteUrlInput.setSelectionRange(0, val.length);
-          const ok = typeof document.execCommand === "function" && document.execCommand("copy");
-          showToast(ok ? "Invite URL copied" : "Select & copy URL");
-        }
-      } catch (_) {
-        inviteUrlInput.focus();
-        inviteUrlInput.setSelectionRange(0, val.length);
-        showToast("Select & copy URL");
-      }
     });
   }
 
@@ -973,123 +551,6 @@ export function createAdminController({
     }
   });
 
-  function closeTransferPrompt() {
-    clearInterval(transferCountdownTimer);
-    transferCountdownTimer = null;
-    activePromptTransferId = null;
-    if (transferModal && !transferModal.hidden) {
-      if (closeModal) {
-        closeModal(transferModal);
-      } else {
-        transferModal.hidden = true;
-      }
-    }
-  }
-
-  function updateTransferCountdownText() {
-    if (!transferAcceptBtn) return;
-    const rem = Math.max(0, Math.ceil((transferExpiresAtMs - Date.now()) / 1000));
-    transferAcceptBtn.textContent = rem > 0 ? `Accept (${rem}s)` : "Accept";
-    if (rem <= 0) {
-      closeTransferPrompt();
-    }
-  }
-
-  function handleTransferPrompt(pending) {
-    if (!transferModal || isAdminRoute) {
-      return;
-    }
-    const isForMe = Boolean(
-      pending && (pending.for_me || (myClientIp && pending.target_ip === myClientIp))
-    );
-    if (!isForMe) {
-      closeTransferPrompt();
-      return;
-    }
-    transferExpiresAtMs = Date.now() + (pending.expires_in_s || 20) * 1000;
-    if (activePromptTransferId !== pending.id) {
-      activePromptTransferId = pending.id;
-      if (transferModalDesc) {
-        transferModalDesc.textContent = `${pending.from_ip || "Current Admin"} wants to transfer Admin rights to your device (${pending.target_ip}).`;
-      }
-      if (transferPassInput) {
-        const needsPw = Boolean(pending.requires_password);
-        transferPassInput.hidden = !needsPw;
-        transferPassInput.required = needsPw;
-        transferPassInput.value = "";
-      }
-      if (transferError) {
-        transferError.hidden = true;
-        transferError.textContent = "";
-      }
-      if (openModal) {
-        openModal(transferModal);
-      } else {
-        transferModal.hidden = false;
-      }
-      clearInterval(transferCountdownTimer);
-      transferCountdownTimer = setInterval(updateTransferCountdownText, 500);
-    }
-    updateTransferCountdownText();
-  }
-
-  async function submitTransferResponse(accept) {
-    if (!transferAcceptBtn || !transferDeclineBtn) return;
-    transferAcceptBtn.disabled = true;
-    transferDeclineBtn.disabled = true;
-    if (transferError) {
-      transferError.hidden = true;
-    }
-    try {
-      const resp = await fetch(`${basePath}/api/admin/transfer/respond`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          accept,
-          password: transferPassInput && !transferPassInput.hidden ? transferPassInput.value : "",
-        }),
-      });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        if ((resp.status === 403 || resp.status === 429) && transferError) {
-          transferError.textContent = data.error || "Incorrect transfer password.";
-          transferError.hidden = false;
-          if (transferPassInput && !transferPassInput.hidden) {
-            transferPassInput.focus();
-          }
-          return;
-        }
-        closeTransferPrompt();
-        showToast(data.error || `HTTP ${resp.status}`);
-        return;
-      }
-      closeTransferPrompt();
-      if (data.accepted && data.is_admin) {
-        setAdminStatus(true);
-        showToast("Admin rights accepted");
-      } else {
-        showToast(data.message || "Admin transfer declined");
-      }
-    } catch (_) {
-      showToast("Transfer request failed");
-    } finally {
-      transferAcceptBtn.disabled = false;
-      transferDeclineBtn.disabled = false;
-    }
-  }
-
-  if (transferAcceptForm) {
-    transferAcceptForm.addEventListener("submit", (e) => {
-      e.preventDefault();
-      submitTransferResponse(true);
-    });
-  }
-  if (transferDeclineBtn) {
-    transferDeclineBtn.addEventListener("click", () => {
-      submitTransferResponse(false);
-    });
-  }
-
   adminLogoutBtn.addEventListener("click", async () => {
     adminLogoutBtn.disabled = true;
     try {
@@ -1126,15 +587,13 @@ export function createAdminController({
       controlsEl.hidden = false;
     },
     setAdminStatus,
-    handleTransferPrompt,
-    closeTransferPrompt,
+    handleTransferPrompt: modals.handleTransferPrompt,
+    closeTransferPrompt: modals.closeTransferPrompt,
     renderAdminRoute,
     stopPolling,
-    isModalOpen: () =>
-      Boolean(transferModal && !transferModal.hidden) ||
-      Boolean(inviteModal && !inviteModal.hidden),
-    transferModalElement: transferModal,
-    inviteModalElement: inviteModal,
+    isModalOpen: modals.isModalOpen,
+    transferModalElement: modals.transferModalElement,
+    inviteModalElement: modals.inviteModalElement,
     refreshIfOpen() {
       if (isAdminRoute && isCurrentAdmin) {
         loadAdminState({ includeLogs: activeAdminTab === "logs" });

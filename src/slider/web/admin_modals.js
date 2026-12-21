@@ -1,0 +1,248 @@
+// Admin Console modals: Share QR Invite dialog and Admin Role Transfer confirmation prompt
+
+export function createAdminModalsController({
+  basePath,
+  isAdminRoute,
+  openModal,
+  closeModal,
+  showToast,
+  postAdmin,
+  onAdminAccepted,
+  getMyClientIp,
+}) {
+  const adminInviteBtn = document.getElementById("admin-invite-btn");
+  const inviteModal = document.getElementById("invite-modal");
+  const inviteLockBanner = document.getElementById("invite-lock-banner");
+  const inviteUnlockBtn = document.getElementById("invite-unlock-btn");
+  const inviteQrFrame = document.getElementById("invite-qr-frame");
+  const inviteUrlInput = document.getElementById("invite-url-input");
+  const inviteCopyBtn = document.getElementById("invite-copy-btn");
+
+  const transferModal = document.getElementById("transfer-modal");
+  const transferModalDesc = document.getElementById("transfer-modal-desc");
+  const transferAcceptForm = document.getElementById("transfer-accept-form");
+  const transferPassInput = document.getElementById("transfer-pass-input");
+  const transferError = document.getElementById("transfer-error");
+  const transferAcceptBtn = document.getElementById("transfer-accept-btn");
+  const transferDeclineBtn = document.getElementById("transfer-decline-btn");
+
+  let activePromptTransferId = null;
+  let transferCountdownTimer = null;
+  let transferExpiresAtMs = 0;
+
+  async function openInviteModal() {
+    if (!inviteModal) {
+      return;
+    }
+    try {
+      const resp = await fetch(`${basePath}/api/admin/invite`);
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        showToast(data.error || `HTTP ${resp.status}`);
+        return;
+      }
+      if (inviteUrlInput) {
+        inviteUrlInput.value = data.url || "";
+      }
+      if (inviteQrFrame) {
+        inviteQrFrame.replaceChildren();
+        if (data.qr_svg) {
+          const qrImg = document.createElement("img");
+          qrImg.id = "invite-qr-img";
+          qrImg.className = "invite-qr-img";
+          qrImg.alt = "QR code to join remote";
+          qrImg.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(data.qr_svg)}`;
+          inviteQrFrame.appendChild(qrImg);
+          inviteQrFrame.hidden = false;
+        } else {
+          inviteQrFrame.hidden = true;
+        }
+      }
+      if (inviteLockBanner) {
+        inviteLockBanner.hidden = !data.lock_ip;
+      }
+      if (openModal) {
+        openModal(inviteModal, adminInviteBtn);
+      } else {
+        inviteModal.hidden = false;
+      }
+    } catch (_) {
+      showToast("Failed to load invite QR");
+    }
+  }
+
+  function closeTransferPrompt() {
+    clearInterval(transferCountdownTimer);
+    transferCountdownTimer = null;
+    activePromptTransferId = null;
+    if (transferModal && !transferModal.hidden) {
+      if (closeModal) {
+        closeModal(transferModal);
+      } else {
+        transferModal.hidden = true;
+      }
+    }
+  }
+
+  function updateTransferCountdownText() {
+    if (!transferAcceptBtn) {
+      return;
+    }
+    const rem = Math.max(0, Math.ceil((transferExpiresAtMs - Date.now()) / 1000));
+    transferAcceptBtn.textContent = rem > 0 ? `Accept (${rem}s)` : "Accept";
+    if (rem <= 0) {
+      closeTransferPrompt();
+    }
+  }
+
+  function handleTransferPrompt(pending) {
+    if (!transferModal || isAdminRoute) {
+      return;
+    }
+    const myClientIp = getMyClientIp ? getMyClientIp() : "";
+    const isForMe = Boolean(
+      pending && (pending.for_me || (myClientIp && pending.target_ip === myClientIp))
+    );
+    if (!isForMe) {
+      closeTransferPrompt();
+      return;
+    }
+    transferExpiresAtMs = Date.now() + (pending.expires_in_s || 20) * 1000;
+    if (activePromptTransferId !== pending.id) {
+      activePromptTransferId = pending.id;
+      if (transferModalDesc) {
+        transferModalDesc.textContent = `${pending.from_ip || "Current Admin"} wants to transfer Admin rights to your device (${pending.target_ip}).`;
+      }
+      if (transferPassInput) {
+        const needsPw = Boolean(pending.requires_password);
+        transferPassInput.hidden = !needsPw;
+        transferPassInput.required = needsPw;
+        transferPassInput.value = "";
+      }
+      if (transferError) {
+        transferError.hidden = true;
+        transferError.textContent = "";
+      }
+      if (openModal) {
+        openModal(transferModal);
+      } else {
+        transferModal.hidden = false;
+      }
+      clearInterval(transferCountdownTimer);
+      transferCountdownTimer = setInterval(updateTransferCountdownText, 500);
+    }
+    updateTransferCountdownText();
+  }
+
+  async function submitTransferResponse(accept) {
+    if (!transferAcceptBtn || !transferDeclineBtn) {
+      return;
+    }
+    transferAcceptBtn.disabled = true;
+    transferDeclineBtn.disabled = true;
+    if (transferError) {
+      transferError.hidden = true;
+    }
+    try {
+      const resp = await fetch(`${basePath}/api/admin/transfer/respond`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          accept,
+          password: transferPassInput && !transferPassInput.hidden ? transferPassInput.value : "",
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        if ((resp.status === 403 || resp.status === 429) && transferError) {
+          transferError.textContent = data.error || "Incorrect transfer password.";
+          transferError.hidden = false;
+          if (transferPassInput && !transferPassInput.hidden) {
+            transferPassInput.focus();
+          }
+          return;
+        }
+        closeTransferPrompt();
+        showToast(data.error || `HTTP ${resp.status}`);
+        return;
+      }
+      closeTransferPrompt();
+      if (data.accepted && data.is_admin) {
+        if (onAdminAccepted) {
+          onAdminAccepted();
+        }
+        showToast("Admin rights accepted");
+      } else {
+        showToast(data.message || "Admin transfer declined");
+      }
+    } catch (_) {
+      showToast("Transfer request failed");
+    } finally {
+      transferAcceptBtn.disabled = false;
+      transferDeclineBtn.disabled = false;
+    }
+  }
+
+  if (adminInviteBtn) {
+    adminInviteBtn.addEventListener("click", openInviteModal);
+  }
+  if (inviteUnlockBtn) {
+    inviteUnlockBtn.addEventListener("click", async () => {
+      const res = await postAdmin(
+        "ip-lock",
+        { lock_ip: false },
+        "Multi-device access enabled",
+        inviteUnlockBtn
+      );
+      if (res && inviteLockBanner) {
+        inviteLockBanner.hidden = Boolean(res.lock_ip);
+      }
+    });
+  }
+  if (inviteCopyBtn && inviteUrlInput) {
+    inviteCopyBtn.addEventListener("click", async () => {
+      const val = inviteUrlInput.value;
+      if (!val) {
+        return;
+      }
+      try {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          await navigator.clipboard.writeText(val);
+          showToast("Invite URL copied");
+        } else {
+          inviteUrlInput.focus();
+          inviteUrlInput.setSelectionRange(0, val.length);
+          const ok = typeof document.execCommand === "function" && document.execCommand("copy");
+          showToast(ok ? "Invite URL copied" : "Select & copy URL");
+        }
+      } catch (_) {
+        inviteUrlInput.focus();
+        inviteUrlInput.setSelectionRange(0, val.length);
+        showToast("Select & copy URL");
+      }
+    });
+  }
+
+  if (transferAcceptForm) {
+    transferAcceptForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      submitTransferResponse(true);
+    });
+  }
+  if (transferDeclineBtn) {
+    transferDeclineBtn.addEventListener("click", () => {
+      submitTransferResponse(false);
+    });
+  }
+
+  return {
+    openInviteModal,
+    handleTransferPrompt,
+    closeTransferPrompt,
+    isModalOpen: () =>
+      Boolean(transferModal && !transferModal.hidden) ||
+      Boolean(inviteModal && !inviteModal.hidden),
+    transferModalElement: transferModal,
+    inviteModalElement: inviteModal,
+  };
+}

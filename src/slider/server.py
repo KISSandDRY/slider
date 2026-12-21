@@ -57,10 +57,14 @@ STATIC_MIME_TYPES: dict[str, str] = {
     "app.js": "application/javascript; charset=utf-8",
     "remote_pad.js": "application/javascript; charset=utf-8",
     "presenter.js": "application/javascript; charset=utf-8",
+    "presenter_stage.js": "application/javascript; charset=utf-8",
+    "presenter_drawer.js": "application/javascript; charset=utf-8",
     "admin.js": "application/javascript; charset=utf-8",
     "admin_status.js": "application/javascript; charset=utf-8",
     "admin_clients.js": "application/javascript; charset=utf-8",
     "admin_logs.js": "application/javascript; charset=utf-8",
+    "admin_log_panel.js": "application/javascript; charset=utf-8",
+    "admin_modals.js": "application/javascript; charset=utf-8",
     "favicon.svg": "image/svg+xml; charset=utf-8",
 }
 

@@ -1,0 +1,379 @@
+// Stateful paginated Logs tab controller for Admin Console
+
+import {
+  MAX_WEB_LOG_WINDOW,
+  appendLogsIncremental,
+  prependLogsWithAnchor,
+  renderFilteredLogs,
+} from "./admin_logs.js";
+
+export function createAdminLogPanelController({ basePath, showToast, onAuthRevoked }) {
+  const adminLogLevelEl = document.getElementById("admin-log-level");
+  const adminLogSearchEl = document.getElementById("admin-log-search");
+  const adminLogsExportBtn = document.getElementById("admin-logs-export-btn");
+  const adminLogsClearBtn = document.getElementById("admin-logs-clear-btn");
+  const adminLogsCountEl = document.getElementById("admin-logs-count");
+  const adminLogsOlderBtn = document.getElementById("admin-logs-older-btn");
+  const adminLogsTopBtn = document.getElementById("admin-logs-top-btn");
+  const adminLogsNewerBtn = document.getElementById("admin-logs-newer-btn");
+  const adminLogsLiveBtn = document.getElementById("admin-logs-live-btn");
+  const adminLogsFeedEl = document.getElementById("admin-logs-feed");
+
+  let lastLogSeq = 0;
+  let logGeneration = -1;
+  let logTotalCount = 0;
+  let logHasOlder = false;
+  let logHasNewer = false;
+  let logLoading = false;
+  let logRequestSeq = 0;
+  let logAbortController = null;
+  let suppressLogScroll = false;
+  let logSearchPending = false;
+  let logSearchDebounce = null;
+  let cachedLogs = [];
+
+  function updateLogsMetaBar() {
+    if (adminLogsCountEl) {
+      const shown = cachedLogs.length;
+      const total = Math.max(shown, logTotalCount);
+      const qActive = Boolean((adminLogSearchEl.value || "").trim());
+      if (total === 0 && shown === 0) {
+        adminLogsCountEl.textContent = "0 logs";
+      } else if (qActive) {
+        adminLogsCountEl.textContent = `Showing ${shown} matches (${total} total logs)`;
+      } else if (logHasNewer) {
+        adminLogsCountEl.textContent = `History window: ${shown} of ${total} logs`;
+      } else {
+        adminLogsCountEl.textContent = `Showing ${shown} of ${total} logs`;
+      }
+    }
+    if (adminLogsOlderBtn) {
+      adminLogsOlderBtn.hidden = !logHasOlder;
+      adminLogsOlderBtn.disabled = logLoading;
+    }
+    if (adminLogsTopBtn) {
+      adminLogsTopBtn.hidden = !logHasOlder;
+      adminLogsTopBtn.disabled = logLoading;
+    }
+    if (adminLogsNewerBtn) {
+      adminLogsNewerBtn.hidden = !logHasNewer;
+      adminLogsNewerBtn.disabled = logLoading;
+    }
+    if (adminLogsLiveBtn) {
+      adminLogsLiveBtn.hidden = !logHasNewer;
+      adminLogsLiveBtn.disabled = logLoading;
+    }
+  }
+
+  function withSuppressedLogScroll(fn) {
+    suppressLogScroll = true;
+    try {
+      fn();
+    } finally {
+      requestAnimationFrame(() => {
+        suppressLogScroll = false;
+      });
+    }
+  }
+
+  function refreshLogsView() {
+    renderFilteredLogs({
+      feedEl: adminLogsFeedEl,
+      searchEl: adminLogSearchEl,
+      logs: cachedLogs,
+    });
+    updateLogsMetaBar();
+  }
+
+  function applyBeforePage(entries, data) {
+    logHasOlder = Boolean(data.has_older);
+    if (entries.length === 0) {
+      updateLogsMetaBar();
+      return;
+    }
+    const oldestSeq = cachedLogs.length ? Number(cachedLogs[0].seq || 0) : Infinity;
+    const older = entries.filter((e) => Number(e.seq || 0) < oldestSeq);
+    if (older.length > 0) {
+      cachedLogs = [...older, ...cachedLogs];
+      if (cachedLogs.length > MAX_WEB_LOG_WINDOW) {
+        cachedLogs = cachedLogs.slice(0, MAX_WEB_LOG_WINDOW);
+        logHasNewer = true;
+      }
+      withSuppressedLogScroll(() => {
+        if (!(adminLogSearchEl.value || "").trim()) {
+          const trimmed = prependLogsWithAnchor({
+            feedEl: adminLogsFeedEl,
+            olderEntries: older,
+            maxDomNodes: MAX_WEB_LOG_WINDOW,
+          });
+          if (trimmed > 0) {
+            logHasNewer = true;
+          }
+        } else {
+          refreshLogsView();
+        }
+      });
+    }
+    updateLogsMetaBar();
+  }
+
+  function applyAfterPage(entries, data) {
+    logHasNewer = Boolean(data.has_newer);
+    if (entries.length === 0) {
+      updateLogsMetaBar();
+      return;
+    }
+    const newestSeq = cachedLogs.length ? Number(cachedLogs[cachedLogs.length - 1].seq || 0) : 0;
+    const newer = entries.filter((e) => Number(e.seq || 0) > newestSeq);
+    if (newer.length > 0) {
+      cachedLogs.push(...newer);
+      if (cachedLogs.length > MAX_WEB_LOG_WINDOW) {
+        cachedLogs = cachedLogs.slice(-MAX_WEB_LOG_WINDOW);
+        logHasOlder = true;
+      }
+      withSuppressedLogScroll(() => {
+        if (!(adminLogSearchEl.value || "").trim()) {
+          const trimmed = appendLogsIncremental({
+            feedEl: adminLogsFeedEl,
+            newEntries: newer,
+            maxDomNodes: MAX_WEB_LOG_WINDOW,
+            autoScroll: false,
+          });
+          if (trimmed > 0) {
+            logHasOlder = true;
+          }
+        } else {
+          refreshLogsView();
+        }
+        adminLogsFeedEl.scrollTop = adminLogsFeedEl.scrollHeight;
+      });
+    }
+    updateLogsMetaBar();
+  }
+
+  function applyLiveAppend(entries) {
+    if (entries.length > 0) {
+      const prevMaxSeq = cachedLogs.length ? Number(cachedLogs[cachedLogs.length - 1].seq || 0) : 0;
+      const fresh = entries.filter((e) => Number(e.seq || 0) > prevMaxSeq);
+      if (fresh.length > 0) {
+        cachedLogs.push(...fresh);
+        if (cachedLogs.length > MAX_WEB_LOG_WINDOW) {
+          cachedLogs = cachedLogs.slice(-MAX_WEB_LOG_WINDOW);
+          logHasOlder = true;
+        }
+        withSuppressedLogScroll(() => {
+          if (!(adminLogSearchEl.value || "").trim()) {
+            appendLogsIncremental({
+              feedEl: adminLogsFeedEl,
+              newEntries: fresh,
+              maxDomNodes: MAX_WEB_LOG_WINDOW,
+            });
+          } else {
+            refreshLogsView();
+          }
+        });
+      }
+    }
+    updateLogsMetaBar();
+  }
+
+  async function load({ reset = false, before = 0, after = 0, fromStart = false } = {}) {
+    const isLivePoll = !reset && !fromStart && before === 0 && after === 0;
+    if (isLivePoll && (logLoading || logHasNewer || logSearchPending)) {
+      return;
+    }
+    if (logLoading && (before > 0 || after > 0)) {
+      return;
+    }
+    if (reset || fromStart) {
+      clearTimeout(logSearchDebounce);
+      logSearchPending = false;
+      if (logAbortController) {
+        logAbortController.abort();
+      }
+      lastLogSeq = 0;
+      cachedLogs = [];
+      logHasOlder = false;
+      logHasNewer = false;
+    }
+    const reqSeq = ++logRequestSeq;
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    logAbortController = controller;
+    logLoading = true;
+    updateLogsMetaBar();
+    try {
+      const level = encodeURIComponent(adminLogLevelEl.value || "ALL");
+      const queryText = encodeURIComponent((adminLogSearchEl.value || "").trim());
+      const useFromStart = fromStart || after > 0;
+      const sinceParam = after > 0 ? after : reset || fromStart || before > 0 ? 0 : lastLogSeq;
+      const url =
+        `${basePath}/api/admin/logs?since=${sinceParam}&before=${before}` +
+        `&from_start=${useFromStart ? "1" : "0"}&level=${level}&q=${queryText}&limit=250`;
+      const fetchOpts = controller ? { signal: controller.signal } : undefined;
+      const resp = await fetch(url, fetchOpts);
+      if (reqSeq !== logRequestSeq) {
+        return;
+      }
+      const data = await resp.json().catch(() => ({}));
+      if (reqSeq !== logRequestSeq) {
+        return;
+      }
+      if (!resp.ok) {
+        if (resp.status === 403) {
+          if (onAuthRevoked) {
+            onAuthRevoked();
+          }
+          showToast(data.error || "Admin session expired");
+          return;
+        }
+        if (reset || fromStart) {
+          adminLogsFeedEl.textContent = data.error || `HTTP ${resp.status}`;
+        }
+        return;
+      }
+
+      const gen = typeof data.generation === "number" ? data.generation : logGeneration;
+      if (!reset && !fromStart && logGeneration >= 0 && gen !== logGeneration) {
+        logGeneration = gen;
+        logLoading = false;
+        return await load({ reset: true });
+      }
+      logGeneration = gen;
+      if (typeof data.latest_seq === "number") {
+        lastLogSeq = Math.max(lastLogSeq, data.latest_seq);
+      }
+      if (typeof data.total_count === "number") {
+        logTotalCount = data.total_count;
+      }
+
+      const entries = Array.isArray(data.entries) ? data.entries : [];
+      if (before > 0) {
+        applyBeforePage(entries, data);
+      } else if (after > 0) {
+        applyAfterPage(entries, data);
+      } else if (fromStart) {
+        cachedLogs = entries;
+        logHasOlder = Boolean(data.has_older);
+        logHasNewer = Boolean(data.has_newer);
+        withSuppressedLogScroll(() => {
+          refreshLogsView();
+          adminLogsFeedEl.scrollTop = 0;
+        });
+      } else if (reset) {
+        cachedLogs = entries.slice(-MAX_WEB_LOG_WINDOW);
+        logHasOlder = Boolean(data.has_older);
+        logHasNewer = false;
+        withSuppressedLogScroll(() => {
+          refreshLogsView();
+          adminLogsFeedEl.scrollTop = adminLogsFeedEl.scrollHeight;
+        });
+      } else {
+        applyLiveAppend(entries);
+      }
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        return;
+      }
+      if (reqSeq === logRequestSeq && (reset || fromStart)) {
+        adminLogsFeedEl.textContent = "Failed to load logs.";
+      }
+    } finally {
+      if (reqSeq === logRequestSeq) {
+        logLoading = false;
+        if (logAbortController === controller) {
+          logAbortController = null;
+        }
+        updateLogsMetaBar();
+      }
+    }
+  }
+
+  adminLogLevelEl.addEventListener("change", () => load({ reset: true }));
+  adminLogSearchEl.addEventListener("input", () => {
+    logSearchPending = true;
+    refreshLogsView();
+    clearTimeout(logSearchDebounce);
+    logSearchDebounce = setTimeout(() => {
+      logSearchPending = false;
+      load({ reset: true });
+    }, 200);
+  });
+  adminLogsExportBtn.addEventListener("click", () => {
+    const level = encodeURIComponent(adminLogLevelEl.value || "ALL");
+    const q = encodeURIComponent((adminLogSearchEl.value || "").trim());
+    const link = document.createElement("a");
+    link.href = `${basePath}/api/admin/logs/export?level=${level}&q=${q}`;
+    link.download = `slider-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.log`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  });
+  if (adminLogsOlderBtn) {
+    adminLogsOlderBtn.addEventListener("click", () => {
+      if (logHasOlder && cachedLogs.length > 0) {
+        load({ before: Number(cachedLogs[0].seq || 0) });
+      }
+    });
+  }
+  if (adminLogsTopBtn) {
+    adminLogsTopBtn.addEventListener("click", () => load({ fromStart: true }));
+  }
+  if (adminLogsNewerBtn) {
+    adminLogsNewerBtn.addEventListener("click", () => {
+      if (logHasNewer && cachedLogs.length > 0) {
+        const newestSeq = Number(cachedLogs[cachedLogs.length - 1].seq || 0);
+        if (newestSeq > 0) {
+          load({ after: newestSeq });
+        }
+      }
+    });
+  }
+  if (adminLogsLiveBtn) {
+    adminLogsLiveBtn.addEventListener("click", () => load({ reset: true }));
+  }
+  if (adminLogsFeedEl) {
+    adminLogsFeedEl.addEventListener(
+      "scroll",
+      () => {
+        if (suppressLogScroll || logSearchPending || logLoading) {
+          return;
+        }
+        if (adminLogsFeedEl.scrollTop <= 24 && logHasOlder && cachedLogs.length > 0) {
+          load({ before: Number(cachedLogs[0].seq || 0) });
+        }
+      },
+      { passive: true }
+    );
+  }
+  adminLogsClearBtn.addEventListener("click", async () => {
+    clearTimeout(logSearchDebounce);
+    logSearchPending = false;
+    logRequestSeq += 1;
+    if (logAbortController) {
+      logAbortController.abort();
+      logAbortController = null;
+    }
+    logLoading = false;
+    try {
+      const resp = await fetch(`${basePath}/api/admin/logs/clear`, { method: "POST" });
+      if (resp.ok) {
+        lastLogSeq = 0;
+        logTotalCount = 0;
+        logHasOlder = false;
+        logHasNewer = false;
+        cachedLogs = [];
+        refreshLogsView();
+      } else {
+        const data = await resp.json().catch(() => ({}));
+        showToast(data.error || `HTTP ${resp.status}`);
+      }
+    } catch (_) {
+      showToast("Failed to clear logs");
+    }
+  });
+
+  return {
+    load,
+    hasLoadedOnce: () => lastLogSeq > 0,
+  };
+}

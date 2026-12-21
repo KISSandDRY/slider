@@ -79,10 +79,14 @@ WEB_ASSET_FILES: tuple[str, ...] = (
     "app.js",
     "remote_pad.js",
     "presenter.js",
+    "presenter_stage.js",
+    "presenter_drawer.js",
     "admin.js",
     "admin_status.js",
     "admin_clients.js",
     "admin_logs.js",
+    "admin_log_panel.js",
+    "admin_modals.js",
     "favicon.svg",
 )
 
