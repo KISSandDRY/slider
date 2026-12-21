@@ -923,6 +923,12 @@ body.is-combined-remote .preview-card {
   color: var(--muted);
 }
 
+.topbar-actions > .text-pill,
+.topbar-actions > .icon-pill {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .net-pill {
   font-variant-numeric: tabular-nums;
   font-size: 0.72rem;

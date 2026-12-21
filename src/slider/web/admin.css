@@ -22,6 +22,18 @@
 }
 
 .admin-page-bar,
+.feature-toggle-row {
+  flex-wrap: wrap;
+}
+
+.feature-toggle-row .admin-toolbar-actions {
+  flex-wrap: wrap;
+}
+
+.feature-toggle-row .admin-toolbar-actions .mini-btn {
+  white-space: nowrap;
+}
+
 .admin-toolbar-actions {
   display: flex;
   align-items: center;

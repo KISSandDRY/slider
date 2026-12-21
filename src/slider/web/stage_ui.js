@@ -71,6 +71,7 @@ export function createStageUiController({
   const confidenceSlideBadge = document.getElementById("confidence-slide-badge");
   const confidenceNextBadge = document.getElementById("confidence-next-badge");
   const confidenceCurImg = document.getElementById("confidence-cur-img");
+  const confidenceCurEmpty = document.getElementById("confidence-cur-empty");
   const confidenceNextImg = document.getElementById("confidence-next-img");
   const confidenceNextEmpty = document.getElementById("confidence-next-empty");
   const confidenceNotesBody = document.getElementById("confidence-notes-body");
@@ -97,8 +98,8 @@ export function createStageUiController({
   const telemetryPreEl = document.getElementById("settings-telemetry-pre");
 
   let activeView = detectDeepLinkView(
-    typeof window !== "undefined" ? window.location.pathname : "",
-    typeof window !== "undefined" ? window.location.search : ""
+    typeof window !== "undefined" && window.location ? window.location.pathname : "",
+    typeof window !== "undefined" && window.location ? window.location.search : ""
   );
   let lastRttMs = null;
   let lastTransport = "ws";
@@ -214,13 +215,18 @@ export function createStageUiController({
       captionsNotesBody.textContent = notesText || "No speaker notes on this slide.";
       captionsNotesBody.classList.toggle("is-empty", !notesText);
     }
-    if (confidenceCurImg && state.deck_id) {
-      const src =
-        state.preview_source === "deck" && state.thumbs_ready
-          ? `${basePath}/api/slides/${cur}/thumb?d=${state.deck_id}`
-          : `${basePath}/api/preview?v=${state.preview_version || 0}`;
-      if (confidenceCurImg.getAttribute("src") !== src) {
-        confidenceCurImg.src = src;
+    if (confidenceCurImg) {
+      const hasCur = Boolean(state.preview_available || (state.deck_id && state.thumbs_ready));
+      confidenceCurImg.hidden = !hasCur;
+      if (confidenceCurEmpty) confidenceCurEmpty.hidden = hasCur;
+      if (hasCur) {
+        const src =
+          state.preview_source === "deck" && state.thumbs_ready && state.deck_id
+            ? `${basePath}/api/slides/${cur}/thumb?d=${state.deck_id}`
+            : `${basePath}/api/preview?v=${state.preview_version || 0}`;
+        if (confidenceCurImg.getAttribute("src") !== src) {
+          confidenceCurImg.src = src;
+        }
       }
     }
     if (confidenceNextImg && confidenceNextEmpty) {
