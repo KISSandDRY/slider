@@ -135,7 +135,7 @@ jobs:
         with:
           python-version: "3.13"
       - name: Install package, optional extras, and PyInstaller
-        run: python -m pip install --upgrade pip && pip install ".[qr,preview,tray]" --group build
+        run: python -m pip install --upgrade pip && pip install ".[qr,preview,tray,tls]" --group build
       - name: Build standalone executable
         run: python scripts/build_exe.py --include-version --output-dir dist-bin
       - name: Smoke-test standalone executable outside repo

@@ -108,7 +108,10 @@ def collect_doctor_report(*, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT)
             "pillow": tray_cap.has_pillow,
             "tkinter": tray_cap.has_tkinter,
         },
-        "tls": {"openssl": shutil.which("openssl")},
+        "tls": {
+            "openssl": shutil.which("openssl"),
+            "cryptography": importlib.util.find_spec("cryptography") is not None,
+        },
         "firewall": (
             None
             if advice is None
@@ -187,8 +190,12 @@ def run_doctor(
         file=stream,
     )
     openssl_bin = report["tls"]["openssl"]
+    has_crypto = bool(report["tls"].get("cryptography"))
+    tls_note = openssl_bin or ("cryptography (in-process)" if has_crypto else "not found")
     print(
-        f"TLS support:     openssl={openssl_bin or 'not found (pass --tls-cert/--tls-key)'}", file=stream
+        f"TLS support:     openssl={openssl_bin or 'not found'}, cryptography={has_crypto} "
+        f"(auto --tls: {'ready via ' + tls_note if (openssl_bin or has_crypto) else 'install slider[tls] or openssl'})",
+        file=stream,
     )
 
     fw = report["firewall"]

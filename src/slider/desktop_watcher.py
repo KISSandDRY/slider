@@ -295,8 +295,13 @@ class DesktopWatcher:
                 if matched is not None:
                     slide_changed = matched != prev_slide
                     sync_changed = prev_needed
-                elif changed and not self._presentation.looks_like_current_slide(
-                    frame.data, frame.content_type, capture_sigs=cap_sigs
+                elif (
+                    changed
+                    and not self._presentation.is_in_advance_grace()
+                    and not self._presentation.is_media_active()
+                    and not self._presentation.looks_like_current_slide(
+                        frame.data, frame.content_type, capture_sigs=cap_sigs
+                    )
                 ):
                     self._presentation.mark_visual_sync_needed()
                     sync_changed = not prev_needed
@@ -402,6 +407,8 @@ class DesktopWatcher:
         snap = self._get_mode_snapshot()
         hud = snap.presentation_hud
         is_presenting = bool(hud and pres and pres.is_active_presentation(win))
+        phase = pres.presentation_phase(win) if (hud and pres is not None) else "idle"
+        in_slideshow = phase == "presenting"
         deck_matches = bool(is_presenting and pres is not None and pres.window_matches_loaded_deck(win))
         matched_deck = pres.deck if (deck_matches and pres is not None) else None
         preview_source = (
@@ -424,6 +431,9 @@ class DesktopWatcher:
         return {
             "mode": snap.mode,
             "is_presenting": is_presenting,
+            "in_slideshow": in_slideshow,
+            "presentation_phase": phase,
+            "is_animating": bool(hud and pres is not None and pres._is_animating),
             "is_blacked": bool(hud and pres and pres.is_blacked and is_presenting),
             "admin_ip": self._get_admin_ip(),
             "clients_muted": self._get_clients_muted(),

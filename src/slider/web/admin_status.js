@@ -16,20 +16,50 @@ function makeAdminSection(titleText, childNode, headerAction = null) {
   );
 }
 
+export function formatDurationHuman(rawSeconds) {
+  const sec = Math.max(0, Math.floor(Number(rawSeconds) || 0));
+  const days = Math.floor(sec / 86400);
+  const hours = Math.floor((sec % 86400) / 3600);
+  const mins = Math.floor((sec % 3600) / 60);
+  const rem = sec % 60;
+  if (days > 0) {
+    return `${days}d ${hours}h`;
+  }
+  if (hours > 0) {
+    return `${hours}h ${String(mins).padStart(2, "0")}m`;
+  }
+  if (mins > 0) {
+    return `${mins}m ${String(rem).padStart(2, "0")}s`;
+  }
+  return `${rem}s`;
+}
+
+function formatJumpModeLabel(mode) {
+  if (mode === "digits_enter") {
+    return "Jump to # (Slides)";
+  }
+  if (mode === "relative_steps") {
+    return "Step Arrows (PDF)";
+  }
+  return formatKvValue(mode);
+}
+
 function formatKvValue(val) {
   return val === null || val === undefined || val === "" ? "—" : String(val);
 }
 
 function makeKvGrid(pairs) {
   const grid = el("div", { className: "admin-kv-grid" });
-  for (const [key, val] of pairs) {
+  for (const entry of pairs) {
+    const [key, val, customTitle] = entry;
     const textVal = formatKvValue(val);
+    const titleVal = customTitle !== undefined && customTitle !== null ? String(customTitle) : textVal;
     grid.appendChild(
       el(
         "div",
-        { className: key === "Title" || key === "Deck" ? "admin-kv admin-kv-wide" : "admin-kv" },
+        { className: key === "Title" || key === "Deck" || key === "TLS SHA-256" ? "admin-kv admin-kv-wide" : "admin-kv" },
         el("div", { className: "admin-k", text: key }),
-        el("div", { className: "admin-v", text: textVal, title: textVal })
+        el("div", { className: "admin-v", text: textVal, title: titleVal })
       )
     );
   }
@@ -44,12 +74,16 @@ export function updateStatusCardsInPlace(containerEl, sections, lastLayoutKey) {
     sections.forEach((secSpec, idx) => {
       const secEl = containerEl.children[idx];
       const valEls = secEl.querySelectorAll(".admin-v");
-      secSpec.pairs.forEach(([_k, v], pIdx) => {
+      secSpec.pairs.forEach(([_k, v, customTitle], pIdx) => {
         if (valEls[pIdx]) {
           const nextText = formatKvValue(v);
+          const nextTitle =
+            customTitle !== undefined && customTitle !== null ? String(customTitle) : nextText;
           if (valEls[pIdx].textContent !== nextText) {
             valEls[pIdx].textContent = nextText;
-            valEls[pIdx].title = nextText;
+          }
+          if (valEls[pIdx].title !== nextTitle) {
+            valEls[pIdx].title = nextTitle;
           }
         }
       });
@@ -93,7 +127,8 @@ export function buildStatusSections(
     ["Platform", data.platform],
     ...(data.commit ? [["Commit", data.commit]] : []),
     ["Admin Mode", data.admin_mode === "password" ? "Password" : "First Join"],
-    ["Uptime", `${data.uptime_s ?? 0}s`],
+    ["Uptime", formatDurationHuman(data.uptime_s ?? 0), `${data.uptime_s ?? 0}s`],
+    ...(data.tls_sha256 ? [["TLS SHA-256", data.tls_sha256]] : []),
     ["IP Lock", data.lock_ip ? data.authorized_ip || "Waiting" : "Disabled"],
     ["Audience Input", clientsMuted ? "Muted (view-only)" : "Active"],
     ["New Joiners Policy", currentJoinPolicy],
@@ -170,16 +205,39 @@ export function buildStatusSections(
     const slideText = pres.total_slides
       ? `${pres.current_slide} / ${pres.total_slides}`
       : `${pres.current_slide}`;
-    winPairs.push(["Slide", slideText], ["Jump Mode", pres.jump_mode], ["Deck", pres.deck || "Auto / None"]);
+    const phaseLabel =
+      pres.presentation_phase === "presenting"
+        ? "Presenting"
+        : pres.presentation_phase === "deck_open"
+          ? "Deck Open"
+          : "Idle";
+    winPairs.push(
+      ["Slide", slideText],
+      ["Slideshow", phaseLabel],
+      ["Jump Mode", formatJumpModeLabel(pres.jump_mode)],
+      ["Deck", pres.deck || "Auto / None"]
+    );
   }
   if (data.pointer) {
     winPairs.push(["Scroll Mode", data.pointer.scroll_mode]);
   }
   if (data.overlay) {
-    winPairs.push(["Screen Overlay", data.overlay.active ? data.overlay.backend : data.overlay.enabled ? "Ready" : "Disabled"]);
+    const ovText = data.overlay.failed
+      ? `Unavailable (${data.overlay.backend || "fallback"})`
+      : data.overlay.active
+        ? data.overlay.backend
+        : data.overlay.enabled
+          ? "Ready"
+          : "Disabled";
+    winPairs.push(["Screen Overlay", ovText]);
   }
   if (data.rehearsal && data.rehearsal.enabled) {
-    winPairs.push(["Rehearsal", `${data.rehearsal.elapsed_s ?? 0}s (${data.rehearsal.pace_status || "idle"})`]);
+    const elapsedRaw = data.rehearsal.elapsed_s ?? 0;
+    winPairs.push([
+      "Rehearsal",
+      `${formatDurationHuman(elapsedRaw)} (${data.rehearsal.pace_status || "idle"})`,
+      `${elapsedRaw}s`,
+    ]);
   }
   if (data.qa && data.qa.enabled) {
     winPairs.push(["Live Q&A", `${data.qa.open_count ?? 0} open / ${data.qa.total ?? 0} total`]);

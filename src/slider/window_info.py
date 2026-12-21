@@ -39,6 +39,8 @@ class WindowInfo:
     wid: int | None = None
     rect: tuple[int, int, int, int] | None = None  # (x, y, width, height)
     output_name: str | None = None
+    window_class: str = ""
+    is_fullscreen: bool = False
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
@@ -48,6 +50,8 @@ class WindowInfo:
             "parsed_slide": self.parsed_slide,
             "parsed_total": self.parsed_total,
             "source": self.source,
+            "window_class": self.window_class,
+            "is_fullscreen": self.is_fullscreen,
         }
 
 
@@ -141,6 +145,8 @@ def _make_window_info(
     wid: int | None = None,
     rect: tuple[int, int, int, int] | None = None,
     output_name: str | None = None,
+    window_class: str = "",
+    is_fullscreen: bool = False,
 ) -> WindowInfo:
     clean_title = title.strip()
     clean_app = app_id.strip()
@@ -156,6 +162,8 @@ def _make_window_info(
         wid=wid,
         rect=rect,
         output_name=output_name,
+        window_class=window_class.strip(),
+        is_fullscreen=bool(is_fullscreen),
     )
 
 
@@ -190,10 +198,13 @@ def parse_sway_tree_focused(tree_json: str) -> WindowInfo | None:
     focused, output_name = found_pair
     title = str(focused.get("name") or "")
     app_id = str(focused.get("app_id") or "")
-    if not app_id:
-        win_props = focused.get("window_properties") or {}
-        if isinstance(win_props, dict):
-            app_id = str(win_props.get("class") or win_props.get("instance") or "")
+    win_props = focused.get("window_properties") or {}
+    window_class = ""
+    if isinstance(win_props, dict):
+        window_class = str(win_props.get("class") or win_props.get("instance") or "")
+        if not app_id:
+            app_id = window_class
+    is_fullscreen = bool(focused.get("fullscreen_mode"))
     raw_pid = focused.get("pid")
     pid = int(raw_pid) if isinstance(raw_pid, int) and raw_pid > 0 else None
     raw_rect = focused.get("rect")
@@ -210,7 +221,16 @@ def parse_sway_tree_focused(tree_json: str) -> WindowInfo | None:
                 rect = (x, y, w, h)
         except (KeyError, TypeError, ValueError):
             rect = None
-    return _make_window_info(title, app_id, "sway", pid=pid, rect=rect, output_name=output_name)
+    return _make_window_info(
+        title,
+        app_id,
+        "sway",
+        pid=pid,
+        rect=rect,
+        output_name=output_name,
+        window_class=window_class,
+        is_fullscreen=is_fullscreen,
+    )
 
 
 def parse_hyprctl_activewindow(raw_json: str) -> WindowInfo | None:
@@ -225,6 +245,7 @@ def parse_hyprctl_activewindow(raw_json: str) -> WindowInfo | None:
     app_id = str(data.get("class") or data.get("initialClass") or "")
     if not title and not app_id:
         return None
+    is_fullscreen = bool(data.get("fullscreen") or data.get("fullscreenClient"))
     raw_pid = data.get("pid")
     pid = int(raw_pid) if isinstance(raw_pid, int) and raw_pid > 0 else None
     rect: tuple[int, int, int, int] | None = None
@@ -236,7 +257,15 @@ def parse_hyprctl_activewindow(raw_json: str) -> WindowInfo | None:
                 rect = (x, y, w, h)
         except (TypeError, ValueError):
             rect = None
-    return _make_window_info(title, app_id, "hyprland", pid=pid, rect=rect)
+    return _make_window_info(
+        title,
+        app_id,
+        "hyprland",
+        pid=pid,
+        rect=rect,
+        window_class=app_id,
+        is_fullscreen=is_fullscreen,
+    )
 
 
 def parse_xprop_wm_class(raw_xprop: str) -> str:
@@ -277,6 +306,15 @@ def _configure_win32_inspector_apis(user32: Any, kernel32: Any) -> None:
     user32.GetWindowThreadProcessId.restype = wintypes.DWORD
     user32.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
     user32.GetWindowRect.restype = wintypes.BOOL
+    with contextlib.suppress(AttributeError):
+        user32.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+        user32.GetClassNameW.restype = ctypes.c_int
+    with contextlib.suppress(AttributeError):
+        user32.MonitorFromWindow.argtypes = (wintypes.HWND, wintypes.DWORD)
+        user32.MonitorFromWindow.restype = wintypes.HANDLE
+    with contextlib.suppress(AttributeError):
+        user32.GetMonitorInfoW.argtypes = (wintypes.HANDLE, ctypes.c_void_p)
+        user32.GetMonitorInfoW.restype = wintypes.BOOL
 
     kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
     kernel32.OpenProcess.restype = wintypes.HANDLE
@@ -289,6 +327,39 @@ def _configure_win32_inspector_apis(user32: Any, kernel32: Any) -> None:
     kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
     kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
     kernel32.CloseHandle.restype = wintypes.BOOL
+
+
+def _is_win32_rect_fullscreen(user32: Any, hwnd: Any, wrect: Any) -> bool:
+    """Return True when *wrect* covers its monitor's full bounds (typical active slideshow)."""
+    import ctypes
+    from ctypes import wintypes
+
+    class _MonitorInfo(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("rcMonitor", wintypes.RECT),
+            ("rcWork", wintypes.RECT),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    try:
+        hmon = user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+        if not hmon:
+            return False
+        info = _MonitorInfo()
+        info.cbSize = ctypes.sizeof(_MonitorInfo)
+        if not user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+            return False
+        mon = info.rcMonitor
+        tol = 4
+        return bool(
+            wrect.left <= mon.left + tol
+            and wrect.top <= mon.top + tol
+            and wrect.right >= mon.right - tol
+            and wrect.bottom >= mon.bottom - tol
+        )
+    except Exception:
+        return False
 
 
 def _query_windows_foreground(
@@ -329,13 +400,20 @@ def _query_windows_foreground(
         pid = wintypes.DWORD(0)
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         app_id = ""
+        window_class = ""
+        with contextlib.suppress(AttributeError, OSError):
+            cls_buf = ctypes.create_unicode_buffer(256)
+            if user32.GetClassNameW(hwnd, cls_buf, 256) > 0:
+                window_class = cls_buf.value
         rect: tuple[int, int, int, int] | None = None
+        is_fullscreen = False
         wrect = wintypes.RECT()
         if user32.GetWindowRect(hwnd, ctypes.byref(wrect)):
             w = int(wrect.right - wrect.left)
             h = int(wrect.bottom - wrect.top)
             if w > 0 and h > 0:
                 rect = (int(wrect.left), int(wrect.top), w, h)
+                is_fullscreen = _is_win32_rect_fullscreen(user32, hwnd, wrect)
         if pid.value:
             process_query_limited = 0x1000
             handle = kernel32.OpenProcess(process_query_limited, False, pid.value)
@@ -350,7 +428,14 @@ def _query_windows_foreground(
                     kernel32.CloseHandle(handle)
 
         return _make_window_info(
-            title, app_id, "win32", pid=int(pid.value) or None, wid=int(hwnd), rect=rect
+            title,
+            app_id,
+            "win32",
+            pid=int(pid.value) or None,
+            wid=int(hwnd),
+            rect=rect,
+            window_class=window_class,
+            is_fullscreen=is_fullscreen,
         )
     except Exception:
         return None

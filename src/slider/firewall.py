@@ -11,6 +11,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 
 from ._priv import CommandRunner, PrivilegeMode, run_privileged_command, select_privilege_mode
 from .network import detect_linux_default_interface, is_loopback_host
@@ -335,6 +336,7 @@ class TemporaryFirewallPort:
         self._advice: FirewallAdvice | None = None
         self._opened = False
         self._priv_mode: PrivilegeMode | None = None
+        self._close_lock = threading.Lock()
 
     def _select_privilege_mode(self, *, uses_native_polkit: bool) -> PrivilegeMode | None:
         return select_privilege_mode(
@@ -435,14 +437,16 @@ class TemporaryFirewallPort:
         return FirewallOpenResult(opened=True, manager=resolved.manager)
 
     def close(self) -> bool:
-        """Remove the temporary firewall rule if this session opened one."""
-        if not self._opened or self._advice is None or not self._advice.close_cmd:
-            return True
-        self._opened = False
-        mode = self._priv_mode or "direct"
-        logger.debug("Removing temporary firewall port (%s, mode=%s)", self._advice.manager, mode)
+        """Remove the temporary firewall rule if this session opened one (thread-safe & idempotent)."""
+        with self._close_lock:
+            if not self._opened or self._advice is None or not self._advice.close_cmd:
+                return True
+            self._opened = False
+            advice = self._advice
+            mode = self._priv_mode or "direct"
+        logger.debug("Removing temporary firewall port (%s, mode=%s)", advice.manager, mode)
         try:
-            res = self._run_privileged(self._advice.close_cmd, mode, gui_timeout=30.0)
+            res = self._run_privileged(advice.close_cmd, mode, gui_timeout=30.0)
             return res.returncode == 0
         except (OSError, subprocess.SubprocessError) as exc:
             logger.warning("Failed to remove temporary firewall port: %s", exc)

@@ -41,7 +41,9 @@ if ($ppt) {
   if ($pres) {
     $total = [int]$pres.Slides.Count
     $cur = 1
+    $inShow = 0
     if ($ppt.SlideShowWindows.Count -gt 0) {
+      $inShow = 1
       $cur = [int]$ppt.SlideShowWindows.Item(1).View.CurrentShowPosition
     } elseif ($ppt.ActiveWindow -and $ppt.ActiveWindow.View -and $ppt.ActiveWindow.View.Slide) {
       $cur = [int]$ppt.ActiveWindow.View.Slide.SlideIndex
@@ -50,6 +52,7 @@ if ($ppt) {
     elseif ($cur -lt 1) { $cur = 1 }
     Write-Output ("CUR=" + $cur)
     Write-Output ("TOTAL=" + $total)
+    Write-Output ("SHOW=" + $inShow)
     Write-Output ("PATH=" + $pres.FullName)
   }
 }
@@ -63,6 +66,7 @@ class AppSlideProbe:
     current_slide: int | None = None
     total_slides: int | None = None
     deck_path: Path | None = None
+    in_slideshow: bool | None = None
 
 
 def _strip_browser_suffix(window_title: str) -> str:
@@ -397,6 +401,8 @@ def probe_windows_powerpoint(
 
     cur = int(parsed["CUR"]) if parsed.get("CUR", "").isdigit() else None
     tot = int(parsed["TOTAL"]) if parsed.get("TOTAL", "").isdigit() else None
+    raw_show = parsed.get("SHOW", "")
+    in_slideshow: bool | None = (raw_show == "1") if raw_show in ("0", "1") else None
     raw_path = parsed.get("PATH", "")
     deck_path: Path | None = None
     if raw_path and not raw_path.startswith(("http://", "https://")):
@@ -406,4 +412,6 @@ def probe_windows_powerpoint(
                 deck_path = candidate
     if cur is None and tot is None and deck_path is None:
         return None
-    return AppSlideProbe(current_slide=cur, total_slides=tot, deck_path=deck_path)
+    return AppSlideProbe(
+        current_slide=cur, total_slides=tot, deck_path=deck_path, in_slideshow=in_slideshow
+    )

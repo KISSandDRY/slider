@@ -11,6 +11,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 
 from ._priv import CommandRunner, PrivilegeMode, run_privileged_command, select_privilege_mode
 from .network import detect_linux_default_interface
@@ -434,6 +435,7 @@ class HotspotSession:
         self._ap_iface = ""
         self._concurrent_virtual = False
         self._priv_mode: PrivilegeMode | None = None
+        self._stop_lock = threading.Lock()
 
     def start(self) -> HotspotStartResult:
         """Start the hotspot with internet passthrough if supported."""
@@ -723,13 +725,19 @@ class HotspotSession:
         )
 
     def stop(self) -> bool:
-        """Tear down the temporary hotspot and restore the original network state."""
-        if not self._active:
-            return True
-        self._active = False
+        """Tear down the temporary hotspot and restore the original network state (idempotent)."""
+        with self._stop_lock:
+            if not self._active:
+                return True
+            self._active = False
+            win_was_on = self._win_was_on
+            mode = self._priv_mode or "direct"
+            concurrent_virtual = self._concurrent_virtual
+            con_name = self._con_name
+            ap_iface = self._ap_iface
 
         if self._platform == "win32":
-            if self._win_was_on:
+            if win_was_on:
                 return True
             ps = self._which("powershell.exe") or self._which("powershell")
             if not ps:
@@ -754,23 +762,22 @@ class HotspotSession:
             except (OSError, subprocess.SubprocessError):
                 return False
 
-        mode = self._priv_mode or "direct"
         sh_bin = self._which("sh") or "/bin/sh"
         nmcli_bin = self._which("nmcli") or "nmcli"
         iw_bin = self._which("iw") or "iw"
-        if self._concurrent_virtual:
+        if concurrent_virtual:
             cmd = [
                 sh_bin,
                 "-c",
                 _LINUX_CONCURRENT_STOP_SCRIPT,
                 "_",
-                self._con_name,
-                self._ap_iface,
+                con_name,
+                ap_iface,
                 nmcli_bin,
                 iw_bin,
             ]
         else:
-            cmd = [sh_bin, "-c", _LINUX_HOTSPOT_STOP_SCRIPT, "_", self._con_name, nmcli_bin]
+            cmd = [sh_bin, "-c", _LINUX_HOTSPOT_STOP_SCRIPT, "_", con_name, nmcli_bin]
         try:
             res = run_privileged_command(cmd, mode, which=self._which, run=self._run, gui_timeout=30.0)
             return res.returncode == 0

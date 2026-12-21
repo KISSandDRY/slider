@@ -156,6 +156,13 @@ def dispatch_ws_message(
             else:
                 send_json({"t": "err", "error": "'keys' must be 1..4 non-empty strings"})
             return
+        if kind == "med":
+            media_action = str(msg.get("action") or "").strip().lower()
+            try:
+                state.trigger_media_action(media_action, client_ip=client_ip, user_agent=user_agent)
+            except ValueError as exc:
+                send_json({"t": "err", "error": str(exc)})
+            return
         if kind == "ping":
             send_json({"t": "pong"})
             return

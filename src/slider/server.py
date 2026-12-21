@@ -1186,6 +1186,24 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             return
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Unknown Q&A endpoint"})
 
+    def _handle_media_post(self, client_ip: str, user_agent: str) -> None:
+        payload = self._read_json_body()
+        if payload is None:
+            return
+        media_action = str(payload.get("action") or "").strip().lower()
+        try:
+            self.server.state.trigger_media_action(
+                media_action, client_ip=client_ip, user_agent=user_agent
+            )
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            return
+        except BackendError as exc:
+            logger.error("Backend error for media action %s: %s", media_action, exc)
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+            return
+        self._send_json(HTTPStatus.OK, {"ok": True, "action": media_action})
+
     def _handle_trigger_post(self, subpath: list[str], client_ip: str, user_agent: str) -> None:
         action_id: str | None = None
         legacy = False
@@ -1281,6 +1299,8 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self._handle_annotate_post(client_ip)
         elif subpath == ["api", "rehearsal"]:
             self._handle_rehearsal_post()
+        elif subpath == ["api", "media"]:
+            self._handle_media_post(client_ip, user_agent)
         else:
             self._handle_trigger_post(subpath, client_ip, user_agent)
 

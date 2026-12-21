@@ -51,6 +51,9 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 _PRESENTATION_APP_ICONS = frozenset({"powerpoint", "impress", "onlyoffice", "keynote", "pdf", "slides"})
+_EDITOR_SLIDESHOW_ICONS = frozenset({"powerpoint", "impress", "onlyoffice", "keynote"})
+ADVANCE_GRACE_S = 1.15
+MEDIA_ACTIVITY_GRACE_S = 3.0
 
 
 @dataclass
@@ -80,6 +83,14 @@ class PresentationState:
     _probing: bool = False
     _reloading_deck: bool = False
     _closed: bool = False
+    _probe_in_slideshow: bool | None = None
+    _last_advance_at: float = 0.0
+    _pending_from_slide: int | None = None
+    _pending_target_slide: int | None = None
+    _pending_same_count: int = 0
+    _animation_step: int = 0
+    _is_animating: bool = False
+    _media_active_until: float = 0.0
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
     def __post_init__(self) -> None:
@@ -109,21 +120,123 @@ class PresentationState:
     def apply_action(self, action_id: str) -> int:
         """Update tracked slide number in response to a remote button trigger."""
         with self._lock:
+            now = time.monotonic()
+            prev_slide = self.current_slide
             if action_id == "next":
                 if self.total_slides is None or self.current_slide < self.total_slides:
                     self.current_slide += 1
+                self._last_advance_at = now
+                self._pending_from_slide = prev_slide
+                self._pending_target_slide = self.current_slide
+                self._pending_same_count = 0
+                self._is_animating = False
             elif action_id == "prev":
                 if self.current_slide > 1:
                     self.current_slide -= 1
+                if self._animation_step > 0:
+                    self._animation_step -= 1
+                self._last_advance_at = now
+                self._pending_from_slide = prev_slide
+                self._pending_target_slide = self.current_slide
+                self._pending_same_count = 0
+                self._is_animating = False
             elif action_id in ("start", "home", "first"):
                 self.current_slide = 1
+                self._clear_advance_pending_locked()
             elif action_id in ("end", "last") and self.total_slides is not None:
                 self.current_slide = self.total_slides
+                self._clear_advance_pending_locked()
             elif action_id == "blank":
                 self.is_blacked = not self.is_blacked
             elif action_id == "exit":
                 self.is_blacked = False
+                self._clear_advance_pending_locked()
             return self.current_slide
+
+    def _clear_advance_pending_locked(self) -> None:
+        self._pending_from_slide = None
+        self._pending_target_slide = None
+        self._pending_same_count = 0
+        self._is_animating = False
+        self._animation_step = 0
+
+    def note_media_action(self, action_name: str) -> None:
+        """Mark transient embedded-media playback activity so visual sync avoids false rollbacks."""
+        with self._lock:
+            if action_name in ("play_pause", "seek_back", "seek_fwd"):
+                self._media_active_until = time.monotonic() + MEDIA_ACTIVITY_GRACE_S
+
+    def is_in_advance_grace(self, now: float | None = None) -> bool:
+        """Return True while a recent next/prev transition or animation grace window is active."""
+        ts = time.monotonic() if now is None else now
+        with self._lock:
+            if self._pending_from_slide is None:
+                return False
+            return (ts - self._last_advance_at) < ADVANCE_GRACE_S
+
+    def is_media_active(self, now: float | None = None) -> bool:
+        ts = time.monotonic() if now is None else now
+        with self._lock:
+            return ts < self._media_active_until
+
+    def should_suppress_boundary_key(
+        self,
+        action_id: str,
+        window: WindowInfo | None,
+        *,
+        platform: str | None = None,
+    ) -> bool:
+        """Guard Windows slide-1 Prev keypresses to prevent the system alert ding."""
+        plat = sys.platform if platform is None else platform
+        if plat != "win32" or action_id != "prev":
+            return False
+        if not self.is_in_slideshow(window):
+            return False
+        with self._lock:
+            if self.is_blacked or self.current_slide > 1 or self._animation_step > 0:
+                return False
+            verified_first = (
+                (window is not None and window.parsed_slide == 1)
+                or (self.deck is not None and not self._needs_visual_sync)
+                or (self._probe_in_slideshow is True)
+            )
+            return verified_first
+
+    def _reconcile_observed_slide_locked(self, observed: int, *, now: float | None = None) -> bool:
+        """Reconcile an observed slide index without rolling back active transitions/animations."""
+        ts = time.monotonic() if now is None else now
+        if self._pending_from_slide is not None:
+            in_grace = (ts - self._last_advance_at) < ADVANCE_GRACE_S or ts < self._media_active_until
+            if observed == self._pending_target_slide:
+                self.current_slide = observed
+                self._needs_visual_sync = False
+                self._clear_advance_pending_locked()
+                return True
+            if observed == self._pending_from_slide:
+                if in_grace:
+                    self._is_animating = True
+                    return False
+                self._pending_same_count += 1
+                if self._pending_same_count < 2:
+                    self._is_animating = True
+                    return False
+                if (
+                    self._pending_target_slide is not None
+                    and self._pending_target_slide > self._pending_from_slide
+                ):
+                    self._animation_step += 1
+                self.current_slide = observed
+                self._needs_visual_sync = False
+                self._pending_from_slide = None
+                self._pending_target_slide = None
+                self._pending_same_count = 0
+                self._is_animating = True
+                return True
+            self._clear_advance_pending_locked()
+        changed = observed != self.current_slide or self._needs_visual_sync
+        self.current_slide = observed
+        self._needs_visual_sync = False
+        return changed
 
     def _sync_auto_jump_mode(self, window: WindowInfo | None) -> None:
         if not self.jump_mode_auto or window is None:
@@ -416,13 +529,14 @@ class PresentationState:
                 and deck_changed
                 and (self.deck is None or self._auto_deck_path is not None)
             )
+            if probe.in_slideshow is not None:
+                self._probe_in_slideshow = probe.in_slideshow
             if probe.total_slides is not None and (
                 not self._locked_total or self._auto_deck_path is not None
             ):
                 self.total_slides = max(1, probe.total_slides)
             if probe.current_slide is not None and probe.current_slide >= 1:
-                self.current_slide = probe.current_slide
-                self._needs_visual_sync = False
+                self._reconcile_observed_slide_locked(probe.current_slide)
 
         if need_deck and probe.deck_path is not None:
             new_deck, swapped_from_cache = self._load_or_cached_deck(probe.deck_path)
@@ -584,6 +698,38 @@ class PresentationState:
                 )
         return False
 
+    def presentation_phase(self, window: WindowInfo | None) -> str:
+        """Distinguish ``'presenting'`` (active slideshow), ``'deck_open'`` (editor), or ``'idle'``."""
+        if not self.is_active_presentation(window):
+            return "idle"
+        if window is None or window.source == "unavailable":
+            return "presenting"
+        cls_l = (window.window_class or "").lower()
+        title_l = (window.title or "").lower()
+        if window.icon_key == "powerpoint":
+            if cls_l == "screenclass" or "slide show" in title_l or window.is_fullscreen:
+                return "presenting"
+            with self._lock:
+                probe_show = self._probe_in_slideshow
+            if probe_show is True:
+                return "presenting"
+            return "deck_open"
+        if window.icon_key in _EDITOR_SLIDESHOW_ICONS:
+            if (
+                window.is_fullscreen
+                or "slide show" in title_l
+                or "slideshow" in title_l
+                or "presenting:" in title_l
+                or "presenter" in title_l
+            ):
+                return "presenting"
+            return "deck_open"
+        return "presenting"
+
+    def is_in_slideshow(self, window: WindowInfo | None) -> bool:
+        """Return True only when an active slideshow (not merely an editor window) is running."""
+        return self.presentation_phase(window) == "presenting"
+
     def matches_active_window(self, window: WindowInfo | None) -> bool:
         """Return True when the focused desktop window still matches our rendered deck slides."""
         if not self.is_active_presentation(window):
@@ -694,8 +840,9 @@ class PresentationState:
         with self._lock:
             if self.deck is not deck:
                 return None
-            self.current_slide = best_slide
-            self._needs_visual_sync = False
+            applied = self._reconcile_observed_slide_locked(best_slide)
+        if not applied:
+            return None
         logger.info(
             "Restored current slide to #%d via visual match (score=%.3f)", best_slide, best_score
         )
@@ -711,6 +858,8 @@ class PresentationState:
         include_notes: bool = True,
     ) -> dict[str, Any]:
         is_presenting = self.is_active_presentation(window)
+        phase = self.presentation_phase(window)
+        in_slideshow = phase == "presenting"
         preview_source = (
             "deck"
             if (
@@ -774,6 +923,9 @@ class PresentationState:
 
             return {
                 "is_presenting": is_presenting,
+                "in_slideshow": in_slideshow,
+                "presentation_phase": phase,
+                "is_animating": self._is_animating,
                 "is_blacked": bool(self.is_blacked and is_presenting),
                 "current_slide": self.current_slide,
                 "total_slides": known_total,
@@ -804,14 +956,20 @@ class PresentationState:
                 return self.deck.slides[self.current_slide - 1].notes
             return ""
 
-    def admin_summary(self, *, preview_version: int = 0) -> dict[str, Any]:
+    def admin_summary(
+        self, *, preview_version: int = 0, window: WindowInfo | None = None
+    ) -> dict[str, Any]:
         """Return a thread-safe presentation summary for the Admin Console."""
+        phase = self.presentation_phase(window) if window is not None else "idle"
         with self._lock:
             deck = self.deck
             return {
                 "current_slide": self.current_slide,
                 "total_slides": self.total_slides,
                 "jump_mode": self.jump_mode,
+                "presentation_phase": phase,
+                "in_slideshow": phase == "presenting",
+                "is_animating": self._is_animating,
                 "deck": deck.source_path.name if deck is not None else None,
                 "thumbs_ready": deck.thumbs_ready if deck is not None else False,
                 "preview_version": preview_version,

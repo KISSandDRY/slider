@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import contextlib
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 import hashlib
+import importlib.util
 import ipaddress
 import logging
 import os
@@ -31,6 +33,7 @@ class TlsConfig:
     key_path: Path
     is_self_signed: bool
     sha256_fingerprint: str
+    tls_backend: str = "custom"
     _temp_dir: tempfile.TemporaryDirectory[str] | None = None
 
     def create_ssl_context(self) -> ssl.SSLContext:
@@ -49,6 +52,20 @@ class TlsConfig:
         if self._temp_dir is not None:
             self._temp_dir.cleanup()
             self._temp_dir = None
+
+
+def has_cryptography_backend() -> bool:
+    """Return True if the ``cryptography`` library is importable for in-process TLS certs."""
+    return importlib.util.find_spec("cryptography") is not None
+
+
+def format_windows_trust_instructions(cert_path: Path) -> str:
+    """Return copy-pasteable Windows CurrentUser Root trust import/removal commands."""
+    return (
+        "Windows trust-store (optional, to silence local browser warnings):\n"
+        f'  Import: certutil -user -addstore Root "{cert_path}"\n'
+        '  Remove: certutil -user -delstore Root "Slider LAN"'
+    )
 
 
 def compute_pem_sha256(cert_path: Path) -> str:
@@ -75,16 +92,156 @@ def compute_pem_sha256(cert_path: Path) -> str:
     return ":".join(digest[i : i + 2] for i in range(0, len(digest), 2))
 
 
-def _san_entries(lan_ip: str) -> str:
-    entries = ["IP:127.0.0.1", "DNS:localhost"]
-    if lan_ip and lan_ip not in ("0.0.0.0", "::", "127.0.0.1"):
+def _collect_san_lists(
+    lan_ip: str, extra_dns_names: Sequence[str] = ()
+) -> tuple[list[ipaddress.IPv4Address | ipaddress.IPv6Address], list[str]]:
+    ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    dns_names: list[str] = []
+
+    def _add_ip(raw: str) -> None:
         try:
-            addr = ipaddress.ip_address(lan_ip)
-            entries.insert(0, f"IP:{addr}")
+            addr = ipaddress.ip_address(raw)
         except ValueError:
-            if all(c.isalnum() or c in ".-" for c in lan_ip):
-                entries.insert(0, f"DNS:{lan_ip}")
+            return
+        if addr not in ips:
+            ips.append(addr)
+
+    def _add_dns(raw: str) -> None:
+        clean = raw.strip().rstrip(".")
+        if clean and all(c.isalnum() or c in ".-" for c in clean) and clean not in dns_names:
+            dns_names.append(clean)
+
+    if lan_ip and lan_ip not in ("0.0.0.0", "::", "127.0.0.1", "::1"):
+        try:
+            _add_ip(str(ipaddress.ip_address(lan_ip)))
+        except ValueError:
+            _add_dns(lan_ip)
+    _add_ip("127.0.0.1")
+    _add_ip("::1")
+    _add_dns("localhost")
+    for name in extra_dns_names:
+        _add_dns(name)
+    return ips, dns_names
+
+
+def _san_entries(lan_ip: str, extra_dns_names: Sequence[str] = ()) -> str:
+    ips, dns_names = _collect_san_lists(lan_ip, extra_dns_names)
+    entries = [f"IP:{addr}" for addr in ips] + [f"DNS:{name}" for name in dns_names]
     return ",".join(entries)
+
+
+def _generate_self_signed_with_cryptography(
+    cert_path: Path,
+    key_path: Path,
+    lan_ip: str,
+    extra_dns_names: Sequence[str] = (),
+) -> None:
+    """Generate an ephemeral P-256 self-signed X.509 v3 cert in-process via ``cryptography``."""
+    try:
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+    except ImportError as exc:
+        raise TlsError(
+            "Automatic --tls requires 'openssl' in PATH or the 'cryptography' Python package "
+            '(install with: pip install "slider[tls]" or supply --tls-cert and --tls-key).'
+        ) from exc
+
+    ips, dns_names = _collect_san_lists(lan_ip, extra_dns_names)
+    san_items: list[x509.GeneralName] = [
+        *(x509.IPAddress(addr) for addr in ips),
+        *(x509.DNSName(name) for name in dns_names),
+    ]
+    now = datetime.now(UTC)
+    key = ec.generate_private_key(ec.SECP256R1())
+    subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Slider LAN")])
+    builder = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(issuer)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=5))
+        .not_valid_after(now + timedelta(days=7))
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=True,
+                content_commitment=False,
+                key_encipherment=True,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=False,
+                crl_sign=False,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        )
+        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+        .add_extension(x509.SubjectAlternativeName(san_items), critical=False)
+    )
+    cert = builder.sign(private_key=key, algorithm=hashes.SHA256())
+    cert_pem = cert.public_bytes(serialization.Encoding.PEM)
+    key_pem = key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    cert_path.write_bytes(cert_pem)
+    key_path.write_bytes(key_pem)
+    with contextlib.suppress(OSError):
+        os.chmod(key_path, 0o600)
+
+
+def _generate_self_signed_with_openssl(
+    openssl_bin: str,
+    cert_path: Path,
+    key_path: Path,
+    lan_ip: str,
+    extra_dns_names: Sequence[str],
+    run: Callable[..., subprocess.CompletedProcess[bytes]],
+) -> None:
+    san = _san_entries(lan_ip, extra_dns_names)
+    res = run(
+        [
+            openssl_bin,
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-keyout",
+            str(key_path),
+            "-out",
+            str(cert_path),
+            "-days",
+            "7",
+            "-subj",
+            "/CN=Slider LAN",
+            "-addext",
+            f"subjectAltName={san}",
+            "-addext",
+            "basicConstraints=critical,CA:FALSE",
+            "-addext",
+            "keyUsage=critical,digitalSignature,keyEncipherment",
+            "-addext",
+            "extendedKeyUsage=serverAuth",
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=10.0,
+        check=False,
+    )
+    if res.returncode != 0 or not cert_path.is_file() or not key_path.is_file():
+        err = (res.stderr or b"").decode(errors="replace").strip()
+        raise TlsError(f"openssl failed to generate self-signed certificate: {err or res.returncode}")
+    with contextlib.suppress(OSError):
+        os.chmod(key_path, 0o600)
 
 
 def prepare_tls_config(
@@ -93,6 +250,7 @@ def prepare_tls_config(
     tls_cert: str | None = None,
     tls_key: str | None = None,
     lan_ip: str = "127.0.0.1",
+    extra_dns_names: Sequence[str] = (),
     which: Callable[[str], str | None] = shutil.which,
     run: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
 ) -> TlsConfig | None:
@@ -112,6 +270,7 @@ def prepare_tls_config(
             key_path=key_path,
             is_self_signed=False,
             sha256_fingerprint=fp,
+            tls_backend="custom",
         )
         cfg.create_ssl_context()
         logger.info("TLS enabled (custom PEM) SHA-256=%s", fp)
@@ -121,60 +280,40 @@ def prepare_tls_config(
         return None
 
     openssl_bin = which("openssl")
-    if not openssl_bin:
-        raise TlsError(
-            "Automatic --tls requires 'openssl' in PATH (or supply --tls-cert and --tls-key)."
-        )
-
     temp_dir = tempfile.TemporaryDirectory(prefix="slider_tls_")
     try:
         cert_path = Path(temp_dir.name) / "cert.pem"
         key_path = Path(temp_dir.name) / "key.pem"
-        san = _san_entries(lan_ip)
-        res = run(
-            [
-                openssl_bin,
-                "req",
-                "-x509",
-                "-newkey",
-                "ec",
-                "-pkeyopt",
-                "ec_paramgen_curve:prime256v1",
-                "-nodes",
-                "-keyout",
-                str(key_path),
-                "-out",
-                str(cert_path),
-                "-days",
-                "7",
-                "-subj",
-                "/CN=Slider LAN",
-                "-addext",
-                f"subjectAltName={san}",
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=10.0,
-            check=False,
-        )
-        if res.returncode != 0 or not cert_path.is_file() or not key_path.is_file():
-            err = (res.stderr or b"").decode(errors="replace").strip()
-            raise TlsError(
-                f"openssl failed to generate self-signed certificate: {err or res.returncode}"
-            )
-        with contextlib.suppress(OSError):
-            os.chmod(key_path, 0o600)
+        backend_used = "openssl"
+        if openssl_bin:
+            try:
+                _generate_self_signed_with_openssl(
+                    openssl_bin, cert_path, key_path, lan_ip, extra_dns_names, run
+                )
+            except (TlsError, OSError, subprocess.SubprocessError) as exc:
+                if has_cryptography_backend():
+                    logger.debug(
+                        "openssl cert generation failed (%s); falling back to cryptography", exc
+                    )
+                    _generate_self_signed_with_cryptography(cert_path, key_path, lan_ip, extra_dns_names)
+                    backend_used = "cryptography"
+                else:
+                    raise
+        else:
+            _generate_self_signed_with_cryptography(cert_path, key_path, lan_ip, extra_dns_names)
+            backend_used = "cryptography"
+
         fp = compute_pem_sha256(cert_path)
         cfg = TlsConfig(
             cert_path=cert_path,
             key_path=key_path,
             is_self_signed=True,
             sha256_fingerprint=fp,
+            tls_backend=backend_used,
             _temp_dir=temp_dir,
         )
         cfg.create_ssl_context()
-        logger.info("TLS enabled (ephemeral self-signed) SHA-256=%s", fp)
+        logger.info("TLS enabled (ephemeral self-signed via %s) SHA-256=%s", backend_used, fp)
         return cfg
     except Exception:
         temp_dir.cleanup()

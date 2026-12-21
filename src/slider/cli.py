@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import contextlib
 import logging
 import os
@@ -33,7 +33,7 @@ from .session_file import (
     resolve_loopback_connect_host,
     write_session_file,
 )
-from .tls import TlsConfig, TlsError, prepare_tls_config
+from .tls import TlsConfig, TlsError, format_windows_trust_instructions, prepare_tls_config
 from .tray import run_server_with_tray
 from .trust_store import TrustStore
 from .tui import DirectStateSource, run_tui_loop
@@ -297,17 +297,90 @@ def _configure_optional_tls(
 ) -> TlsConfig | None:
     if not (config.tls or config.tls_cert):
         return None
+    extra_dns: tuple[str, ...] = (
+        (f"{config.mdns_name}.local",) if (config.enable_mdns and config.mdns_name) else ()
+    )
     tls_session = prepare_tls_config(
         tls_enabled=config.tls,
         tls_cert=config.tls_cert,
         tls_key=config.tls_key,
         lan_ip=display_ip,
+        extra_dns_names=extra_dns,
     )
     if tls_session is not None:
         server.ssl_context = tls_session.create_ssl_context()
         server.is_tls = True
         server.state.tls_sha256 = tls_session.sha256_fingerprint
     return tls_session
+
+
+def _register_win32_console_ctrl_handler(on_close: Callable[[], None]) -> Any:
+    """Register a Win32 ``SetConsoleCtrlHandler`` callback for console close/logoff/shutdown."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handler_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+        kernel32.SetConsoleCtrlHandler.argtypes = (handler_type, wintypes.BOOL)
+        kernel32.SetConsoleCtrlHandler.restype = wintypes.BOOL
+
+        def _ctrl_handler(ctrl_type: int) -> int:
+            # 1=CTRL_BREAK_EVENT, 2=CTRL_CLOSE_EVENT, 5=CTRL_LOGOFF_EVENT, 6=CTRL_SHUTDOWN_EVENT
+            if ctrl_type in (1, 2, 5, 6):
+                with contextlib.suppress(Exception):
+                    on_close()
+                return 1
+            return 0
+
+        callback = handler_type(_ctrl_handler)
+        if kernel32.SetConsoleCtrlHandler(callback, True):
+            return (kernel32, callback)
+    except Exception:
+        logger.debug("Could not register Win32 console control handler", exc_info=True)
+    return None
+
+
+def _unregister_win32_console_ctrl_handler(handle: Any) -> None:
+    if not handle or sys.platform != "win32":
+        return
+    with contextlib.suppress(Exception):
+        kernel32, callback = handle
+        kernel32.SetConsoleCtrlHandler(callback, False)
+
+
+def _install_stop_signals(on_close: Callable[[], None]) -> tuple[Any, Any, Any]:
+    """Install SIGTERM/SIGHUP and Win32 console-close handlers; return handles to restore."""
+
+    def _handle_stop_signal(signum: int, frame: object) -> None:
+        sig_name = (
+            signal.Signals(signum).name if signum in signal.Signals._value2member_map_ else str(signum)
+        )
+        logger.info("Received %s; shutting down", sig_name)
+        raise KeyboardInterrupt
+
+    try:
+        previous_sigterm: Any = signal.signal(signal.SIGTERM, _handle_stop_signal)
+    except ValueError:
+        previous_sigterm = None
+    previous_sighup: Any = None
+    if hasattr(signal, "SIGHUP"):
+        with contextlib.suppress(ValueError, OSError):
+            previous_sighup = signal.signal(signal.SIGHUP, _handle_stop_signal)
+    win32_handle = _register_win32_console_ctrl_handler(on_close)
+    return previous_sigterm, previous_sighup, win32_handle
+
+
+def _restore_stop_signals(previous_sigterm: Any, previous_sighup: Any, win32_handle: Any) -> None:
+    _unregister_win32_console_ctrl_handler(win32_handle)
+    if previous_sighup is not None and hasattr(signal, "SIGHUP"):
+        with contextlib.suppress(ValueError, OSError):
+            signal.signal(signal.SIGHUP, previous_sighup)
+    if previous_sigterm is not None:
+        with contextlib.suppress(ValueError):
+            signal.signal(signal.SIGTERM, previous_sigterm)
 
 
 def _main_with_parsed_args(
@@ -428,14 +501,32 @@ def _main_with_parsed_args(
 
     server.state.on_shutdown_requested = _shutdown_server_async
 
-    def _handle_sigterm(signum: int, frame: object) -> None:
-        logger.info("Received SIGTERM; shutting down")
-        raise KeyboardInterrupt
+    cleanup_lock = threading.Lock()
+    cleaned_up = False
+    previous_sigterm: Any = None
+    previous_sighup: Any = None
+    win32_ctrl_handle: Any = None
 
-    try:
-        previous_sigterm: Any = signal.signal(signal.SIGTERM, _handle_sigterm)
-    except ValueError:
-        previous_sigterm = None
+    def _cleanup_once() -> None:
+        nonlocal cleaned_up
+        with cleanup_lock:
+            if cleaned_up:
+                return
+            cleaned_up = True
+        _restore_stop_signals(previous_sigterm, previous_sighup, win32_ctrl_handle)
+        _cleanup_server_resources(
+            previous_sigterm=None,
+            pid=pid,
+            server=server,
+            backend=backend,
+            tls_session=tls_session,
+            fw_session=fw_session,
+            hotspot_session=hotspot_session,
+            mdns_session=mdns_session,
+            actual_port=actual_port,
+        )
+
+    previous_sigterm, previous_sighup, win32_ctrl_handle = _install_stop_signals(_cleanup_once)
     try:
         hotspot_session, hs_ssid, hs_password, display_ip, fw_iface = _setup_optional_hotspot(
             args, server, use_tui=use_tui, display_ip=display_ip
@@ -493,17 +584,7 @@ def _main_with_parsed_args(
     except KeyboardInterrupt:
         print("\nShutting down Slider...")
     finally:
-        _cleanup_server_resources(
-            previous_sigterm=previous_sigterm,
-            pid=pid,
-            server=server,
-            backend=backend,
-            tls_session=tls_session,
-            fw_session=fw_session,
-            hotspot_session=hotspot_session,
-            mdns_session=mdns_session,
-            actual_port=actual_port,
-        )
+        _cleanup_once()
     return 0
 
 
@@ -606,8 +687,14 @@ def _print_plain_banner(
     else:
         print(f"Admin Console: {url}admin (automatic: host + first connected device)")
     if tls_session is not None:
-        cert_kind = "ephemeral self-signed" if tls_session.is_self_signed else "custom PEM"
+        cert_kind = (
+            f"ephemeral self-signed via {tls_session.tls_backend}"
+            if tls_session.is_self_signed
+            else "custom PEM"
+        )
         print(f"TLS ({cert_kind}): SHA-256 {tls_session.sha256_fingerprint}")
+        if tls_session.is_self_signed and sys.platform == "win32":
+            print(format_windows_trust_instructions(tls_session.cert_path))
 
     if not no_qr:
         qr = render_terminal_qr(url)

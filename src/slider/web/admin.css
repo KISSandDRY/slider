@@ -188,6 +188,7 @@
 .admin-v {
   font-size: 0.82rem;
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;

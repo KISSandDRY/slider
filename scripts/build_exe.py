@@ -202,6 +202,16 @@ def build_pyinstaller_args(
         if find_spec("pystray") is not None:
             hidden_imports.append("pystray")
             args.extend(["--collect-submodules", "pystray"])
+        if find_spec("cryptography") is not None:
+            hidden_imports.extend(
+                [
+                    "cryptography.x509",
+                    "cryptography.hazmat.primitives.asymmetric.ec",
+                    "cryptography.hazmat.primitives.hashes",
+                    "cryptography.hazmat.primitives.serialization",
+                ]
+            )
+            args.extend(["--collect-submodules", "cryptography"])
 
     for mod in hidden_imports:
         args.extend(["--hidden-import", mod])
@@ -262,13 +272,18 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     missing_optional = [
         pkg
-        for pkg, mod in (("qrcode", "qrcode"), ("pillow", "PIL"), ("pystray", "pystray"))
+        for pkg, mod in (
+            ("qrcode", "qrcode"),
+            ("pillow", "PIL"),
+            ("pystray", "pystray"),
+            ("cryptography", "cryptography"),
+        )
         if not args.minimal and importlib.util.find_spec(mod) is None
     ]
     if missing_optional:
         print(
             f"[BUILD] Note: optional packages not installed ({', '.join(missing_optional)}). "
-            'Run `pip install -e ".[qr,preview,tray]" --group build` to bundle them too.',
+            'Run `pip install -e ".[qr,preview,tray,tls]" --group build` to bundle them too.',
             flush=True,
         )
 

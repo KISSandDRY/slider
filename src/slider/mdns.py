@@ -282,6 +282,7 @@ class MdnsResponder:
         self._stop_event = threading.Event()
         self._threads: list[threading.Thread] = []
         self._active = False
+        self._stop_lock = threading.Lock()
         self._rate_lock = threading.Lock()
         self._last_mcast_reply_at = 0.0
         self._unicast_window: dict[str, tuple[float, int]] = {}
@@ -537,18 +538,25 @@ class MdnsResponder:
 
     def stop(self) -> None:
         """Send TTL=0 mDNS goodbye packets, stop Avahi helper, join threads, and close sockets."""
-        was_active = self._active
-        self._active = False
-        self._stop_event.set()
-        threads = list(self._threads)
-        self._threads.clear()
+        with self._stop_lock:
+            was_active = self._active
+            self._active = False
+            self._stop_event.set()
+            threads = list(self._threads)
+            self._threads.clear()
+            sock_v4 = self._sock
+            sock_v6 = self._sock_v6
+            self._sock = None
+            self._sock_v6 = None
+            proc = self._avahi_proc
+            self._avahi_proc = None
         for thread in threads:
             if thread.is_alive():
                 thread.join(timeout=1.5)
         goodbye = self.build_announcement(ttl=0) if was_active else b""
         for sock, dest in (
-            (self._sock, (MDNS_GROUP, MDNS_PORT)),
-            (self._sock_v6, (MDNS_GROUP_V6, MDNS_PORT)),
+            (sock_v4, (MDNS_GROUP, MDNS_PORT)),
+            (sock_v6, (MDNS_GROUP_V6, MDNS_PORT)),
         ):
             if sock is None:
                 continue
@@ -557,10 +565,6 @@ class MdnsResponder:
                     sock.sendto(goodbye, dest)
             with contextlib.suppress(OSError):
                 sock.close()
-        self._sock = None
-        self._sock_v6 = None
-        proc = self._avahi_proc
-        self._avahi_proc = None
         if proc is not None:
             with contextlib.suppress(OSError):
                 proc.terminate()

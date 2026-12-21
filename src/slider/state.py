@@ -156,6 +156,8 @@ class ServerState:
     log_buffer: LogBufferHandler = field(default_factory=LogBufferHandler)
     _input_lock: threading.Lock = field(default_factory=threading.Lock)
     _mode_lock: threading.Lock = field(default_factory=threading.Lock)
+    _close_lock: threading.Lock = field(default_factory=threading.Lock)
+    _closed: bool = field(default=False, init=False)
     _stop_event: threading.Event = field(default_factory=threading.Event)
     _mode_snapshot: _ModeSnapshot = field(init=False)
     _token_filter: TokenRedactingFilter = field(init=False)
@@ -375,7 +377,11 @@ class ServerState:
         )
 
     def close(self) -> None:
-        """Stop background watcher/timers, wake SSE subscribers, and free caches."""
+        """Stop background watcher/timers, wake SSE subscribers, and free caches (idempotent)."""
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
         self._stop_event.set()
         self.watcher.close()
         logging.getLogger("slider").removeHandler(self.log_buffer)
@@ -486,15 +492,22 @@ class ServerState:
     ) -> float:
         self._ensure_not_stopping()
         start = time.perf_counter()
-        with self._input_lock:
-            self.backend.press_keys(action.keys)
+        snap = self._mode_snapshot
+        win: WindowInfo | None = None
+        suppressed = False
+        if snap.presentation_hud and self.presentation is not None:
+            win = self.window_inspector.get_active_window()
+            suppressed = self.presentation.should_suppress_boundary_key(action.id, win)
+        if not suppressed:
+            with self._input_lock:
+                self.backend.press_keys(action.keys)
         elapsed_ms = (time.perf_counter() - start) * 1000.0
 
         identity = self.client_resolver.observe(client_ip, user_agent=user_agent, action_id=action.id)
         slide_tag = ""
-        snap = self._mode_snapshot
         if snap.presentation_hud and self.presentation is not None:
-            win = self.window_inspector.get_active_window()
+            if win is None:
+                win = self.window_inspector.get_active_window()
             is_presenting = self.presentation.is_active_presentation(win)
             if is_presenting and self.presentation.should_track_action(win):
                 cur = self.presentation.apply_action(action.id)
@@ -504,12 +517,17 @@ class ServerState:
                 if action.id in ("blank", "exit") and is_presenting:
                     self.presentation.apply_action(action.id)
                 slide_tag = " [outside presentation]"
+            if suppressed:
+                slide_tag += " [boundary-guard]"
             use_deck_thumb = is_presenting and self.presentation.matches_active_window(win)
-            should_inv = not self.presentation.is_blacked and self.watcher.should_invalidate_preview(
-                win, use_deck_thumb=use_deck_thumb
+            should_inv = (
+                not suppressed
+                and not self.presentation.is_blacked
+                and self.watcher.should_invalidate_preview(win, use_deck_thumb=use_deck_thumb)
             )
             should_verify = (
-                is_presenting
+                not suppressed
+                and is_presenting
                 and action.id not in ("blank", "exit")
                 and self.can_visual_sync(win, require_match=False)
             )
@@ -527,6 +545,44 @@ class ServerState:
             "+".join(action.keys),
             identity.format_log_tag(),
             slide_tag,
+            elapsed_ms,
+        )
+        return elapsed_ms
+
+    def trigger_media_action(
+        self,
+        media_action: str,
+        *,
+        client_ip: str = "unknown",
+        user_agent: str = "",
+    ) -> float:
+        """Dispatch an explicit multimedia control (play/pause, seek, volume, mute)."""
+        self._ensure_not_stopping()
+        key_map: dict[str, tuple[str, ...]] = {
+            "play_pause": ("media_play_pause",),
+            "seek_back": ("media_prev",),
+            "seek_fwd": ("media_next",),
+            "vol_down": ("volume_down",),
+            "vol_up": ("volume_up",),
+            "mute": ("mute",),
+        }
+        keys = key_map.get(media_action)
+        if keys is None:
+            raise ValueError(f"Unknown media action: {media_action!r}")
+        start = time.perf_counter()
+        with self._input_lock:
+            self.backend.press_keys(keys)
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        if self.presentation is not None:
+            self.presentation.note_media_action(media_action)
+        identity = self.client_resolver.observe(
+            client_ip, user_agent=user_agent, action_id=f"media:{media_action}"
+        )
+        logger.info(
+            "Media action %r (%s) triggered by %s in %.1f ms",
+            media_action,
+            "+".join(keys),
+            identity.format_log_tag(),
             elapsed_ms,
         )
         return elapsed_ms
@@ -1094,6 +1150,7 @@ class ServerState:
         if snap.presentation_hud and self.presentation is not None:
             payload["presentation"] = self.presentation.admin_summary(
                 preview_version=self.preview_cache.version if self.preview_cache else 0,
+                window=window,
             )
         if self.overlay is not None:
             payload["overlay"] = self.overlay.status_dict()
