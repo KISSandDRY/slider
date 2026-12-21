@@ -70,7 +70,9 @@ class ServerAuthTests(ServerTestBase):
 
         for endpoint, body, expected_status in (
             ("clients/mute", {"ip": "198.51.100.6", "muted": True}, 200),
-            ("clients/kick", {"ip": "198.51.100.6"}, 404),
+            ("clients/viewer", {"ip": "198.51.100.6", "viewer": True}, 200),
+            ("clients/viewer", {"ip": "198.51.100.6", "viewer": False}, 200),
+            ("clients/kick", {"ip": "198.51.100.6"}, 200),
             ("clients/ban", {"ip": "198.51.100.6", "banned": True}, 200),
             ("clients/ban", {"ip": "198.51.100.6", "banned": False}, 200),
             ("transfer", {"ip": "198.51.100.6"}, 200),

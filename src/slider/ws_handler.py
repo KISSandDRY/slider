@@ -60,6 +60,7 @@ def _dispatch_ws_annotation(
     kind: object,
     msg: dict[str, Any],
     client_ip: str,
+    cookie_header: str,
     send_json: Callable[[dict[str, Any]], None],
 ) -> bool:
     """Handle visual laser (``lz``) and stroke annotation (``an``) WS frames."""
@@ -74,9 +75,11 @@ def _dispatch_ws_annotation(
             )
             return True
         if kind == "an":
-            state.handle_annotation_action(msg, client_ip=client_ip, need_snapshot=False)
+            state.handle_annotation_action(
+                msg, client_ip=client_ip, cookie_header=cookie_header, need_snapshot=False
+            )
             return True
-    except ValueError as exc:
+    except (ValueError, PermissionError) as exc:
         send_json({"t": "err", "error": str(exc)})
         return True
     return False
@@ -134,10 +137,12 @@ def dispatch_ws_message(
     client_ip: str,
     user_agent: str,
     send_json: Callable[[dict[str, Any]], None],
+    *,
+    cookie_header: str = "",
 ) -> None:
     """Dispatch a single decoded WebSocket JSON message to ``ServerState``."""
     kind = msg.get("t")
-    if _dispatch_ws_annotation(state, kind, msg, client_ip, send_json):
+    if _dispatch_ws_annotation(state, kind, msg, client_ip, cookie_header, send_json):
         return
     try:
         if _dispatch_ws_mouse(state, kind, msg, client_ip, user_agent):
@@ -230,15 +235,26 @@ def _process_ws_text_payload(
             sanitize_terminal_text(str(kind or "")),
             len(payload),
         )
-    if kind in ("m", "s", "c", "md", "mu", "z", "zp", "kt", "kk", "an", "lz") and state.is_client_muted(
-        client_ip, cookie_header
-    ):
+    if kind in (
+        "m",
+        "s",
+        "c",
+        "md",
+        "mu",
+        "z",
+        "zp",
+        "kt",
+        "kk",
+        "an",
+        "lz",
+        "med",
+    ) and state.is_client_muted(client_ip, cookie_header):
         now = time.monotonic()
-        if now - last_mute_warn > 2.0 or kind in ("c", "md", "z", "kt", "kk", "an"):
+        if now - last_mute_warn > 2.0 or kind in ("c", "md", "z", "kt", "kk", "an", "med"):
             last_mute_warn = now
             send_json({"t": "err", "error": "Input muted by admin"})
         return last_mute_warn
-    dispatch_ws_message(state, msg, client_ip, user_agent, send_json)
+    dispatch_ws_message(state, msg, client_ip, user_agent, send_json, cookie_header=cookie_header)
     return last_mute_warn
 
 

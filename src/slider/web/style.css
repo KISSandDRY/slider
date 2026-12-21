@@ -637,6 +637,15 @@ body.is-client-muted .pointer-panel {
   opacity: 0.55;
 }
 
+body.is-viewer-role .controls,
+body.is-viewer-role .pointer-panel,
+body.is-viewer-role .stage-notes-panel,
+body.is-viewer-role #drawer-tab-notes,
+body.is-viewer-role #drawer-pane-notes,
+body.is-viewer-role .jump-bar {
+  display: none !important;
+}
+
 @media (pointer: coarse) {
   .kbd-chip {
     min-height: 44px;

@@ -325,11 +325,21 @@ def _post_qa_admin(handler: RemoteRequestHandler, sub_action: str) -> None:
             result_key="qa",
         )
         return
+    if sub_action == "moderation":
+        _post_bool_or_str_setting(
+            handler,
+            field="enabled",
+            field_type=bool,
+            error_hint='Expected JSON {"enabled": bool}',
+            apply_fn=lambda v: state.set_qa_moderation(bool(v)),
+            result_key="qa",
+        )
+        return
     if sub_action == "update":
         body = _parse_json_fields(
             handler,
             {"id": str, "action": str},
-            error_hint='Expected JSON {"id": str, "action": "star|unstar|answer|reopen|dismiss"}',
+            error_hint='Expected JSON {"id": str, "action": "approve|decline|star|unstar|answer|reopen|dismiss"}',
         )
         if body is None:
             return
@@ -393,17 +403,57 @@ _PUBLIC_ADMIN_POST: dict[tuple[str, ...], Callable[[RemoteRequestHandler, str], 
 }
 
 
-def handle_admin_post(handler: RemoteRequestHandler, tail: list[str], client_ip: str) -> None:
-    """Handle ``/api/admin/*`` POST endpoints."""
-    key = tuple(tail)
-    public_handler = _PUBLIC_ADMIN_POST.get(key)
-    if public_handler is not None:
-        public_handler(handler, client_ip)
+def _post_clients_admin(handler: RemoteRequestHandler, sub_action: str) -> None:
+    state = handler.server.state
+    if sub_action == "mute-all":
+        _post_bool_or_str_setting(
+            handler,
+            field="muted",
+            field_type=bool,
+            error_hint='Expected JSON {"muted": bool}',
+            apply_fn=lambda v: state.set_all_clients_muted(bool(v)),
+        )
         return
-
-    if not handler._require_admin():
+    if sub_action in ("ban", "mute"):
+        _post_client_flag(handler, sub_action)
         return
+    if sub_action == "viewer":
+        body = _parse_json_fields(
+            handler,
+            {"ip": str, "viewer": bool},
+            error_hint='Expected JSON {"ip": str, "viewer": bool}',
+        )
+        if body is not None:
+            target_ip = str(body["ip"])
+            is_viewer = bool(body["viewer"])
+            _send_admin_mutation(handler, lambda: state.set_client_viewer(target_ip, is_viewer))
+        return
+    if sub_action == "kick":
+        body = _parse_json_fields(handler, {"ip": str}, error_hint='Expected JSON {"ip": str}')
+        if body is not None:
+            target_ip = str(body["ip"])
+            _send_admin_mutation(handler, lambda: state.kick_client(target_ip))
+        return
+    handler._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Unknown admin client endpoint"})
 
+
+def _post_annotations_clear_client(handler: RemoteRequestHandler, _client_ip: str) -> None:
+    body = handler._read_json_body()
+    if body is None:
+        handler._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON payload"})
+        return
+    clear_all = bool(body.get("all", False))
+    target_ip = str(body.get("ip") or "")
+    state = handler.server.state
+    _send_admin_mutation(
+        handler,
+        lambda: {"removed": state.clear_client_annotations(target_ip, clear_all=clear_all)},
+    )
+
+
+def _post_simple_admin_route(
+    handler: RemoteRequestHandler, key: tuple[str, ...], client_ip: str
+) -> bool:
     state = handler.server.state
     if key == ("logs", "clear"):
         handler._send_json(HTTPStatus.OK, {"ok": True, "cleared": state.log_buffer.clear()})
@@ -429,9 +479,27 @@ def handle_admin_post(handler: RemoteRequestHandler, tail: list[str], client_ip:
             handler,
             field="policy",
             field_type=str,
-            error_hint='Expected JSON {"policy": "allow|muted|reject"}',
+            error_hint='Expected JSON {"policy": "allow|viewer|muted|reject"}',
             apply_fn=lambda v: state.set_join_policy(str(v)),
             result_key="join_policy",
+        )
+    elif key == ("auto-viewer",):
+        _post_bool_or_str_setting(
+            handler,
+            field="enabled",
+            field_type=bool,
+            error_hint='Expected JSON {"enabled": bool}',
+            apply_fn=lambda v: state.set_auto_viewer(bool(v)),
+            result_key="auto_viewer_on_connect",
+        )
+    elif key == ("paint", "toggle"):
+        _post_bool_or_str_setting(
+            handler,
+            field="enabled",
+            field_type=bool,
+            error_hint='Expected JSON {"enabled": bool}',
+            apply_fn=lambda v: state.set_client_paint_enabled(bool(v)),
+            result_key="client_paint_enabled",
         )
     elif key == ("mode",):
         _post_bool_or_str_setting(
@@ -442,6 +510,27 @@ def handle_admin_post(handler: RemoteRequestHandler, tail: list[str], client_ip:
             apply_fn=lambda v: state.set_mode(str(v)),
             result_key="mode",
         )
+    else:
+        return False
+    return True
+
+
+def handle_admin_post(handler: RemoteRequestHandler, tail: list[str], client_ip: str) -> None:
+    """Handle ``/api/admin/*`` POST endpoints."""
+    key = tuple(tail)
+    public_handler = _PUBLIC_ADMIN_POST.get(key)
+    if public_handler is not None:
+        public_handler(handler, client_ip)
+        return
+
+    if not handler._require_admin():
+        return
+
+    if _post_simple_admin_route(handler, key, client_ip):
+        return
+    state = handler.server.state
+    if key == ("annotations", "clear-client"):
+        _post_annotations_clear_client(handler, client_ip)
     elif key == ("trust",):
         _post_trust(handler, client_ip)
     elif key == ("transfer", "request"):
@@ -458,16 +547,8 @@ def handle_admin_post(handler: RemoteRequestHandler, tail: list[str], client_ip:
         handler._send_json(HTTPStatus.OK, {"ok": True, "state": state.get_admin_snapshot()})
     elif key == ("transfer",):
         _post_transfer_direct(handler, client_ip)
-    elif key == ("clients", "mute-all"):
-        _post_bool_or_str_setting(
-            handler,
-            field="muted",
-            field_type=bool,
-            error_hint='Expected JSON {"muted": bool}',
-            apply_fn=lambda v: state.set_all_clients_muted(bool(v)),
-        )
-    elif key in (("clients", "ban"), ("clients", "mute")):
-        _post_client_flag(handler, key[1])
+    elif len(key) == 2 and key[0] == "clients":
+        _post_clients_admin(handler, key[1])
     elif len(key) == 2 and key[0] == "qa":
         _post_qa_admin(handler, key[1])
     elif key == ("rehearsal",):

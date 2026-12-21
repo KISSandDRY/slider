@@ -51,6 +51,10 @@ class ClientAccessManager:
         self._ip_lock = threading.Lock()
         self.authorized_ip: str | None = initial_authorized_ip
         self.join_policy: str = config.join_policy
+        self.auto_viewer_on_connect: bool = bool(
+            config.auto_viewer_on_connect or config.join_policy == "viewer"
+        )
+        self.max_clients: int = int(config.max_clients)
         self.clients_muted: bool = False
         self._admitted_ips: OrderedDict[str, None] = OrderedDict()
         self._client_cookies: OrderedDict[str, str] = OrderedDict()
@@ -63,6 +67,7 @@ class ClientAccessManager:
         self._banned_ips: set[str] = set()
         self._muted_ips: set[str] = set()
         self._unmuted_ips: set[str] = set()
+        self._viewer_ips: set[str] = set()
 
     @property
     def trust_store(self) -> TrustStore | None:
@@ -182,6 +187,8 @@ class ClientAccessManager:
             self._muted_ips.add(client_ip)
         if roamed_from_ip in self._unmuted_ips:
             self._unmuted_ips.add(client_ip)
+        if roamed_from_ip in self._viewer_ips:
+            self._viewer_ips.add(client_ip)
 
         migrated_lock = False
         if matches_auth_cookie or matches_auth_mac or self.authorized_ip == roamed_from_ip:
@@ -224,6 +231,34 @@ class ClientAccessManager:
             self._admin_client_cookie = bound_tok
             if candidate_mac:
                 self._admin_mac = candidate_mac
+
+    def _apply_new_client_policy_locked(
+        self, client_ip: str, *, newly_locked: bool
+    ) -> tuple[bool, bool]:
+        """Enforce max_clients and join_policy for new non-trusted remote clients."""
+        if self.max_clients > 0:
+            active_remote = sum(
+                1
+                for ip in self._admitted_ips
+                if not self._is_local_host(ip) and ip not in self._banned_ips
+            )
+            if active_remote >= self.max_clients:
+                if newly_locked:
+                    self.authorized_ip = None
+                return False, False
+        if self.join_policy == "reject":
+            if newly_locked:
+                self.authorized_ip = None
+            return False, False
+        if self.join_policy == "viewer" or self.auto_viewer_on_connect:
+            self._viewer_ips.add(client_ip)
+            self._unmuted_ips.discard(client_ip)
+            return True, True
+        if self.join_policy == "muted":
+            self._muted_ips.add(client_ip)
+            self._unmuted_ips.discard(client_ip)
+            return True, True
+        return True, False
 
     def _admit_locked(
         self,
@@ -276,14 +311,11 @@ class ClientAccessManager:
         )
         muted_by_policy = False
         if not already_admitted and not is_host_client and not can_claim_first_admin and not trusted:
-            if self.join_policy == "reject":
-                if newly_locked:
-                    self.authorized_ip = None
+            ok, muted_by_policy = self._apply_new_client_policy_locked(
+                client_ip, newly_locked=newly_locked
+            )
+            if not ok:
                 return False, False, False, False, False, None, "", False, False
-            if self.join_policy == "muted":
-                self._muted_ips.add(client_ip)
-                self._unmuted_ips.discard(client_ip)
-                muted_by_policy = True
 
         self._admitted_ips[client_ip] = None
         self._admitted_ips.move_to_end(client_ip)
@@ -383,6 +415,7 @@ class ClientAccessManager:
                 return False
 
         if roamed_from_ip is not None:
+            self._client_resolver.transfer_display_name(roamed_from_ip, client_ip)
             self._presence.drop_ws_for_ip(roamed_from_ip)
             self._presence.drop_sse_for_ip(roamed_from_ip)
 
@@ -467,16 +500,87 @@ class ClientAccessManager:
             return True
         return self._admin_policy.is_admin_request(client_ip, cookie_header)
 
+    def is_client_viewer(self, client_ip: str, cookie_header: str = "") -> bool:
+        """Return True when *client_ip* is assigned the read-only Viewer role."""
+        if self._is_local_host(client_ip) or self.is_admin_request(client_ip, cookie_header):
+            return False
+        with self._ip_lock:
+            return client_ip in self._viewer_ips
+
+    def get_client_role(self, client_ip: str, cookie_header: str = "") -> str:
+        """Return ``'host'``, ``'admin'``, ``'viewer'``, or ``'client'``."""
+        if self._is_local_host(client_ip):
+            return "host"
+        if self.is_admin_request(client_ip, cookie_header):
+            return "admin"
+        with self._ip_lock:
+            if client_ip in self._viewer_ips:
+                return "viewer"
+        return "client"
+
     def is_client_muted(self, client_ip: str, cookie_header: str = "") -> bool:
         with self._ip_lock:
             individually_muted = client_ip in self._muted_ips
+            is_viewer = client_ip in self._viewer_ips
             all_muted = self.clients_muted
             explicitly_unmuted = client_ip in self._unmuted_ips
         if individually_muted:
             return True
+        if is_viewer:
+            return not self.is_admin_request(client_ip, cookie_header)
         if not all_muted or explicitly_unmuted:
             return False
         return not self.is_admin_request(client_ip, cookie_header)
+
+    def set_client_viewer(self, target_ip: str, is_viewer: bool) -> None:
+        """Toggle the read-only Viewer role for *target_ip*."""
+        ip = (
+            self._validate_target_client(target_ip, verb="set viewer role on")
+            if is_viewer
+            else target_ip.strip()
+        )
+        if not ip:
+            raise ValueError("Target client IP is required.")
+        with self._ip_lock:
+            if is_viewer:
+                self._viewer_ips.add(ip)
+                self._unmuted_ips.discard(ip)
+            else:
+                self._viewer_ips.discard(ip)
+        logger.info("Client %s role set to %s by admin", ip, "viewer" if is_viewer else "member")
+        self._on_notify()
+
+    def set_auto_viewer(self, enabled: bool) -> bool:
+        """Toggle automatic Viewer assignment for newly connected non-admin clients."""
+        with self._ip_lock:
+            self.auto_viewer_on_connect = bool(enabled)
+            if self.auto_viewer_on_connect and self.join_policy == "allow":
+                self.join_policy = "viewer"
+            elif not self.auto_viewer_on_connect and self.join_policy == "viewer":
+                self.join_policy = "allow"
+        logger.info("Auto-viewer on connect %s by admin", "enabled" if enabled else "disabled")
+        self._on_notify()
+        return bool(enabled)
+
+    def kick_client(self, target_ip: str) -> None:
+        """Disconnect *target_ip* and revoke its session without permanently banning it."""
+        ip = self._validate_target_client(target_ip, verb="kick")
+        with self._ip_lock:
+            self._admitted_ips.pop(ip, None)
+            self._viewer_ips.discard(ip)
+            self._muted_ips.discard(ip)
+            revoked_cookie = self._ip_to_cookie.pop(ip, None)
+            if revoked_cookie:
+                self._client_cookies.pop(revoked_cookie, None)
+            if self.authorized_ip == ip:
+                self.authorized_ip = None
+                self._authorized_client_cookie = None
+                self._authorized_mac = ""
+        self._presence.drop_ws_for_ip(ip)
+        self._presence.drop_sse_for_ip(ip)
+        self._admin_policy.cancel_transfer_for_ip(ip, reason="kicked")
+        logger.warning("Client %s kicked by admin", ip)
+        self._on_notify()
 
     def _validate_target_client(self, target_ip: str, *, verb: str) -> str:
         ip = target_ip.strip()
@@ -562,6 +666,7 @@ class ClientAccessManager:
             )
         with self._ip_lock:
             self.join_policy = cleaned
+            self.auto_viewer_on_connect = cleaned == "viewer"
         logger.info("Default client join policy set to %s by admin", cleaned)
         self._on_notify()
         return cleaned
@@ -649,6 +754,7 @@ class ClientAccessManager:
                     c_mac = str(item.get("mac") or "").lower()
                     if c_ip and (c_mac == norm_mac or (target_ip and c_ip == target_ip)):
                         self._muted_ips.discard(c_ip)
+                        self._viewer_ips.discard(c_ip)
                         self._unmuted_ips.add(c_ip)
             logger.info(
                 "Trusted MAC %s (%s) by admin", norm_mac, resolved_label or target_ip or "device"
@@ -671,12 +777,11 @@ class ClientAccessManager:
                     matching_ips.add(target_ip)
                 for c_ip in matching_ips:
                     self._unmuted_ips.discard(c_ip)
-                    if (
-                        self.join_policy == "muted"
-                        and not self._is_local_host(c_ip)
-                        and c_ip != current_admin
-                    ):
-                        self._muted_ips.add(c_ip)
+                    if not self._is_local_host(c_ip) and c_ip != current_admin:
+                        if self.join_policy == "muted":
+                            self._muted_ips.add(c_ip)
+                        elif self.join_policy == "viewer" or self.auto_viewer_on_connect:
+                            self._viewer_ips.add(c_ip)
             logger.info("Untrusted MAC %s by admin", norm_mac)
         self._on_notify()
 
@@ -699,6 +804,7 @@ class ClientAccessManager:
         target_mac = self._normalize_roam_mac(self._client_resolver.resolve_mac_quick(ip))
         with self._ip_lock, self._admin_policy._admin_lock:
             self._muted_ips.discard(ip)
+            self._viewer_ips.discard(ip)
             self._unmuted_ips.discard(ip)
             prev = self._admin_policy.admin_ip
             self._admin_policy.admin_ip = ip
@@ -709,7 +815,11 @@ class ClientAccessManager:
 
     def has_muted_clients(self) -> bool:
         with self._ip_lock:
-            return bool(self.clients_muted or self._muted_ips)
+            return bool(self.clients_muted or self._muted_ips or self._viewer_ips)
+
+    def snapshot_viewer_settings(self) -> tuple[set[str], bool, int]:
+        with self._ip_lock:
+            return set(self._viewer_ips), self.auto_viewer_on_connect, self.max_clients
 
     def snapshot_moderation(
         self,

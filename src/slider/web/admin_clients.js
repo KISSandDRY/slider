@@ -160,7 +160,17 @@ export function renderTrustedDevices({
 function formatClientMeta(client) {
   const macText = client.mac ? `MAC: ${client.mac}` : "MAC: unavailable";
   const actText = client.last_action ? `Last: ${client.last_action}` : "No actions yet";
-  return `${macText} • ${actText} • ${client.requests} reqs • ${client.last_seen_ago_s}s ago`;
+  const rateVal = Number(client.action_rate) || 0;
+  const strokeVal = Number(client.paint_strokes) || 0;
+  const parts = [macText, actText, `${client.requests} reqs`];
+  if (rateVal > 0) {
+    parts.push(`${rateVal}/min`);
+  }
+  if (strokeVal > 0) {
+    parts.push(`${strokeVal} ${strokeVal === 1 ? "stroke" : "strokes"}`);
+  }
+  parts.push(`${client.last_seen_ago_s}s ago`);
+  return parts.join(" • ");
 }
 
 function buildClientBadges(client) {
@@ -185,15 +195,22 @@ function buildClientBadges(client) {
     badges.appendChild(el("span", { className: "device-badge is-trusted", text: "Trusted" }));
   }
   if (client.role && client.role !== "client") {
+    const roleText =
+      client.role === "host" ? "Host" : client.role === "admin" ? "Admin" : "Viewer";
     badges.appendChild(
       el("span", {
         className: `device-badge role-${client.role}`,
-        text: client.role === "host" ? "Host" : "Admin",
+        text: roleText,
       })
     );
   }
-  if (client.muted) {
+  if (client.muted && client.role !== "viewer") {
     badges.appendChild(el("span", { className: "device-badge is-muted", text: "Muted" }));
+  }
+  if ((Number(client.action_rate) || 0) >= 30) {
+    badges.appendChild(
+      el("span", { className: "device-badge is-warn", text: `${client.action_rate}/m` })
+    );
   }
   if (client.banned) {
     badges.appendChild(el("span", { className: "device-badge is-banned", text: "Banned" }));
@@ -202,7 +219,17 @@ function buildClientBadges(client) {
   return badges;
 }
 
-function buildClientCard(client, { pendingTransferState, adminMode, trustStoreEnabled, postAdmin }) {
+function buildClientCard(
+  client,
+  { pendingTransferState, adminMode, trustStoreEnabled, postAdmin, confirmAction }
+) {
+  const primaryLabel = client.display_name
+    ? `${client.display_name} (${client.ip})`
+    : client.hostname
+      ? `${client.hostname} (${client.ip})`
+      : client.ip;
+  const isManageable = client.role === "client" || client.role === "viewer";
+  const strokeCount = Number(client.paint_strokes) || 0;
   const card = el(
     "div",
     {
@@ -214,7 +241,8 @@ function buildClientCard(client, { pendingTransferState, adminMode, trustStoreEn
       { className: "device-row" },
       el("span", {
         className: "device-ip",
-        text: client.hostname ? `${client.hostname} (${client.ip})` : client.ip,
+        text: primaryLabel,
+        title: client.hostname ? `${client.hostname} — ${client.ip}` : client.ip,
       }),
       buildClientBadges(client)
     ),
@@ -224,23 +252,58 @@ function buildClientCard(client, { pendingTransferState, adminMode, trustStoreEn
   if (client.role !== "host") {
     const actionsRow = el("div", { className: "device-actions" });
 
-    if (client.role === "client") {
-      const muteBtn = el("button", {
+    if (isManageable) {
+      const isViewer = client.role === "viewer";
+      const viewerBtn = el("button", {
         type: "button",
-        className: `mini-btn client-action-btn${client.muted ? "" : " warn"}`,
-        text: client.muted ? "Unmute" : "Mute",
+        className: `mini-btn client-action-btn${isViewer ? " primary" : ""}`,
+        text: isViewer ? "Make Member" : "Viewer",
       });
-      muteBtn.addEventListener("click", () => {
+      viewerBtn.addEventListener("click", () => {
         postAdmin(
-          "clients/mute",
-          { ip: client.ip, muted: !client.muted },
-          `${client.muted ? "Unmuted" : "Muted"} ${client.ip}`,
-          muteBtn
+          "clients/viewer",
+          { ip: client.ip, viewer: !isViewer },
+          `${client.display_name || client.ip} set to ${isViewer ? "member" : "viewer"}`,
+          viewerBtn
         );
       });
-      actionsRow.appendChild(muteBtn);
+      actionsRow.appendChild(viewerBtn);
 
-      if (adminMode === "first" && !client.banned) {
+      if (!isViewer) {
+        const muteBtn = el("button", {
+          type: "button",
+          className: `mini-btn client-action-btn${client.muted ? "" : " warn"}`,
+          text: client.muted ? "Unmute" : "Mute",
+        });
+        muteBtn.addEventListener("click", () => {
+          postAdmin(
+            "clients/mute",
+            { ip: client.ip, muted: !client.muted },
+            `${client.muted ? "Unmuted" : "Muted"} ${client.display_name || client.ip}`,
+            muteBtn
+          );
+        });
+        actionsRow.appendChild(muteBtn);
+      }
+
+      if (strokeCount > 0) {
+        const clearPaintBtn = el("button", {
+          type: "button",
+          className: "mini-btn client-action-btn warn",
+          text: `Clear Paints (${strokeCount})`,
+        });
+        clearPaintBtn.addEventListener("click", () => {
+          postAdmin(
+            "annotations/clear-client",
+            { ip: client.ip },
+            `Cleared paints for ${client.display_name || client.ip}`,
+            clearPaintBtn
+          );
+        });
+        actionsRow.appendChild(clearPaintBtn);
+      }
+
+      if (adminMode === "first" && !client.banned && !isViewer) {
         const makeAdminBtn = el("button", {
           type: "button",
           className: "mini-btn client-action-btn",
@@ -255,7 +318,7 @@ function buildClientCard(client, { pendingTransferState, adminMode, trustStoreEn
           postAdmin(
             "transfer/request",
             { ip: client.ip },
-            `Transfer confirmation sent to ${client.ip}`,
+            `Transfer confirmation sent to ${client.display_name || client.ip}`,
             makeAdminBtn
           );
         });
@@ -280,17 +343,46 @@ function buildClientCard(client, { pendingTransferState, adminMode, trustStoreEn
       actionsRow.appendChild(trustBtn);
     }
 
-    if (client.role === "client") {
+    if (isManageable) {
+      if (!client.banned) {
+        const kickBtn = el("button", {
+          type: "button",
+          className: "mini-btn client-action-btn warn",
+          text: "Kick",
+        });
+        kickBtn.addEventListener("click", () => {
+          postAdmin(
+            "clients/kick",
+            { ip: client.ip },
+            `Kicked ${client.display_name || client.ip}`,
+            kickBtn
+          );
+        });
+        actionsRow.appendChild(kickBtn);
+      }
+
       const banBtn = el("button", {
         type: "button",
         className: `mini-btn client-action-btn${client.banned ? "" : " danger"}`,
         text: client.banned ? "Unban" : "Ban",
       });
-      banBtn.addEventListener("click", () => {
+      banBtn.addEventListener("click", async () => {
+        if (!client.banned && typeof confirmAction === "function") {
+          const ok = await confirmAction({
+            title: `Ban ${client.display_name || client.ip}?`,
+            message: `Disconnect ${client.display_name || client.ip} (${client.ip}) and block it from reconnecting until unbanned.`,
+            confirmLabel: "Ban Client",
+            danger: true,
+            triggerEl: banBtn,
+          });
+          if (!ok) {
+            return;
+          }
+        }
         postAdmin(
           "clients/ban",
           { ip: client.ip, banned: !client.banned },
-          `${client.banned ? "Unbanned" : "Banned"} ${client.ip}`,
+          `${client.banned ? "Unbanned" : "Banned"} ${client.display_name || client.ip}`,
           banBtn
         );
       });
@@ -309,6 +401,7 @@ function clientCardStateSig(client, pendingTransferState, adminMode, trustStoreE
   const pendSec = pendingTransferState ? pendingTransferState.expires_in_s : "";
   return [
     client.ip || "",
+    client.display_name || "",
     client.hostname || "",
     client.mac || "",
     client.device || "",
@@ -318,6 +411,8 @@ function clientCardStateSig(client, pendingTransferState, adminMode, trustStoreE
     client.trusted ? 1 : 0,
     client.muted ? 1 : 0,
     client.banned ? 1 : 0,
+    Number(client.paint_strokes) || 0,
+    (Number(client.action_rate) || 0) >= 30 ? 1 : 0,
     adminMode,
     trustStoreEnabled ? 1 : 0,
     pendTarget,
@@ -334,16 +429,18 @@ export function renderFilteredClients({
   adminMode,
   trustStoreEnabled,
   postAdmin,
+  confirmAction,
 }) {
   const query = (searchEl ? searchEl.value : "").trim().toLowerCase();
   const filtered = clients.filter((client) => {
     if (activeFilters.has("online") && !client.online) return false;
     if (activeFilters.has("offline") && client.online) return false;
+    if (activeFilters.has("viewer") && client.role !== "viewer") return false;
     if (activeFilters.has("muted") && !client.muted) return false;
     if (activeFilters.has("unmuted") && (client.muted || client.banned)) return false;
     if (activeFilters.has("banned") && !client.banned) return false;
     if (query) {
-      const hay = `${client.ip || ""} ${client.hostname || ""} ${client.mac || ""} ${client.device || ""} ${client.role || ""} ${client.last_action || ""}`.toLowerCase();
+      const hay = `${client.display_name || ""} ${client.ip || ""} ${client.hostname || ""} ${client.mac || ""} ${client.device || ""} ${client.role || ""} ${client.last_action || ""}`.toLowerCase();
       if (!hay.includes(query)) return false;
     }
     return true;
@@ -414,6 +511,7 @@ export function renderFilteredClients({
         adminMode,
         trustStoreEnabled,
         postAdmin,
+        confirmAction,
       });
       card.dataset.sig = sig;
       desiredNodes.push(card);

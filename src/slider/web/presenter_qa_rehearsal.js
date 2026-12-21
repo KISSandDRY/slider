@@ -1,6 +1,9 @@
 // Opt-in Rehearsal pacing analytics modal and Live Audience Q&A inbox controller
 
-import { el, isModalVisible } from "./dom_utils.js";
+import { el, isModalVisible, safeStorageGet, safeStorageSet } from "./dom_utils.js";
+
+const REHEARSAL_TARGET_KEY = "slider_rehearsal_target_min";
+const MAX_QA_LEN = 1024;
 
 export function formatDuration(rawSeconds) {
   const secs = Math.max(0, Math.floor(Number(rawSeconds) || 0));
@@ -61,7 +64,9 @@ export function createQaRehearsalController({
   const qaModal = document.getElementById("qa-modal");
   const qaForm = document.getElementById("qa-form");
   const qaTextInput = document.getElementById("qa-text-input");
-  const qaAuthorInput = document.getElementById("qa-author-input");
+  const qaIdentityPill = document.getElementById("qa-identity-pill");
+  const qaCharCount = document.getElementById("qa-char-count");
+  const qaParticipantsBar = document.getElementById("qa-participants-bar");
   const qaSubmitBtn = document.getElementById("qa-submit-btn");
   const qaListEl = document.getElementById("qa-list");
   const qaAdminBar = document.getElementById("qa-admin-bar");
@@ -69,6 +74,8 @@ export function createQaRehearsalController({
 
   let rehearsalState = null;
   let rehearsalSyncedAt = 0;
+  let lastCommittedTarget = null;
+  let myDisplayName = "";
   let qaState = { enabled: false, total: 0, open_count: 0, starred_count: 0, items: [] };
   const upvotedIds = new Set();
   let isAdmin = false;
@@ -125,10 +132,21 @@ export function createQaRehearsalController({
     }
     if (!tickOnly) {
       if (rehearsalTargetInput && document.activeElement !== rehearsalTargetInput) {
-        rehearsalTargetInput.value =
-          rehearsalState.target_minutes !== null && rehearsalState.target_minutes !== undefined
-            ? String(rehearsalState.target_minutes)
-            : "";
+        if (rehearsalState.target_minutes !== null && rehearsalState.target_minutes !== undefined) {
+          rehearsalTargetInput.value = String(rehearsalState.target_minutes);
+          lastCommittedTarget = rehearsalState.target_minutes;
+          safeStorageSet(
+            typeof localStorage !== "undefined" ? localStorage : null,
+            REHEARSAL_TARGET_KEY,
+            String(rehearsalState.target_minutes)
+          );
+        } else {
+          const saved = safeStorageGet(
+            typeof localStorage !== "undefined" ? localStorage : null,
+            REHEARSAL_TARGET_KEY
+          );
+          rehearsalTargetInput.value = saved || "";
+        }
       }
       if (rehearsalExportCsv) {
         rehearsalExportCsv.href = `${basePath}/api/rehearsal/export?format=csv`;
@@ -322,9 +340,25 @@ export function createQaRehearsalController({
     }
   }
 
+  function updateQaCharCount() {
+    if (!qaCharCount || !qaTextInput) {
+      return;
+    }
+    const len = qaTextInput.value.length;
+    qaCharCount.textContent = `${len} / ${MAX_QA_LEN}`;
+    qaCharCount.classList.toggle("is-near-limit", len >= MAX_QA_LEN - 80);
+  }
+
   function renderQaList() {
     if (!qaListEl) {
       return;
+    }
+    if (qaParticipantsBar) {
+      const participants = Array.isArray(qaState.participants) ? qaState.participants : [];
+      qaParticipantsBar.hidden = participants.length === 0;
+      if (participants.length > 0) {
+        qaParticipantsBar.textContent = `Participants (${participants.length}): ${participants.slice(0, 8).join(", ")}${participants.length > 8 ? ` +${participants.length - 8}` : ""}`;
+      }
     }
     const items = Array.isArray(qaState.items) ? qaState.items : [];
     if (items.length === 0) {
@@ -337,8 +371,10 @@ export function createQaRehearsalController({
 
     const frag = document.createDocumentFragment();
     items.forEach((item) => {
+      const isPending = item.status === "pending";
+      const isDeclined = item.status === "declined";
       const card = document.createElement("div");
-      card.className = `qa-card${item.starred ? " is-starred" : ""}${item.answered ? " is-answered" : ""}`;
+      card.className = `qa-card${item.starred ? " is-starred" : ""}${item.answered ? " is-answered" : ""}${isPending ? " is-pending" : ""}${isDeclined ? " is-declined" : ""}`;
 
       const body = document.createElement("div");
       body.className = "qa-card-body";
@@ -351,6 +387,8 @@ export function createQaRehearsalController({
       meta.className = "qa-card-meta";
       const author = item.author ? item.author : "Audience";
       const tags = [author];
+      if (isPending) tags.push("Awaiting approval");
+      if (isDeclined) tags.push("Declined");
       if (item.starred) tags.push("★ Featured");
       if (item.answered) tags.push("✓ Answered");
       meta.textContent = tags.join(" • ");
@@ -359,51 +397,78 @@ export function createQaRehearsalController({
 
       const actions = document.createElement("div");
       actions.className = "qa-card-actions";
-      const upBtn = document.createElement("button");
-      upBtn.type = "button";
-      upBtn.className = `mini-btn qa-upvote-btn${item.upvoted ? " active" : ""}`;
-      upBtn.setAttribute("aria-pressed", String(Boolean(item.upvoted)));
-      upBtn.setAttribute(
-        "aria-label",
-        `${item.upvoted ? "Remove upvote" : "Upvote question"} (${item.upvotes || 0})`
-      );
-      upBtn.textContent = `▲ ${item.upvotes || 0}`;
-      upBtn.addEventListener("click", () => {
-        haptic();
-        postQaRequest("/api/qa/upvote", { id: item.id }, { personal: true });
-      });
-      actions.appendChild(upBtn);
+      if (!isPending && !isDeclined) {
+        const upBtn = document.createElement("button");
+        upBtn.type = "button";
+        upBtn.className = `mini-btn qa-upvote-btn${item.upvoted ? " active" : ""}`;
+        upBtn.setAttribute("aria-pressed", String(Boolean(item.upvoted)));
+        upBtn.setAttribute(
+          "aria-label",
+          `${item.upvoted ? "Remove upvote" : "Upvote question"} (${item.upvotes || 0})`
+        );
+        upBtn.textContent = `▲ ${item.upvotes || 0}`;
+        upBtn.addEventListener("click", () => {
+          haptic();
+          postQaRequest("/api/qa/upvote", { id: item.id }, { personal: true });
+        });
+        actions.appendChild(upBtn);
+      }
 
       if (isAdmin) {
-        const starBtn = document.createElement("button");
-        starBtn.type = "button";
-        starBtn.className = `mini-btn qa-mod-btn${item.starred ? " active" : ""}`;
-        starBtn.title = item.starred ? "Unstar" : "Star question";
-        starBtn.setAttribute("aria-label", item.starred ? "Unstar question" : "Star question");
-        starBtn.setAttribute("aria-pressed", String(Boolean(item.starred)));
-        starBtn.textContent = "★";
-        starBtn.addEventListener("click", () =>
-          postQaRequest("/api/admin/qa/update", {
-            id: item.id,
-            action: item.starred ? "unstar" : "star",
-          })
-        );
-        actions.appendChild(starBtn);
+        if (isPending || isDeclined) {
+          const approveBtn = document.createElement("button");
+          approveBtn.type = "button";
+          approveBtn.className = "mini-btn qa-mod-btn primary";
+          approveBtn.title = "Approve question";
+          approveBtn.setAttribute("aria-label", "Approve question");
+          approveBtn.textContent = "Approve";
+          approveBtn.addEventListener("click", () =>
+            postQaRequest("/api/admin/qa/update", { id: item.id, action: "approve" })
+          );
+          actions.appendChild(approveBtn);
+        }
+        if (isPending) {
+          const declineBtn = document.createElement("button");
+          declineBtn.type = "button";
+          declineBtn.className = "mini-btn qa-mod-btn danger-outline";
+          declineBtn.title = "Decline question";
+          declineBtn.setAttribute("aria-label", "Decline question");
+          declineBtn.textContent = "Decline";
+          declineBtn.addEventListener("click", () =>
+            postQaRequest("/api/admin/qa/update", { id: item.id, action: "decline" })
+          );
+          actions.appendChild(declineBtn);
+        } else if (!isDeclined) {
+          const starBtn = document.createElement("button");
+          starBtn.type = "button";
+          starBtn.className = `mini-btn qa-mod-btn${item.starred ? " active" : ""}`;
+          starBtn.title = item.starred ? "Unstar" : "Star question";
+          starBtn.setAttribute("aria-label", item.starred ? "Unstar question" : "Star question");
+          starBtn.setAttribute("aria-pressed", String(Boolean(item.starred)));
+          starBtn.textContent = "★";
+          starBtn.addEventListener("click", () =>
+            postQaRequest("/api/admin/qa/update", {
+              id: item.id,
+              action: item.starred ? "unstar" : "star",
+            })
+          );
+          actions.appendChild(starBtn);
 
-        const ansBtn = document.createElement("button");
-        ansBtn.type = "button";
-        ansBtn.className = `mini-btn qa-mod-btn${item.answered ? " active" : ""}`;
-        ansBtn.title = item.answered ? "Reopen" : "Mark answered";
-        ansBtn.setAttribute("aria-label", item.answered ? "Reopen question" : "Mark question answered");
-        ansBtn.setAttribute("aria-pressed", String(Boolean(item.answered)));
-        ansBtn.textContent = "✓";
-        ansBtn.addEventListener("click", () =>
-          postQaRequest("/api/admin/qa/update", {
-            id: item.id,
-            action: item.answered ? "reopen" : "answer",
-          })
-        );
-        actions.appendChild(ansBtn);
+          const ansBtn = document.createElement("button");
+          ansBtn.type = "button";
+          ansBtn.className = `mini-btn qa-mod-btn${item.answered ? " active" : ""}`;
+          ansBtn.title = item.answered ? "Reopen" : "Mark answered";
+          ansBtn.setAttribute("aria-label", item.answered ? "Reopen question" : "Mark question answered");
+          ansBtn.setAttribute("aria-pressed", String(Boolean(item.answered)));
+          ansBtn.textContent = "✓";
+          ansBtn.addEventListener("click", () =>
+            postQaRequest("/api/admin/qa/update", {
+              id: item.id,
+              action: item.answered ? "reopen" : "answer",
+            })
+          );
+          actions.appendChild(ansBtn);
+        }
 
         const dropBtn = document.createElement("button");
         dropBtn.type = "button";
@@ -488,8 +553,36 @@ export function createQaRehearsalController({
       renderRehearsalModal();
     });
   }
+  async function commitRehearsalTarget({ quiet = false } = {}) {
+    if (!rehearsalTargetInput) {
+      return null;
+    }
+    const raw = rehearsalTargetInput.value.trim();
+    const val = raw === "" ? null : Number.parseFloat(raw);
+    if (raw !== "" && (!Number.isFinite(val) || val < 0.5 || val > 360)) {
+      if (!quiet) {
+        showToast("Enter target minutes between 0.5 and 360");
+      }
+      return undefined;
+    }
+    if (val === lastCommittedTarget && rehearsalState && rehearsalState.target_minutes === val) {
+      return val;
+    }
+    lastCommittedTarget = val;
+    safeStorageSet(
+      typeof localStorage !== "undefined" ? localStorage : null,
+      REHEARSAL_TARGET_KEY,
+      val === null ? "" : String(val)
+    );
+    const res = await postRehearsalAction({ action: "configure", target_minutes: val });
+    if (res && !quiet) {
+      showToast(val === null ? "Target cleared" : `Target set to ${val} min`);
+    }
+    return val;
+  }
+
   if (rehearsalToggleBtn) {
-    rehearsalToggleBtn.addEventListener("click", () => {
+    rehearsalToggleBtn.addEventListener("click", async () => {
       haptic();
       const act =
         rehearsalState && rehearsalState.running && !rehearsalState.paused
@@ -497,7 +590,21 @@ export function createQaRehearsalController({
           : rehearsalState && rehearsalState.paused
             ? "resume"
             : "start";
-      postRehearsalAction({ action: act });
+      const payload = { action: act };
+      if (act === "start" && rehearsalTargetInput) {
+        const raw = rehearsalTargetInput.value.trim();
+        const val = raw === "" ? null : Number.parseFloat(raw);
+        if (raw !== "" && Number.isFinite(val) && val >= 0.5 && val <= 360) {
+          payload.target_minutes = val;
+          lastCommittedTarget = val;
+          safeStorageSet(
+            typeof localStorage !== "undefined" ? localStorage : null,
+            REHEARSAL_TARGET_KEY,
+            String(val)
+          );
+        }
+      }
+      postRehearsalAction(payload);
     });
   }
   if (rehearsalResetBtn) {
@@ -508,13 +615,21 @@ export function createQaRehearsalController({
   }
   if (rehearsalTargetBtn && rehearsalTargetInput) {
     rehearsalTargetBtn.addEventListener("click", () => {
-      const raw = rehearsalTargetInput.value.trim();
-      const val = raw === "" ? null : Number.parseFloat(raw);
-      if (raw !== "" && (!Number.isFinite(val) || val < 0.5 || val > 360)) {
-        showToast("Enter target minutes between 0.5 and 360");
-        return;
+      commitRehearsalTarget({ quiet: false });
+    });
+  }
+  if (rehearsalTargetInput) {
+    rehearsalTargetInput.addEventListener("change", () => {
+      commitRehearsalTarget({ quiet: true });
+    });
+    rehearsalTargetInput.addEventListener("blur", () => {
+      commitRehearsalTarget({ quiet: true });
+    });
+    rehearsalTargetInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        commitRehearsalTarget({ quiet: false });
       }
-      postRehearsalAction({ action: "configure", target_minutes: val });
     });
   }
   if (qaOpenBtn) {
@@ -525,6 +640,10 @@ export function createQaRehearsalController({
       renderQaList();
     });
   }
+  if (qaTextInput) {
+    qaTextInput.addEventListener("input", updateQaCharCount);
+    updateQaCharCount();
+  }
   if (qaForm && qaTextInput) {
     qaForm.addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -532,21 +651,20 @@ export function createQaRehearsalController({
       if (!text) {
         return;
       }
+      if (text.length > MAX_QA_LEN) {
+        showToast(`Question cannot exceed ${MAX_QA_LEN} characters`);
+        return;
+      }
       if (qaSubmitBtn) {
         qaSubmitBtn.disabled = true;
       }
       try {
-        const res = await postQaRequest(
-          "/api/qa/submit",
-          {
-            text,
-            author: qaAuthorInput ? qaAuthorInput.value.trim() : "",
-          },
-          { personal: true }
-        );
+        const res = await postQaRequest("/api/qa/submit", { text }, { personal: true });
         if (res) {
           qaTextInput.value = "";
-          showToast("Question submitted");
+          updateQaCharCount();
+          const pending = res.item && res.item.status === "pending";
+          showToast(pending ? "Submitted for moderator approval" : "Question submitted");
         }
       } finally {
         if (qaSubmitBtn) {
@@ -565,6 +683,11 @@ export function createQaRehearsalController({
     applyConfig(config) {
       presentationHud = Boolean(config && config.presentation_hud);
       isAdmin = Boolean(config && config.is_admin);
+      myDisplayName = config && config.client_name ? String(config.client_name) : "";
+      if (qaIdentityPill) {
+        qaIdentityPill.hidden = !myDisplayName;
+        qaIdentityPill.textContent = myDisplayName ? `As ${myDisplayName}` : "";
+      }
       if (!presentationHud && isModalVisible(rehearsalModal)) {
         closeModal(rehearsalModal);
       }

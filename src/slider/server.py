@@ -586,7 +586,12 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 is_admin=is_admin,
             )
             payload["client_ip"] = client_ip
+            payload["client_name"] = self.server.state.get_client_display_name(client_ip)
+            payload["client_role"] = self.server.state.get_client_role(client_ip, cookie_hdr)
             payload["client_muted"] = self.server.state.is_client_muted(client_ip, cookie_hdr)
+            payload["can_paint"] = self.server.state.can_client_paint(client_ip, cookie_hdr)
+            payload["client_paint_enabled"] = self.server.state.client_paint_enabled
+            payload["clipboard_enabled"] = self.server.state.clipboard_enabled
             self._send_json(HTTPStatus.OK, payload, send_body=send_body)
             return
 
@@ -606,7 +611,10 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 client_ip=client_ip, include_notes=not is_muted
             )
             snap["client_ip"] = client_ip
+            snap["client_name"] = self.server.state.get_client_display_name(client_ip)
+            snap["client_role"] = self.server.state.get_client_role(client_ip, cookie_hdr)
             snap["client_muted"] = is_muted
+            snap["can_paint"] = self.server.state.can_client_paint(client_ip, cookie_hdr)
             snap["is_admin"] = self.server.state.is_admin_request(client_ip, cookie_hdr)
             snap["admin_ip"] = self.server.state.get_admin_ip()
             self._send_json(HTTPStatus.OK, snap, send_body=send_body)
@@ -1063,7 +1071,14 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON payload"})
             return
         try:
-            snap = self.server.state.handle_annotation_action(body, client_ip=client_ip)
+            snap = self.server.state.handle_annotation_action(
+                body,
+                client_ip=client_ip,
+                cookie_header=self.headers.get("Cookie", ""),
+            )
+        except PermissionError as exc:
+            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
+            return
         except ValueError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
             return
@@ -1107,7 +1122,13 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 extra_headers={"Content-Disposition": 'attachment; filename="slider-rehearsal.json"'},
             )
             return
-        qa_snap = self.server.state.get_qa_snapshot(client_id=self._qa_client_id())
+        is_admin = self.server.state.is_admin_request(
+            self.client_address[0], self.headers.get("Cookie", ""), self.headers.get("X-Slider-Ctl", "")
+        )
+        qa_snap = self.server.state.get_qa_snapshot(
+            client_id=self._qa_client_id(),
+            include_pending=is_admin,
+        )
         qa_snap["ok"] = True
         self._send_json(HTTPStatus.OK, qa_snap, send_body=send_body)
 
@@ -1156,9 +1177,18 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                         HTTPStatus.BAD_REQUEST, {"ok": False, "error": "'text' must be a string"}
                     )
                     return
-                author = str(body.get("author", "")) if body.get("author") is not None else ""
-                item = self.server.state.submit_qa_question(raw_text, client_id=cid, author=author)
-                snap = self.server.state.get_qa_snapshot(client_id=cid)
+                client_ip = self.client_address[0]
+                is_admin = self.server.state.is_admin_request(
+                    client_ip, self.headers.get("Cookie", ""), self.headers.get("X-Slider-Ctl", "")
+                )
+                author = self.server.state.get_client_display_name(client_ip)
+                item = self.server.state.submit_qa_question(
+                    raw_text,
+                    client_id=cid,
+                    author=author,
+                    auto_approve=is_admin,
+                )
+                snap = self.server.state.get_qa_snapshot(client_id=cid, include_pending=is_admin)
                 self._send_json(HTTPStatus.OK, {"ok": True, "item": item, "qa": snap})
                 return
             if endpoint == "upvote":

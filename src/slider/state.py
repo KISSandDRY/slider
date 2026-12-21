@@ -164,6 +164,8 @@ class ServerState:
     _filtered_targets: list[logging.Filterer] = field(default_factory=list, init=False)
     _laser_lock: threading.Lock = field(default_factory=threading.Lock, init=False)
     _laser_owner_ip: str | None = field(default=None, init=False)
+    client_paint_enabled: bool = field(default=False, init=False)
+    clipboard_enabled: bool = field(default=False, init=False)
     _assets: dict[str, bytes] = field(init=False)
     _assets_gz: dict[str, bytes] = field(init=False)
     admin_policy: AdminAuthPolicy = field(init=False)
@@ -192,7 +194,12 @@ class ServerState:
             target_minutes=self.config.target_minutes,
             initial_slide=self.config.initial_slide,
         )
-        self.qa = QaInbox(enabled=bool(self.config.qa_enabled))
+        self.qa = QaInbox(
+            enabled=bool(self.config.qa_enabled),
+            moderation_required=bool(self.config.qa_moderation),
+        )
+        self.client_paint_enabled = bool(self.config.client_paint_enabled)
+        self.clipboard_enabled = bool(self.config.clipboard_enabled)
         self._assets = {name: _load_web_asset(name) for name in WEB_ASSET_FILES}
         self._assets_gz = {
             name: gzip.compress(raw, compresslevel=6) for name, raw in self._assets.items()
@@ -475,6 +482,62 @@ class ServerState:
 
     def is_client_muted(self, client_ip: str, cookie_header: str = "") -> bool:
         return self.access.is_client_muted(client_ip, cookie_header)
+
+    def is_client_viewer(self, client_ip: str, cookie_header: str = "") -> bool:
+        return self.access.is_client_viewer(client_ip, cookie_header)
+
+    def get_client_role(self, client_ip: str, cookie_header: str = "") -> str:
+        return self.access.get_client_role(client_ip, cookie_header)
+
+    def get_client_display_name(self, client_ip: str) -> str:
+        if is_local_host_ip(client_ip):
+            return "Host"
+        return self.client_resolver.get_display_name(client_ip)
+
+    def can_client_paint(self, client_ip: str, cookie_header: str = "") -> bool:
+        if self.is_admin_request(client_ip, cookie_header):
+            return True
+        if self.is_client_muted(client_ip, cookie_header):
+            return False
+        return bool(self.client_paint_enabled)
+
+    def set_client_paint_enabled(self, enabled: bool) -> bool:
+        self.client_paint_enabled = bool(enabled)
+        self.config.client_paint_enabled = self.client_paint_enabled
+        logger.info("Client painting %s by admin", "enabled" if enabled else "disabled")
+        self.notify_state_changed(invalidate_preview=False)
+        return self.client_paint_enabled
+
+    def set_client_viewer(self, target_ip: str, is_viewer: bool) -> None:
+        self.access.set_client_viewer(target_ip, is_viewer)
+
+    def set_auto_viewer(self, enabled: bool) -> bool:
+        val = self.access.set_auto_viewer(enabled)
+        self.config.auto_viewer_on_connect = val
+        return val
+
+    def kick_client(self, target_ip: str) -> None:
+        self.access.kick_client(target_ip)
+
+    def clear_client_annotations(self, target_ip: str = "", *, clear_all: bool = False) -> int:
+        if clear_all:
+            had = self.annotations.clear_all()
+            removed = 1 if had else 0
+        else:
+            ip = target_ip.strip()
+            if not ip:
+                raise ValueError("Target client IP is required.")
+            removed = self.annotations.clear_client(ip)
+        snap = self.annotations.snapshot()
+        if self.overlay is not None and self.overlay.can_render:
+            self.overlay.push_snapshot(snap)
+        self.event_bus.publish("annotation", snap)
+        logger.info(
+            "Admin cleared %s annotations (removed=%d)",
+            "all" if clear_all else target_ip,
+            removed,
+        )
+        return removed
 
     def get_action(self, action_id: str) -> ActionConfig | None:
         return self._mode_snapshot.actions_by_id.get(action_id)
@@ -872,6 +935,7 @@ class ServerState:
         payload: dict[str, Any],
         *,
         client_ip: str = "unknown",
+        cookie_header: str = "",
         broadcast: bool = True,
         need_snapshot: bool = True,
     ) -> dict[str, Any]:
@@ -881,6 +945,7 @@ class ServerState:
         slide_key = payload.get("slide_key")
         key_str = str(slide_key) if isinstance(slide_key, str) and slide_key.strip() else None
         should_broadcast = broadcast
+        is_admin = self.is_admin_request(client_ip, cookie_header)
 
         if op == "laser":
             self.set_visual_laser(
@@ -891,6 +956,9 @@ class ServerState:
                 client_ip=client_ip,
             )
             return self.annotations.snapshot(key_str) if need_snapshot else {}
+        if not is_admin and not self.client_paint_enabled:
+            raise PermissionError("Client drawing is currently disabled by the admin.")
+        client_name = self.get_client_display_name(client_ip)
         if op == "begin":
             self.annotations.begin_stroke(
                 slide_key=key_str,
@@ -899,7 +967,10 @@ class ServerState:
                 color=payload.get("color") if isinstance(payload.get("color"), str) else None,
                 width=payload.get("width"),
                 points=payload.get("points") or (),
+                client_id=client_ip,
+                client_name=client_name,
             )
+            self.client_resolver.touch_fast(client_ip, action_id="paint")
         elif op == "append":
             self.annotations.append_points(
                 stroke_id=str(payload.get("id", "")),
@@ -910,11 +981,17 @@ class ServerState:
         elif op == "end":
             pass
         elif op == "undo":
-            self.annotations.undo(slide_key=key_str)
+            self.annotations.undo(slide_key=key_str, client_id=None if is_admin else client_ip)
         elif op == "clear_slide":
-            self.annotations.clear_slide(slide_key=key_str)
+            if is_admin:
+                self.annotations.clear_slide(slide_key=key_str)
+            else:
+                self.annotations.clear_client(client_ip)
         elif op == "clear_all":
-            self.annotations.clear_all()
+            if is_admin:
+                self.annotations.clear_all()
+            else:
+                self.annotations.clear_client(client_ip)
         else:
             raise ValueError(f"Unsupported annotation op: {op!r}")
 
@@ -979,23 +1056,48 @@ class ServerState:
         else:
             raise ValueError(f"Unsupported rehearsal action: {action!r}")
         snap = self.get_rehearsal_snapshot()
+        self.config.rehearsal_mode = bool(snap.get("enabled", False))
+        self.config.target_minutes = snap.get("target_minutes")
         self.event_bus.publish("rehearsal", snap)
         return snap
 
     def get_qa_snapshot(
-        self, *, client_id: str = "", include_client_ids: bool = False
+        self,
+        *,
+        client_id: str = "",
+        include_client_ids: bool = False,
+        include_pending: bool = False,
     ) -> dict[str, Any]:
-        return self.qa.snapshot(client_id=client_id, include_client_ids=include_client_ids)
+        return self.qa.snapshot(
+            client_id=client_id,
+            include_client_ids=include_client_ids,
+            include_pending=include_pending,
+        )
 
     def set_qa_enabled(self, enabled: bool) -> dict[str, Any]:
         self.qa.set_enabled(enabled)
         self.config.qa_enabled = bool(enabled)
         snap = self.qa.snapshot()
         self.event_bus.publish("qa", snap)
-        return snap
+        self.notify_state_changed(invalidate_preview=False)
+        return self.qa.snapshot(include_client_ids=True, include_pending=True)
 
-    def submit_qa_question(self, text: str, *, client_id: str, author: str = "") -> dict[str, Any]:
-        item = self.qa.submit(text, client_id=client_id, author=author)
+    def set_qa_moderation(self, required: bool) -> dict[str, Any]:
+        self.qa.set_moderation_required(required)
+        self.config.qa_moderation = bool(required)
+        snap = self.qa.snapshot()
+        self.event_bus.publish("qa", snap)
+        return self.qa.snapshot(include_client_ids=True, include_pending=True)
+
+    def submit_qa_question(
+        self,
+        text: str,
+        *,
+        client_id: str,
+        author: str = "",
+        auto_approve: bool = False,
+    ) -> dict[str, Any]:
+        item = self.qa.submit(text, client_id=client_id, author=author, auto_approve=auto_approve)
         self.event_bus.publish("qa", self.qa.snapshot())
         return item
 
@@ -1006,13 +1108,13 @@ class ServerState:
 
     def moderate_qa_question(self, question_id: str, *, action: str) -> dict[str, Any]:
         self.qa.moderate(question_id, action=action)
-        snap = self.qa.snapshot(include_client_ids=True)
+        snap = self.qa.snapshot(include_client_ids=True, include_pending=True)
         self.event_bus.publish("qa", self.qa.snapshot())
         return snap
 
     def clear_qa_questions(self, *, answered_only: bool = False) -> dict[str, Any]:
         removed = self.qa.clear(answered_only=answered_only)
-        snap = self.qa.snapshot(include_client_ids=True)
+        snap = self.qa.snapshot(include_client_ids=True, include_pending=True)
         self.event_bus.publish("qa", self.qa.snapshot())
         return {"removed": removed, "qa": snap}
 
@@ -1061,9 +1163,12 @@ class ServerState:
         qa_snap = self.qa.snapshot()
         payload["qa_summary"] = {
             "enabled": qa_snap["enabled"],
+            "moderation_required": qa_snap["moderation_required"],
             "open_count": qa_snap["open_count"],
+            "pending_count": qa_snap["pending_count"],
             "starred_count": qa_snap["starred_count"],
         }
+        payload["client_paint_enabled"] = self.client_paint_enabled
         payload["pending_transfer"] = self.get_pending_transfer_public(client_ip=client_ip)
         return payload
 
@@ -1079,6 +1184,8 @@ class ServerState:
             lock_ip_enabled,
             locked_ip,
         ) = self.access.snapshot_moderation()
+        viewer_snapshot, auto_viewer, max_clients = self.access.snapshot_viewer_settings()
+        stroke_counts = self.annotations.stroke_counts_by_client()
         ws_count, ws_ips, live_ips, left_snapshot = self.presence.snapshot(now)
         current_admin_ip, admin_sessions, recent_outcome = self.admin_policy.snapshot_stats()
         pending_transfer = self.get_pending_transfer_public()
@@ -1090,14 +1197,21 @@ class ServerState:
             entry["ws"] = c_ip in ws_ips
             entry["left"] = (c_ip in left_snapshot) and (c_ip not in live_ips)
             entry["trusted"] = self.is_mac_trusted(entry.get("mac"))
+            entry["paint_strokes"] = stroke_counts.get(c_ip, 0)
             if is_local_host_ip(c_ip):
                 entry["role"] = "host"
             elif self.config.admin_mode == "first" and current_admin_ip and c_ip == current_admin_ip:
                 entry["role"] = "admin"
+            elif c_ip in viewer_snapshot:
+                entry["role"] = "viewer"
             else:
                 entry["role"] = "client"
-            if entry["role"] == "client":
-                entry["muted"] = (c_ip in muted_snapshot) or (all_muted and c_ip not in unmuted_snapshot)
+            if entry["role"] in ("client", "viewer"):
+                entry["muted"] = (
+                    (entry["role"] == "viewer")
+                    or (c_ip in muted_snapshot)
+                    or (all_muted and c_ip not in unmuted_snapshot)
+                )
             else:
                 entry["muted"] = False
 
@@ -1131,6 +1245,10 @@ class ServerState:
             "authorized_ip": locked_ip,
             "clients_muted": all_muted,
             "join_policy": policy,
+            "auto_viewer_on_connect": auto_viewer,
+            "max_clients": max_clients,
+            "client_paint_enabled": self.client_paint_enabled,
+            "clipboard_enabled": self.clipboard_enabled,
             "trust_store_enabled": self.trust_store is not None,
             "trusted_devices": trusted_devices,
             "trusted_count": len(trusted_devices),
@@ -1155,7 +1273,7 @@ class ServerState:
         if self.overlay is not None:
             payload["overlay"] = self.overlay.status_dict()
         payload["rehearsal"] = self.get_rehearsal_snapshot()
-        payload["qa"] = self.get_qa_snapshot(include_client_ids=True)
+        payload["qa"] = self.get_qa_snapshot(include_client_ids=True, include_pending=True)
         if snap.pointer_mode:
             payload["pointer"] = {"scroll_mode": self.config.scroll_mode}
         if self.hotspot_info:

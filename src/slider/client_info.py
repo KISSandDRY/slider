@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,6 +19,56 @@ from ._security import sanitize_terminal_text
 
 _MAC_RE = re.compile(r"\b([0-9a-fA-F]{2}(?:[:-][0-9a-fA-F]{2}){5})\b")
 _ZERO_MAC = "00:00:00:00:00:00"
+MAX_DISPLAY_NAME_LEN = 20
+_ACTION_RATE_WINDOW_S = 60.0
+_MAX_ACTION_TIMESTAMPS = 240
+_ADJECTIVES: tuple[str, ...] = (
+    "Swift",
+    "Calm",
+    "Bright",
+    "Bold",
+    "Clever",
+    "Kind",
+    "Keen",
+    "Steady",
+    "Quick",
+    "Crisp",
+    "Warm",
+    "Clear",
+    "Nimble",
+    "Brisk",
+    "Agile",
+    "Sunny",
+)
+_ANIMALS: tuple[str, ...] = (
+    "Fox",
+    "Owl",
+    "Lynx",
+    "Panda",
+    "Otter",
+    "Robin",
+    "Hawk",
+    "Koala",
+    "Seal",
+    "Wren",
+    "Deer",
+    "Hare",
+    "Crane",
+    "Finch",
+    "Gecko",
+    "Badger",
+)
+
+
+def generate_display_name(seq: int) -> str:
+    """Return a readable server-assigned name capped at ``MAX_DISPLAY_NAME_LEN`` (20) chars."""
+    idx = max(0, int(seq) - 1)
+    pool_size = len(_ADJECTIVES) * len(_ANIMALS)
+    if idx < pool_size:
+        adj = _ADJECTIVES[idx % len(_ADJECTIVES)]
+        ani = _ANIMALS[(idx // len(_ADJECTIVES)) % len(_ANIMALS)]
+        return f"{adj}-{ani}"[:MAX_DISPLAY_NAME_LEN]
+    return f"Guest-{seq:02d}"[:MAX_DISPLAY_NAME_LEN]
 
 
 @dataclass
@@ -26,6 +76,7 @@ class ClientIdentity:
     """Cached metadata for a connected client IP."""
 
     ip: str
+    display_name: str = ""
     hostname: str | None = None
     mac: str | None = None
     device_hint: str = ""
@@ -33,14 +84,30 @@ class ClientIdentity:
     last_seen: float = field(default_factory=time.monotonic)
     request_count: int = 0
     last_action: str | None = None
+    _action_timestamps: deque[float] = field(default_factory=deque, repr=False)
     _resolved_at: float = 0.0
     _local_probed_at: float = 0.0
     _resolving: bool = False
     _ua_seen: str = ""
 
+    def record_action_ts(self, now: float) -> None:
+        cutoff = now - _ACTION_RATE_WINDOW_S
+        while self._action_timestamps and self._action_timestamps[0] < cutoff:
+            self._action_timestamps.popleft()
+        self._action_timestamps.append(now)
+        while len(self._action_timestamps) > _MAX_ACTION_TIMESTAMPS:
+            self._action_timestamps.popleft()
+
+    def actions_per_min(self, now: float | None = None) -> int:
+        cur = time.monotonic() if now is None else now
+        cutoff = cur - _ACTION_RATE_WINDOW_S
+        return sum(1 for ts in self._action_timestamps if ts >= cutoff)
+
     def format_log_tag(self) -> str:
-        """Format a concise log identifier such as ``10.0.0.5 (host=..., mac=..., device=...)``."""
+        """Format a concise log identifier such as ``10.0.0.5 (name=..., host=..., mac=..., device=...)``."""
         extras: list[str] = []
+        if self.display_name:
+            extras.append(f"name={sanitize_terminal_text(self.display_name)}")
         if self.hostname:
             extras.append(f"host={sanitize_terminal_text(self.hostname)}")
         if self.mac:
@@ -53,14 +120,17 @@ class ClientIdentity:
 
     def to_public_dict(self) -> dict[str, Any]:
         """Serialize safe client telemetry for the debug API."""
+        now = time.monotonic()
         return {
             "ip": self.ip,
+            "display_name": self.display_name or self.ip[:MAX_DISPLAY_NAME_LEN],
             "hostname": self.hostname,
             "mac": self.mac,
             "device": self.device_hint,
             "requests": self.request_count,
+            "action_rate": self.actions_per_min(now),
             "last_action": self.last_action,
-            "last_seen_ago_s": round(max(0.0, time.monotonic() - self.last_seen), 1),
+            "last_seen_ago_s": round(max(0.0, now - self.last_seen), 1),
         }
 
 
@@ -214,6 +284,46 @@ class ClientResolver:
         self._lock = threading.Lock()
         self._clients: OrderedDict[str, ClientIdentity] = OrderedDict()
         self._mac_miss_at: OrderedDict[str, float] = OrderedDict()
+        self._name_seq: int = 0
+
+    def _assign_name_locked(self, ip: str) -> str:
+        if ip in ("127.0.0.1", "::1", "localhost"):
+            return "Host"
+        self._name_seq += 1
+        return generate_display_name(self._name_seq)
+
+    def get_display_name(self, ip: str) -> str:
+        """Return the server-assigned display name for *ip* (creating one if unseen)."""
+        if ip in ("127.0.0.1", "::1", "localhost"):
+            return "Host"
+        with self._lock:
+            entry = self._clients.get(ip)
+            if entry is not None:
+                if not entry.display_name:
+                    entry.display_name = self._assign_name_locked(ip)
+                return entry.display_name
+            now = time.monotonic()
+            while len(self._clients) >= self._max_clients:
+                self._clients.popitem(last=False)
+            name = self._assign_name_locked(ip)
+            self._clients[ip] = ClientIdentity(ip=ip, display_name=name, first_seen=now, last_seen=now)
+            return name
+
+    def transfer_display_name(self, old_ip: str, new_ip: str) -> None:
+        """Preserve a client's server-assigned display name across Wi-Fi IP roaming."""
+        with self._lock:
+            old_entry = self._clients.get(old_ip)
+            if old_entry is None or not old_entry.display_name:
+                return
+            name = old_entry.display_name
+            new_entry = self._clients.get(new_ip)
+            if new_entry is not None:
+                new_entry.display_name = name
+            else:
+                now = time.monotonic()
+                self._clients[new_ip] = ClientIdentity(
+                    ip=new_ip, display_name=name, first_seen=now, last_seen=now
+                )
 
     def has_client(self, ip: str) -> bool:
         """Return True if *ip* has been observed in the client cache."""
@@ -261,6 +371,7 @@ class ClientResolver:
                     self._clients.popitem(last=False)
                 entry = ClientIdentity(
                     ip=ip,
+                    display_name=self._assign_name_locked(ip),
                     device_hint=device_hint,
                     first_seen=now,
                     last_seen=now,
@@ -268,6 +379,8 @@ class ClientResolver:
                 )
                 self._clients[ip] = entry
             else:
+                if not entry.display_name:
+                    entry.display_name = self._assign_name_locked(ip)
                 entry.last_seen = now
                 if user_agent:
                     entry._ua_seen = user_agent
@@ -277,6 +390,7 @@ class ClientResolver:
             entry.request_count += 1
             if action_id is not None:
                 entry.last_action = action_id
+                entry.record_action_ts(now)
 
             if self._platform.startswith("linux") and (
                 entry._local_probed_at <= 0.0 or (now - entry._local_probed_at) >= self._ttl
@@ -291,6 +405,7 @@ class ClientResolver:
 
             snapshot = ClientIdentity(
                 ip=entry.ip,
+                display_name=entry.display_name,
                 hostname=entry.hostname,
                 mac=entry.mac,
                 device_hint=entry.device_hint,
@@ -313,6 +428,7 @@ class ClientResolver:
                         cur_entry.hostname = sanitize_terminal_text(probed_host)
                     snapshot = ClientIdentity(
                         ip=cur_entry.ip,
+                        display_name=cur_entry.display_name,
                         hostname=cur_entry.hostname,
                         mac=cur_entry.mac,
                         device_hint=cur_entry.device_hint,
@@ -374,6 +490,7 @@ class ClientResolver:
                 entry.request_count += 1
                 if action_id is not None:
                     entry.last_action = action_id
+                    entry.record_action_ts(now)
                 self._clients.move_to_end(ip)
                 return
         self.observe(ip, action_id=action_id)

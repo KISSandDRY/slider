@@ -311,12 +311,14 @@
         </div>
       </div>
       <form id="qa-form" class="qa-form">
-        <textarea id="qa-text-input" class="kbd-input qa-textarea" rows="2" maxlength="280" placeholder="Ask the presenter a question…" aria-label="Question text" required></textarea>
+        <textarea id="qa-text-input" class="kbd-input qa-textarea" rows="2" maxlength="1024" placeholder="Ask the presenter a question…" aria-label="Question text" required></textarea>
         <div class="qa-form-row">
-          <input id="qa-author-input" class="kbd-input" type="text" maxlength="40" placeholder="Your name (optional)" aria-label="Your name">
+          <span id="qa-identity-pill" class="qa-identity-pill" hidden></span>
+          <span id="qa-char-count" class="qa-char-count" aria-live="polite">0 / 1024</span>
           <button id="qa-submit-btn" class="mini-btn primary" type="submit">Send</button>
         </div>
       </form>
+      <div id="qa-participants-bar" class="qa-participants-bar" hidden></div>
       <div id="qa-list" class="qa-list"></div>
     </div>
   </div>
@@ -381,7 +383,16 @@
             <div class="admin-toolbar-actions">
               <button id="admin-rehearsal-toggle" class="mini-btn" type="button" aria-pressed="false">Rehearsal: Off</button>
               <button id="admin-qa-toggle" class="mini-btn" type="button" aria-pressed="false">Live Q&amp;A: Off</button>
+              <button id="admin-qa-mod-toggle" class="mini-btn" type="button" aria-pressed="false">Q&amp;A Approval: Off</button>
+              <button id="admin-paint-toggle" class="mini-btn" type="button" aria-pressed="false">Client Paint: Off</button>
+              <button id="admin-clear-all-paints-btn" class="mini-btn client-action-btn warn" type="button">Clear All Paints</button>
             </div>
+          </div>
+          <div id="admin-qa-pending-section" class="admin-section" hidden>
+            <div class="admin-section-header">
+              <div id="admin-qa-pending-title" class="admin-section-title">Pending Q&amp;A Moderation</div>
+            </div>
+            <div id="admin-qa-pending-list" class="admin-cards"></div>
           </div>
           <div id="admin-status-cards" class="admin-cards">Loading...</div>
           <details class="admin-raw-wrap">
@@ -394,6 +405,7 @@
             <span class="join-policy-label">New joiners</span>
             <div id="admin-join-policy" class="segmented join-policy-seg" role="group" aria-label="Default policy for new connections">
               <button class="seg-btn active" type="button" aria-pressed="true" data-join-policy="allow">Allow</button>
+              <button class="seg-btn" type="button" aria-pressed="false" data-join-policy="viewer">Viewer</button>
               <button class="seg-btn" type="button" aria-pressed="false" data-join-policy="muted">Mute</button>
               <button class="seg-btn" type="button" aria-pressed="false" data-join-policy="reject">Reject</button>
             </div>
@@ -409,6 +421,7 @@
             <button class="filter-chip active" type="button" aria-pressed="true" data-client-filter="all">All</button>
             <button class="filter-chip" type="button" aria-pressed="false" data-client-filter="online">Active</button>
             <button class="filter-chip" type="button" aria-pressed="false" data-client-filter="offline">Offline</button>
+            <button class="filter-chip" type="button" aria-pressed="false" data-client-filter="viewer">Viewer</button>
             <button class="filter-chip" type="button" aria-pressed="false" data-client-filter="muted">Muted</button>
             <button class="filter-chip" type="button" aria-pressed="false" data-client-filter="unmuted">Unmuted</button>
             <button class="filter-chip" type="button" aria-pressed="false" data-client-filter="banned">Banned</button>

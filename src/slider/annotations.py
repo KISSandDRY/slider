@@ -183,6 +183,8 @@ class AnnotationState:
         color: str | None = None,
         width: float | None = None,
         points: Sequence[Sequence[float]] = (),
+        client_id: str = "",
+        client_name: str = "",
     ) -> dict[str, Any]:
         """Start a new pen or highlighter stroke on *slide_key* (default: active slide)."""
         clean_tool = tool if tool in VALID_TOOLS else "pen"
@@ -190,6 +192,8 @@ class AnnotationState:
         clean_color = normalize_color(color, default=default_col)
         clean_width = normalize_width(width, clean_tool)
         clean_points = sanitize_points(points, limit=MAX_POINTS_PER_STROKE)
+        clean_cid = client_id.strip()[:64] if isinstance(client_id, str) else ""
+        clean_cname = client_name.strip()[:20] if isinstance(client_name, str) else ""
         if isinstance(stroke_id, str) and VALID_STROKE_ID_RE.fullmatch(stroke_id):
             sid = stroke_id
         else:
@@ -220,6 +224,8 @@ class AnnotationState:
                 "color": clean_color,
                 "width": clean_width,
                 "points": clean_points,
+                "client_id": clean_cid,
+                "client_name": clean_cname,
             }
             strokes.append(stroke)
             self._total_points += len(clean_points)
@@ -231,6 +237,8 @@ class AnnotationState:
                 "color": clean_color,
                 "width": clean_width,
                 "points": [pt[:] for pt in clean_points],
+                "client_id": clean_cid,
+                "client_name": clean_cname,
             }
 
     def append_points(
@@ -264,20 +272,86 @@ class AnnotationState:
                     return True
             return False
 
-    def undo(self, slide_key: str | None = None) -> bool:
-        """Remove the most recent stroke on *slide_key*."""
+    def undo(self, slide_key: str | None = None, *, client_id: str | None = None) -> bool:
+        """Remove the most recent stroke (optionally scoped to *client_id*) on *slide_key*."""
         with self._lock:
             key = self._resolve_slide_key(slide_key)
             strokes = self._slides.get(key)
             if not strokes:
                 return False
-            removed = strokes.pop()
+            if client_id is None:
+                removed = strokes.pop()
+            else:
+                idx = -1
+                for i in range(len(strokes) - 1, -1, -1):
+                    if strokes[i].get("client_id") == client_id:
+                        idx = i
+                        break
+                if idx < 0:
+                    return False
+                removed = strokes.pop(idx)
             self._total_points = max(0, self._total_points - len(removed["points"]))
             if not strokes:
                 self._slides.pop(key, None)
             self._version += 1
             self._strokes_version += 1
             return True
+
+    def clear_client(self, client_id: str) -> int:
+        """Wipe all strokes authored by *client_id* across every slide; return removed count."""
+        cid = client_id.strip()
+        if not cid:
+            return 0
+        removed_count = 0
+        with self._lock:
+            empty_keys: list[str] = []
+            for key, strokes in self._slides.items():
+                kept: list[dict[str, Any]] = []
+                for s in strokes:
+                    if s.get("client_id") == cid:
+                        removed_count += 1
+                        self._total_points = max(0, self._total_points - len(s["points"]))
+                    else:
+                        kept.append(s)
+                if kept:
+                    strokes[:] = kept
+                else:
+                    empty_keys.append(key)
+            for key in empty_keys:
+                self._slides.pop(key, None)
+            if removed_count > 0:
+                self._version += 1
+                self._strokes_version += 1
+        return removed_count
+
+    def stroke_counts_by_client(self) -> dict[str, int]:
+        """Return total ink stroke count per ``client_id`` across all slides."""
+        counts: dict[str, int] = {}
+        with self._lock:
+            for strokes in self._slides.values():
+                for s in strokes:
+                    cid = str(s.get("client_id") or "")
+                    if cid:
+                        counts[cid] = counts.get(cid, 0) + 1
+        return counts
+
+    def prune_invalid_slides(self, deck_prefix: str, max_slides: int) -> int:
+        """Keep only strokes belonging to slides ``1..max_slides`` under *deck_prefix*."""
+        prefix = f"{deck_prefix}:"
+        removed = 0
+        with self._lock:
+            for key in list(self._slides):
+                if not key.startswith(prefix):
+                    continue
+                tail = key[len(prefix) :]
+                if (
+                    not tail.isdigit() or not (1 <= int(tail) <= max_slides)
+                ) and self._drop_slide_locked(key):
+                    removed += 1
+            if removed:
+                self._version += 1
+                self._strokes_version += 1
+        return removed
 
     def clear_slide(self, slide_key: str | None = None) -> bool:
         """Clear all strokes on *slide_key* while preserving other slides' ink."""
@@ -340,6 +414,8 @@ class AnnotationState:
                     "color": s["color"],
                     "width": s["width"],
                     "points": [pt[:] for pt in s["points"]],
+                    "client_id": s.get("client_id", ""),
+                    "client_name": s.get("client_name", ""),
                 }
                 for s in raw_strokes
             ]

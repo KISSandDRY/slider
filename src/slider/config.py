@@ -23,7 +23,7 @@ VALID_SIZES = frozenset({"large", "normal", "compact"})
 VALID_JUMP_MODES = frozenset({"digits_enter", "relative_steps"})
 VALID_SCROLL_MODES = frozenset({"natural", "regular"})
 VALID_ADMIN_MODES = frozenset({"first", "password"})
-VALID_JOIN_POLICIES = frozenset({"allow", "muted", "reject"})
+VALID_JOIN_POLICIES = frozenset({"allow", "viewer", "muted", "reject"})
 
 
 class ConfigError(ValueError):
@@ -193,6 +193,12 @@ class RemoteConfig:
     rehearsal_mode: bool = False
     target_minutes: float | None = None
     qa_enabled: bool = False
+    qa_moderation: bool = False
+    client_paint_enabled: bool = False
+    auto_viewer_on_connect: bool = False
+    max_clients: int = 0
+    clipboard_enabled: bool = False
+    trusted_proxies: tuple[str, ...] = ()
     enable_mdns: bool = True
     mdns_name: str = DEFAULT_MDNS_NAME
     join_policy: str = "allow"
@@ -250,6 +256,12 @@ class RemoteConfig:
             raise ConfigError(
                 f"Invalid join_policy {self.join_policy!r}; expected one of {sorted(VALID_JOIN_POLICIES)}."
             )
+        if isinstance(self.max_clients, bool) or not (0 <= self.max_clients <= 512):
+            raise ConfigError(f"max_clients must be between 0 and 512, got {self.max_clients!r}.")
+        if self.join_policy == "viewer":
+            self.auto_viewer_on_connect = True
+        elif self.auto_viewer_on_connect and self.join_policy == "allow":
+            self.join_policy = "viewer"
         if self.admin_mode == "password" and not self.admin_password:
             raise ConfigError("'admin_mode = password' requires a non-empty 'admin_password'.")
         if self.transfer_password is not None and not self.transfer_password.strip():

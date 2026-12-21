@@ -47,12 +47,17 @@ function setBlackScreenState(active) {
   }
 }
 
-function setMutedState(muted) {
+function setMutedState(muted, role = "") {
   clientMuted = Boolean(muted);
+  const isViewer = role === "viewer";
   if (mutedBannerEl) {
-    mutedBannerEl.hidden = !clientMuted;
+    mutedBannerEl.hidden = !(clientMuted || isViewer);
+    mutedBannerEl.textContent = isViewer
+      ? "Viewer mode — live preview, drawings & Q&A"
+      : "View-only mode — input muted by admin";
   }
   document.body.classList.toggle("is-client-muted", clientMuted);
+  document.body.classList.toggle("is-viewer-role", isViewer);
 }
 let controlWs = null;
 let wsReconnectTimer = null;
@@ -754,7 +759,9 @@ function renderControls(config) {
   titleEl.textContent = config.title || "Remote";
   document.title = titleEl.textContent;
   swipeConfig = config.swipe || { left: null, right: null };
-  setMutedState(Boolean(config.client_muted));
+  const clientRole = config.client_role || "";
+  const isViewer = clientRole === "viewer";
+  setMutedState(Boolean(config.client_muted), clientRole);
 
   presenterCtrl.applyConfig(config);
   pointerCtrl.applyConfig(config);
@@ -762,7 +769,7 @@ function renderControls(config) {
   if (qaRehearsalCtrl) {
     qaRehearsalCtrl.applyConfig(config);
   }
-  if (annotateCtrl && (!config.presentation_hud || config.pointer_mode)) {
+  if (annotateCtrl && (!config.presentation_hud || config.pointer_mode || isViewer || config.can_paint === false)) {
     annotateCtrl.close();
   }
   controlsEl.classList.toggle("compact-footer", pointerCtrl.isEnabled());
@@ -771,6 +778,9 @@ function renderControls(config) {
   blankBtnEl = null;
   isBlackScreen = false;
   controlsEl.dataset.mode = config.mode || "";
+  if (isViewer) {
+    return;
+  }
   const actions = Array.isArray(config.actions) ? config.actions : [];
   const large = actions.filter((a) => a.size === "large");
   const normal = actions.filter((a) => !a.size || a.size === "normal");
@@ -778,7 +788,9 @@ function renderControls(config) {
   const showLaserBtn = Boolean(
     config.presentation_hud && !config.pointer_mode && isMobileTouchDevice()
   );
-  const showAnnotateBtn = Boolean(config.presentation_hud && !config.pointer_mode);
+  const showAnnotateBtn = Boolean(
+    config.presentation_hud && !config.pointer_mode && config.can_paint !== false
+  );
 
   if (large.length > 0) {
     const largeWrap = document.createElement("div");

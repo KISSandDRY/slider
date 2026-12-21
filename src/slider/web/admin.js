@@ -64,6 +64,12 @@ export function createAdminController({
   const adminModeSwitchEl = document.getElementById("admin-mode-switch");
   const adminRehearsalToggleBtn = document.getElementById("admin-rehearsal-toggle");
   const adminQaToggleBtn = document.getElementById("admin-qa-toggle");
+  const adminQaModToggleBtn = document.getElementById("admin-qa-mod-toggle");
+  const adminPaintToggleBtn = document.getElementById("admin-paint-toggle");
+  const adminClearAllPaintsBtn = document.getElementById("admin-clear-all-paints-btn");
+  const adminQaPendingSection = document.getElementById("admin-qa-pending-section");
+  const adminQaPendingTitle = document.getElementById("admin-qa-pending-title");
+  const adminQaPendingList = document.getElementById("admin-qa-pending-list");
   const adminJoinPolicyEl = document.getElementById("admin-join-policy");
   const adminTrustedSection = document.getElementById("admin-trusted-section");
   const adminTrustedTitle = document.getElementById("admin-trusted-title");
@@ -87,6 +93,9 @@ export function createAdminController({
   let currentJoinPolicy = "allow";
   let currentRehearsalEnabled = false;
   let currentQaEnabled = false;
+  let currentQaModEnabled = false;
+  let currentClientPaintEnabled = false;
+  let lastPendingQaSig = "";
   let trustStoreEnabled = true;
   let cachedTrustedDevices = [];
   let pendingTransferState = null;
@@ -215,7 +224,57 @@ export function createAdminController({
       adminMode,
       trustStoreEnabled,
       postAdmin,
+      confirmAction: modalsCtrl.confirmAction,
     });
+  }
+
+  function renderAdminPendingQa(qaData) {
+    if (!adminQaPendingSection || !adminQaPendingList) {
+      return;
+    }
+    const items = Array.isArray(qaData && qaData.items)
+      ? qaData.items.filter((it) => it && it.status === "pending")
+      : [];
+    adminQaPendingSection.hidden = items.length === 0;
+    if (adminQaPendingTitle) {
+      adminQaPendingTitle.textContent = `Pending Q&A Moderation (${items.length})`;
+    }
+    const sig = items.map((it) => `${it.id}:${it.text}:${it.author}`).join("\n");
+    if (sig === lastPendingQaSig) {
+      return;
+    }
+    lastPendingQaSig = sig;
+    const frag = document.createDocumentFragment();
+    items.forEach((item) => {
+      const card = document.createElement("div");
+      card.className = "device-card";
+      const txt = document.createElement("div");
+      txt.className = "device-ip";
+      txt.textContent = item.text;
+      const meta = document.createElement("div");
+      meta.className = "device-meta";
+      meta.textContent = `From ${item.author || "Audience"}`;
+      const row = document.createElement("div");
+      row.className = "device-actions";
+      const approveBtn = document.createElement("button");
+      approveBtn.type = "button";
+      approveBtn.className = "mini-btn client-action-btn primary";
+      approveBtn.textContent = "✓ Approve";
+      approveBtn.addEventListener("click", () =>
+        postAdmin("qa/update", { id: item.id, action: "approve" }, "Question approved", approveBtn)
+      );
+      const declineBtn = document.createElement("button");
+      declineBtn.type = "button";
+      declineBtn.className = "mini-btn client-action-btn danger";
+      declineBtn.textContent = "✕ Decline";
+      declineBtn.addEventListener("click", () =>
+        postAdmin("qa/update", { id: item.id, action: "decline" }, "Question declined", declineBtn)
+      );
+      row.append(approveBtn, declineBtn);
+      card.append(txt, meta, row);
+      frag.appendChild(card);
+    });
+    adminQaPendingList.replaceChildren(frag);
   }
 
   function renderAdminState(data) {
@@ -234,6 +293,8 @@ export function createAdminController({
     syncJoinPolicyUi(adminJoinPolicyEl, currentJoinPolicy);
     currentRehearsalEnabled = Boolean(data.rehearsal && data.rehearsal.enabled);
     currentQaEnabled = Boolean(data.qa && data.qa.enabled);
+    currentQaModEnabled = Boolean(data.qa && data.qa.moderation_required);
+    currentClientPaintEnabled = Boolean(data.client_paint_enabled);
     if (adminRehearsalToggleBtn) {
       adminRehearsalToggleBtn.textContent = currentRehearsalEnabled ? "Rehearsal: On" : "Rehearsal: Off";
       adminRehearsalToggleBtn.classList.toggle("primary", currentRehearsalEnabled);
@@ -241,14 +302,27 @@ export function createAdminController({
     }
     if (adminQaToggleBtn) {
       const openQ = data.qa ? Number(data.qa.open_count) || 0 : 0;
+      const pendQ = data.qa ? Number(data.qa.pending_count) || 0 : 0;
+      const countTxt = pendQ > 0 ? `${openQ} / ${pendQ} pending` : `${openQ}`;
       adminQaToggleBtn.textContent = currentQaEnabled
-        ? openQ > 0
-          ? `Live Q&A: On (${openQ})`
+        ? openQ > 0 || pendQ > 0
+          ? `Live Q&A: On (${countTxt})`
           : "Live Q&A: On"
         : "Live Q&A: Off";
       adminQaToggleBtn.classList.toggle("primary", currentQaEnabled);
       adminQaToggleBtn.setAttribute("aria-pressed", String(currentQaEnabled));
     }
+    if (adminQaModToggleBtn) {
+      adminQaModToggleBtn.textContent = currentQaModEnabled ? "Q&A Approval: On" : "Q&A Approval: Off";
+      adminQaModToggleBtn.classList.toggle("primary", currentQaModEnabled);
+      adminQaModToggleBtn.setAttribute("aria-pressed", String(currentQaModEnabled));
+    }
+    if (adminPaintToggleBtn) {
+      adminPaintToggleBtn.textContent = currentClientPaintEnabled ? "Client Paint: On" : "Client Paint: Off";
+      adminPaintToggleBtn.classList.toggle("primary", currentClientPaintEnabled);
+      adminPaintToggleBtn.setAttribute("aria-pressed", String(currentClientPaintEnabled));
+    }
+    renderAdminPendingQa(data.qa);
 
     if (data.transfer_outcome) {
       const key = `${data.transfer_outcome.status}:${data.transfer_outcome.target_ip}`;
@@ -543,6 +617,41 @@ export function createAdminController({
         { enabled: next },
         next ? "Live audience Q&A enabled" : "Live audience Q&A disabled",
         adminQaToggleBtn
+      );
+    });
+  }
+
+  if (adminQaModToggleBtn) {
+    adminQaModToggleBtn.addEventListener("click", () => {
+      const next = !currentQaModEnabled;
+      postAdmin(
+        "qa/moderation",
+        { enabled: next },
+        next ? "Q&A pre-approval enabled" : "Q&A pre-approval disabled",
+        adminQaModToggleBtn
+      );
+    });
+  }
+
+  if (adminPaintToggleBtn) {
+    adminPaintToggleBtn.addEventListener("click", () => {
+      const next = !currentClientPaintEnabled;
+      postAdmin(
+        "paint/toggle",
+        { enabled: next },
+        next ? "Client slide drawing enabled" : "Client slide drawing disabled",
+        adminPaintToggleBtn
+      );
+    });
+  }
+
+  if (adminClearAllPaintsBtn) {
+    adminClearAllPaintsBtn.addEventListener("click", () => {
+      postAdmin(
+        "annotations/clear-client",
+        { all: true },
+        "Cleared all slide annotations",
+        adminClearAllPaintsBtn
       );
     });
   }
