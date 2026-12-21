@@ -23,6 +23,7 @@ from .ctl import CONTROL_SUBCOMMANDS, ctl_main, launch_background_server
 from .firewall import TemporaryFirewallPort, configure_server_firewall
 from .hotspot import HotspotSession, format_wifi_qr_payload, start_hotspot_with_logging
 from .log_buffer import LogBufferHandler
+from .mdns import MdnsResponder, is_mdns_eligible_ip
 from .network import detect_local_ip, render_terminal_qr
 from .presentation import DeckError, PresentationDeck, PresentationState, load_deck
 from .server import SliderHTTPServer, create_server
@@ -196,6 +197,7 @@ def _run_foreground_interface(
         config=config,
         backend_name=backend_name,
         url=url,
+        mdns_url=server.state.mdns_url,
         display_ip=display_ip,
         tls_session=tls_session,
         hotspot_active=hotspot_active,
@@ -265,6 +267,8 @@ def _build_runtime_config(args: argparse.Namespace) -> RemoteConfig:
         rehearsal_mode=True if args.rehearsal else None,
         target_minutes=args.target_minutes,
         qa_enabled=True if args.qa else None,
+        enable_mdns=False if args.no_mdns else None,
+        mdns_name=args.mdns_name,
         join_policy=args.join_policy,
         trust_store_path=args.trust_store,
         use_trust_store=False if args.no_trust_store else None,
@@ -393,6 +397,7 @@ def _main_with_parsed_args(
     fw_session: TemporaryFirewallPort | None = None
     hotspot_session: HotspotSession | None = None
     tls_session: TlsConfig | None = None
+    mdns_session: MdnsResponder | None = None
     pid = os.getpid()
 
     def _shutdown_server_async() -> None:
@@ -423,6 +428,18 @@ def _main_with_parsed_args(
         scheme = "https" if server.is_tls else "http"
         url = f"{scheme}://{format_host_for_url(display_ip)}:{actual_port}/{config.token}/"
         server.state.invite_url = url
+        if config.enable_mdns and is_mdns_eligible_ip(display_ip):
+            candidate_mdns = MdnsResponder(
+                name=config.mdns_name,
+                ipv4=display_ip,
+                port=actual_port,
+                is_tls=server.is_tls,
+            )
+            if candidate_mdns.start():
+                mdns_session = candidate_mdns
+                server.state.mdns_url = (
+                    f"{scheme}://{candidate_mdns.hostname}:{actual_port}/{config.token}/"
+                )
         _persist_runtime_session(
             server=server,
             config=config,
@@ -472,6 +489,7 @@ def _main_with_parsed_args(
             tls_session=tls_session,
             fw_session=fw_session,
             hotspot_session=hotspot_session,
+            mdns_session=mdns_session,
             actual_port=actual_port,
         )
     return 0
@@ -486,12 +504,15 @@ def _cleanup_server_resources(
     tls_session: TlsConfig | None,
     fw_session: TemporaryFirewallPort | None,
     hotspot_session: HotspotSession | None,
+    mdns_session: MdnsResponder | None = None,
     actual_port: int,
 ) -> None:
     if previous_sigterm is not None:
         with contextlib.suppress(ValueError):
             signal.signal(signal.SIGTERM, previous_sigterm)
     remove_session_if_pid(pid)
+    if mdns_session is not None:
+        mdns_session.stop()
     server.state.close()
     server.server_close()
     backend.stop()
@@ -545,6 +566,7 @@ def _print_plain_banner(
     config: object,
     backend_name: str,
     url: str,
+    mdns_url: str = "",
     display_ip: str,
     tls_session: TlsConfig | None,
     hotspot_active: bool,
@@ -556,6 +578,8 @@ def _print_plain_banner(
     print("=" * 56)
     print("Open this URL on your phone:")
     print(f"  {url}")
+    if mdns_url:
+        print(f"  mDNS: {mdns_url}")
     if display_ip == "127.0.0.1" and getattr(config, "host", "") in ("0.0.0.0", "::", ""):
         print("Note: Only loopback IP detected; connect to Wi-Fi/hotspot for phone access.")
     if getattr(config, "lock_ip", True):

@@ -17,6 +17,9 @@ export function createAdminModalsController({
   const inviteQrFrame = document.getElementById("invite-qr-frame");
   const inviteUrlInput = document.getElementById("invite-url-input");
   const inviteCopyBtn = document.getElementById("invite-copy-btn");
+  const inviteMdnsRow = document.getElementById("invite-mdns-row");
+  const inviteMdnsInput = document.getElementById("invite-mdns-input");
+  const inviteMdnsCopyBtn = document.getElementById("invite-mdns-copy-btn");
 
   const transferModal = document.getElementById("transfer-modal");
   const transferModalDesc = document.getElementById("transfer-modal-desc");
@@ -43,6 +46,11 @@ export function createAdminModalsController({
       }
       if (inviteUrlInput) {
         inviteUrlInput.value = data.url || "";
+      }
+      if (inviteMdnsRow && inviteMdnsInput) {
+        const mdnsVal = data.mdns_url || "";
+        inviteMdnsInput.value = mdnsVal;
+        inviteMdnsRow.hidden = !mdnsVal;
       }
       if (inviteQrFrame) {
         inviteQrFrame.replaceChildren();
@@ -199,28 +207,33 @@ export function createAdminModalsController({
       }
     });
   }
+  async function copyInputValue(inputEl, successMsg) {
+    const val = inputEl ? inputEl.value : "";
+    if (!val) {
+      return;
+    }
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(val);
+        showToast(successMsg);
+      } else {
+        inputEl.focus();
+        inputEl.setSelectionRange(0, val.length);
+        const ok = typeof document.execCommand === "function" && document.execCommand("copy");
+        showToast(ok ? successMsg : "Select & copy URL");
+      }
+    } catch (_) {
+      inputEl.focus();
+      inputEl.setSelectionRange(0, val.length);
+      showToast("Select & copy URL");
+    }
+  }
+
   if (inviteCopyBtn && inviteUrlInput) {
-    inviteCopyBtn.addEventListener("click", async () => {
-      const val = inviteUrlInput.value;
-      if (!val) {
-        return;
-      }
-      try {
-        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-          await navigator.clipboard.writeText(val);
-          showToast("Invite URL copied");
-        } else {
-          inviteUrlInput.focus();
-          inviteUrlInput.setSelectionRange(0, val.length);
-          const ok = typeof document.execCommand === "function" && document.execCommand("copy");
-          showToast(ok ? "Invite URL copied" : "Select & copy URL");
-        }
-      } catch (_) {
-        inviteUrlInput.focus();
-        inviteUrlInput.setSelectionRange(0, val.length);
-        showToast("Select & copy URL");
-      }
-    });
+    inviteCopyBtn.addEventListener("click", () => copyInputValue(inviteUrlInput, "Invite URL copied"));
+  }
+  if (inviteMdnsCopyBtn && inviteMdnsInput) {
+    inviteMdnsCopyBtn.addEventListener("click", () => copyInputValue(inviteMdnsInput, "mDNS URL copied"));
   }
 
   if (transferAcceptForm) {

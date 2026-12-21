@@ -114,6 +114,7 @@ def handle_admin_get(
             {
                 "ok": True,
                 "url": invite_url,
+                "mdns_url": state.mdns_url,
                 "qr_svg": qr_svg,
                 "lock_ip": state.config.lock_ip,
                 "hotspot": state.hotspot_info,

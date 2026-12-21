@@ -119,10 +119,12 @@ def build_session_info_lines(
         lock_str = f"{_CYAN}+ Multi-device (--no-ip-lock){_RESET}"
 
     tls_fp = str(snap.get("tls_sha256") or "")
+    mdns_url = str(snap.get("mdns_url") or "")
     join_policy = snap.get("join_policy", "allow")
     admin_mode = snap.get("admin_mode", "first")
     out: list[str] = [
         f"{_BOLD}Remote URL:{_RESET}  {_BRIGHT_CYAN}{remote_url}{_RESET}",
+        *([f"{_BOLD}mDNS URL:{_RESET}    {_CYAN}{mdns_url}{_RESET}"] if mdns_url else []),
         f"{_BOLD}Admin URL:{_RESET}   {_BLUE}{admin_url}{_RESET}",
         f"{_BOLD}IP Lock:{_RESET}     {lock_str}",
         f"{_BOLD}Access:{_RESET}      Join={join_policy}  |  Admin={admin_mode}",

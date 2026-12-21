@@ -112,6 +112,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enable live audience Q&A inbox (allows even muted audience phones to submit & upvote questions).",
     )
     parser.add_argument(
+        "--no-mdns",
+        action="store_true",
+        default=None,
+        help="Disable zero-dependency mDNS (slider.local) LAN discovery responder.",
+    )
+    parser.add_argument(
+        "--mdns-name",
+        default=None,
+        help="Custom mDNS hostname label (default: slider -> slider.local).",
+    )
+    parser.add_argument(
         "--admin-mode",
         choices=sorted(VALID_ADMIN_MODES),
         default=None,

@@ -25,6 +25,7 @@ from .config import DEFAULT_HOST, DEFAULT_PORT
 from .ctl import ControlError, LoopbackControlClient, read_active_session
 from .firewall import detect_firewall_advice
 from .hotspot import detect_hotspot_capability
+from .mdns import DEFAULT_MDNS_NAME, is_mdns_eligible_ip
 from .network import detect_local_ip
 from .overlay import detect_overlay_capability
 from .session_file import default_daemon_log_path
@@ -80,13 +81,19 @@ def collect_doctor_report(*, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT)
     else:
         preview_info = {"backend": "unsupported"}
 
+    lan_ip = detect_local_ip()
     report: dict[str, Any] = {
         "version": __version__,
         "commit": __commit__,
         "version_full": format_version(),
         "python": {"version": platform.python_version(), "executable": sys.executable},
         "os": {"system": platform.system(), "release": platform.release(), "platform": sys.platform},
-        "lan_ip": detect_local_ip(),
+        "lan_ip": lan_ip,
+        "mdns": {
+            "builtin": True,
+            "default_hostname": f"{DEFAULT_MDNS_NAME}.local",
+            "lan_eligible": is_mdns_eligible_ip(lan_ip),
+        },
         "auto_backend": auto_backend,
         "backend_error": backend_error,
         "qr": {
@@ -213,6 +220,9 @@ def run_doctor(
         print(f"Live preview:    screencapture={prev['screencapture']}", file=stream)
     ov = report["overlay"]
     print(f"Screen overlay:  {ov['backend']} ({ov['detail']})", file=stream)
+    mdns_info = report["mdns"]
+    mdns_state = "ready on LAN" if mdns_info["lan_eligible"] else "loopback only (skipped)"
+    print(f"mDNS discovery:  {mdns_info['default_hostname']} ({mdns_state})", file=stream)
     print("-" * 48, file=stream)
     print(
         "Diagnostics complete (no server started). Run without --doctor to start and display the URL + QR code.",
@@ -224,8 +234,9 @@ def run_doctor(
 def _sanitize_debug_state(snapshot: dict[str, Any], token: str) -> dict[str, Any]:
     """Strip secret URL tokens and sensitive fields from an Admin state snapshot."""
     clean = dict(snapshot)
-    if isinstance(clean.get("invite_url"), str) and token:
-        clean["invite_url"] = mask_token_in_text(clean["invite_url"], token)
+    for key in ("invite_url", "mdns_url"):
+        if isinstance(clean.get(key), str) and token:
+            clean[key] = mask_token_in_text(clean[key], token)
     clean.pop("ctl_secret", None)
     return clean
 

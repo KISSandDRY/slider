@@ -173,6 +173,7 @@ def build_pyinstaller_args(
         "slider.overlay_win32",
         "slider.rehearsal",
         "slider.qa",
+        "slider.mdns",
         "slider.tui",
         "slider.ctl",
         "slider.session_file",

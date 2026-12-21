@@ -10,6 +10,7 @@ import secrets
 import tomllib
 from typing import Any
 
+from .mdns import DEFAULT_MDNS_NAME, validate_mdns_name
 from .network import is_local_host_ip
 
 DEFAULT_HOST = "0.0.0.0"
@@ -192,6 +193,8 @@ class RemoteConfig:
     rehearsal_mode: bool = False
     target_minutes: float | None = None
     qa_enabled: bool = False
+    enable_mdns: bool = True
+    mdns_name: str = DEFAULT_MDNS_NAME
     join_policy: str = "allow"
     trust_store_path: str | None = None
     use_trust_store: bool = True
@@ -227,6 +230,12 @@ class RemoteConfig:
                     f"target_minutes must be between 0.5 and 360, got {self.target_minutes!r}."
                 )
             self.target_minutes = round(float(self.target_minutes), 2)
+        if not isinstance(self.enable_mdns, bool):
+            raise ConfigError(f"enable_mdns must be a boolean, got {self.enable_mdns!r}.")
+        try:
+            self.mdns_name = validate_mdns_name(str(self.mdns_name))
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
 
     def _validate_security_options(self) -> None:
         if self.admin_password is not None and not self.admin_password.strip():
@@ -416,6 +425,8 @@ def build_config(
     rehearsal_mode: bool | None = None,
     target_minutes: float | None = None,
     qa_enabled: bool | None = None,
+    enable_mdns: bool | None = None,
+    mdns_name: str | None = None,
     join_policy: str | None = None,
     trust_store_path: str | None = None,
     use_trust_store: bool | None = None,
@@ -517,6 +528,8 @@ def build_config(
         ),
         target_minutes=(target_minutes if target_minutes is not None else raw.get("target_minutes")),
         qa_enabled=(qa_enabled if qa_enabled is not None else bool(raw.get("qa_enabled", False))),
+        enable_mdns=(enable_mdns if enable_mdns is not None else bool(raw.get("enable_mdns", True))),
+        mdns_name=(mdns_name if mdns_name is not None else str(raw.get("mdns_name", DEFAULT_MDNS_NAME))),
         join_policy=(join_policy if join_policy is not None else str(raw.get("join_policy", "allow"))),
         trust_store_path=(
             trust_store_path if trust_store_path is not None else raw.get("trust_store_path")

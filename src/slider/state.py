@@ -154,6 +154,7 @@ class ServerState:
     rehearsal: RehearsalTracker = field(init=False)
     qa: QaInbox = field(init=False)
     invite_url: str = ""
+    mdns_url: str = ""
     tls_sha256: str = ""
     ctl_secret: str = ""
     on_shutdown_requested: Callable[[], None] | None = None
@@ -1036,6 +1037,7 @@ class ServerState:
             "version_full": format_version(),
             "platform": sys.platform,
             "invite_url": self.invite_url,
+            "mdns_url": self.mdns_url,
             "tls_sha256": self.tls_sha256,
             "mode": snap.mode,
             "available_modes": list(MODES.keys()),
