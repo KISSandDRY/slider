@@ -1,16 +1,13 @@
-"""Command-line interface, diagnostics, and runtime orchestration for Slider."""
+"""CLI entrypoint and server lifecycle orchestration for Slider."""
 
 from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
 import contextlib
-import importlib.util
 import logging
 import os
 from pathlib import Path
-import platform
-import shutil
 import signal
 import sys
 import threading
@@ -18,33 +15,17 @@ from typing import Any
 
 from . import format_version
 from ._security import format_host_for_url, mask_token_in_text
-from .backends import AVAILABLE_BACKENDS, BackendError, create_backend, detect_backend_name
-from .backends.linux_ydotool import candidate_ydotool_sockets, is_unix_socket_alive
-from .backends.macos import is_macos_accessibility_trusted
-from .config import (
-    DEFAULT_HOST,
-    DEFAULT_PORT,
-    MODE_ALIASES,
-    MODES,
-    VALID_ADMIN_MODES,
-    VALID_JOIN_POLICIES,
-    VALID_JUMP_MODES,
-    VALID_SCROLL_MODES,
-    ConfigError,
-    build_config,
-)
+from .backends import BackendError, create_backend
+from .cli_args import build_parser
+from .cli_doctor import collect_doctor_report, create_debug_bundle, debug_bundle_main, run_doctor
+from .config import DEFAULT_HOST, DEFAULT_PORT, ConfigError, RemoteConfig, build_config
 from .ctl import CONTROL_SUBCOMMANDS, ctl_main, launch_background_server
-from .firewall import TemporaryFirewallPort, configure_server_firewall, detect_firewall_advice
-from .hotspot import (
-    HotspotSession,
-    detect_hotspot_capability,
-    format_wifi_qr_payload,
-    start_hotspot_with_logging,
-)
+from .firewall import TemporaryFirewallPort, configure_server_firewall
+from .hotspot import HotspotSession, format_wifi_qr_payload, start_hotspot_with_logging
 from .log_buffer import LogBufferHandler
 from .network import detect_local_ip, render_terminal_qr
 from .presentation import DeckError, PresentationDeck, PresentationState, load_deck
-from .server import create_server
+from .server import SliderHTTPServer, create_server
 from .session_file import (
     LocalSessionInfo,
     remove_session_if_pid,
@@ -52,250 +33,20 @@ from .session_file import (
     write_session_file,
 )
 from .tls import TlsConfig, TlsError, prepare_tls_config
-from .tray import detect_tray_capability, run_server_with_tray
+from .tray import run_server_with_tray
 from .trust_store import TrustStore
 from .tui import DirectStateSource, run_tui_loop
 from .window_info import WindowInspector
 
+__all__ = [
+    "build_parser",
+    "collect_doctor_report",
+    "create_debug_bundle",
+    "main",
+    "run_doctor",
+]
+
 logger = logging.getLogger(__name__)
-
-
-def build_parser() -> argparse.ArgumentParser:
-    """Construct the CLI argument parser."""
-    epilog = (
-        "control subcommands (target the running foreground or --background server):\n"
-        "  status | qr | logs [-f] | clients | mode <name> | mute <ip|all> |\n"
-        "  unmute <ip|all> | ban <ip> | unban <ip> | policy <allow|muted|reject> |\n"
-        "  unlock | attach | stop   (or run 'slider ctl --help')"
-    )
-    parser = argparse.ArgumentParser(
-        prog="slider",
-        description="Turn your phone into a secure Wi-Fi remote control for presentations, media, and shortcuts.",
-        epilog=epilog,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-    )
-    parser.add_argument("--version", action="version", version=f"%(prog)s {format_version()}")
-    parser.add_argument(
-        "--doctor",
-        action="store_true",
-        help="Run environment diagnostics (OS, display server, input backend, firewall, QR) and exit.",
-    )
-    parser.add_argument("-c", "--config", help="Path to a custom TOML or JSON config file.")
-    parser.add_argument(
-        "-m",
-        "--mode",
-        choices=sorted({*MODES, *MODE_ALIASES}),
-        default=None,
-        help="Built-in layout mode (default: presentation; 'remote' includes touchpad, keyboard, and media/remote controls).",
-    )
-    parser.add_argument(
-        "--deck",
-        default=None,
-        help="Optional .pptx, .odp, or .pdf slide deck for slide count, titles, and overview thumbnails.",
-    )
-    parser.add_argument(
-        "--slides",
-        type=int,
-        default=None,
-        help="Optional known total slide count when no --deck is provided.",
-    )
-    parser.add_argument(
-        "--slide",
-        type=int,
-        default=None,
-        help="Initial current slide number (default: 1).",
-    )
-    parser.add_argument(
-        "--jump-mode",
-        choices=sorted(VALID_JUMP_MODES),
-        default=None,
-        help="How jumping to slide N works: digits_enter (PowerPoint/Impress/Slides) or relative_steps (PDF viewers).",
-    )
-    parser.add_argument(
-        "--scroll-mode",
-        choices=sorted(VALID_SCROLL_MODES),
-        default=None,
-        help="Touchpad two-finger scroll direction: natural (default) or regular.",
-    )
-    parser.add_argument(
-        "--no-preview",
-        action="store_true",
-        default=None,
-        help="Disable live active-window slide preview capture in the phone UI.",
-    )
-    parser.add_argument(
-        "--admin-mode",
-        choices=sorted(VALID_ADMIN_MODES),
-        default=None,
-        help="Admin Console access mode: 'first' (default: host + first device to join) or 'password' (unlock /<token>/admin via --admin-password).",
-    )
-    parser.add_argument(
-        "--join-policy",
-        choices=sorted(VALID_JOIN_POLICIES),
-        default=None,
-        help="Default policy for new LAN clients: allow (default), muted, or reject.",
-    )
-    parser.add_argument(
-        "--trust-store",
-        default=None,
-        help="Optional path to persistent trusted-MAC JSON store.",
-    )
-    parser.add_argument(
-        "--no-trust-store",
-        action="store_true",
-        default=None,
-        help="Disable persistent local MAC trust store.",
-    )
-    parser.add_argument(
-        "--admin-password",
-        default=None,
-        help="Preset password required to unlock the /<token>/admin console (automatically sets --admin-mode password).",
-    )
-    parser.add_argument(
-        "--transfer-password",
-        default=None,
-        help="Optional password required when accepting an Admin role transfer in automatic mode.",
-    )
-    parser.add_argument(
-        "--transfer-timeout",
-        type=int,
-        default=None,
-        help="Timeout in seconds for a client to accept an Admin role transfer (default: 20).",
-    )
-    parser.add_argument(
-        "--tls",
-        action="store_true",
-        default=None,
-        help="Enable HTTPS/WSS encryption on the LAN using an automatic temporary self-signed certificate (via openssl).",
-    )
-    parser.add_argument(
-        "--tls-cert",
-        default=None,
-        help="Path to an existing PEM TLS certificate chain (e.g. Let's Encrypt fullchain.pem or mkcert cert).",
-    )
-    parser.add_argument(
-        "--tls-key",
-        default=None,
-        help="Path to the private key PEM matching --tls-cert.",
-    )
-    parser.add_argument(
-        "--host",
-        default=None,
-        help=f"Bind address (default: {DEFAULT_HOST}).",
-    )
-    parser.add_argument(
-        "--port",
-        type=int,
-        default=None,
-        help=f"Listen port, or 0 for an ephemeral port (default: {DEFAULT_PORT}).",
-    )
-    parser.add_argument(
-        "--random-port",
-        action="store_true",
-        default=None,
-        help="Bind to a randomized unused high TCP port instead of the default port.",
-    )
-    parser.add_argument(
-        "-b",
-        "--backend",
-        choices=AVAILABLE_BACKENDS,
-        default=None,
-        help="Input backend to use (default: auto).",
-    )
-    parser.add_argument("--title", default=None, help="Custom remote title shown in the browser.")
-    parser.add_argument("--token", default=None, help="Custom URL secret token (default: random).")
-    parser.add_argument(
-        "--no-ip-lock",
-        action="store_true",
-        default=None,
-        help="Allow multiple devices on the network to use the token URL.",
-    )
-    parser.add_argument(
-        "--no-ydotoold",
-        action="store_true",
-        default=None,
-        help="Do not auto-start ydotoold on Linux; require an existing daemon.",
-    )
-    parser.add_argument(
-        "--no-qr",
-        action="store_true",
-        help="Do not print a terminal QR code on startup.",
-    )
-    parser.add_argument(
-        "--tray",
-        action="store_true",
-        help="Show a desktop system-tray icon (requires slider[tray]) and QR popup window while keeping terminal logs and control active.",
-    )
-    parser.add_argument(
-        "-d",
-        "--background",
-        action="store_true",
-        help="Run Slider detached in the background, print the URL/QR code once, and return to the shell prompt.",
-    )
-    parser.add_argument(
-        "--tui",
-        action="store_true",
-        help="Force the interactive terminal UI (Info/QR, Live Logs, Clients, and command prompt).",
-    )
-    parser.add_argument(
-        "--no-tui",
-        "--plain",
-        dest="plain",
-        action="store_true",
-        help="Use classic scrolling console logs instead of the interactive terminal UI.",
-    )
-    parser.add_argument(
-        "--view",
-        choices=("info", "logs", "clients"),
-        default="info",
-        help="Initial interactive terminal UI view (default: info).",
-    )
-    parser.add_argument(
-        "--_daemon-child", dest="daemon_child", action="store_true", help=argparse.SUPPRESS
-    )
-    parser.add_argument(
-        "--no-firewall-check",
-        action="store_true",
-        help="Skip automatic firewall port opening and firewall checks on startup.",
-    )
-    parser.add_argument(
-        "--hotspot",
-        action="store_true",
-        help="Start a temporary Wi-Fi hotspot with internet passthrough (bypasses campus/AP isolation) and stop it on exit.",
-    )
-    parser.add_argument(
-        "--hotspot-ssid",
-        default=None,
-        help="Custom Wi-Fi SSID when using --hotspot on Linux (default: Slider-XXXX).",
-    )
-    parser.add_argument(
-        "--hotspot-password",
-        default=None,
-        help="Custom WPA2 passphrase (>=8 chars) when using --hotspot on Linux (default: random).",
-    )
-    parser.add_argument(
-        "--hotspot-ifname",
-        default=None,
-        help="Wi-Fi interface name (e.g. wlan0) for --hotspot on Linux.",
-    )
-    parser.add_argument(
-        "--log-level",
-        choices=("debug", "info", "warning", "error"),
-        default=None,
-        help="Set logging verbosity (default: info).",
-    )
-    parser.add_argument(
-        "--log-file",
-        default=None,
-        help="Optional path to append structured diagnostic logs.",
-    )
-    parser.add_argument(
-        "-v",
-        "--verbose",
-        action="store_true",
-        help="Shortcut for '--log-level debug'.",
-    )
-    return parser
 
 
 def _configure_logging(
@@ -304,6 +55,7 @@ def _configure_logging(
     verbose: bool,
     log_file: str | None,
     log_buffer: LogBufferHandler | None = None,
+    trace_events: bool = False,
 ) -> logging.FileHandler | None:
     resolved = "debug" if verbose else (level_name or "info")
     level = getattr(logging, resolved.upper(), logging.INFO)
@@ -326,85 +78,13 @@ def _configure_logging(
         handlers=handlers,
         force=True,
     )
+    trace_logger = logging.getLogger("slider.trace")
+    trace_logger.setLevel(logging.INFO if trace_events else logging.WARNING)
     if log_buffer is not None:
         pkg_logger = logging.getLogger("slider")
         if log_buffer not in pkg_logger.handlers:
             pkg_logger.addHandler(log_buffer)
     return file_handler
-
-
-def run_doctor(*, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> int:
-    """Print an environment & readiness diagnostic report."""
-    print(f"Slider v{format_version()} Diagnostics")
-    print("-" * 48)
-    print(f"Python:          {platform.python_version()} ({sys.executable})")
-    print(f"OS / Platform:   {platform.system()} {platform.release()} ({sys.platform})")
-    print(f"LAN IP:          {detect_local_ip()}")
-
-    try:
-        auto_backend = detect_backend_name()
-    except BackendError as exc:
-        auto_backend = f"unavailable ({exc})"
-    print(f"Auto backend:    {auto_backend}")
-
-    if sys.platform.startswith("linux"):
-        print(f"Session type:    {os.environ.get('XDG_SESSION_TYPE', '<unset>')}")
-        print(f"WAYLAND_DISPLAY: {os.environ.get('WAYLAND_DISPLAY', '<unset>')}")
-        print(f"DISPLAY:         {os.environ.get('DISPLAY', '<unset>')}")
-        for tool in ("ydotool", "ydotoold", "xdotool", "wtype", "wl-copy", "xclip"):
-            print(f"Tool {tool:10s}  {shutil.which(tool) or 'not found'}")
-        uinput = Path("/dev/uinput")
-        uinput_rw = uinput.exists() and os.access(uinput, os.R_OK | os.W_OK)
-        print(f"/dev/uinput:     {'accessible (rw)' if uinput_rw else 'missing or no rw permission'}")
-        live_sockets = [str(s) for s in candidate_ydotool_sockets() if is_unix_socket_alive(s)]
-        print(
-            f"ydotoold socket: {', '.join(live_sockets) if live_sockets else 'none active (will auto-start)'}"
-        )
-
-    has_qrcode_pkg = importlib.util.find_spec("qrcode") is not None
-    has_qrencode = shutil.which("qrencode") is not None
-    print(f"QR support:      built-in=True, qrcode={has_qrcode_pkg}, qrencode={has_qrencode}")
-    tray_cap = detect_tray_capability()
-    print(
-        f"Desktop tray:    display={tray_cap.has_display}, pystray={tray_cap.has_pystray}, "
-        f"pillow={tray_cap.has_pillow}, tkinter={tray_cap.has_tkinter}"
-    )
-    openssl_bin = shutil.which("openssl")
-    print(f"TLS support:     openssl={openssl_bin or 'not found (pass --tls-cert/--tls-key)'}")
-
-    effective_port = port if port > 0 else DEFAULT_PORT
-    advice = detect_firewall_advice(host, effective_port)
-    if advice is None:
-        print("Firewall:        no blocking firewall detected (or port already open)")
-    else:
-        print(f"Firewall:        {advice.manager} ({advice.state})")
-        print(advice.message)
-
-    hs_cap = detect_hotspot_capability()
-    print(f"Hotspot:         {hs_cap.mode} ({hs_cap.summary})")
-
-    inspector = WindowInspector()
-    win_source = inspector.detect_source_name()
-    win = inspector.get_active_window(force_refresh=True)
-    win_desc = (
-        f"{win.app_id or '?'} | {win.title}" if win.title or win.app_id else "no active window detected"
-    )
-    print(f"Window tracker:  {win_source} ({win_desc[:70]})")
-    if sys.platform == "darwin":
-        print(f"macOS Access.:   {'granted' if is_macos_accessibility_trusted() else 'NOT granted'}")
-    if sys.platform.startswith("linux"):
-        print(
-            f"Live preview:    grim={shutil.which('grim') is not None}, import={shutil.which('import') is not None}"
-        )
-    elif sys.platform == "win32":
-        print("Live preview:    win32 BitBlt/StretchBlt (built-in)")
-    elif sys.platform == "darwin":
-        print(f"Live preview:    screencapture={shutil.which('screencapture') is not None}")
-    print("-" * 48)
-    print(
-        "Diagnostics complete (no server started). Run without --doctor to start and display the URL + QR code."
-    )
-    return 0
 
 
 def _configure_safe_stdio() -> None:
@@ -416,10 +96,123 @@ def _configure_safe_stdio() -> None:
                 reconfigure(errors="replace")
 
 
+def _hydrate_daemon_child_secrets(args: argparse.Namespace) -> None:
+    """Read sensitive daemon flags passed via child environment variables instead of argv."""
+    for env_key, attr in (
+        ("SLIDER_TOKEN", "token"),
+        ("SLIDER_ADMIN_PASSWORD", "admin_password"),
+        ("SLIDER_TRANSFER_PASSWORD", "transfer_password"),
+        ("SLIDER_HOTSPOT_PASSWORD", "hotspot_password"),
+    ):
+        env_val = os.environ.pop(env_key, None)
+        if getattr(args, attr, None) is None and env_val is not None:
+            setattr(args, attr, env_val)
+
+
+def _setup_optional_hotspot(
+    args: argparse.Namespace,
+    server: SliderHTTPServer,
+    *,
+    use_tui: bool,
+    display_ip: str,
+) -> tuple[HotspotSession | None, str, str, str, str | None]:
+    """Start temporary hotspot if requested; return ``(session, ssid, password, display_ip, fw_iface)``."""
+    if not args.hotspot:
+        return None, "", "", display_ip, None
+    candidate = HotspotSession(
+        ssid=args.hotspot_ssid,
+        password=args.hotspot_password,
+        ifname=args.hotspot_ifname,
+    )
+    hs_res = start_hotspot_with_logging(candidate)
+    if not hs_res.started:
+        return None, "", "", display_ip, None
+    server.state.hotspot_info = {
+        "ssid": hs_res.ssid,
+        "ap_iface": hs_res.ap_iface,
+        "ap_ip": hs_res.ap_ip,
+        "passthrough": hs_res.passthrough,
+    }
+    next_ip = hs_res.ap_ip or display_ip
+    fw_iface = hs_res.ap_iface or None
+    if not use_tui:
+        print(f"Hotspot active SSID: {hs_res.ssid!r} | Password: {hs_res.password!r} | AP IP: {next_ip}")
+        if not args.no_qr and hs_res.ssid:
+            wifi_qr = render_terminal_qr(format_wifi_qr_payload(hs_res.ssid, hs_res.password))
+            if wifi_qr:
+                print("\n1) Scan to join Wi-Fi hotspot:")
+                print(wifi_qr)
+    return candidate, hs_res.ssid, hs_res.password, next_ip, fw_iface
+
+
+def _run_foreground_interface(
+    *,
+    args: argparse.Namespace,
+    config: RemoteConfig,
+    server: SliderHTTPServer,
+    backend_name: str,
+    url: str,
+    display_ip: str,
+    tls_session: TlsConfig | None,
+    hotspot_active: bool,
+    hs_ssid: str,
+    hs_password: str,
+    use_tui: bool,
+    shutdown_async: Any,
+) -> None:
+    """Run TUI, desktop tray, or classic plain console serving loop."""
+    if use_tui:
+        tui_source = DirectStateSource(
+            server,
+            remote_url=url,
+            tls_fingerprint=server.state.tls_sha256,
+            no_qr=bool(args.no_qr),
+            hotspot_ssid=hs_ssid,
+            hotspot_password=hs_password,
+            on_quit=shutdown_async,
+        )
+        if args.tray:
+            run_server_with_tray(
+                server,
+                remote_url=url,
+                main_loop=lambda stop_ev, tick_fn, _quit: run_tui_loop(
+                    tui_source,
+                    initial_view=args.view,
+                    stop_event=stop_ev,
+                    tick_fn=tick_fn,
+                ),
+            )
+            return
+        server_thread = threading.Thread(target=server.serve_forever, name="slider-http", daemon=True)
+        server_thread.start()
+        try:
+            run_tui_loop(tui_source, initial_view=args.view, stop_event=server.state.stop_event)
+        finally:
+            shutdown_async()
+            server_thread.join(timeout=2.0)
+        return
+
+    _print_plain_banner(
+        config=config,
+        backend_name=backend_name,
+        url=url,
+        display_ip=display_ip,
+        tls_session=tls_session,
+        hotspot_active=hotspot_active,
+        no_qr=bool(args.no_qr),
+    )
+    if args.tray:
+        run_server_with_tray(server, remote_url=url)
+    else:
+        server.serve_forever()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint."""
     _configure_safe_stdio()
     raw_argv = list(argv) if argv is not None else list(sys.argv[1:])
+    if raw_argv and raw_argv[0] == "debug-bundle":
+        return debug_bundle_main(raw_argv[1:])
     if raw_argv and raw_argv[0] in CONTROL_SUBCOMMANDS:
         return ctl_main(raw_argv)
 
@@ -431,6 +224,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         verbose=args.verbose,
         log_file=args.log_file,
         log_buffer=early_log_buffer,
+        trace_events=bool(args.trace_events),
     )
     try:
         return _main_with_parsed_args(args, raw_argv, early_log_buffer)
@@ -452,21 +246,11 @@ def _main_with_parsed_args(
         return run_doctor(
             host=args.host or DEFAULT_HOST,
             port=args.port if args.port is not None else DEFAULT_PORT,
+            as_json=bool(args.as_json),
         )
 
     if args.daemon_child:
-        env_token = os.environ.pop("SLIDER_TOKEN", None)
-        if args.token is None and env_token is not None:
-            args.token = env_token
-        env_admin_pw = os.environ.pop("SLIDER_ADMIN_PASSWORD", None)
-        if args.admin_password is None and env_admin_pw is not None:
-            args.admin_password = env_admin_pw
-        env_transfer_pw = os.environ.pop("SLIDER_TRANSFER_PASSWORD", None)
-        if args.transfer_password is None and env_transfer_pw is not None:
-            args.transfer_password = env_transfer_pw
-        env_hs_pw = os.environ.pop("SLIDER_HOTSPOT_PASSWORD", None)
-        if args.hotspot_password is None and env_hs_pw is not None:
-            args.hotspot_password = env_hs_pw
+        _hydrate_daemon_child_secrets(args)
 
     try:
         config = build_config(
@@ -503,7 +287,6 @@ def _main_with_parsed_args(
         return 2
 
     early_log_buffer.set_redacted_token(config.token)
-
     if args.background and not args.daemon_child:
         return launch_background_server(raw_argv, no_qr=bool(args.no_qr))
 
@@ -525,7 +308,6 @@ def _main_with_parsed_args(
         jump_mode_auto=config.jump_mode_auto,
         deck=deck,
     )
-
     logger.debug(
         "Mode debug: platform=%s session=%s mode=%s hud=%s pointer=%s preview=%s admin_mode=%s tls=%s backend=%s jump_mode=%s slides=%s window_source=%s",
         sys.platform,
@@ -582,21 +364,13 @@ def _main_with_parsed_args(
 
     actual_port = server.server_address[1]
     display_ip = detect_local_ip() if config.host in ("0.0.0.0", "::", "") else config.host
-    fw_iface: str | None = None
-
     fw_session: TemporaryFirewallPort | None = None
     hotspot_session: HotspotSession | None = None
     tls_session: TlsConfig | None = None
-    hs_ssid = ""
-    hs_password = ""
     pid = os.getpid()
 
     def _shutdown_server_async() -> None:
-        threading.Thread(
-            target=server.shutdown,
-            name="slider-shutdown",
-            daemon=True,
-        ).start()
+        threading.Thread(target=server.shutdown, name="slider-shutdown", daemon=True).start()
 
     server.state.on_shutdown_requested = _shutdown_server_async
 
@@ -609,38 +383,9 @@ def _main_with_parsed_args(
     except ValueError:
         previous_sigterm = None
     try:
-        if args.hotspot:
-            candidate_hs = HotspotSession(
-                ssid=args.hotspot_ssid,
-                password=args.hotspot_password,
-                ifname=args.hotspot_ifname,
-            )
-            hs_res = start_hotspot_with_logging(candidate_hs)
-            if hs_res.started:
-                hotspot_session = candidate_hs
-                hs_ssid = hs_res.ssid
-                hs_password = hs_res.password
-                server.state.hotspot_info = {
-                    "ssid": hs_res.ssid,
-                    "ap_iface": hs_res.ap_iface,
-                    "ap_ip": hs_res.ap_ip,
-                    "passthrough": hs_res.passthrough,
-                }
-                if hs_res.ap_ip:
-                    display_ip = hs_res.ap_ip
-                if hs_res.ap_iface:
-                    fw_iface = hs_res.ap_iface
-                if not use_tui:
-                    print(
-                        f"Hotspot active SSID: {hs_res.ssid!r} | Password: {hs_res.password!r} | AP IP: {display_ip}"
-                    )
-                    if not args.no_qr and hs_res.ssid:
-                        wifi_qr = render_terminal_qr(
-                            format_wifi_qr_payload(hs_res.ssid, hs_res.password)
-                        )
-                        if wifi_qr:
-                            print("\n1) Scan to join Wi-Fi hotspot:")
-                            print(wifi_qr)
+        hotspot_session, hs_ssid, hs_password, display_ip, fw_iface = _setup_optional_hotspot(
+            args, server, use_tui=use_tui, display_ip=display_ip
+        )
 
         if config.tls or config.tls_cert:
             try:
@@ -660,8 +405,7 @@ def _main_with_parsed_args(
                 return 2
 
         scheme = "https" if server.is_tls else "http"
-        url_host = format_host_for_url(display_ip)
-        url = f"{scheme}://{url_host}:{actual_port}/{config.token}/"
+        url = f"{scheme}://{format_host_for_url(display_ip)}:{actual_port}/{config.token}/"
         server.state.invite_url = url
         _persist_runtime_session(
             server=server,
@@ -687,58 +431,20 @@ def _main_with_parsed_args(
             "on" if config.lock_ip else "off",
             config.admin_mode,
         )
-
-        if use_tui:
-            tui_source = DirectStateSource(
-                server,
-                remote_url=url,
-                tls_fingerprint=server.state.tls_sha256,
-                no_qr=bool(args.no_qr),
-                hotspot_ssid=hs_ssid,
-                hotspot_password=hs_password,
-                on_quit=_shutdown_server_async,
-            )
-            if args.tray:
-                run_server_with_tray(
-                    server,
-                    remote_url=url,
-                    main_loop=lambda stop_ev, tick_fn, _quit: run_tui_loop(
-                        tui_source,
-                        initial_view=args.view,
-                        stop_event=stop_ev,
-                        tick_fn=tick_fn,
-                    ),
-                )
-            else:
-                server_thread = threading.Thread(
-                    target=server.serve_forever,
-                    name="slider-http",
-                    daemon=True,
-                )
-                server_thread.start()
-                try:
-                    run_tui_loop(
-                        tui_source,
-                        initial_view=args.view,
-                        stop_event=server.state.stop_event,
-                    )
-                finally:
-                    _shutdown_server_async()
-                    server_thread.join(timeout=2.0)
-        else:
-            _print_plain_banner(
-                config=config,
-                backend_name=backend.name,
-                url=url,
-                display_ip=display_ip,
-                tls_session=tls_session,
-                hotspot_active=hotspot_session is not None,
-                no_qr=bool(args.no_qr),
-            )
-            if args.tray:
-                run_server_with_tray(server, remote_url=url)
-            else:
-                server.serve_forever()
+        _run_foreground_interface(
+            args=args,
+            config=config,
+            server=server,
+            backend_name=backend.name,
+            url=url,
+            display_ip=display_ip,
+            tls_session=tls_session,
+            hotspot_active=hotspot_session is not None,
+            hs_ssid=hs_ssid,
+            hs_password=hs_password,
+            use_tui=use_tui,
+            shutdown_async=_shutdown_server_async,
+        )
     except KeyboardInterrupt:
         print("\nShutting down Slider...")
     finally:
@@ -758,7 +464,6 @@ def _main_with_parsed_args(
             )
         if hotspot_session is not None and not hotspot_session.stop():
             print("Note: could not automatically tear down the temporary hotspot.")
-
     return 0
 
 

@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from .state import ServerState
 
 logger = logging.getLogger(__name__)
+trace_logger = logging.getLogger("slider.trace")
 
 
 def is_strict_int(value: object) -> TypeGuard[int]:
@@ -153,6 +154,8 @@ def handle_websocket(handler: RemoteRequestHandler) -> None:
     cookie_header = handler.headers.get("Cookie", "")
 
     def send_frame(opcode: int, payload: bytes = b"") -> None:
+        if trace_logger.isEnabledFor(logging.INFO):
+            trace_logger.info("WS send client=%s opcode=0x%x bytes=%d", client_ip, opcode, len(payload))
         frame = encode_ws_frame(opcode, payload)
         with send_lock:
             handler.wfile.write(frame)
@@ -203,6 +206,13 @@ def handle_websocket(handler: RemoteRequestHandler) -> None:
             if not isinstance(msg, dict):
                 continue
             kind = msg.get("t")
+            if trace_logger.isEnabledFor(logging.INFO):
+                trace_logger.info(
+                    "WS recv client=%s type=%s bytes=%d",
+                    client_ip,
+                    sanitize_terminal_text(str(kind or "")),
+                    len(payload),
+                )
             if kind in ("m", "s", "c", "kt", "kk") and state.is_client_muted(client_ip, cookie_header):
                 now = time.monotonic()
                 if now - last_mute_warn > 2.0 or kind in ("c", "kt", "kk"):

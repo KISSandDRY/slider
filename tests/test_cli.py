@@ -151,6 +151,122 @@ class CliTests(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("--random-port", err_buf.getvalue())
 
+    def test_doctor_json_debug_bundle_and_trace_events(self) -> None:
+        import json
+        import logging
+        import threading
+        from unittest.mock import patch
+        import zipfile
+
+        from slider.backends.mock import MockBackend
+        from slider.cli import create_debug_bundle
+        from slider.config import RemoteConfig
+        from slider.events import EventBus
+        from slider.server import create_server
+        from slider.session_file import LocalSessionInfo, write_session_file
+
+        # 1) --doctor --json emits valid structured JSON
+        out_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf):
+            rc = main(["--doctor", "--json", "--host", "127.0.0.1"])
+        self.assertEqual(rc, 0)
+        doc = json.loads(out_buf.getvalue())
+        self.assertIn("version_full", doc)
+        self.assertIn("auto_backend", doc)
+        self.assertIn("lan_ip", doc)
+        self.assertIn("tray", doc)
+
+        # 2) --trace-events toggles slider.trace logger cleanly
+        parser = build_parser()
+        self.assertTrue(parser.parse_args(["--trace-events"]).trace_events)
+        trace_logger = logging.getLogger("slider.trace")
+        records: list[str] = []
+
+        class _CapHandler(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                records.append(record.getMessage())
+
+        cap = _CapHandler()
+        prev_level = trace_logger.level
+        trace_logger.addHandler(cap)
+        try:
+            trace_logger.setLevel(logging.INFO)
+            bus = EventBus()
+            bus.publish("state", {"mode": "presentation"})
+            bus.close()
+            self.assertTrue(any("SSE event=state" in r for r in records))
+        finally:
+            trace_logger.removeHandler(cap)
+            trace_logger.setLevel(prev_level)
+
+        # 3) debug-bundle creates sanitized ZIP (both offline via CLI and live with token redaction)
+        with tempfile.TemporaryDirectory() as tmp:
+            offline_zip = Path(tmp) / "offline.zip"
+            out_bundle = io.StringIO()
+            with (
+                patch.dict("os.environ", {"SLIDER_STATE_DIR": tmp}),
+                contextlib.redirect_stdout(out_bundle),
+            ):
+                rc2 = main(["debug-bundle", "-o", str(offline_zip)])
+            self.assertEqual(rc2, 0)
+            self.assertTrue(offline_zip.is_file())
+            with zipfile.ZipFile(offline_zip, "r") as zf:
+                names = set(zf.namelist())
+                self.assertTrue({"doctor.json", "server_state.json", "logs.txt"} <= names)
+                st = json.loads(zf.read("server_state.json").decode("utf-8"))
+                self.assertFalse(st["running"])
+
+            # Live server debug bundle must redact the secret URL token everywhere
+            cfg = RemoteConfig(
+                host="127.0.0.1",
+                port=0,
+                token="SuperSecretBundleTok",
+                lock_ip=False,
+                enable_preview=False,
+            )
+            srv = create_server(cfg, MockBackend())
+            port = srv.server_address[1]
+            srv.state.invite_url = f"http://127.0.0.1:{port}/{cfg.token}/"
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+            t.start()
+            try:
+                sess_path = Path(tmp) / "session.json"
+                write_session_file(
+                    LocalSessionInfo(
+                        pid=123456,
+                        host="127.0.0.1",
+                        port=port,
+                        connect_host="127.0.0.1",
+                        is_tls=False,
+                        tls_sha256="",
+                        token=cfg.token,
+                        ctl_secret=srv.state.ctl_secret,
+                        invite_url=srv.state.invite_url,
+                        mode="presentation",
+                        admin_mode="first",
+                        started_at=0.0,
+                    ),
+                    path=sess_path,
+                )
+                live_zip = Path(tmp) / "live.zip"
+                with patch("slider.ctl.is_pid_alive", return_value=True):
+                    bundle_path = create_debug_bundle(live_zip, session_path=sess_path)
+                self.assertEqual(bundle_path, live_zip)
+                with zipfile.ZipFile(live_zip, "r") as zf:
+                    state_txt = zf.read("server_state.json").decode("utf-8")
+                    logs_txt = zf.read("logs.txt").decode("utf-8")
+                    self.assertNotIn("SuperSecretBundleTok", state_txt)
+                    self.assertNotIn("SuperSecretBundleTok", logs_txt)
+                    self.assertNotIn(srv.state.ctl_secret, state_txt)
+                    parsed = json.loads(state_txt)
+                    self.assertTrue(parsed["running"])
+                    self.assertIn("/<token>/", parsed["state"]["invite_url"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                srv.state.close()
+                t.join(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

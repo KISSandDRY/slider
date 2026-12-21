@@ -1,0 +1,267 @@
+"""CLI argument parser definitions for Slider."""
+
+from __future__ import annotations
+
+import argparse
+
+from . import format_version
+from .backends import AVAILABLE_BACKENDS
+from .config import (
+    DEFAULT_HOST,
+    DEFAULT_PORT,
+    MODE_ALIASES,
+    MODES,
+    VALID_ADMIN_MODES,
+    VALID_JOIN_POLICIES,
+    VALID_JUMP_MODES,
+    VALID_SCROLL_MODES,
+)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Construct the main Slider CLI argument parser."""
+    epilog = (
+        "control & diagnostic subcommands:\n"
+        "  status | qr | logs [-f] | clients | mode <name> | mute <ip|all> |\n"
+        "  unmute <ip|all> | ban <ip> | unban <ip> | policy <allow|muted|reject> |\n"
+        "  unlock | attach | stop | debug-bundle [-o path.zip]   (or 'slider ctl --help')"
+    )
+    parser = argparse.ArgumentParser(
+        prog="slider",
+        description="Turn your phone into a secure Wi-Fi remote control for presentations, media, and shortcuts.",
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {format_version()}")
+    parser.add_argument(
+        "--doctor",
+        action="store_true",
+        help="Run environment diagnostics (OS, display server, input backend, firewall, QR) and exit.",
+    )
+    parser.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Emit machine-readable JSON output (with --doctor).",
+    )
+    parser.add_argument("-c", "--config", help="Path to a custom TOML or JSON config file.")
+    parser.add_argument(
+        "-m",
+        "--mode",
+        choices=sorted({*MODES, *MODE_ALIASES}),
+        default=None,
+        help="Built-in layout mode (default: presentation; 'remote' includes touchpad, keyboard, and media/remote controls).",
+    )
+    parser.add_argument(
+        "--deck",
+        default=None,
+        help="Optional .pptx, .odp, or .pdf slide deck for slide count, titles, and overview thumbnails.",
+    )
+    parser.add_argument(
+        "--slides",
+        type=int,
+        default=None,
+        help="Optional known total slide count when no --deck is provided.",
+    )
+    parser.add_argument(
+        "--slide",
+        type=int,
+        default=None,
+        help="Initial current slide number (default: 1).",
+    )
+    parser.add_argument(
+        "--jump-mode",
+        choices=sorted(VALID_JUMP_MODES),
+        default=None,
+        help="How jumping to slide N works: digits_enter (PowerPoint/Impress/Slides) or relative_steps (PDF viewers).",
+    )
+    parser.add_argument(
+        "--scroll-mode",
+        choices=sorted(VALID_SCROLL_MODES),
+        default=None,
+        help="Touchpad two-finger scroll direction: natural (default) or regular.",
+    )
+    parser.add_argument(
+        "--no-preview",
+        action="store_true",
+        default=None,
+        help="Disable live active-window slide preview capture in the phone UI.",
+    )
+    parser.add_argument(
+        "--admin-mode",
+        choices=sorted(VALID_ADMIN_MODES),
+        default=None,
+        help="Admin Console access mode: 'first' (default: host + first device to join) or 'password' (unlock /<token>/admin via --admin-password).",
+    )
+    parser.add_argument(
+        "--join-policy",
+        choices=sorted(VALID_JOIN_POLICIES),
+        default=None,
+        help="Default policy for new LAN clients: allow (default), muted, or reject.",
+    )
+    parser.add_argument(
+        "--trust-store",
+        default=None,
+        help="Optional path to persistent trusted-MAC JSON store.",
+    )
+    parser.add_argument(
+        "--no-trust-store",
+        action="store_true",
+        default=None,
+        help="Disable persistent local MAC trust store.",
+    )
+    parser.add_argument(
+        "--admin-password",
+        default=None,
+        help="Preset password required to unlock the /<token>/admin console (automatically sets --admin-mode password).",
+    )
+    parser.add_argument(
+        "--transfer-password",
+        default=None,
+        help="Optional password required when accepting an Admin role transfer in automatic mode.",
+    )
+    parser.add_argument(
+        "--transfer-timeout",
+        type=int,
+        default=None,
+        help="Timeout in seconds for a client to accept an Admin role transfer (default: 20).",
+    )
+    parser.add_argument(
+        "--tls",
+        action="store_true",
+        default=None,
+        help="Enable HTTPS/WSS encryption on the LAN using an automatic temporary self-signed certificate (via openssl).",
+    )
+    parser.add_argument(
+        "--tls-cert",
+        default=None,
+        help="Path to an existing PEM TLS certificate chain (e.g. Let's Encrypt fullchain.pem or mkcert cert).",
+    )
+    parser.add_argument(
+        "--tls-key",
+        default=None,
+        help="Path to the private key PEM matching --tls-cert.",
+    )
+    parser.add_argument(
+        "--host",
+        default=None,
+        help=f"Bind address (default: {DEFAULT_HOST}).",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help=f"Listen port, or 0 for an ephemeral port (default: {DEFAULT_PORT}).",
+    )
+    parser.add_argument(
+        "--random-port",
+        action="store_true",
+        default=None,
+        help="Bind to a randomized unused high TCP port instead of the default port.",
+    )
+    parser.add_argument(
+        "-b",
+        "--backend",
+        choices=AVAILABLE_BACKENDS,
+        default=None,
+        help="Input backend to use (default: auto).",
+    )
+    parser.add_argument("--title", default=None, help="Custom remote title shown in the browser.")
+    parser.add_argument("--token", default=None, help="Custom URL secret token (default: random).")
+    parser.add_argument(
+        "--no-ip-lock",
+        action="store_true",
+        default=None,
+        help="Allow multiple devices on the network to use the token URL.",
+    )
+    parser.add_argument(
+        "--no-ydotoold",
+        action="store_true",
+        default=None,
+        help="Do not auto-start ydotoold on Linux; require an existing daemon.",
+    )
+    parser.add_argument(
+        "--no-qr",
+        action="store_true",
+        help="Do not print a terminal QR code on startup.",
+    )
+    parser.add_argument(
+        "--tray",
+        action="store_true",
+        help="Show a desktop system-tray icon (requires slider[tray]) and QR popup window while keeping terminal logs and control active.",
+    )
+    parser.add_argument(
+        "-d",
+        "--background",
+        action="store_true",
+        help="Run Slider detached in the background, print the URL/QR code once, and return to the shell prompt.",
+    )
+    parser.add_argument(
+        "--tui",
+        action="store_true",
+        help="Force the interactive terminal UI (Info/QR, Live Logs, Clients, and command prompt).",
+    )
+    parser.add_argument(
+        "--no-tui",
+        "--plain",
+        dest="plain",
+        action="store_true",
+        help="Use classic scrolling console logs instead of the interactive terminal UI.",
+    )
+    parser.add_argument(
+        "--view",
+        choices=("info", "logs", "clients"),
+        default="info",
+        help="Initial interactive terminal UI view (default: info).",
+    )
+    parser.add_argument(
+        "--_daemon-child", dest="daemon_child", action="store_true", help=argparse.SUPPRESS
+    )
+    parser.add_argument(
+        "--no-firewall-check",
+        action="store_true",
+        help="Skip automatic firewall port opening and firewall checks on startup.",
+    )
+    parser.add_argument(
+        "--hotspot",
+        action="store_true",
+        help="Start a temporary Wi-Fi hotspot with internet passthrough (bypasses campus/AP isolation) and stop it on exit.",
+    )
+    parser.add_argument(
+        "--hotspot-ssid",
+        default=None,
+        help="Custom Wi-Fi SSID when using --hotspot on Linux (default: Slider-XXXX).",
+    )
+    parser.add_argument(
+        "--hotspot-password",
+        default=None,
+        help="Custom WPA2 passphrase (>=8 chars) when using --hotspot on Linux (default: random).",
+    )
+    parser.add_argument(
+        "--hotspot-ifname",
+        default=None,
+        help="Wi-Fi interface name (e.g. wlan0) for --hotspot on Linux.",
+    )
+    parser.add_argument(
+        "--log-level",
+        choices=("debug", "info", "warning", "error"),
+        default=None,
+        help="Set logging verbosity (default: info).",
+    )
+    parser.add_argument(
+        "--log-file",
+        default=None,
+        help="Optional path to append structured diagnostic logs.",
+    )
+    parser.add_argument(
+        "--trace-events",
+        action="store_true",
+        help="Log structured SSE event publishes and WebSocket frame traffic on the slider.trace logger.",
+    )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Shortcut for '--log-level debug'.",
+    )
+    return parser

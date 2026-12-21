@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import contextlib
 from dataclasses import dataclass
+import logging
 import queue
 import threading
 from typing import Any
+
+trace_logger = logging.getLogger("slider.trace")
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,8 +110,17 @@ class EventBus:
                 data={"version": self._version, **(data or {})},
                 version=self._version,
             )
+            sub_count = len(self._subscribers)
             for sub in list(self._subscribers):
                 sub.push(msg)
+        if trace_logger.isEnabledFor(logging.INFO):
+            trace_logger.info(
+                "SSE event=%s version=%d subscribers=%d keys=%s",
+                event,
+                msg.version,
+                sub_count,
+                sorted((data or {}).keys()),
+            )
         return msg
 
     def close(self) -> None:
