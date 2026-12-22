@@ -83,74 +83,47 @@ describe("fullscreen.js", () => {
   it("hides toggle cleanly when Fullscreen API is unavailable (e.g. iPhone Safari)", () => {
     const env = makeFakeFullscreenEnv({ supported: false });
     assert.equal(isFullscreenSupported(env.doc), false);
-    const ctrl = createFullscreenController({ doc: env.doc, storage: env.storage });
-    assert.equal(ctrl.isSupported(), false);
+    const ctrl = createFullscreenController({ doc: env.doc });
+    assert.equal(ctrl.supported, false);
     assert.equal(env.btn.hidden, true);
-    ctrl.armAutoEnter();
     assert.equal(env.getRequestCalls(), 0);
-    ctrl.destroy();
   });
 
-  it("auto-enters fullscreen on first gesture when initial connect call is blocked, and toggles exit cleanly", async () => {
-    const env = makeFakeFullscreenEnv({ supported: true, rejectFirst: true });
-    const ctrl = createFullscreenController({ doc: env.doc, storage: env.storage });
+  it("never auto-enters fullscreen and toggles strictly on manual button click", async () => {
+    const env = makeFakeFullscreenEnv({ supported: true, rejectFirst: false });
+    const ctrl = createFullscreenController({ doc: env.doc });
     assert.equal(env.btn.hidden, false);
     assert.equal(env.btn.getAttribute("aria-pressed"), "false");
+    assert.equal(env.getRequestCalls(), 0);
 
-    // Initial connect attempt rejected (no gesture yet), so first tap triggers fullscreen.
-    ctrl.armAutoEnter();
+    // Random taps elsewhere never auto-enter fullscreen.
+    env.emit("touchend", { target: new FakeNode("button") }, true);
     await Promise.resolve();
-    assert.equal(env.getRequestCalls(), 1);
+    assert.equal(env.getRequestCalls(), 0);
     assert.equal(ctrl.isActive(), false);
 
-    // First user tap anywhere enters fullscreen.
-    const otherTarget = new FakeNode("button");
-    env.emit("touchend", { target: otherTarget }, true);
+    // Explicit click on the fullscreen button enters fullscreen.
+    env.btn.dispatchEvent("click", {});
     await Promise.resolve();
-    assert.equal(env.getRequestCalls(), 2);
+    assert.equal(env.getRequestCalls(), 1);
     assert.equal(ctrl.isActive(), true);
     assert.equal(env.btn.classList.contains("is-fullscreen"), true);
     assert.equal(env.btn.getAttribute("aria-pressed"), "true");
     assert.equal(env.btn.getAttribute("aria-label"), "Exit fullscreen");
 
-    // Clicking the quit-fullscreen button exits and persists dismissal so next tap does not re-enter.
+    // Second click exits fullscreen cleanly.
     env.btn.dispatchEvent("click", {});
     await Promise.resolve();
     assert.equal(env.getExitCalls(), 1);
     assert.equal(ctrl.isActive(), false);
-    assert.equal(env.storage.getItem("slider_fs_dismissed"), "1");
     assert.equal(env.btn.classList.contains("is-fullscreen"), false);
 
-    ctrl.armAutoEnter();
-    await Promise.resolve();
-    assert.equal(env.getRequestCalls(), 2);
-
-    // Explicit click on button re-enters fullscreen and clears dismissal.
+    // External exit (Esc / Android edge swipe) syncs button state.
     env.btn.dispatchEvent("click", {});
     await Promise.resolve();
-    assert.equal(env.getRequestCalls(), 3);
     assert.equal(ctrl.isActive(), true);
-    assert.equal(env.storage.getItem("slider_fs_dismissed"), null);
-
-    // External exit (Esc / Android edge swipe) also sets dismissal.
     env.forceExternalExit();
     assert.equal(ctrl.isActive(), false);
-    assert.equal(env.storage.getItem("slider_fs_dismissed"), "1");
-    ctrl.destroy();
-  });
-
-  it("remembers wanted fullscreen state across route switches until explicitly dismissed", async () => {
-    const env = makeFakeFullscreenEnv({ supported: true, rejectFirst: false });
-    const ctrl = createFullscreenController({ doc: env.doc, storage: env.storage, autoEnter: true });
-    ctrl.armAutoEnter();
-    await Promise.resolve();
-    assert.equal(ctrl.isActive(), true);
-    assert.equal(env.storage.getItem("slider_fs_wanted"), "1");
-
-    // Switching autoEnter off (e.g. navigating to /admin) keeps active fullscreen intact.
-    ctrl.setAutoEnter(false);
-    assert.equal(ctrl.isActive(), true);
-    ctrl.destroy();
   });
 });
 

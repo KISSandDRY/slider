@@ -153,7 +153,9 @@ class MdnsUnitTests(unittest.TestCase):
 
             def sendto(self, data: bytes, addr: tuple[str, int]) -> int:
                 sent.append((data, addr))
-                if addr == ("192.168.1.99", 5353):
+                # Packet 0 is startup announcement; packet 1+ is the multicast answer
+                # to the standard port-5353 query (RFC 6762 §5.4 avoids per-peer unicast).
+                if len(sent) >= 2 and addr == (MDNS_GROUP, MDNS_PORT):
                     answered.set()
                 return len(data)
 
@@ -175,9 +177,10 @@ class MdnsUnitTests(unittest.TestCase):
         self.assertTrue(ok_resp.start())
         self.assertTrue(answered.wait(timeout=1.5))
         ok_resp.stop()
-        # First packet = startup announcement, last packet = goodbye (TTL=0)
+        # First packet = startup announcement, second = multicast answer, last = goodbye (TTL=0)
         self.assertGreaterEqual(len(sent), 3)
         self.assertEqual(sent[0][1], (MDNS_GROUP, MDNS_PORT))
+        self.assertEqual(sent[1][1], (MDNS_GROUP, MDNS_PORT))
         self.assertIn(b"\x00\x00\x00\x00", sent[-1][0])  # TTL=0 goodbye
 
 

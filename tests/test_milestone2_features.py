@@ -182,21 +182,17 @@ class Milestone2UnitTests(unittest.TestCase):
         self.assertTrue(s_over["is_overtime"])
         self.assertEqual(s_over["overtime_s"], 20.0)
 
-    def test_per_user_laser_tuning_and_fade_trail(self) -> None:
+    def test_per_user_laser_tuning_without_trails(self) -> None:
         now = [1.0]
         ann = AnnotationState(clock=lambda: now[0])
-        ann.set_laser(active=True, x=0.2, y=0.2, color="#22c55e", size=1.5, trail_ms=400, client_id="u1")
+        ann.set_laser(active=True, x=0.2, y=0.2, color="#22c55e", size=1.5, client_id="u1")
         now[0] += 0.1
         res = ann.set_laser(active=True, x=0.4, y=0.5, client_id="u1")
         self.assertEqual(res["color"], "#22c55e")
         self.assertEqual(res["size"], 1.5)
-        self.assertEqual(len(res["trail"]), 2)
+        self.assertNotIn("trail", res)
         snap = ann.snapshot()
         self.assertEqual(len(snap["lasers"]), 1)
-
-        now[0] += 0.5
-        res_later = ann.set_laser(active=True, x=0.6, y=0.6, client_id="u1")
-        self.assertEqual(len(res_later["trail"]), 1)
 
     def test_mdns_rfc6762_collision_detection_and_rename(self) -> None:
         resp = MdnsResponder(name="slider", ipv4="192.168.1.10", port=41458, use_avahi=False)

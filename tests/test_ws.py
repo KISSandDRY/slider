@@ -300,7 +300,7 @@ class WebSocketTests(unittest.TestCase):
                 ws.settimeout(2.5)
                 raw = b""
                 deadline = time.monotonic() + 2.5
-                while time.monotonic() < deadline and b"PSF1" not in raw:
+                while time.monotonic() < deadline and b"PSF2" not in raw and b"PSF1" not in raw:
                     try:
                         chunk = ws.recv(8192)
                         if not chunk:
@@ -309,7 +309,10 @@ class WebSocketTests(unittest.TestCase):
                     except OSError:
                         break
                 self.assertIn(bytes([0x80 | OP_BINARY]), raw)
-                self.assertIn(b"PSF1\x02", raw)
+                self.assertTrue(
+                    b"PSF2" in raw or b"PSF1\x02" in raw,
+                    f"Expected PSF2 or PSF1 binary preview header in {raw[:64]!r}",
+                )
                 ws.sendall(_client_ws_frame(OP_CLOSE, b""))
         finally:
             server.state.close()

@@ -15,13 +15,14 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from slider.backends.mock import MockBackend
 from slider.config import RemoteConfig
 from slider.server import create_server
-from slider.tls import TlsError, compute_pem_sha256, prepare_tls_config
+from slider.tls import TlsError, compute_pem_sha256, has_cryptography_backend, prepare_tls_config
 from slider.ws import OP_CLOSE, OP_TEXT, compute_accept_key
 
 
@@ -33,7 +34,14 @@ class TlsTests(unittest.TestCase):
             prepare_tls_config(
                 tls_enabled=False, tls_cert="/nonexistent/c.pem", tls_key="/nonexistent/k.pem"
             )
-        with self.assertRaises(TlsError):
+        with (
+            patch("slider.tls.has_cryptography_backend", return_value=False),
+            patch(
+                "slider.tls._generate_self_signed_with_cryptography",
+                side_effect=TlsError("cryptography unavailable"),
+            ),
+            self.assertRaises(TlsError),
+        ):
             prepare_tls_config(tls_enabled=True, which=lambda _n: None)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -61,7 +69,10 @@ class TlsTests(unittest.TestCase):
             Path(cmd[key_idx]).write_text("KEY", encoding="utf-8")
             return subprocess.CompletedProcess(cmd, 1, stderr=b"mock stop")
 
-        with self.assertRaises(TlsError):
+        with (
+            patch("slider.tls.has_cryptography_backend", return_value=False),
+            self.assertRaises(TlsError),
+        ):
             prepare_tls_config(
                 tls_enabled=True,
                 lan_ip="192.168.1.44",
@@ -73,6 +84,22 @@ class TlsTests(unittest.TestCase):
         self.assertIn("IP:192.168.1.44", addext_val)
         self.assertIn("IP:127.0.0.1", addext_val)
         self.assertIn("DNS:localhost", addext_val)
+
+    @unittest.skipUnless(has_cryptography_backend(), "cryptography optional package not installed")
+    def test_cryptography_fallback_when_openssl_missing(self) -> None:
+        tls_cfg = prepare_tls_config(
+            tls_enabled=True,
+            lan_ip="192.168.1.44",
+            extra_dns_names=("slider.local",),
+            which=lambda _n: None,
+        )
+        assert tls_cfg is not None
+        try:
+            self.assertEqual(tls_cfg.tls_backend, "cryptography")
+            self.assertTrue(tls_cfg.is_self_signed)
+            self.assertEqual(len(tls_cfg.sha256_fingerprint.split(":")), 32)
+        finally:
+            tls_cfg.cleanup()
 
     @unittest.skipUnless(shutil.which("openssl"), "openssl binary required for live TLS handshake test")
     def test_live_https_and_wss_with_auto_cert(self) -> None:
