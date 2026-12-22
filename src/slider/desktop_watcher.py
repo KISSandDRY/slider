@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 from .events import EventBus
 from .presence import PresenceHub
 from .presentation import PresentationState
-from .preview import PreviewCache
+from .preview import PreviewCache, RemoteTileStreamEncoder
 from .window_info import WindowInfo, WindowInspector
 
 if TYPE_CHECKING:
@@ -20,8 +20,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-POINTER_BOOST_WINDOW_S = 2.2
-POINTER_STREAM_INTERVAL_S = 0.11
+POINTER_BOOST_WINDOW_S = 2.0
+POINTER_STREAM_INTERVAL_S = 0.05  # ~20 FPS active remote streaming
+POINTER_IDLE_STREAM_INTERVAL_S = 0.25  # 4 Hz lightweight background diff while WS client watches
+POINTER_REFINE_DELAY_S = 0.35  # High-clarity JPEG refinement after touch motion settles
 
 
 def _window_fingerprint(win: WindowInfo) -> tuple[str, str, int | None, int | None]:
@@ -73,6 +75,7 @@ class DesktopWatcher:
         self._last_sse_stream_push = 0.0
         self._last_win_fp: tuple[str, str, int | None, int | None] | None = None
         self._last_watcher_grid: tuple[float, ...] | None = None
+        self._tile_encoder = RemoteTileStreamEncoder()
 
     @property
     def _presentation(self) -> PresentationState | None:
@@ -139,6 +142,7 @@ class DesktopWatcher:
         with self._watcher_lock:
             self._last_win_fp = None
             self._last_watcher_grid = None
+        self._tile_encoder.reset()
         self._mode_wake_event.set()
 
     def ensure_started(self) -> None:
@@ -187,46 +191,95 @@ class DesktopWatcher:
         ):
             self.notify_state_changed(invalidate_preview=True, delay_preview_s=0.20)
 
+    def _push_remote_frame(
+        self,
+        win: WindowInfo,
+        *,
+        quality: int,
+        scale: float,
+        force_keyframe: bool = False,
+    ) -> None:
+        if self._preview_cache is None or not self._preview_cache.enabled:
+            return
+        with self._watcher_lock:
+            prev_grid = self._last_watcher_grid
+        frame, changed, new_grid = self._preview_cache.store_if_changed(
+            win,
+            prev_grid=prev_grid,
+            full_screen=True,
+            include_cursor=True,
+            skip_visual_dedup=True,
+            blocking=False,
+            quality=quality,
+            scale=scale,
+        )
+        if new_grid is not None:
+            with self._watcher_lock:
+                self._last_watcher_grid = new_grid
+        if not changed or frame is None:
+            return
+
+        encoded = self._tile_encoder.encode_frame(
+            frame, tile_quality=quality, force_keyframe=force_keyframe
+        )
+        if encoded is not None:
+            delta_pkt, kf_pkt = encoded
+            if delta_pkt is None:
+                return
+            self._presence.broadcast_ws_preview(frame, delta_packet=delta_pkt, keyframe_packet=kf_pkt)
+        else:
+            self._presence.broadcast_ws_preview(frame)
+
+        now_push = time.monotonic()
+        if (now_push - self._last_sse_stream_push) >= 0.25:
+            self._last_sse_stream_push = now_push
+            self._event_bus.publish("preview", {"preview_version": frame.version})
+
     def _pointer_stream_loop(self) -> None:
         try:
+            needs_refine = False
             while not self._stop_event.is_set():
-                if not self._pointer_activity_event.wait(timeout=1.0):
+                in_remote = bool(
+                    self._get_mode_snapshot().pointer_mode
+                    and self._preview_cache is not None
+                    and self._preview_cache.enabled
+                )
+                if not in_remote or not self._presence.has_listeners():
+                    needs_refine = False
+                    if self._pointer_activity_event.wait(timeout=0.5):
+                        self._pointer_activity_event.clear()
                     continue
-                self._pointer_activity_event.clear()
-                while not self._stop_event.is_set():
-                    if (time.monotonic() - self._last_pointer_activity) >= POINTER_BOOST_WINDOW_S:
-                        break
-                    if (
-                        not self._presence.has_listeners()
-                        or not self._get_mode_snapshot().pointer_mode
-                        or self._preview_cache is None
-                        or not self._preview_cache.enabled
-                    ):
-                        break
-                    win = self._window_inspector.get_active_window()
+
+                now = time.monotonic()
+                since_pointer = now - self._last_pointer_activity
+                active_motion = since_pointer < POINTER_BOOST_WINDOW_S
+
+                if active_motion:
+                    needs_refine = True
                     t0 = time.monotonic()
-                    with self._watcher_lock:
-                        prev_grid = self._last_watcher_grid
-                    frame, changed, new_grid = self._preview_cache.store_if_changed(
-                        win,
-                        prev_grid=prev_grid,
-                        full_screen=True,
-                        include_cursor=True,
-                        skip_visual_dedup=True,
-                        blocking=False,
-                    )
-                    if new_grid is not None:
-                        with self._watcher_lock:
-                            self._last_watcher_grid = new_grid
-                    if changed and frame is not None:
-                        self._presence.broadcast_ws_preview(frame)
-                        now_push = time.monotonic()
-                        if (now_push - self._last_sse_stream_push) >= 0.28:
-                            self._last_sse_stream_push = now_push
-                            self._event_bus.publish("preview", {"preview_version": frame.version})
-                    sleep_s = max(0.05, POINTER_STREAM_INTERVAL_S - (time.monotonic() - t0))
+                    win = self._window_inspector.get_active_window()
+                    self._push_remote_frame(win, quality=62, scale=0.55)
+                    sleep_s = max(0.025, POINTER_STREAM_INTERVAL_S - (time.monotonic() - t0))
                     if self._stop_event.wait(sleep_s):
                         return
+                    continue
+
+                if needs_refine and since_pointer >= POINTER_REFINE_DELAY_S:
+                    needs_refine = False
+                    win = self._window_inspector.get_active_window()
+                    self._push_remote_frame(win, quality=82, scale=0.65, force_keyframe=True)
+                    continue
+
+                # Idle background delta stream while WS clients watch remote desktop
+                if self._presence.has_ws_clients():
+                    t0 = time.monotonic()
+                    win = self._window_inspector.get_active_window()
+                    self._push_remote_frame(win, quality=76, scale=0.65)
+                    wait_s = max(0.05, POINTER_IDLE_STREAM_INTERVAL_S - (time.monotonic() - t0))
+                    if self._pointer_activity_event.wait(timeout=wait_s):
+                        self._pointer_activity_event.clear()
+                elif self._pointer_activity_event.wait(timeout=0.5):
+                    self._pointer_activity_event.clear()
         except Exception:
             logger.exception("Pointer preview stream loop crashed unexpectedly")
         finally:
@@ -442,6 +495,7 @@ class DesktopWatcher:
             "presentation_phase": phase,
             "is_animating": bool(hud and pres is not None and pres._is_animating),
             "is_blacked": bool(hud and pres and pres.is_blacked and is_presenting),
+            "slide_diff": (pres.get_slide_diff() if (is_presenting and pres is not None) else None),
             "admin_ip": self._get_admin_ip(),
             "clients_muted": self._get_clients_muted(),
             "pending_transfer": self._get_pending_transfer(),

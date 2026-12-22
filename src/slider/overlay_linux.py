@@ -294,17 +294,6 @@ def _draw_overlay_cairo(
         r, g, b, _ = parse_hex_rgba(str(laser.get("color", "#ef4444")), 1.0)
         size_mul = max(0.5, min(2.2, float(laser.get("size", 1.0))))
         radius = max(10.0, scale * 0.022 * size_mul)
-        trail = laser.get("trail") or []
-        for idx, pt in enumerate(trail[:-1]):
-            if not isinstance(pt, list | tuple) or len(pt) < 2:
-                continue
-            alpha = float(pt[2]) if len(pt) >= 3 else (idx + 1) / max(1, len(trail))
-            tx = float(pt[0]) * width
-            ty = float(pt[1]) * height
-            tr = max(3.0, radius * 0.45 * alpha)
-            ctx.set_source_rgba(r, g, b, max(0.05, min(0.55, alpha * 0.48)))
-            ctx.arc(tx, ty, tr, 0.0, 6.283185307179586)
-            ctx.fill()
         lx = float(laser.get("x", 0.5)) * width
         ly = float(laser.get("y", 0.5)) * height
         grad = cairo.RadialGradient(lx, ly, 1.0, lx, ly, radius)

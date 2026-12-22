@@ -41,6 +41,7 @@ class _WsPreviewSender:
         "_closed",
         "_cond",
         "_dropped",
+        "_needs_keyframe",
         "_queue",
         "_send_frame",
         "_sent",
@@ -53,18 +54,27 @@ class _WsPreviewSender:
         self._queue: deque[bytes] = deque(maxlen=MAX_WS_PREVIEW_QUEUE)
         self._closed = False
         self._worker_started = False
+        self._needs_keyframe = True
         self._dropped = 0
         self._sent = 0
 
-    def enqueue(self, packet: bytes) -> bool:
-        """Queue *packet* without blocking; drop oldest pending frame when saturated."""
+    def enqueue(self, packet: bytes, *, keyframe_packet: bytes | None = None) -> bool:
+        """Queue *packet* without blocking; auto-upgrade to keyframe on join or queue drop."""
         start_worker = False
         with self._cond:
             if self._closed:
                 return False
+            chosen = packet
+            if self._needs_keyframe and keyframe_packet:
+                chosen = keyframe_packet
+                self._needs_keyframe = False
             if len(self._queue) >= MAX_WS_PREVIEW_QUEUE:
                 self._dropped += 1
-            self._queue.append(packet)
+                if keyframe_packet:
+                    self._queue.clear()
+                    chosen = keyframe_packet
+                    self._needs_keyframe = False
+            self._queue.append(chosen)
             if not self._worker_started:
                 self._worker_started = True
                 start_worker = True
@@ -109,21 +119,25 @@ class _WsPreviewSender:
 class _InlinePreviewTarget:
     """Adapter wrapping a caller-owned single-threaded preview enqueue callback (e.g. TLS WS)."""
 
-    __slots__ = ("_closed", "_dropped", "_enqueue", "_sent")
+    __slots__ = ("_closed", "_dropped", "_enqueue", "_needs_keyframe", "_sent")
 
     def __init__(self, enqueue: Callable[[bytes], bool]) -> None:
         self._enqueue = enqueue
         self._closed = False
+        self._needs_keyframe = True
         self._sent = 0
         self._dropped = 0
 
-    def enqueue(self, packet: bytes) -> bool:
+    def enqueue(self, packet: bytes, *, keyframe_packet: bytes | None = None) -> bool:
         if self._closed:
             return False
-        ok = self._enqueue(packet)
+        chosen = keyframe_packet if (self._needs_keyframe and keyframe_packet) else packet
+        ok = self._enqueue(chosen)
         if ok:
+            self._needs_keyframe = False
             self._sent += 1
         else:
+            self._needs_keyframe = True
             self._dropped += 1
         return ok
 
@@ -282,17 +296,32 @@ class PresenceHub:
             prev_sender.close()
         self._on_notify()
 
-    def broadcast_ws_preview(self, frame: PreviewFrame) -> int:
+    def broadcast_ws_preview(
+        self,
+        frame: PreviewFrame,
+        *,
+        delta_packet: bytes | None = None,
+        keyframe_packet: bytes | None = None,
+    ) -> int:
         with self._ws_lock:
             targets = list(self._ws_frame_senders.values())
         if not targets:
             return 0
-        packet = encode_binary_preview_packet(frame)
+        if delta_packet is not None:
+            pkt = delta_packet
+            kf = keyframe_packet or delta_packet
+        else:
+            pkt = encode_binary_preview_packet(frame)
+            kf = pkt
         delivered = 0
         for sender in targets:
-            if sender.enqueue(packet):
+            if sender.enqueue(pkt, keyframe_packet=kf):
                 delivered += 1
         return delivered
+
+    def has_ws_clients(self) -> bool:
+        with self._ws_lock:
+            return bool(self._ws_sockets)
 
     def unregister_ws(self, sock: socket.socket) -> None:
         now = time.monotonic()

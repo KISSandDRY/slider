@@ -314,21 +314,6 @@ def _draw_gdiplus_laser(
     color = str(laser.get("color", "#ef4444"))
     size_mul = max(0.5, min(2.2, float(laser.get("size", 1.0))))
     outer_r = max(10.0, scale * 0.022 * size_mul)
-    trail = laser.get("trail") or []
-    for idx, pt in enumerate(trail[:-1]):
-        if not isinstance(pt, list | tuple) or len(pt) < 2:
-            continue
-        alpha = float(pt[2]) if len(pt) >= 3 else (idx + 1) / max(1, len(trail))
-        tx = float(pt[0]) * width
-        ty = float(pt[1]) * height
-        tr = max(3.0, outer_r * 0.45 * alpha)
-        argb = hex_to_argb(color, max(16, min(140, int(alpha * 125))))
-        brush = ctypes.c_void_p()
-        if gdiplus.GdipCreateSolidFill(argb, ctypes.byref(brush)) == 0 and brush.value:
-            try:
-                gdiplus.GdipFillEllipse(graphics, brush, tx - tr, ty - tr, tr * 2.0, tr * 2.0)
-            finally:
-                gdiplus.GdipDeleteBrush(brush)
     lx = float(laser.get("x", 0.5)) * width
     ly = float(laser.get("y", 0.5)) * height
     rings = (

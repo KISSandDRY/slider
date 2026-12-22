@@ -398,7 +398,9 @@ def _resolve_default_capture_bins() -> tuple[str | None, str | None, str | None]
     return (shutil.which("grim"), shutil.which("import"), shutil.which("screencapture"))
 
 
-def _encode_windows_dib_preview(width: int, height: int, bottom_up_bgr: bytes) -> tuple[bytes, str]:
+def _encode_windows_dib_preview(
+    width: int, height: int, bottom_up_bgr: bytes, *, quality: int = 80
+) -> tuple[bytes, str]:
     """Encode bottom-up 24-bit BGR DIB pixels as compact JPEG (via Pillow) or BMP."""
     pil_image = _load_pil_image()
     if pil_image is not None:
@@ -408,7 +410,11 @@ def _encode_windows_dib_preview(width: int, height: int, bottom_up_bgr: bytes) -
                 "RGB", (width, height), bottom_up_bgr, "raw", "BGR", row_stride, -1
             )
             buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=80)
+            q = max(35, min(95, int(quality)))
+            try:
+                img.save(buf, format="JPEG", quality=q, subsampling="4:2:0", optimize=False)
+            except TypeError:
+                img.save(buf, format="JPEG", quality=q)
             jpg = buf.getvalue()
             if jpg:
                 return jpg, "image/jpeg"
@@ -658,6 +664,8 @@ def _capture_wayland_preview(
     full_screen: bool,
     include_cursor: bool,
     target_monitor: str = "auto",
+    quality: int = 80,
+    scale: float = 0.65,
     run: Callable[..., subprocess.CompletedProcess[bytes]],
 ) -> tuple[bytes, str] | None:
     chosen_output = (
@@ -665,9 +673,11 @@ def _capture_wayland_preview(
         if (target_monitor and target_monitor not in ("auto", "primary"))
         else window.output_name
     )
+    clamped_q = str(max(35, min(95, int(quality))))
+    clamped_s = f"{max(0.35, min(1.0, float(scale))):.2f}"
 
     def _build_cmd(*, with_output: bool) -> list[str]:
-        cmd = [grim, "-s", "0.65", "-t", "jpeg", "-q", "80"]
+        cmd = [grim, "-s", clamped_s, "-t", "jpeg", "-q", clamped_q]
         if include_cursor:
             cmd.append("-c")
         if full_screen:
@@ -711,6 +721,8 @@ def capture_window_preview(
     full_screen: bool = False,
     include_cursor: bool = False,
     target_monitor: str = "auto",
+    quality: int = 80,
+    scale: float = 0.65,
     platform: str | None = None,
     which: Callable[[str], str | None] = shutil.which,
     run: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
@@ -719,7 +731,7 @@ def capture_window_preview(
     plat = platform if platform is not None else sys.platform
 
     if plat == "win32":
-        target_w = 960 if _load_pil_image() is not None else 640
+        target_w = int(960 * max(0.65, min(1.0, scale / 0.65))) if _load_pil_image() is not None else 640
         raw_win = _capture_windows_foreground_raw(
             window,
             max_width=target_w,
@@ -727,7 +739,7 @@ def capture_window_preview(
             include_cursor=include_cursor,
             platform=plat,
         )
-        return _encode_windows_dib_preview(*raw_win) if raw_win is not None else None
+        return _encode_windows_dib_preview(*raw_win, quality=quality) if raw_win is not None else None
 
     if which is shutil.which:
         grim, im_import, screencap = _resolve_default_capture_bins()
@@ -765,12 +777,15 @@ def capture_window_preview(
                 full_screen=full_screen,
                 include_cursor=include_cursor,
                 target_monitor=target_monitor,
+                quality=quality,
+                scale=scale,
                 run=run,
             )
 
         if im_import and os.environ.get("DISPLAY"):
             target = "root" if (full_screen or not window.wid) else str(window.wid)
-            cmd = [im_import, "-window", target, "-resize", "960x", "-quality", "80", "jpg:-"]
+            q_str = str(max(35, min(95, int(quality))))
+            cmd = [im_import, "-window", target, "-resize", "960x", "-quality", q_str, "jpg:-"]
             try:
                 res = run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=2.5, check=False)
                 if res.returncode == 0 and res.stdout:
@@ -1091,6 +1106,8 @@ class PreviewCache:
         *,
         full_screen: bool = False,
         include_cursor: bool = False,
+        quality: int = 80,
+        scale: float = 0.65,
     ) -> tuple[bytes, str] | None:
         if self._custom_capturer is not None:
             return self._custom_capturer(window)
@@ -1101,6 +1118,8 @@ class PreviewCache:
             full_screen=full_screen,
             include_cursor=include_cursor,
             target_monitor=mon,
+            quality=quality,
+            scale=scale,
         )
 
     @property
@@ -1226,6 +1245,8 @@ class PreviewCache:
         skip_visual_dedup: bool = False,
         compute_sigs: bool = False,
         blocking: bool = True,
+        quality: int = 80,
+        scale: float = 0.65,
     ) -> tuple[PreviewFrame | None, bool, tuple[float, ...] | None, CaptureSignatures | None]:
         """Capture one frame serialized under ``_capture_lock`` and optionally return signatures."""
         fallback_grid = tuple(prev_grid) if prev_grid is not None else None
@@ -1235,7 +1256,13 @@ class PreviewCache:
         if not self._capture_lock.acquire(blocking=blocking):
             return None, False, fallback_grid, None
         try:
-            captured = self._capture(window, full_screen=full_screen, include_cursor=include_cursor)
+            captured = self._capture(
+                window,
+                full_screen=full_screen,
+                include_cursor=include_cursor,
+                quality=quality,
+                scale=scale,
+            )
             if captured is None:
                 return None, False, fallback_grid, None
             raw_bytes, ctype = captured
@@ -1297,6 +1324,8 @@ class PreviewCache:
         include_cursor: bool = False,
         skip_visual_dedup: bool = False,
         blocking: bool = True,
+        quality: int = 80,
+        scale: float = 0.65,
     ) -> tuple[PreviewFrame | None, bool, tuple[float, ...] | None]:
         """Capture one frame and update the cached version only if screen pixels changed."""
         frame, changed, new_grid, _sigs = self.store_if_changed_with_sigs(
@@ -1307,5 +1336,221 @@ class PreviewCache:
             skip_visual_dedup=skip_visual_dedup,
             compute_sigs=False,
             blocking=blocking,
+            quality=quality,
+            scale=scale,
         )
         return frame, changed, new_grid
+
+
+PSF2_MAGIC = b"PSF2"
+PSF2_FLAG_KEYFRAME = 0x01
+PSF2_FLAG_JPEG = 0x02
+_PSF2_HEADER_STRUCT = struct.Struct("!4sBIHHB")
+_PSF2_RECT_STRUCT = struct.Struct("!HHHHI")
+
+
+def encode_psf2_packet(
+    version: int,
+    width: int,
+    height: int,
+    rects: Sequence[tuple[int, int, int, int, bytes]],
+    *,
+    keyframe: bool,
+) -> bytes:
+    """Pack dirty-tile or keyframe JPEG rectangles into a compact ``PSF2`` binary WS packet."""
+    flags = PSF2_FLAG_JPEG | (PSF2_FLAG_KEYFRAME if keyframe else 0)
+    capped = rects[:255]
+    parts = [
+        _PSF2_HEADER_STRUCT.pack(
+            PSF2_MAGIC,
+            flags,
+            int(version) & 0xFFFFFFFF,
+            int(width) & 0xFFFF,
+            int(height) & 0xFFFF,
+            len(capped),
+        )
+    ]
+    for x, y, w, h, payload in capped:
+        parts.append(
+            _PSF2_RECT_STRUCT.pack(
+                int(x) & 0xFFFF,
+                int(y) & 0xFFFF,
+                int(w) & 0xFFFF,
+                int(h) & 0xFFFF,
+                len(payload),
+            )
+        )
+        parts.append(payload)
+    return b"".join(parts)
+
+
+def decode_psf2_packet(
+    packet: bytes,
+) -> tuple[int, int, int, bool, list[tuple[int, int, int, int, bytes]]] | None:
+    """Decode a ``PSF2`` binary packet into ``(version, width, height, keyframe, rects)``."""
+    if len(packet) < _PSF2_HEADER_STRUCT.size:
+        return None
+    magic, flags, version, width, height, count = _PSF2_HEADER_STRUCT.unpack_from(packet, 0)
+    if magic != PSF2_MAGIC or width <= 0 or height <= 0:
+        return None
+    offset = _PSF2_HEADER_STRUCT.size
+    rects: list[tuple[int, int, int, int, bytes]] = []
+    for _ in range(count):
+        if offset + _PSF2_RECT_STRUCT.size > len(packet):
+            return None
+        x, y, w, h, plen = _PSF2_RECT_STRUCT.unpack_from(packet, offset)
+        offset += _PSF2_RECT_STRUCT.size
+        if offset + plen > len(packet):
+            return None
+        rects.append((x, y, w, h, packet[offset : offset + plen]))
+        offset += plen
+    return version, width, height, bool(flags & PSF2_FLAG_KEYFRAME), rects
+
+
+def _merge_dirty_tile_grid(
+    dirty: list[list[bool]],
+    cols: int,
+    rows: int,
+    width: int,
+    height: int,
+) -> list[tuple[int, int, int, int]]:
+    """Coalesce adjacent dirty grid cells into minimal pixel bounding rectangles."""
+    visited = [[False] * cols for _ in range(rows)]
+    rects: list[tuple[int, int, int, int]] = []
+    for r in range(rows):
+        for c in range(cols):
+            if not dirty[r][c] or visited[r][c]:
+                continue
+            c_end = c + 1
+            while c_end < cols and dirty[r][c_end] and not visited[r][c_end]:
+                c_end += 1
+            r_end = r + 1
+            while r_end < rows and all(
+                dirty[r_end][cc] and not visited[r_end][cc] for cc in range(c, c_end)
+            ):
+                r_end += 1
+            for rr in range(r, r_end):
+                for cc in range(c, c_end):
+                    visited[rr][cc] = True
+            x0 = (c * width) // cols
+            y0 = (r * height) // rows
+            x1 = (c_end * width) // cols
+            y1 = (r_end * height) // rows
+            if x1 > x0 and y1 > y0:
+                rects.append((x0, y0, x1 - x0, y1 - y0))
+    return rects
+
+
+class RemoteTileStreamEncoder:
+    """CRD-inspired dirty-tile delta encoder producing compact ``PSF2`` WebSocket packets."""
+
+    def __init__(
+        self,
+        *,
+        cols: int = 8,
+        rows: int = 6,
+        pixel_threshold: int = 10,
+        keyframe_ratio: float = 0.58,
+    ) -> None:
+        self._cols = max(2, cols)
+        self._rows = max(2, rows)
+        self._pixel_threshold = max(1, pixel_threshold)
+        self._keyframe_ratio = keyframe_ratio
+        self._lock = threading.Lock()
+        self._prev_rgb: Any = None
+        self._prev_size: tuple[int, int] = (0, 0)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._prev_rgb = None
+            self._prev_size = (0, 0)
+
+    def _find_dirty_grid(
+        self, prev_rgb: Any, cur_rgb: Any, width: int, height: int
+    ) -> tuple[list[list[bool]], int]:
+        from PIL import ImageChops
+
+        diff_gray = ImageChops.difference(prev_rgb, cur_rgb).convert("L")
+        if diff_gray.getbbox() is None:
+            return [], 0
+        cols, rows = self._cols, self._rows
+        dirty = [[False] * cols for _ in range(rows)]
+        dirty_count = 0
+        thresh = self._pixel_threshold
+        for r in range(rows):
+            y0 = (r * height) // rows
+            y1 = ((r + 1) * height) // rows
+            for c in range(cols):
+                x0 = (c * width) // cols
+                x1 = ((c + 1) * width) // cols
+                extrema: Any = diff_gray.crop((x0, y0, x1, y1)).getextrema()
+                max_diff = int(extrema[1]) if isinstance(extrema, tuple) else int(extrema)
+                if max_diff >= thresh:
+                    dirty[r][c] = True
+                    dirty_count += 1
+        return dirty, dirty_count
+
+    def encode_frame(
+        self,
+        frame: PreviewFrame,
+        *,
+        tile_quality: int = 64,
+        force_keyframe: bool = False,
+    ) -> tuple[bytes | None, bytes] | None:
+        """Return ``(delta_or_none, keyframe_packet)`` or ``None`` when Pillow is unavailable."""
+        pil_image = _load_pil_image()
+        if pil_image is None:
+            return None
+        try:
+            with pil_image.open(io.BytesIO(frame.data)) as opened:
+                cur_rgb = opened.convert("RGB")
+        except Exception:
+            return None
+
+        width, height = cur_rgb.size
+        if width <= 0 or height <= 0:
+            return None
+
+        q = max(45, min(90, int(tile_quality)))
+        if frame.content_type == "image/jpeg":
+            full_jpeg = frame.data
+        else:
+            buf = io.BytesIO()
+            cur_rgb.save(buf, format="JPEG", quality=q, subsampling="4:2:0", optimize=False)
+            full_jpeg = buf.getvalue()
+        keyframe_pkt = encode_psf2_packet(
+            frame.version,
+            width,
+            height,
+            [(0, 0, width, height, full_jpeg)],
+            keyframe=True,
+        )
+
+        with self._lock:
+            prev_rgb = self._prev_rgb
+            prev_size = self._prev_size
+            self._prev_rgb = cur_rgb
+            self._prev_size = (width, height)
+
+        if force_keyframe or prev_rgb is None or prev_size != (width, height):
+            return keyframe_pkt, keyframe_pkt
+
+        dirty, dirty_count = self._find_dirty_grid(prev_rgb, cur_rgb, width, height)
+        if dirty_count == 0:
+            return None, b""
+        if (dirty_count / (self._cols * self._rows)) >= self._keyframe_ratio:
+            return keyframe_pkt, keyframe_pkt
+
+        merged = _merge_dirty_tile_grid(dirty, self._cols, self._rows, width, height)
+        rect_payloads: list[tuple[int, int, int, int, bytes]] = []
+        for rx, ry, rw, rh in merged:
+            rbuf = io.BytesIO()
+            cur_rgb.crop((rx, ry, rx + rw, ry + rh)).save(
+                rbuf, format="JPEG", quality=q, subsampling="4:2:0", optimize=False
+            )
+            rect_payloads.append((rx, ry, rw, rh, rbuf.getvalue()))
+
+        delta_pkt = encode_psf2_packet(frame.version, width, height, rect_payloads, keyframe=False)
+        if len(delta_pkt) >= int(len(keyframe_pkt) * 0.92):
+            return keyframe_pkt, keyframe_pkt
+        return delta_pkt, keyframe_pkt

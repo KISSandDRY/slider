@@ -488,7 +488,7 @@ class MdnsResponder:
         self._threads = []
         t4 = threading.Thread(
             target=self._serve_loop,
-            args=(sock, (MDNS_GROUP, MDNS_PORT), True),
+            args=(sock, (MDNS_GROUP, MDNS_PORT), False),
             name="slider-mdns-v4",
             daemon=True,
         )
@@ -610,17 +610,16 @@ class MdnsResponder:
             reply = self.response_for_packet(data, src_port=src_port)
             if reply is None:
                 continue
-            resp_bytes, unicast = reply
+            resp_bytes, _unicast = reply
             now = time.monotonic()
             with contextlib.suppress(OSError):
                 if src_port != MDNS_PORT and addr:
                     if self._allow_unicast_reply(src_ip, now):
                         sock.sendto(resp_bytes, addr)
-                else:
-                    if self._allow_multicast_reply(now):
-                        sock.sendto(resp_bytes, mcast_dest)
-                    if unicast and addr and self._allow_unicast_reply(src_ip, now):
-                        sock.sendto(resp_bytes, addr)
+                elif self._allow_multicast_reply(now):
+                    # Always answer standard port-5353 mDNS queries via multicast (RFC 6762 §5.4)
+                    # so outbound firewalls (e.g. OpenSnitch) never see delayed per-peer unicast popups.
+                    sock.sendto(resp_bytes, mcast_dest)
 
     def stop(self) -> None:
         """Send TTL=0 mDNS goodbye packets, stop Avahi helper, join threads, and close sockets."""

@@ -189,29 +189,12 @@ class AnnotationState:
         if active and (now - float(entry["updated_at"])) > LASER_IDLE_TIMEOUT_S:
             entry["active"] = False
             active = False
-        trail_ms = int(entry.get("trail_ms", DEFAULT_LASER_TRAIL_MS))
-        trail_s = trail_ms / 1000.0
-        raw_trail: list[tuple[float, float, float]] = entry.get("trail", [])
-        live_trail: list[list[float]] = []
-        if active and trail_s > 0.0 and raw_trail:
-            kept: list[tuple[float, float, float]] = []
-            for tx, ty, ts in raw_trail:
-                age = now - ts
-                if 0.0 <= age <= trail_s:
-                    kept.append((tx, ty, ts))
-                    alpha = max(0.05, round(1.0 - (age / trail_s), 3))
-                    live_trail.append([tx, ty, alpha])
-            entry["trail"] = kept[-MAX_LASER_TRAIL_POINTS:]
-        elif not active:
-            entry["trail"] = []
         return {
             "active": active,
             "x": float(entry["x"]),
             "y": float(entry["y"]),
             "color": str(entry["color"]),
             "size": float(entry.get("size", DEFAULT_LASER_SIZE)),
-            "trail_ms": trail_ms,
-            "trail": live_trail,
             "client_id": str(entry.get("client_id", "")),
         }
 
@@ -527,16 +510,8 @@ class AnnotationState:
                     target["color"] = normalize_color(color, default=DEFAULT_LASER_COLOR)
                 if size is not None:
                     target["size"] = self._normalize_laser_size(size)
-                if trail_ms is not None:
-                    target["trail_ms"] = self._normalize_trail_ms(trail_ms)
                 target["updated_at"] = now if active else 0.0
-                if active and target.get("trail_ms", DEFAULT_LASER_TRAIL_MS) > 0:
-                    trail_list: list[tuple[float, float, float]] = target.setdefault("trail", [])
-                    trail_list.append((float(target["x"]), float(target["y"]), now))
-                    if len(trail_list) > MAX_LASER_TRAIL_POINTS:
-                        del trail_list[:-MAX_LASER_TRAIL_POINTS]
-                elif not active:
-                    target["trail"] = []
+                target["trail"] = []
             if cid and not active:
                 self._lasers_by_client.pop(cid, None)
             self._version += 1
