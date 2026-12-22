@@ -48,8 +48,12 @@ make ci
 # Environment diagnostics
 python main.py --doctor
 
-# Build standalone binary locally via PyInstaller (requires `--group build`)
-python scripts/build_exe.py
+# Build standalone binary locally via PyInstaller (requires `--group build`) and smoke-test
+python scripts/build_exe.py --smoke-test
+
+# Generate CycloneDX 1.5 SBOM and audit Python dependencies
+python scripts/generate_sbom.py --output sbom-cyclonedx.json
+pip-audit --skip-editable --desc on
 ```
 
 Optional pre-commit hooks:

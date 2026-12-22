@@ -46,7 +46,40 @@
    - Zero-dependency mDNS (`mdns.py`) enforces RFC 1035 compression-pointer cycle/bounds guards, RFC 6762 §6 per-second multicast throttling, per-source unicast caps, LAN-source checks on incoming UDP packets, and automatic `.local` collision resolution (`slider.local` → `slider-2.local` .. `slider-9.local`), never runs during `--doctor`, and never advertises URL tokens over multicast.
    - **RFC 6762 LAN Spoofing & Enterprise Trade-offs:** Multicast DNS is unauthenticated by design — any peer on the same broadcast domain can observe that a Slider host is active or answer `.local` lookups with a spoofed IP. URL tokens are never included in mDNS packets, so mDNS alone cannot grant remote control, and pairing `--tls` (verifying the SHA-256 certificate fingerprint) blocks MITM impersonation. On enterprise, campus, or locked-down networks where multicast discovery is prohibited or undesired, disable mDNS via `--no-mdns`, `enable_mdns = false` in config, or the runtime **mDNS** toggle in the Admin Console.
    - **Role-Based Access & Per-Role Invite Links:** Slider separates capabilities across `admin` (full control), `moderator` (Q&A triage, paint wipe, and optional delegated mute/kick/ban — never server, mode, token, trust, or role-transfer controls), `presenter` (live deck, pointer, media, laser, rehearsal, notes, handoff), and `viewer` (read-only stage + Q&A + reactions, no speaker notes). Role invite URLs (`/<token>/join/<code>`) use per-session opaque secrets verified in constant time (`const_eq`) and never accept unauthenticated `?role=` privilege escalation.
-   - `slider debug-bundle` writes `0o600` archives, strips `qa.items[*].client_id`, and scrubs URL tokens, hotspot passphrases, and QR blocks from `daemon_server.log` even when the server is stopped.
+   - `slider debug-bundle` writes `0o600` archives, strips `qa.items[*].client_id` and active Join PINs, includes a `RECOVERY.txt` checklist, and scrubs URL tokens, hotspot passphrases, and QR blocks from `daemon_server.log` even when the server is stopped.
+   - **Retention, Auto-Purge & Ephemeral Public-PC Mode (`--ephemeral` / `--zero-trace`):** Use `--retention-minutes N` or `--purge-on-exit` to wipe Q&A items, ink strokes, and buffered logs automatically. On shared/public room computers, pass `--ephemeral` (`--zero-trace`) to disable disk thumbnail caching, `session.json`, log disk spools, persistent trust stores, and GUI preferences, and wipe all session data on exit; run `slider purge-traces` anytime to remove any prior local Slider files.
+   - **Opt-In Update Checks:** The PySide6 Desktop GUI includes an opt-in **Check GitHub Releases** toggle that is **disabled by default** and never initiates outbound internet traffic unless explicitly enabled or clicked by the user (strictly HTTPS to `api.github.com`).
+
+## Signed Installers, Notarization & Release Integrity Verification
+
+Every tagged GitHub Release publishes:
+- `SHA256SUMS.txt` and `release-manifest.json` (SHA-256 digests and sizes for every wheel, tarball, standalone binary, and SBOM).
+- `sbom-cyclonedx.json` (CycloneDX 1.5 Software Bill of Materials) alongside `pip-audit` vulnerability scans in CI.
+- Signed GitHub **SLSA Build Provenance Attestations** (`actions/attest-build-provenance`).
+
+### Verifying Release Downloads
+
+```bash
+# Verify SHA-256 checksums (Linux/macOS; on Windows PowerShell use Get-FileHash)
+sha256sum -c SHA256SUMS.txt
+
+# Verify GitHub build provenance attestation (requires GitHub CLI `gh`)
+gh attestation verify slider-v*.exe --repo KISSandDRY/slider
+```
+
+### Code Signing Guidance for Custom/Enterprise Distributions
+
+- **Windows (Authenticode):** Sign the built `.exe` with an EV/OV code-signing certificate and RFC 3161 timestamp server before distributing:
+  ```powershell
+  signtool.exe sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /a dist\slider-v*.exe
+  signtool.exe verify /pa /v dist\slider-v*.exe
+  ```
+- **macOS (Developer ID & Notarization):** Sign with Hardened Runtime (`--options runtime`) and notarize via `xcrun notarytool`:
+  ```bash
+  codesign --force --deep --options runtime --timestamp --sign "Developer ID Application: <Org>" dist/slider-v*-macos-*
+  ditto -c -k --keepParent dist/slider-v*-macos-* slider-macos.zip
+  xcrun notarytool submit slider-macos.zip --keychain-profile "AC_PASSWORD" --wait
+  ```
 
 ## Reporting a Vulnerability
 
