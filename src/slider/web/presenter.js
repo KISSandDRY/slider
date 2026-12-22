@@ -3,6 +3,31 @@
 import { createPresenterDrawerController } from "./presenter_drawer.js";
 import { createPresenterStageController } from "./presenter_stage.js";
 
+export function formatSlideDiffToast(diff) {
+  if (!diff || typeof diff !== "object") {
+    return "";
+  }
+  const changed = Array.isArray(diff.changed_slides) ? diff.changed_slides : [];
+  const added = Array.isArray(diff.added_slides) ? diff.added_slides : [];
+  const removed = Number(diff.removed_count) || 0;
+  const parts = [];
+  if (changed.length > 0) {
+    const sample = changed.slice(0, 5).map((n) => `#${n}`).join(", ");
+    parts.push(`Updated ${changed.length === 1 ? "slide" : "slides"} ${sample}${changed.length > 5 ? "…" : ""}`);
+  }
+  if (added.length > 0) {
+    const sample = added.slice(0, 4).map((n) => `#${n}`).join(", ");
+    parts.push(`Added ${sample}${added.length > 4 ? "…" : ""}`);
+  }
+  if (removed > 0) {
+    parts.push(`Removed ${removed}`);
+  }
+  if (parts.length === 0) {
+    return "Deck reloaded · No slide changes";
+  }
+  return `Deck reloaded · ${parts.join(" · ")}`;
+}
+
 export function createPresenterController({
   basePath,
   isAdminRoute = () => false,
@@ -33,6 +58,7 @@ export function createPresenterController({
   const windowAppEl = document.getElementById("window-app");
   const slideCounterEl = document.getElementById("slide-counter");
   const slidesOpenBtn = document.getElementById("slides-open-btn");
+  const slideDiffBadge = document.getElementById("slide-diff-badge");
 
   let eventSource = null;
   let fallbackPollTimer = null;
@@ -49,6 +75,31 @@ export function createPresenterController({
   let lastAppliedStateVersion = -1;
   let fetchStateInFlight = false;
   let fetchStatePending = false;
+  let lastDiffReloadedAt = 0;
+
+  function syncSlideDiffUi(state) {
+    const diff = state && state.slide_diff ? state.slide_diff : null;
+    if (diff && diff.reloaded_at && diff.reloaded_at !== lastDiffReloadedAt) {
+      lastDiffReloadedAt = diff.reloaded_at;
+      const msg = formatSlideDiffToast(diff);
+      if (msg) {
+        showToast(msg);
+      }
+    }
+    if (slideDiffBadge) {
+      const cur = (state && state.current_slide) || 1;
+      const changed = diff && Array.isArray(diff.changed_slides) ? diff.changed_slides : [];
+      const added = diff && Array.isArray(diff.added_slides) ? diff.added_slides : [];
+      const isAdded = added.includes(cur);
+      const isChanged = changed.includes(cur);
+      const show = Boolean(isPresenting && (isAdded || isChanged));
+      slideDiffBadge.hidden = !show;
+      if (show) {
+        slideDiffBadge.textContent = isAdded ? "New slide" : "Updated";
+        slideDiffBadge.classList.toggle("is-added", isAdded);
+      }
+    }
+  }
 
   const stage = createPresenterStageController({
     basePath,
@@ -117,7 +168,18 @@ export function createPresenterController({
     if (incomingSeq !== null) {
       lastAppliedStateVersion = incomingSeq;
     }
-    latestState = state;
+    const prevState = latestState;
+    if (
+      !Array.isArray(state.slides) &&
+      prevState &&
+      Array.isArray(prevState.slides) &&
+      (state.deck_id === undefined || state.deck_id === prevState.deck_id)
+    ) {
+      latestState = { ...prevState, ...state, slides: prevState.slides };
+    } else {
+      latestState = state;
+    }
+    state = latestState;
     if (state.mode && currentMode && state.mode !== currentMode) {
       if (onConfigChanged) {
         onConfigChanged(state.mode);
@@ -138,6 +200,7 @@ export function createPresenterController({
       onBlackChange(isBlacked);
     }
     if (!presentationHud) {
+      syncSlideDiffUi(null);
       if (pointerMode) {
         stage.updatePreviewVisibility();
         stage.syncPreviewForState(state);
@@ -153,6 +216,7 @@ export function createPresenterController({
     }
     presenterBar.hidden = !isPresenting;
     slidesOpenBtn.hidden = !isPresenting;
+    syncSlideDiffUi(state);
 
     const win = state.window || {};
     stage.renderWindowIcon(win.icon_key || "window");
@@ -231,6 +295,7 @@ export function createPresenterController({
       "in_slideshow",
       "presentation_phase",
       "is_animating",
+      "slide_diff",
     ]) {
       if (data[key] !== undefined) {
         latestState[key] = data[key];
@@ -265,7 +330,7 @@ export function createPresenterController({
     if (eventSeq !== null && eventSeq > lastAppliedStateVersion) {
       lastAppliedStateVersion = eventSeq;
     }
-    if (data.window) {
+    if (data.window && Array.isArray(data.slides)) {
       renderPresenterState(data);
       return;
     }

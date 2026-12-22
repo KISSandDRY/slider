@@ -119,7 +119,7 @@ export function createPointerController({
   let scrollMode = "natural";
   let currentSpeed = 1.5;
   let mouseBtnsVisible = true;
-  let combinedMode = false;
+  let combinedMode = true;
   let snailMode = false;
   let palmRejection = true;
   let previewInspectMode = false;
@@ -174,9 +174,10 @@ export function createPointerController({
       mouseButtonsRow.hidden = !mouseBtnsVisible;
     }
     if (mouseBtnsToggleBtn) {
+      mouseBtnsToggleBtn.classList.toggle("primary", mouseBtnsVisible);
       mouseBtnsToggleBtn.classList.toggle("active", mouseBtnsVisible);
       mouseBtnsToggleBtn.setAttribute("aria-pressed", String(mouseBtnsVisible));
-      mouseBtnsToggleBtn.textContent = mouseBtnsVisible ? "Buttons" : "Show Btns";
+      mouseBtnsToggleBtn.textContent = mouseBtnsVisible ? "Visible" : "Hidden";
     }
     if (persist) {
       safeStorageSet(
@@ -195,18 +196,26 @@ export function createPointerController({
     if (!previewCard) {
       return;
     }
-    const img = previewCard.querySelector("#preview-img");
-    if (!img) {
+    const targets = [
+      previewCard.querySelector("#preview-img"),
+      previewCard.querySelector("#preview-canvas"),
+    ].filter(Boolean);
+    if (targets.length === 0) {
       return;
     }
     if (!previewInspectMode || inspectScale <= 1.01) {
       inspectScale = 1.0;
       inspectTx = 0;
       inspectTy = 0;
-      img.style.transform = "";
+      targets.forEach((node) => {
+        node.style.transform = "";
+      });
       return;
     }
-    img.style.transform = `translate3d(${Math.round(inspectTx)}px, ${Math.round(inspectTy)}px, 0) scale(${inspectScale.toFixed(3)})`;
+    const tx = `translate3d(${Math.round(inspectTx)}px, ${Math.round(inspectTy)}px, 0) scale(${inspectScale.toFixed(3)})`;
+    targets.forEach((node) => {
+      node.style.transform = tx;
+    });
   }
 
   function setPreviewInspectMode(inspect) {
@@ -361,13 +370,10 @@ export function createPointerController({
 
   const laserColorsEl = document.getElementById("laser-colors");
   const laserSizesEl = document.getElementById("laser-sizes");
-  const laserTrailBtn = document.getElementById("laser-trail-btn");
 
   let laserColor = safeStorageGet(localStorage, "slider_laser_color") || "#ef4444";
   let laserSize = Number.parseFloat(safeStorageGet(localStorage, "slider_laser_size") || "1.0");
   if (!Number.isFinite(laserSize) || laserSize < 0.5 || laserSize > 2.2) laserSize = 1.0;
-  let laserTrailMs = Number.parseInt(safeStorageGet(localStorage, "slider_laser_trail_ms") || "350", 10);
-  if (!Number.isFinite(laserTrailMs) || laserTrailMs < 0) laserTrailMs = 350;
 
   function syncLaserTuningUi() {
     if (laserColorsEl) {
@@ -386,12 +392,6 @@ export function createPointerController({
         btn.classList.toggle("active", active);
         btn.setAttribute("aria-pressed", String(active));
       }
-    }
-    if (laserTrailBtn) {
-      const on = laserTrailMs > 0;
-      laserTrailBtn.textContent = on ? "Trail: On" : "Trail: Off";
-      laserTrailBtn.classList.toggle("primary", on);
-      laserTrailBtn.setAttribute("aria-pressed", String(on));
     }
     if (laserReticle) {
       const px = Math.round(28 * laserSize);
@@ -423,13 +423,6 @@ export function createPointerController({
       }
     });
   }
-  if (laserTrailBtn) {
-    laserTrailBtn.addEventListener("click", () => {
-      laserTrailMs = laserTrailMs > 0 ? 0 : 350;
-      safeStorageSet(localStorage, "slider_laser_trail_ms", String(laserTrailMs));
-      syncLaserTuningUi();
-    });
-  }
 
   function sendVisualLaser(active, { force = false } = {}) {
     const nextActive = Boolean(active);
@@ -453,7 +446,6 @@ export function createPointerController({
       y: Number(laserY.toFixed(5)),
       color: laserColor,
       size: laserSize,
-      trail_ms: laserTrailMs,
     };
     if (isWsOpen() && sendWs(msg)) {
       return;
@@ -465,7 +457,6 @@ export function createPointerController({
       y: msg.y,
       color: msg.color,
       size: msg.size,
-      trail_ms: msg.trail_ms,
       fast: true,
     });
   }
@@ -762,6 +753,7 @@ export function createPointerController({
       let inspectLastTapAt = 0;
       let palmRejected = false;
       let deadzonePassed = false;
+      let ignoredButtonTouch = false;
       surfaceEl.addEventListener(
         "touchstart",
         (e) => {
@@ -774,8 +766,10 @@ export function createPointerController({
             typeof e.target.closest === "function" &&
             e.target.closest("button")
           ) {
+            ignoredButtonTouch = true;
             return;
           }
+          ignoredButtonTouch = false;
           e.preventDefault();
           if (onTouchEnsureWs) {
             onTouchEnsureWs();
@@ -846,6 +840,9 @@ export function createPointerController({
         "touchmove",
         (e) => {
           if (isPreviewOverlay && !pointerMode) {
+            return;
+          }
+          if (ignoredButtonTouch) {
             return;
           }
           if (palmRejected) {
@@ -927,6 +924,12 @@ export function createPointerController({
         "touchend",
         (e) => {
           if (isPreviewOverlay && !pointerMode) {
+            return;
+          }
+          if (ignoredButtonTouch) {
+            if (e.touches.length === 0) {
+              ignoredButtonTouch = false;
+            }
             return;
           }
           if (palmRejected) {
@@ -1347,7 +1350,7 @@ export function createPointerController({
       setScrollMode(savedScroll || config.scroll_mode || "natural", { persist: false });
       setPointerSpeed(savedSpeed || "1.5", { persist: false });
       setMouseButtonsVisible(savedBtns !== "0", { persist: false });
-      setCombinedMode(savedCombined === "1", { persist: false });
+      setCombinedMode(savedCombined !== "0", { persist: false });
       setSnailMode(savedSnail === "1", { persist: false });
       setPalmRejection(savedPalm !== "0", { persist: false });
       if (previewSurfaceBar) {

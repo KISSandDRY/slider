@@ -288,6 +288,8 @@ function getAllModalElements() {
     adminCtrl ? adminCtrl.confirmModalElement : null,
     adminCtrl ? adminCtrl.transferModalElement : null,
     adminCtrl ? adminCtrl.inviteModalElement : null,
+    pinModalEl,
+    settingsModalEl,
     slidesModal,
     annotateCtrl ? annotateCtrl.modalElement : null,
     ...(qaRehearsalCtrl ? qaRehearsalCtrl.modalElements : []),
@@ -607,7 +609,6 @@ const pointerCtrl = createPointerController({
 });
 
 const fullscreenCtrl = createFullscreenController({
-  autoEnter: !currentRouteIsAdmin,
   haptic,
 });
 
@@ -1355,19 +1356,16 @@ async function applyRouteConfig(toAdmin, config) {
     if (pinVerifyInput) pinVerifyInput.focus();
     return;
   }
-  fullscreenCtrl.setAutoEnter(!currentRouteIsAdmin);
   if (currentRouteIsAdmin) {
     disconnectControlSocket();
     releaseWakeLock();
     adminCtrl.renderAdminRoute(config);
     setStatus("connected");
-    fullscreenCtrl.armAutoEnter();
     return;
   }
   adminCtrl.stopPolling();
   renderControls(config);
   setStatus("connected");
-  fullscreenCtrl.armAutoEnter();
   presenterCtrl.connectEvents();
   syncPointerSocket();
   if (presenterCtrl.isHudEnabled() || presenterCtrl.isPointerMode()) {

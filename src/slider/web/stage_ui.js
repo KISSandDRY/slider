@@ -55,8 +55,6 @@ export function createStageUiController({
 }) {
   const checkAdminRoute = typeof isAdminRoute === "function" ? isAdminRoute : () => Boolean(isAdminRoute);
 
-  const netPill = document.getElementById("net-pill");
-  const netPillText = document.getElementById("net-pill-text");
   const handoffPill = document.getElementById("handoff-pill");
   const handoffPillText = document.getElementById("handoff-pill-text");
   const handoffBanner = document.getElementById("handoff-banner");
@@ -104,6 +102,7 @@ export function createStageUiController({
   let lastRttMs = null;
   let lastTransport = "ws";
   let reactionsEnabled = true;
+  let reactionsAllowedInMode = false;
   let latestHandoff = null;
   let latestState = null;
   let captionsFontPx = 22;
@@ -372,7 +371,8 @@ export function createStageUiController({
     if (snap && snap.enabled !== undefined) {
       reactionsEnabled = Boolean(snap.enabled);
     }
-    reactionsBar.hidden = checkAdminRoute() || !reactionsEnabled;
+    const showReactions = !checkAdminRoute() && reactionsEnabled && (reactionsAllowedInMode || activeView === "qa");
+    reactionsBar.hidden = !showReactions;
     const counts = (snap && snap.counts) || {};
     for (const btn of reactionsBar.querySelectorAll("[data-reaction]")) {
       const kind = btn.getAttribute("data-reaction");
@@ -421,21 +421,9 @@ export function createStageUiController({
     const labelMap = { ws: "WS", sse: "SSE", poll: "Poll" };
     const tLabel = labelMap[lastTransport] || "LAN";
     const rttTxt = lastRttMs !== null ? ` · ${lastRttMs}ms` : "";
-    if (netPill && netPillText) {
-      netPill.hidden = checkAdminRoute();
-      netPillText.textContent = `${tLabel}${rttTxt}`;
-      netPill.classList.toggle("is-fallback", lastTransport !== "ws");
-    }
     if (netSummaryEl) {
       netSummaryEl.textContent = `Transport: ${tLabel}${rttTxt}`;
     }
-  }
-
-  if (netPill && openSettings) {
-    netPill.addEventListener("click", () => {
-      haptic();
-      openSettings(netPill);
-    });
   }
 
   async function runConnectionTest() {
@@ -492,6 +480,7 @@ export function createStageUiController({
       if (config && config.reactions_enabled !== undefined) {
         reactionsEnabled = Boolean(config.reactions_enabled);
       }
+      reactionsAllowedInMode = Boolean(config && config.presentation_hud && !config.pointer_mode);
       applyViewMode(activeView);
       renderReactions(null);
       updateNetworkIndicator();
@@ -509,7 +498,6 @@ export function createStageUiController({
     getActiveView: () => activeView,
     hideForAdmin() {
       applyViewMode(activeView);
-      if (netPill) netPill.hidden = true;
       if (handoffPill) handoffPill.hidden = true;
       if (handoffBanner) handoffBanner.hidden = true;
       if (reactionsBar) reactionsBar.hidden = true;

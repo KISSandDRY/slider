@@ -82,6 +82,8 @@ export function createAdminController({
   const adminExportJsonLink = document.getElementById("admin-export-json");
   const adminExportQaCsvLink = document.getElementById("admin-export-qa-csv");
   const adminExportRehCsvLink = document.getElementById("admin-export-reh-csv");
+  const adminExportDebugZipLink = document.getElementById("admin-export-debug-zip");
+  const adminPurgeNowBtn = document.getElementById("admin-purge-now-btn");
   const adminQaPendingSection = document.getElementById("admin-qa-pending-section");
   const adminQaPendingTitle = document.getElementById("admin-qa-pending-title");
   const adminQaPendingList = document.getElementById("admin-qa-pending-list");
@@ -248,7 +250,7 @@ export function createAdminController({
       adminMode,
       trustStoreEnabled,
       postAdmin,
-      confirmAction: modalsCtrl.confirmAction,
+      confirmAction: modals.confirmAction,
     });
   }
 
@@ -807,8 +809,25 @@ export function createAdminController({
     if (adminExportRehCsvLink) {
       adminExportRehCsvLink.href = `${basePath}/api/admin/reports/export?format=csv&scope=rehearsal&redact=${rFlag}`;
     }
+    if (adminExportDebugZipLink) {
+      adminExportDebugZipLink.href = `${basePath}/api/admin/debug-bundle`;
+    }
   }
   syncReportExportLinks();
+
+  if (adminPurgeNowBtn) {
+    adminPurgeNowBtn.addEventListener("click", async () => {
+      const ok = await modals.confirmAction({
+        title: "Purge session data?",
+        message: "Immediately wipe all Q&A questions, ink strokes, and buffered logs from memory.",
+        confirmLabel: "Purge Now",
+        danger: true,
+        triggerEl: adminPurgeNowBtn,
+      });
+      if (!ok) return;
+      postAdmin("retention/purge", {}, "Session Q&A, strokes, and logs purged", adminPurgeNowBtn);
+    });
+  }
 
   if (adminReportRedactBtn) {
     adminReportRedactBtn.addEventListener("click", () => {

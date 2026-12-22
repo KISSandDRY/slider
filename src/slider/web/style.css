@@ -806,19 +806,26 @@
   position: absolute;
   left: 8px;
   top: 8px;
-  z-index: 4;
+  z-index: 12;
   display: flex;
   gap: 4px;
+  pointer-events: auto;
 }
 
 .preview-surface-bar .mini-btn {
   background: var(--preview-btn-bg);
-  padding: 4px 8px;
-  min-height: 30px;
-  font-size: 0.72rem;
+  padding: 5px 10px;
+  min-height: 32px;
+  font-size: 0.74rem;
+  pointer-events: auto;
 }
 
-.preview-card.is-inspect-mode .preview-img {
+.settings-speed-bar {
+  flex: 0 1 170px;
+}
+
+.preview-card.is-inspect-mode .preview-img,
+.preview-card.is-inspect-mode .preview-canvas {
   will-change: transform;
   transform-origin: center center;
 }
@@ -827,9 +834,25 @@ body.is-combined-remote .pointer-surface {
   display: none;
 }
 
+body.is-combined-remote .workspace-shell {
+  gap: 8px;
+}
+
+body.is-combined-remote .presenter-stage {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+body.is-combined-remote .pointer-panel {
+  flex: 0 0 auto;
+  gap: 6px;
+}
+
 body.is-combined-remote .preview-card {
   flex: 1 1 auto;
-  min-height: clamp(220px, 46dvh, 480px);
+  min-height: clamp(280px, 58dvh, 760px);
   max-height: none;
   touch-action: none;
 }

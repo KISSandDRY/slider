@@ -177,6 +177,18 @@ export function buildStatusSections(
     ...(data.security && data.security.token_rotation && data.security.token_rotation.grace_active
       ? [["Token Grace", `${data.security.token_rotation.grace_remaining_s}s left`]]
       : []),
+    ...(data.retention && (data.retention.ephemeral || data.retention.retention_minutes > 0 || data.retention.purge_on_exit)
+      ? [
+          [
+            "Retention",
+            data.retention.ephemeral
+              ? "Zero-Trace (Ephemeral)"
+              : data.retention.retention_minutes > 0
+                ? `Auto-purge ${data.retention.retention_minutes}m`
+                : "Purge on exit",
+          ],
+        ]
+      : []),
     ["Muted / Banned", `${data.muted_count ?? 0} / ${data.banned_count ?? 0}`],
     ["Log Lines", data.log_count ?? 0],
   ];

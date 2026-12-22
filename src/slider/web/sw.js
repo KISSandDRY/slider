@@ -1,7 +1,7 @@
 // Token-scoped static asset cache for slow-LAN / flaky Wi-Fi resilience.
 // Never caches /api/* responses or non-GET requests.
 
-const CACHE_PREFIX = "slider-static-v4";
+const CACHE_PREFIX = "slider-static-v5";
 
 self.addEventListener("install", (event) => {
   event.waitUntil(self.skipWaiting());

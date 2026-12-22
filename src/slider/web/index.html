@@ -22,9 +22,6 @@
       <h1 id="remote-title">Remote</h1>
     </div>
     <div class="topbar-actions">
-      <button id="net-pill" class="text-pill net-pill" type="button" title="LAN transport & latency diagnostics" hidden>
-        <span id="net-pill-text">WS</span>
-      </button>
       <button id="handoff-pill" class="text-pill handoff-pill" type="button" title="Presenter Handoff & Stage Queue" hidden>
         <span aria-hidden="true">🎤</span>
         <span id="handoff-pill-text">Stage</span>
@@ -38,8 +35,7 @@
         <span>Q&amp;A</span>
         <span id="qa-badge" class="qa-badge" hidden>0</span>
       </button>
-      <button id="preview-toggle-btn" class="text-pill" type="button" aria-pressed="false" hidden>Preview</button>
-      <button id="kbd-toggle-btn" class="text-pill" type="button" aria-pressed="false" hidden><span aria-hidden="true">⌨</span> Keys</button>
+      <button id="kbd-toggle-btn" class="icon-pill" type="button" title="Remote keyboard" aria-label="Remote keyboard" aria-pressed="false" hidden>⌨</button>
       <button id="fullscreen-btn" class="icon-pill fullscreen-btn" type="button" title="Enter fullscreen" aria-label="Enter fullscreen" aria-pressed="false" hidden>
         <svg class="fs-icon fs-icon-enter" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M3 7.5V3h4.5M12.5 3H17v4.5M17 12.5V17h-4.5M7.5 17H3v-4.5"/>
@@ -134,6 +130,7 @@
       </div>
       <div id="preview-empty" class="preview-empty" hidden>Preview unavailable for current window</div>
       <div id="preview-black" class="preview-black" hidden>Screen blacked</div>
+      <span id="slide-diff-badge" class="slide-diff-badge" hidden>Updated</span>
       <span id="preview-spinner" class="spinner preview-spinner" aria-hidden="true" hidden></span>
       <button id="preview-refresh-btn" class="preview-refresh-btn" type="button" title="Refresh preview" aria-label="Refresh preview">↻</button>
     </section>
@@ -205,18 +202,6 @@
       <button id="mouse-drag-btn" class="mouse-btn drag-btn" type="button" aria-pressed="false" title="Toggle left-button drag lock">Drag</button>
       <button id="mouse-mid-btn" class="mouse-btn" type="button">Mid</button>
       <button id="mouse-right-btn" class="mouse-btn" type="button">Right</button>
-    </div>
-    <div class="pointer-settings">
-      <label class="speed-bar">
-        <span>Speed</span>
-        <input id="pointer-speed" type="range" min="0.5" max="3.0" step="0.25" value="1.5">
-        <span id="pointer-speed-val">1.5x</span>
-      </label>
-      <button id="mouse-btns-toggle-btn" class="mini-btn mouse-btns-toggle active" type="button" aria-pressed="true" title="Show or hide physical mouse buttons">Buttons</button>
-      <div class="segmented" role="group" aria-label="Scroll direction">
-        <button id="scroll-natural-btn" class="seg-btn active" type="button" aria-pressed="true">Natural</button>
-        <button id="scroll-regular-btn" class="seg-btn" type="button" aria-pressed="false">Regular</button>
-      </div>
     </div>
   </section>
   </div>
@@ -297,12 +282,11 @@
           <button class="color-swatch" type="button" aria-pressed="false" aria-label="Cyan laser" data-laser-color="#38bdf8"></button>
           <button class="color-swatch" type="button" aria-pressed="false" aria-label="Amber laser" data-laser-color="#facc15"></button>
         </div>
-        <div id="laser-sizes" class="segmented" role="group" aria-label="Laser size">
-          <button class="seg-btn" type="button" aria-pressed="false" data-laser-size="0.7">S</button>
-          <button class="seg-btn active" type="button" aria-pressed="true" data-laser-size="1.0">M</button>
-          <button class="seg-btn" type="button" aria-pressed="false" data-laser-size="1.5">L</button>
+        <div id="laser-sizes" class="segmented annotate-sizes" role="group" aria-label="Laser size">
+          <button class="seg-btn size-dot-btn" type="button" aria-pressed="false" aria-label="Small laser" data-laser-size="0.7"><span class="size-dot size-dot-sm" aria-hidden="true"></span></button>
+          <button class="seg-btn size-dot-btn active" type="button" aria-pressed="true" aria-label="Medium laser" data-laser-size="1.0"><span class="size-dot size-dot-md" aria-hidden="true"></span></button>
+          <button class="seg-btn size-dot-btn" type="button" aria-pressed="false" aria-label="Large laser" data-laser-size="1.5"><span class="size-dot size-dot-lg" aria-hidden="true"></span></button>
         </div>
-        <button id="laser-trail-btn" class="mini-btn primary" type="button" aria-pressed="true" title="Toggle fade trail">Trail: On</button>
       </div>
       <div id="laser-surface" class="pointer-surface laser-surface">
         <span id="laser-reticle" class="laser-reticle" aria-hidden="true" hidden></span>
@@ -521,6 +505,8 @@
               <a id="admin-export-json" class="mini-btn admin-nav-link" href="api/admin/reports/export?format=json&amp;redact=1" download>Report .json</a>
               <a id="admin-export-qa-csv" class="mini-btn admin-nav-link" href="api/admin/reports/export?format=csv&amp;scope=qa&amp;redact=1" download>Q&amp;A .csv</a>
               <a id="admin-export-reh-csv" class="mini-btn admin-nav-link" href="api/admin/reports/export?format=csv&amp;scope=rehearsal&amp;redact=1" download>Rehearsal .csv</a>
+              <a id="admin-export-debug-zip" class="mini-btn admin-nav-link" href="api/admin/debug-bundle" download>Diagnostics .zip</a>
+              <button id="admin-purge-now-btn" class="mini-btn client-action-btn warn" type="button">Purge Data</button>
             </div>
           </div>
           <div id="admin-qa-pending-section" class="admin-section" hidden>
@@ -680,8 +666,30 @@
         <div id="settings-remote-group" class="settings-group">
           <div class="settings-group-title">Remote &amp; Touchpad</div>
           <div class="settings-row">
+            <span>Live Screen Preview</span>
+            <button id="preview-toggle-btn" class="mini-btn primary" type="button" aria-pressed="true">On</button>
+          </div>
+          <div class="settings-row">
             <span>Combined Preview + Trackpad</span>
-            <button id="settings-combined-btn" class="mini-btn" type="button" aria-pressed="false">Off</button>
+            <button id="settings-combined-btn" class="mini-btn primary" type="button" aria-pressed="true">On</button>
+          </div>
+          <div class="settings-row">
+            <span>Pointer Speed</span>
+            <label class="speed-bar settings-speed-bar">
+              <input id="pointer-speed" type="range" min="0.5" max="3.0" step="0.25" value="1.5">
+              <span id="pointer-speed-val">1.5x</span>
+            </label>
+          </div>
+          <div class="settings-row">
+            <span>Mouse Buttons Row</span>
+            <button id="mouse-btns-toggle-btn" class="mini-btn mouse-btns-toggle active" type="button" aria-pressed="true" title="Show or hide physical mouse buttons">Visible</button>
+          </div>
+          <div class="settings-row">
+            <span>Scroll Direction</span>
+            <div class="segmented" role="group" aria-label="Scroll direction">
+              <button id="scroll-natural-btn" class="seg-btn active" type="button" aria-pressed="true">Natural</button>
+              <button id="scroll-regular-btn" class="seg-btn" type="button" aria-pressed="false">Regular</button>
+            </div>
           </div>
           <div class="settings-row">
             <span>Precision / Snail Mode</span>

@@ -18,6 +18,49 @@ export function decodeBinaryPreviewPacket(buffer) {
     return null;
   }
   const bytes = new Uint8Array(buffer);
+  const view = new DataView(buffer);
+  // PSF2: dirty-tile / keyframe high-performance remote preview packet
+  if (bytes[0] === 0x50 && bytes[1] === 0x53 && bytes[2] === 0x46 && bytes[3] === 0x32) {
+    if (buffer.byteLength < 14) {
+      return null;
+    }
+    const flags = bytes[4];
+    const version = view.getUint32(5, false);
+    const width = view.getUint16(9, false);
+    const height = view.getUint16(11, false);
+    const count = bytes[13];
+    if (width <= 0 || height <= 0) {
+      return null;
+    }
+    let offset = 14;
+    const rects = [];
+    for (let i = 0; i < count; i += 1) {
+      if (offset + 12 > buffer.byteLength) {
+        return null;
+      }
+      const x = view.getUint16(offset, false);
+      const y = view.getUint16(offset + 2, false);
+      const w = view.getUint16(offset + 4, false);
+      const h = view.getUint16(offset + 6, false);
+      const plen = view.getUint32(offset + 8, false);
+      offset += 12;
+      if (offset + plen > buffer.byteLength) {
+        return null;
+      }
+      rects.push({ x, y, w, h, payload: bytes.subarray(offset, offset + plen) });
+      offset += plen;
+    }
+    return {
+      format: "psf2",
+      keyframe: Boolean(flags & 0x01),
+      mime: "image/jpeg",
+      version,
+      width,
+      height,
+      rects,
+    };
+  }
+  // PSF1: legacy single-frame binary preview packet
   if (bytes[0] !== 0x50 || bytes[1] !== 0x53 || bytes[2] !== 0x46 || bytes[3] !== 0x31) {
     return null;
   }
@@ -26,9 +69,8 @@ export function decodeBinaryPreviewPacket(buffer) {
   if (!mime) {
     return null;
   }
-  const view = new DataView(buffer);
   const version = view.getUint32(5, false);
-  return { mime, version, payload: bytes.subarray(9) };
+  return { format: "psf1", mime, version, payload: bytes.subarray(9) };
 }
 
 export function createPresenterStageController({ basePath, getFlags }) {
@@ -48,6 +90,8 @@ export function createPresenterStageController({ basePath, getFlags }) {
   const stageNotesCard = document.getElementById("stage-notes-card");
 
   let previewImg = null;
+  let previewCanvas = null;
+  let previewCanvasCtx = null;
   let previewVisible = true;
   let lastPreviewVersion = -1;
   let lastPreviewKey = "";
@@ -56,6 +100,7 @@ export function createPresenterStageController({ basePath, getFlags }) {
   let lastIconKey = "";
   let previewLoadSeq = 0;
   let nextThumbLoadSeq = 0;
+  let psf2DecodeQueue = Promise.resolve();
 
   const tabletStageMq =
     typeof window.matchMedia === "function"
@@ -215,6 +260,26 @@ export function createPresenterStageController({ basePath, getFlags }) {
     windowIconEl.replaceChildren(svg);
   }
 
+  function ensurePreviewCanvas() {
+    if (previewCanvas) {
+      return previewCanvas;
+    }
+    const canvas = document.createElement("canvas");
+    canvas.id = "preview-canvas";
+    canvas.className = "preview-canvas";
+    canvas.hidden = true;
+    previewCard.insertBefore(canvas, previewEmpty);
+    previewCanvas = canvas;
+    previewCanvasCtx = canvas.getContext ? canvas.getContext("2d", { alpha: false }) : null;
+    return canvas;
+  }
+
+  function hidePreviewCanvas() {
+    if (previewCanvas) {
+      previewCanvas.hidden = true;
+    }
+  }
+
   function ensurePreviewImg() {
     if (previewImg) {
       return previewImg;
@@ -225,6 +290,7 @@ export function createPresenterStageController({ basePath, getFlags }) {
     img.alt = "Live slide preview";
     img.hidden = true;
     img.addEventListener("load", () => {
+      hidePreviewCanvas();
       img.hidden = false;
       previewEmpty.hidden = true;
       previewCard.classList.remove("is-loading");
@@ -368,10 +434,13 @@ export function createPresenterStageController({ basePath, getFlags }) {
     const f = getFlags();
     const allowed = canShowPreview();
     const show = allowed && previewVisible;
-    previewToggleBtn.hidden = !allowed;
+    if (previewToggleBtn) {
+      previewToggleBtn.classList.toggle("primary", previewVisible);
+      previewToggleBtn.classList.toggle("active", previewVisible);
+      previewToggleBtn.setAttribute("aria-pressed", String(previewVisible));
+      previewToggleBtn.textContent = previewVisible ? "On" : "Off";
+    }
     previewCard.hidden = !show;
-    previewToggleBtn.classList.toggle("active", show);
-    previewToggleBtn.setAttribute("aria-pressed", String(show));
     const showBlack = Boolean(show && f.isBlacked && f.presentationHud && !f.pointerMode);
     previewCard.classList.toggle("is-blacked", showBlack);
     if (previewBlack) {
@@ -380,6 +449,7 @@ export function createPresenterStageController({ basePath, getFlags }) {
     if (!show) {
       lastPreviewKey = "";
       revokeActiveBlob();
+      hidePreviewCanvas();
       if (previewImg) {
         previewImg.hidden = true;
         previewImg.removeAttribute("src");
@@ -397,17 +467,61 @@ export function createPresenterStageController({ basePath, getFlags }) {
     }
   }
 
-  function handleBinaryPreview(buffer) {
-    const f = getFlags();
-    if (!canShowPreview() || !previewVisible || (f.isBlacked && !f.pointerMode && f.presentationHud)) {
+  function renderPsf2Frame(decoded) {
+    const canvas = ensurePreviewCanvas();
+    const ctx = previewCanvasCtx;
+    if (!ctx || typeof createImageBitmap !== "function") {
+      if (decoded.keyframe && decoded.rects.length === 1) {
+        handleLegacyPsf1Frame({
+          mime: decoded.mime,
+          version: decoded.version,
+          payload: decoded.rects[0].payload,
+        });
+      }
       return;
     }
-    const decoded = decodeBinaryPreviewPacket(buffer);
-    if (!decoded || decoded.version < lastPreviewVersion) {
-      return;
-    }
-    lastPreviewVersion = decoded.version;
-    lastPreviewKey = `live:${decoded.version}`;
+    const reqToken = ++previewLoadSeq;
+    const rectDecodes = decoded.rects.map((r) =>
+      createImageBitmap(new Blob([r.payload], { type: decoded.mime })).then((bmp) => ({
+        x: r.x,
+        y: r.y,
+        w: r.w,
+        h: r.h,
+        bmp,
+      }))
+    );
+    psf2DecodeQueue = psf2DecodeQueue
+      .then(() => Promise.all(rectDecodes))
+      .then((items) => {
+        if (!previewVisible || (!decoded.keyframe && reqToken < previewLoadSeq - 4)) {
+          items.forEach((it) => it.bmp && typeof it.bmp.close === "function" && it.bmp.close());
+          return;
+        }
+        if (canvas.width !== decoded.width || canvas.height !== decoded.height) {
+          canvas.width = decoded.width;
+          canvas.height = decoded.height;
+        }
+        for (const it of items) {
+          ctx.drawImage(it.bmp, it.x, it.y, it.w, it.h);
+          if (typeof it.bmp.close === "function") {
+            it.bmp.close();
+          }
+        }
+        if (previewImg) {
+          previewImg.hidden = true;
+        }
+        canvas.hidden = false;
+        previewEmpty.hidden = true;
+        previewCard.classList.remove("is-loading");
+        previewCard.classList.add("is-loaded");
+        if (previewSpinner) {
+          previewSpinner.hidden = true;
+        }
+      })
+      .catch(() => {});
+  }
+
+  function handleLegacyPsf1Frame(decoded) {
     const reqToken = ++previewLoadSeq;
     const blobUrl = URL.createObjectURL(new Blob([decoded.payload], { type: decoded.mime }));
     const img = ensurePreviewImg();
@@ -418,6 +532,7 @@ export function createPresenterStageController({ basePath, getFlags }) {
       }
       const prevUrl = activeBlobUrl;
       activeBlobUrl = blobUrl;
+      hidePreviewCanvas();
       img.src = blobUrl;
       img.hidden = false;
       previewEmpty.hidden = true;
@@ -439,6 +554,24 @@ export function createPresenterStageController({ basePath, getFlags }) {
     } else {
       swapIn();
     }
+  }
+
+  function handleBinaryPreview(buffer) {
+    const f = getFlags();
+    if (!canShowPreview() || !previewVisible || (f.isBlacked && !f.pointerMode && f.presentationHud)) {
+      return;
+    }
+    const decoded = decodeBinaryPreviewPacket(buffer);
+    if (!decoded || decoded.version < lastPreviewVersion) {
+      return;
+    }
+    lastPreviewVersion = decoded.version;
+    lastPreviewKey = `live:${decoded.version}`;
+    if (decoded.format === "psf2") {
+      renderPsf2Frame(decoded);
+      return;
+    }
+    handleLegacyPsf1Frame(decoded);
   }
 
   previewToggleBtn.addEventListener("click", () => {
@@ -489,7 +622,7 @@ export function createPresenterStageController({ basePath, getFlags }) {
       lastPreviewKey = "";
     },
     hideAll() {
-      previewToggleBtn.hidden = true;
+      hidePreviewCanvas();
       if (presenterStage) {
         presenterStage.hidden = true;
         presenterStage.classList.remove("is-tablet-stage", "no-current-preview");

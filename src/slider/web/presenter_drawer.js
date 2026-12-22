@@ -249,7 +249,12 @@ export function createPresenterDrawerController({
     const thumbsLoading = Boolean(state.thumbs_loading);
     const deckSig =
       `${deckId}|${deckName}|${thumbsLoading ? 1 : 0}|` +
-      slides.map((s) => `${s.number}:${s.has_thumbnail ? 1 : 0}:${s.title || ""}`).join("|");
+      slides
+        .map(
+          (s) =>
+            `${s.number}:${s.has_thumbnail ? 1 : 0}:${s.changed ? 1 : 0}:${s.added ? 1 : 0}:${s.title || ""}`
+        )
+        .join("|");
 
     if (slidesGrid.dataset.deckSig === deckSig && slidesGrid.children.length === slides.length) {
       Array.from(slidesGrid.children).forEach((card, idx) => {
@@ -272,13 +277,20 @@ export function createPresenterDrawerController({
       const card = document.createElement("button");
       card.type = "button";
       const isCurrent = slide.number === cur;
-      card.className = `slide-card${isCurrent ? " current" : ""}`;
+      const diffCls = slide.added ? " is-added" : slide.changed ? " is-changed" : "";
+      card.className = `slide-card${isCurrent ? " current" : ""}${diffCls}`;
       if (isCurrent) {
         card.setAttribute("aria-current", "true");
       }
       card.style.setProperty("--stagger", String(Math.min(idx, 11)));
+      if (slide.added || slide.changed) {
+        const diffPill = document.createElement("span");
+        diffPill.className = `slide-card-diff${slide.added ? " is-added" : ""}`;
+        diffPill.textContent = slide.added ? "New" : "Updated";
+        card.appendChild(diffPill);
+      }
 
-      if (slide.has_thumbnail || thumbsLoading) {
+      if (slide.has_thumbnail || thumbsLoading || (deckId > 0 && !state.thumbs_ready)) {
         const wrap = document.createElement("div");
         wrap.className = "slide-thumb-wrap is-loading";
         if (slide.has_thumbnail) {
