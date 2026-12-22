@@ -35,6 +35,7 @@ SUBCOMMANDS: tuple[str, ...] = (
     "debug-bundle",
     "config",
     "completions",
+    "purge-traces",
 )
 
 
@@ -44,7 +45,7 @@ def build_parser() -> argparse.ArgumentParser:
         "control & diagnostic subcommands:\n"
         "  status | qr | logs [-f] | clients | mode <name> | mute <ip|all> |\n"
         "  unmute <ip|all> | ban <ip> | unban <ip> | policy <allow|viewer|muted|reject> |\n"
-        "  unlock | attach | stop | debug-bundle [-o path.zip] |\n"
+        "  unlock | attach | stop | debug-bundle [-o path.zip] | purge-traces |\n"
         "  config <lint|migrate> <file> | completions <bash|zsh|fish|powershell>"
     )
     parser = argparse.ArgumentParser(
@@ -261,6 +262,31 @@ def build_parser() -> argparse.ArgumentParser:
         "--gui",
         action="store_true",
         help="Launch the PySide6 (Qt 6) Desktop Control GUI and Qt system tray (requires slider[gui]).",
+    )
+    parser.add_argument(
+        "--no-gui",
+        action="store_true",
+        help="Force terminal/CLI mode even when launched outside a terminal (disables automatic GUI startup).",
+    )
+    parser.add_argument(
+        "--retention-minutes",
+        type=float,
+        default=None,
+        help="Automatically wipe Q&A, logs, and ink strokes every N minutes and on session end (0 = disabled).",
+    )
+    parser.add_argument(
+        "--purge-on-exit",
+        action="store_true",
+        default=None,
+        help="Automatically wipe Q&A, logs, and ink strokes when the Slider session ends.",
+    )
+    parser.add_argument(
+        "--ephemeral",
+        "--zero-trace",
+        dest="ephemeral",
+        action="store_true",
+        default=None,
+        help="Public-computer zero-trace mode: disable disk caches, session files, trust store, and log spools, and wipe all session data on exit.",
     )
     parser.add_argument(
         "-d",

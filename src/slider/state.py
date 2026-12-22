@@ -67,6 +67,7 @@ from .reports import (
     export_report_json,
     export_report_markdown,
 )
+from .retention import RetentionManager, RetentionPolicy
 from .stage_handoff import StageHandoffManager
 from .telemetry import TelemetryTracker
 from .trust_store import TrustStore
@@ -174,6 +175,7 @@ class ServerState:
     stage_handoff: StageHandoffManager = field(init=False)
     telemetry: TelemetryTracker = field(init=False)
     join_security: JoinSecurityManager = field(init=False)
+    retention: RetentionManager = field(init=False)
     privacy_guard: PrivacyGuardController = field(default_factory=PrivacyGuardController)
     _mdns_responder: Any = field(default=None, init=False, repr=False)
     invite_url: str = ""
@@ -219,6 +221,7 @@ class ServerState:
                 current_slide=self.config.initial_slide,
                 jump_mode=self.config.jump_mode,
                 jump_mode_auto=self.config.jump_mode_auto,
+                use_disk_cache=not self.config.ephemeral,
             )
         if self.preview_cache is None:
             self.preview_cache = PreviewCache(enabled=self.config.enable_preview)
@@ -242,6 +245,15 @@ class ServerState:
         self.join_security = JoinSecurityManager(
             initial_token=self.config.token,
             initial_pin=self.config.join_pin,
+        )
+        self.retention = RetentionManager(
+            policy=RetentionPolicy(
+                retention_minutes=self.config.retention_minutes,
+                purge_on_exit=self.config.purge_on_exit,
+                ephemeral=self.config.ephemeral,
+            ),
+            purge_callback=self.purge_session_data,
+            stop_event=self._stop_event,
         )
         self.client_paint_enabled = bool(self.config.client_paint_enabled)
         self.clipboard_enabled = bool(self.config.clipboard_enabled)
@@ -456,6 +468,7 @@ class ServerState:
                 return
             self._closed = True
         self._stop_event.set()
+        self.retention.on_session_end()
         self.watcher.close()
         logging.getLogger("slider").removeHandler(self.log_buffer)
         for target in self._filtered_targets:
@@ -1480,6 +1493,52 @@ class ServerState:
         self.event_bus.publish("qa", self.qa.snapshot())
         return snap
 
+    def purge_session_data(self, reason: str = "manual") -> dict[str, int]:
+        """Wipe Q&A items, ink annotations, and logs according to retention/zero-trace policy."""
+        qa_removed = self.qa.clear(answered_only=False)
+        strokes_removed = sum(self.annotations.stroke_counts_by_client().values())
+        self.annotations.clear_all()
+        logs_removed = self.log_buffer.count
+        self.log_buffer.clear()
+        if self.overlay is not None and self.overlay.can_render:
+            self.overlay.push_snapshot(self.annotations.snapshot())
+        if not self._stop_event.is_set():
+            self.event_bus.publish("qa", self.qa.snapshot())
+            self.event_bus.publish(
+                "annotation",
+                {
+                    "type": "clear",
+                    "slide_key": self.annotations.active_slide_key,
+                    "all": True,
+                },
+            )
+            self.notify_state_changed(invalidate_preview=False)
+        logger.info(
+            "Purged session data (%s): qa=%d, strokes=%d, logs=%d",
+            reason,
+            qa_removed,
+            strokes_removed,
+            logs_removed,
+        )
+        return {
+            "qa": qa_removed,
+            "strokes": strokes_removed,
+            "logs": logs_removed,
+        }
+
+    def update_retention_policy(
+        self,
+        *,
+        retention_minutes: float | None = None,
+        purge_on_exit: bool | None = None,
+    ) -> dict[str, Any]:
+        status = self.retention.update_policy(
+            retention_minutes=retention_minutes,
+            purge_on_exit=purge_on_exit,
+        )
+        self.notify_state_changed(invalidate_preview=False)
+        return status
+
     def clear_qa_questions(self, *, answered_only: bool = False) -> dict[str, Any]:
         removed = self.qa.clear(answered_only=answered_only)
         snap = self.qa.snapshot(include_client_ids=True, include_pending=True, is_admin=True)
@@ -1742,6 +1801,7 @@ class ServerState:
                 "token_rotation": self.join_security.token_status(),
                 "invites": self.join_security.list_invites(),
             },
+            "retention": self.retention.status_dict(),
             "trust_store_enabled": self.trust_store is not None,
             "trusted_devices": trusted_devices,
             "trusted_count": len(trusted_devices),

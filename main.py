@@ -13,4 +13,11 @@ if str(_SRC_DIR) not in sys.path:
 from slider.cli import main  # noqa: E402
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+    try:
+        raise SystemExit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        raise SystemExit(130) from None
+    except Exception as exc:
+        print(f"Slider startup error ({type(exc).__name__}): {exc}", file=sys.stderr)
+        print("Hint: Run `python main.py --doctor` for environment diagnostics.", file=sys.stderr)
+        raise SystemExit(1) from None

@@ -14,8 +14,11 @@ import threading
 from typing import Any
 
 from ._security import atomic_write_private_json
+from .errors import SchemaVersionError
 
 logger = logging.getLogger(__name__)
+
+TRUST_STORE_SCHEMA_VERSION = 1
 
 _MAC_SEP_RE = re.compile(r"^[0-9a-fA-F]{2}(?:[:-][0-9a-fA-F]{2}){5}$")
 _ZERO_MAC = "00:00:00:00:00:00"
@@ -68,6 +71,8 @@ class TrustStore:
         self.path: Path | None = Path(path).expanduser() if path is not None else None
         self._lock = threading.Lock()
         self._devices: dict[str, TrustedDevice] = {}
+        self._schema_read_only = False
+        self.schema_notice: str = ""
         if self.path is not None:
             self._load()
 
@@ -83,7 +88,29 @@ class TrustStore:
         except (OSError, json.JSONDecodeError) as exc:
             logger.warning("Could not load trust store %s: %s", self.path, exc)
             return
-        items = raw.get("devices") if isinstance(raw, dict) else None
+        if not isinstance(raw, dict):
+            return
+        raw_ver = raw.get("version")
+        if raw_ver is None:
+            self.schema_notice = (
+                f"Upgraded legacy trust store {self.path.name} to schema v{TRUST_STORE_SCHEMA_VERSION}."
+            )
+            logger.info("%s", self.schema_notice)
+        elif (
+            isinstance(raw_ver, bool)
+            or not isinstance(raw_ver, int)
+            or raw_ver > TRUST_STORE_SCHEMA_VERSION
+        ):
+            err = SchemaVersionError(
+                "trusted devices store",
+                raw_ver,
+                TRUST_STORE_SCHEMA_VERSION,
+                hint="Trust store opened read-only to avoid overwriting newer data; upgrade Slider.",
+            )
+            self._schema_read_only = True
+            self.schema_notice = f"{err.user_message} {err.hint}"
+            logger.warning("%s", self.schema_notice)
+        items = raw.get("devices")
         if not isinstance(items, list):
             return
         loaded: dict[str, TrustedDevice] = {}
@@ -104,10 +131,10 @@ class TrustStore:
             self._devices = loaded
 
     def _save_locked(self) -> None:
-        if self.path is None:
+        if self.path is None or self._schema_read_only:
             return
         payload: dict[str, Any] = {
-            "version": 1,
+            "version": TRUST_STORE_SCHEMA_VERSION,
             "devices": [
                 dev.to_public_dict() for dev in sorted(self._devices.values(), key=lambda d: d.mac)
             ],

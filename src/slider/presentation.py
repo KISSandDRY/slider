@@ -30,6 +30,7 @@ from .deck_parsers import (
     SlideInfo,
     _deck_file_stamp,
     _find_soffice,
+    compute_slide_diff,
     load_deck,
 )
 from .preview import CaptureSignatures, compute_capture_signatures, ncc_similarity
@@ -67,9 +68,11 @@ class PresentationState:
     jump_mode_auto: bool = False
     deck: PresentationDeck | None = None
     auto_discover: bool = True
+    use_disk_cache: bool = True
     on_change: Callable[[], None] | None = None
     on_deck_reloaded: Callable[[int, int, int], None] | None = None
     is_blacked: bool = False
+    _last_reload_diff: dict[str, Any] | None = None
     _locked_total: bool = False
     _needs_visual_sync: bool = False
     _auto_deck_path: Path | None = None
@@ -396,15 +399,20 @@ class PresentationState:
     def _reload_modified_deck_async(self, deck_path: Path) -> None:
         try:
             with self._lock:
-                old_deck_id = self.deck.deck_id if self.deck is not None else 0
+                old_deck = self.deck
+                old_deck_id = old_deck.deck_id if old_deck is not None else 0
             new_deck, swapped_from_cache = self._load_or_cached_deck(deck_path)
             if new_deck is None:
                 return
+            diff_info: dict[str, Any] | None = None
+            if old_deck is not None and old_deck is not new_deck:
+                diff_info = compute_slide_diff(old_deck, new_deck)
             installed, evicted_decks = self._install_probed_deck(
                 deck_path,
                 new_deck,
                 current_slide=None,
                 allow_explicit_reload=True,
+                reload_diff=diff_info,
             )
             for evicted in evicted_decks:
                 if evicted is not self.deck:
@@ -416,10 +424,14 @@ class PresentationState:
                 if self.on_deck_reloaded is not None and old_deck_id > 0:
                     self.on_deck_reloaded(old_deck_id, new_deck.deck_id, new_deck.total_slides)
                 if self.on_change is not None:
+                    changed_cnt = len(diff_info.get("changed_slides", [])) if diff_info else 0
+                    added_cnt = len(diff_info.get("added_slides", [])) if diff_info else 0
                     logger.info(
-                        "Reloaded modified presentation deck %s (%d slides)",
+                        "Reloaded modified presentation deck %s (%d slides; changed=%d, added=%d)",
                         deck_path.name,
                         new_deck.total_slides,
+                        changed_cnt,
+                        added_cnt,
                     )
                     self.on_change()
         finally:
@@ -500,7 +512,14 @@ class PresentationState:
             ):
                 return cached[1], True
         try:
-            return load_deck(deck_path, on_thumbs_ready=self._notify_thumbs_ready), False
+            return (
+                load_deck(
+                    deck_path,
+                    use_disk_cache=self.use_disk_cache,
+                    on_thumbs_ready=self._notify_thumbs_ready,
+                ),
+                False,
+            )
         except DeckError:
             return None, False
 
@@ -511,6 +530,7 @@ class PresentationState:
         *,
         current_slide: int | None,
         allow_explicit_reload: bool = False,
+        reload_diff: dict[str, Any] | None = None,
     ) -> tuple[bool, list[PresentationDeck]]:
         stamp = _deck_file_stamp(deck_path)
         evicted: list[PresentationDeck] = []
@@ -539,6 +559,10 @@ class PresentationState:
             new_deck.on_thumbs_ready = self._notify_thumbs_ready
             self.deck = new_deck
             self._deck_stamp = stamp
+            if reload_diff is not None:
+                self._last_reload_diff = reload_diff
+            elif not same_path:
+                self._last_reload_diff = None
             if not same_explicit:
                 self._auto_deck_path = deck_path
             self.total_slides = new_deck.total_slides
@@ -584,10 +608,24 @@ class PresentationState:
                 self._reconcile_observed_slide_locked(probe.current_slide)
 
         if need_deck and probe.deck_path is not None:
+            with self._lock:
+                old_deck = (
+                    self.deck
+                    if (self.deck is not None and self.deck.source_path == probe.deck_path)
+                    else None
+                )
             new_deck, swapped_from_cache = self._load_or_cached_deck(probe.deck_path)
             if new_deck is not None:
+                diff_info = (
+                    compute_slide_diff(old_deck, new_deck)
+                    if (old_deck is not None and old_deck is not new_deck)
+                    else None
+                )
                 installed, evicted_decks = self._install_probed_deck(
-                    probe.deck_path, new_deck, current_slide=probe.current_slide
+                    probe.deck_path,
+                    new_deck,
+                    current_slide=probe.current_slide,
+                    reload_diff=diff_info,
                 )
                 for evicted in evicted_decks:
                     if evicted is not self.deck:
@@ -896,6 +934,15 @@ class PresentationState:
         )
         return best_slide
 
+    def get_slide_diff(self) -> dict[str, Any] | None:
+        """Return the latest deck hot-reload slide diff when aligned with the active deck."""
+        with self._lock:
+            if self.deck is None or self._last_reload_diff is None:
+                return None
+            if int(self._last_reload_diff.get("deck_id") or 0) != self.deck.deck_id:
+                return None
+            return dict(self._last_reload_diff)
+
     def to_public_dict(
         self,
         *,
@@ -923,6 +970,17 @@ class PresentationState:
             deck_matches_win = self.deck is not None and self._window_matches_deck_context(
                 self.deck, self._auto_deck_path, window
             )
+            active_diff = (
+                dict(self._last_reload_diff)
+                if (
+                    self.deck is not None
+                    and self._last_reload_diff is not None
+                    and int(self._last_reload_diff.get("deck_id") or 0) == self.deck.deck_id
+                )
+                else None
+            )
+            changed_set = set(active_diff.get("changed_slides") or []) if active_diff else set()
+            added_set = set(active_diff.get("added_slides") or []) if active_diff else set()
             current_notes = ""
             if not is_presenting:
                 slides: list[dict[str, Any]] = []
@@ -938,7 +996,12 @@ class PresentationState:
             elif self.deck is not None and deck_matches_win:
                 thumbs_ready = self.deck.thumbs_ready
                 slides = [
-                    s.to_public_dict(thumbs_ready=thumbs_ready, include_notes=include_notes)
+                    s.to_public_dict(
+                        thumbs_ready=thumbs_ready,
+                        include_notes=include_notes,
+                        changed=(s.number in changed_set),
+                        added=(s.number in added_set),
+                    )
                     for s in self.deck.slides
                 ]
                 deck_id = self.deck.deck_id
@@ -975,6 +1038,7 @@ class PresentationState:
                 "presentation_phase": phase,
                 "is_animating": self._is_animating,
                 "is_blacked": bool(self.is_blacked and is_presenting),
+                "slide_diff": active_diff if is_presenting else None,
                 "current_slide": self.current_slide,
                 "total_slides": known_total,
                 "jump_mode": self.jump_mode,

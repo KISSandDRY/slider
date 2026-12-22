@@ -134,10 +134,10 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
-      - name: Install package, optional extras, and PyInstaller
-        run: python -m pip install --upgrade pip && pip install ".[qr,preview,tray,tls]" --group build
-      - name: Build standalone executable
-        run: python scripts/build_exe.py --include-version --output-dir dist-bin
+      - name: Install package, optional extras (incl. Qt6 GUI), and PyInstaller
+        run: python -m pip install --upgrade pip && pip install ".[qr,preview,tray,tls,gui]" --group build
+      - name: Build and smoke-test standalone executable (with Qt6 plugin checks)
+        run: python scripts/build_exe.py --include-version --output-dir dist-bin --smoke-test
       - name: Smoke-test standalone executable outside repo
         shell: bash
         env:
@@ -201,10 +201,28 @@ jobs:
             /tmp/wheel-test/bin/slider --doctor
             /tmp/wheel-test/bin/python -c "from slider.state import WEB_ASSET_FILES, _load_web_asset; assert all(_load_web_asset(f) for f in WEB_ASSET_FILES)"
           )
-      - name: Combine release packages, binaries, and SHA256 checksums
+      - name: Combine release packages, binaries, CycloneDX SBOM, and SHA-256 manifests
+        env:
+          RELEASE_VERSION: ${{ needs.verify-version.outputs.version }}
         run: |
           cp dist-binaries/* dist/
+          python scripts/generate_sbom.py --output dist/sbom-cyclonedx.json
           (cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          python - <<'PY'
+          import hashlib, json, os, pathlib
+          dist = pathlib.Path("dist")
+          artifacts = []
+          for p in sorted(dist.iterdir()):
+              if p.is_file() and p.name not in ("SHA256SUMS.txt", "release-manifest.json"):
+                  h = hashlib.sha256(p.read_bytes()).hexdigest()
+                  artifacts.append({"name": p.name, "size_bytes": p.stat().st_size, "sha256": h})
+          manifest = {
+              "schema_version": 1,
+              "version": os.environ["RELEASE_VERSION"],
+              "artifacts": artifacts,
+          }
+          (dist / "release-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          PY
       - name: Attest build provenance for release artifacts
         if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2

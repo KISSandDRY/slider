@@ -8,6 +8,7 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs
 
+from .cli_doctor import create_debug_bundle_bytes
 from .qr import encode_qr_matrix, format_qr_svg
 from .state import TransferRateLimitError
 
@@ -188,6 +189,23 @@ def handle_admin_get(
         )
     elif tail == ("reports", "export"):
         _get_admin_report_export(handler, query, send_body=send_body)
+    elif tail == ("debug-bundle",):
+        raw_zip = create_debug_bundle_bytes(
+            live_state=state,
+            host=state.config.host,
+            port=handler.server.server_address[1],
+        )
+        stamp = datetime.now().strftime("%Y-%m-%d-%H%M")
+        handler._send_bytes(
+            HTTPStatus.OK,
+            raw_zip,
+            "application/zip",
+            send_body=send_body,
+            allow_gzip=False,
+            extra_headers={
+                "Content-Disposition": f'attachment; filename="slider-diagnostics-{stamp}.zip"'
+            },
+        )
     else:
         return False
     return True
@@ -892,6 +910,51 @@ def _post_security_or_invites_admin(handler: RemoteRequestHandler, key: tuple[st
             return True
         handler._send_json(
             HTTPStatus.OK, {"ok": True, "revoked": revoked, "state": state.get_admin_snapshot()}
+        )
+        return True
+
+    if key == ("retention",):
+        body = handler._read_json_body()
+        if body is None:
+            handler._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "error": "Expected JSON retention policy object"},
+            )
+            return True
+        raw_mins = body.get("retention_minutes")
+        mins: float | None = None
+        if raw_mins is not None:
+            if isinstance(raw_mins, bool) or not isinstance(raw_mins, int | float):
+                handler._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error": "'retention_minutes' must be numeric"},
+                )
+                return True
+            mins = float(raw_mins)
+        raw_exit = body.get("purge_on_exit")
+        purge_exit: bool | None = None
+        if raw_exit is not None:
+            if not isinstance(raw_exit, bool):
+                handler._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error": "'purge_on_exit' must be boolean"},
+                )
+                return True
+            purge_exit = raw_exit
+        _send_admin_mutation(
+            handler,
+            lambda: {
+                "retention": state.update_retention_policy(
+                    retention_minutes=mins, purge_on_exit=purge_exit
+                )
+            },
+        )
+        return True
+
+    if key == ("retention", "purge"):
+        _send_admin_mutation(
+            handler,
+            lambda: {"purge_result": state.retention.purge_now(reason="admin_manual")},
         )
         return True
 

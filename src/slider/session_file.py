@@ -13,8 +13,11 @@ import sys
 from typing import Any
 
 from ._security import atomic_write_private_json
+from .errors import SchemaVersionError
 
 logger = logging.getLogger(__name__)
+
+SESSION_SCHEMA_VERSION = 2
 
 
 def default_state_dir() -> Path:
@@ -66,12 +69,29 @@ class LocalSessionInfo:
     admin_mode: str
     started_at: float
     hotspot: dict[str, Any] | None = None
+    schema_version: int = SESSION_SCHEMA_VERSION
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> LocalSessionInfo:
+        raw_schema = data.get("schema_version")
+        if raw_schema is None:
+            # v1 session files omitted schema_version — migrate transparently.
+            schema_ver = 1
+            logger.info("Migrating legacy v1 local session file to schema v%d.", SESSION_SCHEMA_VERSION)
+        elif isinstance(raw_schema, bool) or not isinstance(raw_schema, int) or raw_schema < 1:
+            raise SchemaVersionError("session file", raw_schema, SESSION_SCHEMA_VERSION)
+        elif raw_schema > SESSION_SCHEMA_VERSION:
+            raise SchemaVersionError(
+                "session file",
+                raw_schema,
+                SESSION_SCHEMA_VERSION,
+                hint="A newer Slider instance wrote session.json. Upgrade Slider or stop the newer instance.",
+            )
+        else:
+            schema_ver = raw_schema
         return cls(
             pid=int(data["pid"]),
             host=str(data.get("host", "0.0.0.0")),
@@ -86,6 +106,7 @@ class LocalSessionInfo:
             admin_mode=str(data.get("admin_mode", "first")),
             started_at=float(data.get("started_at", 0.0)),
             hotspot=data.get("hotspot") if isinstance(data.get("hotspot"), dict) else None,
+            schema_version=schema_ver,
         )
 
 
@@ -96,7 +117,9 @@ def write_session_file(info: LocalSessionInfo, *, path: Path | None = None) -> P
     return target
 
 
-def read_session_file(*, path: Path | None = None) -> LocalSessionInfo | None:
+def read_session_file(
+    *, path: Path | None = None, strict_schema: bool = False
+) -> LocalSessionInfo | None:
     """Read and parse the active local session file, returning ``None`` when absent/invalid."""
     target = path or default_session_path()
     try:
@@ -105,6 +128,11 @@ def read_session_file(*, path: Path | None = None) -> LocalSessionInfo | None:
         if not isinstance(data, dict):
             return None
         return LocalSessionInfo.from_dict(data)
+    except SchemaVersionError as exc:
+        logger.warning("%s %s", exc.user_message, exc.hint)
+        if strict_schema:
+            raise
+        return None
     except (OSError, ValueError, KeyError, TypeError):
         return None
 

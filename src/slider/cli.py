@@ -22,14 +22,17 @@ from .cli_doctor import create_debug_bundle, debug_bundle_main, run_doctor
 from .config import DEFAULT_HOST, DEFAULT_PORT, ConfigError, RemoteConfig, build_config
 from .config_lint import lint_config_file, migrate_config_file
 from .ctl import CONTROL_SUBCOMMANDS, ctl_main, launch_background_server
+from .errors import SliderError, report_unexpected_error
 from .firewall import TemporaryFirewallPort, configure_server_firewall
-from .gui_qt import run_server_with_qt_gui
+from .gui_qt import detect_qt_capability, run_server_with_qt_gui
 from .hotspot import HotspotSession, format_wifi_qr_payload, start_hotspot_with_logging
 from .join_security import generate_join_pin
+from .launch_mode import detect_launch_mode, hide_own_win32_console_window
 from .log_buffer import LogBufferHandler
 from .mdns import MdnsResponder, is_mdns_eligible_ip
 from .network import detect_local_ip, render_terminal_qr
 from .presentation import DeckError, PresentationDeck, PresentationState, load_deck
+from .retention import purge_all_local_traces
 from .server import SliderHTTPServer, create_server
 from .session_file import (
     LocalSessionInfo,
@@ -161,11 +164,14 @@ def _run_foreground_interface(
     hotspot_active: bool,
     hs_ssid: str,
     hs_password: str,
-    use_tui: bool,
+    launch_mode: str,
     shutdown_async: Any,
 ) -> None:
     """Run PySide6 Qt GUI, TUI, desktop tray, or classic plain console serving loop."""
-    if getattr(args, "gui", False):
+    use_tui = launch_mode == "tui"
+    if launch_mode == "gui":
+        if not getattr(args, "gui", False):
+            hide_own_win32_console_window()
         if run_server_with_qt_gui(server, remote_url=url):
             return
         print(
@@ -271,37 +277,72 @@ def _completions_subcommand_main(argv: Sequence[str]) -> int:
     return 0
 
 
+def _purge_traces_subcommand_main(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="slider purge-traces",
+        description="Remove all local Slider caches, session files, logs, trust store, and GUI preferences.",
+    )
+    parser.parse_args(list(argv))
+    res = purge_all_local_traces()
+    if res["removed"]:
+        print(f"Purged {res['removed_count']} local Slider trace path(s):")
+        for item in res["removed"]:
+            print(f"  - {item}")
+    else:
+        print("No local Slider trace files found on this machine.")
+    if res["errors"]:
+        for err in res["errors"]:
+            print(f"Warning: could not remove {err}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint."""
     _configure_safe_stdio()
     raw_argv = list(argv) if argv is not None else list(sys.argv[1:])
-    if raw_argv and raw_argv[0] == "debug-bundle":
-        return debug_bundle_main(raw_argv[1:])
-    if raw_argv and raw_argv[0] == "config":
-        return _config_subcommand_main(raw_argv[1:])
-    if raw_argv and raw_argv[0] == "completions":
-        return _completions_subcommand_main(raw_argv[1:])
-    if raw_argv and raw_argv[0] in CONTROL_SUBCOMMANDS:
-        return ctl_main(raw_argv)
-
-    parser = build_parser()
-    args = parser.parse_args(raw_argv)
-    early_log_buffer = LogBufferHandler()
-    file_handler = _configure_logging(
-        level_name=args.log_level,
-        verbose=args.verbose,
-        log_file=args.log_file,
-        log_buffer=early_log_buffer,
-        trace_events=bool(args.trace_events),
-    )
+    verbose_requested = any(tok in ("-v", "--verbose") or tok == "debug" for tok in raw_argv)
     try:
-        return _main_with_parsed_args(args, raw_argv, early_log_buffer)
-    finally:
-        logging.getLogger("slider").removeHandler(early_log_buffer)
-        early_log_buffer.close()
-        if file_handler is not None:
-            logging.getLogger().removeHandler(file_handler)
-            file_handler.close()
+        if raw_argv and raw_argv[0] == "debug-bundle":
+            return debug_bundle_main(raw_argv[1:])
+        if raw_argv and raw_argv[0] == "config":
+            return _config_subcommand_main(raw_argv[1:])
+        if raw_argv and raw_argv[0] == "completions":
+            return _completions_subcommand_main(raw_argv[1:])
+        if raw_argv and raw_argv[0] == "purge-traces":
+            return _purge_traces_subcommand_main(raw_argv[1:])
+        if raw_argv and raw_argv[0] in CONTROL_SUBCOMMANDS:
+            return ctl_main(raw_argv)
+
+        parser = build_parser()
+        args = parser.parse_args(raw_argv)
+        is_ephemeral_flag = bool(getattr(args, "ephemeral", False))
+        effective_log_file = None if is_ephemeral_flag else args.log_file
+        early_log_buffer = LogBufferHandler(enable_spool=not is_ephemeral_flag)
+        file_handler = _configure_logging(
+            level_name=args.log_level,
+            verbose=args.verbose,
+            log_file=effective_log_file,
+            log_buffer=early_log_buffer,
+            trace_events=bool(args.trace_events),
+        )
+        try:
+            return _main_with_parsed_args(args, raw_argv, early_log_buffer)
+        finally:
+            logging.getLogger("slider").removeHandler(early_log_buffer)
+            early_log_buffer.close()
+            if file_handler is not None:
+                logging.getLogger().removeHandler(file_handler)
+                file_handler.close()
+    except SliderError as exc:
+        report_unexpected_error(exc, verbose=verbose_requested)
+        return 2
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        return 130
+    except Exception as exc:
+        report_unexpected_error(exc, verbose=verbose_requested)
+        return 1
 
 
 def _build_runtime_config(args: argparse.Namespace) -> RemoteConfig:
@@ -342,6 +383,9 @@ def _build_runtime_config(args: argparse.Namespace) -> RemoteConfig:
         join_policy=args.join_policy,
         trust_store_path=args.trust_store,
         use_trust_store=False if args.no_trust_store else None,
+        retention_minutes=args.retention_minutes,
+        purge_on_exit=True if args.purge_on_exit else None,
+        ephemeral=True if args.ephemeral else None,
     )
 
 
@@ -454,6 +498,25 @@ def _restore_stop_signals(previous_sigterm: Any, previous_sighup: Any, win32_han
             signal.signal(signal.SIGTERM, previous_sigterm)
 
 
+def _build_presentation_components(
+    config: RemoteConfig,
+) -> tuple[PresentationDeck | None, WindowInspector, PresentationState]:
+    deck: PresentationDeck | None = None
+    if config.deck_path:
+        deck = load_deck(config.deck_path, use_disk_cache=not config.ephemeral)
+        logger.info("Loaded deck %s (%d slides)", deck.source_path.name, deck.total_slides)
+    window_inspector = WindowInspector()
+    presentation_state = PresentationState(
+        total_slides=config.total_slides,
+        current_slide=config.initial_slide,
+        jump_mode=config.jump_mode,
+        jump_mode_auto=config.jump_mode_auto,
+        deck=deck,
+        use_disk_cache=not config.ephemeral,
+    )
+    return deck, window_inspector, presentation_state
+
+
 def _main_with_parsed_args(
     args: argparse.Namespace,
     raw_argv: list[str],
@@ -481,24 +544,12 @@ def _main_with_parsed_args(
     if args.background and not args.daemon_child:
         return launch_background_server(raw_argv, no_qr=bool(args.no_qr))
 
-    deck: PresentationDeck | None = None
-    if config.deck_path:
-        try:
-            deck = load_deck(config.deck_path)
-            logger.info("Loaded deck %s (%d slides)", deck.source_path.name, deck.total_slides)
-        except DeckError as exc:
-            logger.error("Deck error: %s", exc)
-            print(f"Deck error: {exc}", file=sys.stderr)
-            return 2
-
-    window_inspector = WindowInspector()
-    presentation_state = PresentationState(
-        total_slides=config.total_slides,
-        current_slide=config.initial_slide,
-        jump_mode=config.jump_mode,
-        jump_mode_auto=config.jump_mode_auto,
-        deck=deck,
-    )
+    try:
+        deck, window_inspector, presentation_state = _build_presentation_components(config)
+    except DeckError as exc:
+        logger.error("Deck error: %s", exc)
+        print(f"Deck error: {exc}", file=sys.stderr)
+        return 2
     logger.debug(
         "Mode debug: platform=%s session=%s mode=%s hud=%s pointer=%s preview=%s admin_mode=%s tls=%s backend=%s jump_mode=%s slides=%s window_source=%s",
         sys.platform,
@@ -527,12 +578,17 @@ def _main_with_parsed_args(
 
     trust_store = (
         (TrustStore(config.trust_store_path) if config.trust_store_path else TrustStore.default())
-        if config.use_trust_store
+        if (config.use_trust_store and not config.ephemeral)
         else None
     )
 
-    is_tty = bool(sys.stdin and sys.stdout and sys.stdin.isatty() and sys.stdout.isatty())
-    use_tui = (not args.plain and not args.daemon_child) and (args.tui or is_tty)
+    qt_cap = detect_qt_capability()
+    launch_mode = detect_launch_mode(
+        args,
+        has_display=qt_cap.has_display,
+        has_pyside6=qt_cap.has_pyside6,
+    )
+    use_tui = launch_mode == "tui"
 
     try:
         server = create_server(
@@ -614,13 +670,14 @@ def _main_with_parsed_args(
         url = f"{scheme}://{format_host_for_url(display_ip)}:{actual_port}/{config.token}/"
         server.state.invite_url = url
         mdns_session = _setup_optional_mdns(config, server, display_ip, actual_port, scheme)
-        _persist_runtime_session(
-            server=server,
-            config=config,
-            pid=pid,
-            actual_port=actual_port,
-            invite_url=url,
-        )
+        if not config.ephemeral:
+            _persist_runtime_session(
+                server=server,
+                config=config,
+                pid=pid,
+                actual_port=actual_port,
+                invite_url=url,
+            )
 
         candidate_fw = (
             None
@@ -649,7 +706,7 @@ def _main_with_parsed_args(
             hotspot_active=hotspot_session is not None,
             hs_ssid=hs_ssid,
             hs_password=hs_password,
-            use_tui=use_tui,
+            launch_mode=launch_mode,
             shutdown_async=_shutdown_server_async,
         )
     except KeyboardInterrupt:

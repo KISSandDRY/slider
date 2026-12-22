@@ -99,6 +99,175 @@ def _generate_windows_ico(ico_path: Path) -> Path | None:
     return ico_path
 
 
+QT6_EXCLUDED_MODULES: tuple[str, ...] = (
+    "PySide6.Qt3DAnimation",
+    "PySide6.Qt3DCore",
+    "PySide6.Qt3DExtras",
+    "PySide6.Qt3DInput",
+    "PySide6.Qt3DLogic",
+    "PySide6.Qt3DRender",
+    "PySide6.QtBluetooth",
+    "PySide6.QtCharts",
+    "PySide6.QtDataVisualization",
+    "PySide6.QtDesigner",
+    "PySide6.QtHelp",
+    "PySide6.QtMultimedia",
+    "PySide6.QtMultimediaWidgets",
+    "PySide6.QtNfc",
+    "PySide6.QtOpenGL",
+    "PySide6.QtOpenGLWidgets",
+    "PySide6.QtPdf",
+    "PySide6.QtPdfWidgets",
+    "PySide6.QtPositioning",
+    "PySide6.QtQml",
+    "PySide6.QtQuick",
+    "PySide6.QtQuick3D",
+    "PySide6.QtQuickWidgets",
+    "PySide6.QtRemoteObjects",
+    "PySide6.QtScxml",
+    "PySide6.QtSensors",
+    "PySide6.QtSerialPort",
+    "PySide6.QtSql",
+    "PySide6.QtStateMachine",
+    "PySide6.QtTest",
+    "PySide6.QtTextToSpeech",
+    "PySide6.QtWebChannel",
+    "PySide6.QtWebEngineCore",
+    "PySide6.QtWebEngineQuick",
+    "PySide6.QtWebEngineWidgets",
+    "PySide6.QtWebSockets",
+)
+
+QT6_PLATFORM_PLUGIN_GLOBS: dict[str, tuple[tuple[str, str], ...]] = {
+    "windows": (
+        ("platforms", "qwindows*.dll"),
+        ("platforms", "qoffscreen*.dll"),
+        ("styles", "qmodernwindowsstyle*.dll"),
+        ("imageformats", "qsvg*.dll"),
+        ("imageformats", "qjpeg*.dll"),
+    ),
+    "macos": (
+        ("platforms", "qcocoa*.dylib"),
+        ("platforms", "qoffscreen*.dylib"),
+        ("imageformats", "libqsvg*.dylib"),
+        ("imageformats", "libqjpeg*.dylib"),
+    ),
+    "linux": (
+        ("platforms", "libqxcb*.so*"),
+        ("platforms", "libqwayland*.so*"),
+        ("platforms", "libqoffscreen*.so*"),
+        ("wayland-shell-integration", "*.so*"),
+        ("wayland-decoration-client", "*.so*"),
+        ("wayland-graphics-integration-client", "*.so*"),
+        ("platformthemes", "*.so*"),
+        ("xcbglintegrations", "*.so*"),
+        ("imageformats", "libqsvg*.so*"),
+        ("imageformats", "libqjpeg*.so*"),
+    ),
+}
+
+
+def _find_qt6_plugins_dir() -> Path | None:
+    """Locate the installed PySide6 Qt plugins directory without starting a QApplication."""
+    spec = importlib.util.find_spec("PySide6")
+    if spec is None or not spec.submodule_search_locations:
+        return None
+    pkg_root = Path(next(iter(spec.submodule_search_locations)))
+    for rel in ("Qt/plugins", "plugins"):
+        candidate = pkg_root / rel
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
+def collect_qt6_pyinstaller_args(
+    os_tag: str,
+    data_sep: str,
+    *,
+    plugins_dir: Path | None = None,
+) -> tuple[list[str], list[str]]:
+    """Return ``(extra_cli_args, extra_hidden_imports)`` locking down explicit Qt6 plugins."""
+    extra_args: list[str] = []
+    extra_hidden = ["PySide6.QtCore", "PySide6.QtGui", "PySide6.QtWidgets"]
+    for mod in QT6_EXCLUDED_MODULES:
+        extra_args.extend(["--exclude-module", mod])
+
+    resolved_plugins = plugins_dir if plugins_dir is not None else _find_qt6_plugins_dir()
+    if resolved_plugins is None or not resolved_plugins.is_dir():
+        return extra_args, extra_hidden
+
+    for subdir, pattern in QT6_PLATFORM_PLUGIN_GLOBS.get(os_tag, ()):
+        src_sub = resolved_plugins / subdir
+        if not src_sub.is_dir():
+            continue
+        dest_dir = f"PySide6/Qt/plugins/{subdir}" if os_tag != "windows" else f"PySide6/plugins/{subdir}"
+        for match in sorted(src_sub.glob(pattern)):
+            if match.is_file():
+                extra_args.extend(["--add-binary", f"{match}{data_sep}{dest_dir}"])
+    return extra_args, extra_hidden
+
+
+def smoke_test_binary(
+    binary_path: Path,
+    *,
+    expected_version: str | None = None,
+    expect_qt: bool = False,
+    run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> tuple[bool, str]:
+    """Run clean-environment smoke checks against a built Slider standalone binary."""
+    resolved = binary_path.resolve()
+    if not resolved.is_file():
+        return False, f"Binary not found: {resolved}"
+
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("PYTHONPATH", "PYTHONHOME", "SLIDER_LAUNCH_MODE")
+    }
+    clean_env["QT_QPA_PLATFORM"] = "offscreen"
+
+    with tempfile.TemporaryDirectory(prefix="slider-smoke-") as tmp_cwd:
+        ver_proc = run(
+            [str(resolved), "--version"],
+            cwd=tmp_cwd,
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if ver_proc.returncode != 0:
+            return False, f"--version failed (rc={ver_proc.returncode}): {ver_proc.stderr.strip()}"
+        ver_out = ver_proc.stdout.strip()
+        if expected_version and f"slider {expected_version}" not in ver_out:
+            return False, f"Unexpected --version output: {ver_out!r} (expected {expected_version!r})"
+
+        doc_proc = run(
+            [str(resolved), "--doctor", "--json"],
+            cwd=tmp_cwd,
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if doc_proc.returncode != 0:
+            return False, f"--doctor --json failed (rc={doc_proc.returncode}): {doc_proc.stderr.strip()}"
+        try:
+            doctor = json.loads(doc_proc.stdout)
+        except json.JSONDecodeError as exc:
+            return False, f"--doctor --json returned invalid JSON: {exc}"
+        if not doctor.get("version") or "mdns" not in doctor or "overlay" not in doctor:
+            return False, "Missing required diagnostics keys in --doctor --json output"
+        if expect_qt and not (doctor.get("tray") or {}).get("pyside6"):
+            return (
+                False,
+                "Expected bundled PySide6 Qt6 support in binary, but doctor reported pyside6=False",
+            )
+
+    return True, f"Smoke test passed ({ver_out})"
+
+
 def build_pyinstaller_args(
     *,
     repo_root: Path = REPO_ROOT,
@@ -113,6 +282,7 @@ def build_pyinstaller_args(
     include_optional: bool = True,
     find_spec: Callable[[str], object | None] = importlib.util.find_spec,
     has_dist_metadata: bool | None = None,
+    qt_plugins_dir: Path | None = None,
 ) -> list[str]:
     """Assemble PyInstaller CLI arguments for a reproducible Slider build."""
     plat = platform_name or sys.platform
@@ -186,6 +356,10 @@ def build_pyinstaller_args(
         "slider.cli_completions",
         "slider.join_security",
         "slider.reports",
+        "slider.retention",
+        "slider.errors",
+        "slider.launch_mode",
+        "slider.updates",
         "slider.gui_qt",
         "slider.mdns",
         "slider.tui",
@@ -221,6 +395,12 @@ def build_pyinstaller_args(
                 ]
             )
             args.extend(["--collect-submodules", "cryptography"])
+        if find_spec("PySide6") is not None:
+            qt_args, qt_hidden = collect_qt6_pyinstaller_args(
+                os_tag, data_sep, plugins_dir=qt_plugins_dir
+            )
+            args.extend(qt_args)
+            hidden_imports.extend(qt_hidden)
 
     for mod in hidden_imports:
         args.extend(["--hidden-import", mod])
@@ -262,6 +442,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print the resolved PyInstaller command without executing it.",
     )
+    parser.add_argument(
+        "--smoke-test",
+        action="store_true",
+        help="Run clean-environment --version and --doctor --json smoke tests on the built binary.",
+    )
     return parser
 
 
@@ -286,13 +471,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             ("pillow", "PIL"),
             ("pystray", "pystray"),
             ("cryptography", "cryptography"),
+            ("PySide6", "PySide6"),
         )
         if not args.minimal and importlib.util.find_spec(mod) is None
     ]
     if missing_optional:
         print(
             f"[BUILD] Note: optional packages not installed ({', '.join(missing_optional)}). "
-            'Run `pip install -e ".[qr,preview,tray,tls]" --group build` to bundle them too.',
+            'Run `pip install -e ".[qr,preview,tray,tls,gui]" --group build` to bundle them too.',
             flush=True,
         )
 
@@ -345,6 +531,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     size_mb = artifact.stat().st_size / (1024 * 1024)
     print(f"[BUILD] Created {artifact} ({size_mb:.1f} MiB)", flush=True)
+    if args.smoke_test:
+        expect_qt = (not args.minimal) and (importlib.util.find_spec("PySide6") is not None)
+        ok, summary = smoke_test_binary(
+            artifact,
+            expected_version=read_project_version() if args.include_version else None,
+            expect_qt=expect_qt,
+        )
+        print(f"[SMOKE] {summary}", flush=True)
+        if not ok:
+            return 1
     return 0
 
 

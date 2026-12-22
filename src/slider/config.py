@@ -26,6 +26,7 @@ _DEPRECATED_CONFIG_ALIASES: dict[str, str] = {
 
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 41458
+CONFIG_SCHEMA_VERSION = 2
 RANDOM_PORT_MIN = 20000
 RANDOM_PORT_MAX = 65000
 VALID_ACTION_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
@@ -216,6 +217,9 @@ class RemoteConfig:
     join_policy: str = "allow"
     trust_store_path: str | None = None
     use_trust_store: bool = True
+    retention_minutes: float = 0.0
+    purge_on_exit: bool = False
+    ephemeral: bool = False
 
     def _validate_network_and_slides(self) -> None:
         if isinstance(self.port, bool) or not (0 <= self.port <= 65535):
@@ -248,6 +252,20 @@ class RemoteConfig:
                     f"target_minutes must be between 0.5 and 360, got {self.target_minutes!r}."
                 )
             self.target_minutes = round(float(self.target_minutes), 2)
+        if isinstance(self.retention_minutes, bool) or not isinstance(
+            self.retention_minutes, int | float
+        ):
+            raise ConfigError(
+                f"retention_minutes must be a number between 0 and 1440, got {self.retention_minutes!r}."
+            )
+        if not (0.0 <= float(self.retention_minutes) <= 1440.0):
+            raise ConfigError(
+                f"retention_minutes must be between 0 and 1440, got {self.retention_minutes!r}."
+            )
+        self.retention_minutes = round(float(self.retention_minutes), 2)
+        if self.ephemeral:
+            self.use_trust_store = False
+            self.purge_on_exit = True
         if not isinstance(self.enable_mdns, bool):
             raise ConfigError(f"enable_mdns must be a boolean, got {self.enable_mdns!r}.")
         try:
@@ -422,6 +440,19 @@ def load_config_file(path: str | Path) -> dict[str, Any]:
 
     if not isinstance(data, dict):
         raise ConfigError("Config root must be a table/object.")
+    raw_schema = data.get("schema_version")
+    if raw_schema is not None:
+        if isinstance(raw_schema, bool) or not isinstance(raw_schema, int) or raw_schema < 1:
+            raise ConfigError(
+                f"Config {file_path} has invalid schema_version {raw_schema!r} "
+                f"(expected integer 1..{CONFIG_SCHEMA_VERSION})."
+            )
+        if raw_schema > CONFIG_SCHEMA_VERSION:
+            raise ConfigError(
+                f"Config {file_path} requires schema_version={raw_schema}, "
+                f"but this version of Slider supports up to v{CONFIG_SCHEMA_VERSION}. "
+                "Please upgrade Slider before loading this preset."
+            )
     normalized = dict(data)
     for old_key, new_key in _DEPRECATED_CONFIG_ALIASES.items():
         if old_key in normalized:
@@ -472,6 +503,9 @@ def build_config(
     join_policy: str | None = None,
     trust_store_path: str | None = None,
     use_trust_store: bool | None = None,
+    retention_minutes: float | None = None,
+    purge_on_exit: bool | None = None,
+    ephemeral: bool | None = None,
 ) -> RemoteConfig:
     """Build a validated RemoteConfig from defaults, optional file, and CLI overrides."""
     raw: dict[str, Any] = {}
@@ -580,4 +614,13 @@ def build_config(
         use_trust_store=(
             use_trust_store if use_trust_store is not None else bool(raw.get("use_trust_store", True))
         ),
+        retention_minutes=(
+            retention_minutes
+            if retention_minutes is not None
+            else float(raw.get("retention_minutes", 0.0))
+        ),
+        purge_on_exit=(
+            purge_on_exit if purge_on_exit is not None else bool(raw.get("purge_on_exit", False))
+        ),
+        ephemeral=(ephemeral if ephemeral is not None else bool(raw.get("ephemeral", False))),
     )

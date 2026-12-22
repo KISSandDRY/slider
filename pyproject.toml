@@ -25,14 +25,14 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
 ]
 dependencies = [
-    "cryptography>=43.0; sys_platform == 'win32'",
+    "cryptography>=44.0.1; sys_platform == 'win32'",
     "pillow>=11.0; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
 qr = ["qrcode>=8.0"]
 preview = ["pillow>=11.0"]
-tls = ["cryptography>=43.0"]
+tls = ["cryptography>=44.0.1"]
 tray = ["pystray>=0.19", "pillow>=11.0"]
 gui = ["PySide6>=6.7"]
 

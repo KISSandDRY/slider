@@ -7,6 +7,7 @@ from collections.abc import Sequence
 import contextlib
 from datetime import UTC, datetime
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,7 @@ from .backends.linux_ydotool import candidate_ydotool_sockets, is_unix_socket_al
 from .backends.macos import is_macos_accessibility_trusted
 from .config import DEFAULT_HOST, DEFAULT_PORT
 from .ctl import ControlError, LoopbackControlClient, read_active_session
+from .errors import format_recovery_guide_text
 from .firewall import detect_firewall_advice
 from .gui_qt import detect_qt_capability
 from .hotspot import detect_hotspot_capability
@@ -275,6 +277,16 @@ def _sanitize_debug_state(snapshot: dict[str, Any], token: str) -> dict[str, Any
             val = mask_token_in_text(clean[key], token) if token else clean[key]
             clean[key] = _URL_TOKEN_RE.sub(r"\1<token>\2", val)
     clean.pop("ctl_secret", None)
+    raw_sec = clean.get("security")
+    if isinstance(raw_sec, dict):
+        sec_copy = dict(raw_sec)
+        raw_pin = sec_copy.get("pin")
+        if isinstance(raw_pin, dict):
+            pin_copy = dict(raw_pin)
+            if pin_copy.get("pin"):
+                pin_copy["pin"] = "<redacted>"
+            sec_copy["pin"] = pin_copy
+        clean["security"] = sec_copy
     raw_qa = clean.get("qa")
     if isinstance(raw_qa, dict):
         qa_copy = dict(raw_qa)
@@ -288,9 +300,90 @@ def _sanitize_debug_state(snapshot: dict[str, Any], token: str) -> dict[str, Any
     return clean
 
 
+def _write_debug_bundle_zip(
+    zf: zipfile.ZipFile,
+    *,
+    doctor: dict[str, Any],
+    server_state: dict[str, Any],
+    log_lines: list[str],
+    daemon_log_tail: str,
+) -> None:
+    zf.writestr("doctor.json", json.dumps(doctor, indent=2) + "\n")
+    zf.writestr("server_state.json", json.dumps(server_state, indent=2) + "\n")
+    zf.writestr("logs.txt", ("\n".join(log_lines) + "\n") if log_lines else "(no live server logs)\n")
+    zf.writestr("RECOVERY.txt", format_recovery_guide_text())
+    if daemon_log_tail:
+        zf.writestr("daemon_server.log", daemon_log_tail)
+
+
+def create_debug_bundle_bytes(
+    *,
+    live_state: Any = None,
+    session_path: Path | None = None,
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+) -> bytes:
+    """Build a sanitized diagnostics ``.zip`` archive in memory (safe for Web/GUI downloads)."""
+    doctor = collect_doctor_report(host=host, port=port)
+    server_state: dict[str, Any] = {"running": False}
+    log_lines: list[str] = []
+    session_token = ""
+
+    if live_state is not None:
+        session_token = str(getattr(live_state.config, "token", "") or "")
+        raw_snap = live_state.get_admin_snapshot()
+        server_state = {"running": True, "state": _sanitize_debug_state(raw_snap, session_token)}
+        page = live_state.log_buffer.snapshot_page(since=0, limit=500)
+        for entry in page.get("entries") or []:
+            ts = sanitize_terminal_text(str(entry.get("ts", "")))
+            lvl = sanitize_terminal_text(str(entry.get("level", "INFO")))
+            mod = sanitize_terminal_text(str(entry.get("logger", "")))
+            msg = sanitize_terminal_text(
+                mask_token_in_text(str(entry.get("message", "")), session_token)
+            )
+            log_lines.append(f"{ts} [{lvl}] {mod}: {msg}")
+    else:
+        try:
+            sess = read_active_session(session_path=session_path)
+            session_token = sess.token
+            client = LoopbackControlClient(sess)
+            raw_snap = client.get_state()
+            server_state = {"running": True, "state": _sanitize_debug_state(raw_snap, session_token)}
+            entries, _latest = client.get_logs(since=0, level="ALL", limit=500)
+            for entry in entries:
+                ts = sanitize_terminal_text(str(entry.get("ts", "")))
+                lvl = sanitize_terminal_text(str(entry.get("level", "INFO")))
+                mod = sanitize_terminal_text(str(entry.get("logger", "")))
+                msg = sanitize_terminal_text(
+                    mask_token_in_text(str(entry.get("message", "")), session_token)
+                )
+                log_lines.append(f"{ts} [{lvl}] {mod}: {msg}")
+        except ControlError as exc:
+            server_state = {"running": False, "note": str(exc)}
+
+    daemon_log_tail = ""
+    daemon_log = default_daemon_log_path()
+    if daemon_log.is_file():
+        with contextlib.suppress(OSError):
+            raw_tail = daemon_log.read_text(encoding="utf-8", errors="replace")[-65536:]
+            daemon_log_tail = _scrub_debug_log_text(raw_tail, session_token)
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        _write_debug_bundle_zip(
+            zf,
+            doctor=doctor,
+            server_state=server_state,
+            log_lines=log_lines,
+            daemon_log_tail=daemon_log_tail,
+        )
+    return buf.getvalue()
+
+
 def create_debug_bundle(
     output_path: str | Path | None = None,
     *,
+    live_state: Any = None,
     session_path: Path | None = None,
     host: str = DEFAULT_HOST,
     port: int = DEFAULT_PORT,
@@ -303,46 +396,10 @@ def create_debug_bundle(
         else Path.cwd() / f"slider-debug-{stamp}.zip"
     )
     target.parent.mkdir(parents=True, exist_ok=True)
-
-    doctor = collect_doctor_report(host=host, port=port)
-    server_state: dict[str, Any] = {"running": False}
-    log_lines: list[str] = []
-    session_token = ""
-
-    try:
-        sess = read_active_session(session_path=session_path)
-        session_token = sess.token
-        client = LoopbackControlClient(sess)
-        raw_snap = client.get_state()
-        server_state = {"running": True, "state": _sanitize_debug_state(raw_snap, session_token)}
-        entries, _latest = client.get_logs(since=0, level="ALL", limit=500)
-        for entry in entries:
-            ts = sanitize_terminal_text(str(entry.get("ts", "")))
-            lvl = sanitize_terminal_text(str(entry.get("level", "INFO")))
-            mod = sanitize_terminal_text(str(entry.get("logger", "")))
-            msg = sanitize_terminal_text(
-                mask_token_in_text(str(entry.get("message", "")), session_token)
-            )
-            log_lines.append(f"{ts} [{lvl}] {mod}: {msg}")
-    except ControlError as exc:
-        server_state = {"running": False, "note": str(exc)}
-
-    daemon_log_tail = ""
-    daemon_log = default_daemon_log_path()
-    if daemon_log.is_file():
-        with contextlib.suppress(OSError):
-            raw_tail = daemon_log.read_text(encoding="utf-8", errors="replace")[-65536:]
-            daemon_log_tail = _scrub_debug_log_text(raw_tail, session_token)
-
-    with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("doctor.json", json.dumps(doctor, indent=2) + "\n")
-        zf.writestr("server_state.json", json.dumps(server_state, indent=2) + "\n")
-        zf.writestr(
-            "logs.txt", ("\n".join(log_lines) + "\n") if log_lines else "(no live server logs)\n"
-        )
-        if daemon_log_tail:
-            zf.writestr("daemon_server.log", daemon_log_tail)
-
+    raw_zip = create_debug_bundle_bytes(
+        live_state=live_state, session_path=session_path, host=host, port=port
+    )
+    target.write_bytes(raw_zip)
     if sys.platform != "win32":
         with contextlib.suppress(OSError):
             os.chmod(target, 0o600)

@@ -123,24 +123,32 @@ class SlideInfo:
     title: str = ""
     thumbnail_path: Path | None = None
     notes: str = ""
+    content_hash: str = ""
 
     def to_public_dict(
         self,
         *,
         thumbs_ready: bool | None = None,
         include_notes: bool = True,
+        changed: bool = False,
+        added: bool = False,
     ) -> dict[str, Any]:
         has_thumb = (
             bool(thumbs_ready and self.thumbnail_path is not None)
             if thumbs_ready is not None
             else (self.thumbnail_path is not None and self.thumbnail_path.is_file())
         )
-        return {
+        out: dict[str, Any] = {
             "number": self.number,
             "title": self.title or f"Slide {self.number}",
             "has_thumbnail": has_thumb,
             "notes": self.notes if include_notes else "",
         }
+        if changed:
+            out["changed"] = True
+        if added:
+            out["added"] = True
+        return out
 
 
 @dataclass
@@ -613,6 +621,7 @@ def _extract_pptx_slides(path: Path) -> list[SlideInfo]:
             slides: list[SlideInfo] = []
             for idx, (_, member) in enumerate(numbered, start=1):
                 title = ""
+                xml_bytes = b""
                 try:
                     xml_bytes = _read_zip_xml_limited(zf, member, path, budget=budget)
                     root = _parse_xml_safe(xml_bytes)
@@ -628,7 +637,8 @@ def _extract_pptx_slides(path: Path) -> list[SlideInfo]:
                 notes = _extract_pptx_slide_notes(
                     zf, member, path, available, budget=budget, notes_cache=notes_cache
                 )
-                slides.append(SlideInfo(number=idx, title=title, notes=notes))
+                content_hash = hashlib.sha256(xml_bytes + b"\0" + notes.encode("utf-8")).hexdigest()[:16]
+                slides.append(SlideInfo(number=idx, title=title, notes=notes, content_hash=content_hash))
             return slides
     except (zipfile.BadZipFile, OSError) as exc:
         raise DeckError(f"Invalid PPTX file {path}: {exc}") from exc
@@ -654,8 +664,49 @@ def _extract_odp_slides(path: Path) -> list[SlideInfo]:
     for idx, page in enumerate(pages, start=1):
         title = _extract_odp_page_title(page)
         notes = _extract_odp_slide_notes(page)
-        slides.append(SlideInfo(number=idx, title=title, notes=notes))
+        page_bytes = ET.tostring(page, encoding="utf-8")
+        content_hash = hashlib.sha256(page_bytes).hexdigest()[:16]
+        slides.append(SlideInfo(number=idx, title=title, notes=notes, content_hash=content_hash))
     return slides
+
+
+def compute_slide_diff(
+    old_deck: PresentationDeck,
+    new_deck: PresentationDeck,
+) -> dict[str, Any]:
+    """Compare two versions of a deck and report changed/added/removed slide indices."""
+    old_slides = old_deck.slides
+    new_slides = new_deck.slides
+    shared = min(len(old_slides), len(new_slides))
+    changed: list[int] = []
+    for idx in range(shared):
+        prev_s = old_slides[idx]
+        cur_s = new_slides[idx]
+        if prev_s.content_hash and cur_s.content_hash:
+            if prev_s.content_hash != cur_s.content_hash:
+                changed.append(idx + 1)
+                continue
+        elif prev_s.title != cur_s.title or prev_s.notes != cur_s.notes:
+            changed.append(idx + 1)
+            continue
+        # Fallback for PDFs or visual-only edits when thumbnails are already available
+        old_thumb = old_deck.get_thumbnail_bytes(idx + 1)
+        new_thumb = new_deck.get_thumbnail_bytes(idx + 1)
+        if old_thumb is not None and new_thumb is not None and old_thumb != new_thumb:
+            changed.append(idx + 1)
+
+    added = list(range(len(old_slides) + 1, len(new_slides) + 1))
+    removed_count = max(0, len(old_slides) - len(new_slides))
+    return {
+        "deck_id": new_deck.deck_id,
+        "deck_name": new_deck.source_path.name,
+        "old_total": len(old_slides),
+        "new_total": len(new_slides),
+        "changed_slides": changed,
+        "added_slides": added,
+        "removed_count": removed_count,
+        "reloaded_at": round(time.time(), 3),
+    }
 
 
 def _decode_pdf_literal_bytes(raw_val: bytes) -> str:
