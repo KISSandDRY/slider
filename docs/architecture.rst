@@ -1,0 +1,41 @@
+Architecture Overview
+=====================
+
+Slider follows a **single-source-of-truth** backend architecture: all authorization, RBAC,
+session security, input dispatch, deck sync, annotations, Q&A, rehearsal pacing, and report
+generation live in shared Python domain services composed by :class:`slider.state.ServerState`.
+
+Presentation Surfaces
+---------------------
+
+* **CLI** (``slider.cli``, ``slider.cli_args``, ``slider.cli_doctor``, ``slider.ctl``) — server lifecycle, diagnostics, daemon control, config linting/migration.
+* **Interactive TUI** (``slider.tui``, ``slider.tui_views``, ``slider.tui_source``) — live terminal console for QR/URL, logs, and clients.
+* **PySide6 Desktop GUI** (``slider.gui_qt``) — optional Qt 6 desktop control app and native Qt tray (auto-launched when started outside a terminal unless ``--no-gui``).
+* **Web UI** (``src/slider/web/``) — responsive ES module frontend consuming REST, SSE, and WebSocket APIs.
+
+Core Backend Modules
+--------------------
+
+.. automodule:: slider.config
+   :members: RemoteConfig, ActionConfig, ModeDefinition, build_config, load_config_file
+   :no-index:
+
+.. automodule:: slider.join_security
+   :members: JoinSecurityManager, ShortLivedInvite, PinRateLimitError, InviteTokenError
+   :no-index:
+
+.. automodule:: slider.mac_oui
+   :members: lookup_mac_vendor, is_randomized_mac
+   :no-index:
+
+.. automodule:: slider.reports
+   :members: ModerationAuditLog, build_session_report, export_report_markdown, export_report_json, export_report_csv
+   :no-index:
+
+.. automodule:: slider.retention
+   :members: RetentionPolicy, RetentionManager, purge_all_local_traces
+   :no-index:
+
+.. automodule:: slider.tls
+   :members: TlsConfig, prepare_tls_config, has_cryptography_backend, format_windows_trust_instructions
+   :no-index:

@@ -46,6 +46,9 @@ dev = [
 build = [
     "pyinstaller>=6.12",
 ]
+docs = [
+    "sphinx>=8.1",
+]
 
 [project.urls]
 Homepage = "https://github.com/KISSandDRY/slider"

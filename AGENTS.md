@@ -42,7 +42,8 @@ src/slider/
 ├── join_security.py            # Join PIN + per-IP backoff, token rotation grace window & 1-use QR invites
 ├── launch_mode.py              # Smart terminal vs desktop-launcher detection for CLI vs Qt GUI startup
 ├── log_buffer.py               # Rotating disk-spooled (or memory-only ephemeral) paged log buffer
-├── mdns.py                     # Zero-dep dual-stack IPv4/IPv6 + Avahi RFC 6762 mDNS responder w/ conflict rename
+├── mac_oui.py                  # Offline IEEE MAC OUI vendor lookup & randomized-MAC detection
+├── mdns.py                     # Built-in dual-stack IPv4/IPv6 + Avahi RFC 6762 mDNS responder w/ conflict rename
 ├── network.py                  # Default interface/LAN IP detection (/proc/net/route + fallbacks) & QR
 ├── overlay.py                  # Cross-platform lazy 60 Hz click-through screen overlay controller
 ├── overlay_linux.py            # Hardened python -I GTK3 + GtkLayerShell/X11 + Cairo screen overlay

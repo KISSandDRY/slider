@@ -178,12 +178,38 @@ python main.py stop                       # Gracefully stop the background serve
 | **Backend & Diagnostics** | `--backend`, `--no-ydotoold`, `--doctor`, `--json` |
 | **Logging & Debug** | `-v`/`--verbose`, `--log-level`, `--log-file`, `--trace-events`, `debug-bundle` |
 
-## Custom Config Example (`remote.toml`)
+## Configuration Files (`remote.toml` / `remote.json`)
+
+Load a reusable session preset with `slider -c remote.toml` (CLI flags always override config file values). Validate or migrate legacy presets with:
+
+```bash
+slider config lint remote.toml
+slider config migrate remote.toml
+```
+
+Full Schema v2 reference and Sphinx developer docs live in [`docs/`](docs/index.rst) (`docs/config.rst`, `docs/architecture.rst`, `docs/protocol.rst`, `docs/cli.rst`). Build HTML docs locally with `pip install --group docs && sphinx-build -b html docs docs/_build/html`.
 
 ```toml
+schema_version = 2
 title = "Workshop Slides"
+mode = "presentation"          # presentation | remote | media | navigation | simple
 port = 41458
-lock_ip = true
+tls = true
+lock_ip = false
+admin_mode = "first"           # first | password
+join_pin = "482910"            # Gates ALL non-host clients including first-join Admin
+join_policy = "viewer"         # allow | viewer | muted | reject
+target_monitor = "auto"        # auto | primary | monitor name
+trusted_proxies = []           # Optional reverse-proxy IPs for X-Forwarded-*
+client_paint_enabled = false
+clipboard_enabled = false      # Admin-only even when enabled
+qa_enabled = true
+qa_moderation = true
+rehearsal_mode = true
+target_minutes = 15.0
+retention_minutes = 0.0
+purge_on_exit = false
+ephemeral = false
 swipe_left_action = "next"
 swipe_right_action = "prev"
 
