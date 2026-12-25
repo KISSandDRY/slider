@@ -138,7 +138,7 @@ describe("remote_pad.js", () => {
     assert.equal(kbdDrawer.hidden, true);
     assert.equal(ctrl.isEnabled(), false);
 
-    // Non-host remote laptop/desktop enables remote pointer & keyboard control (N63)
+    // Non-host remote laptop/desktop enables remote pointer & keyboard control
     ctrl.applyConfig({ pointer_mode: true, is_host_client: false, scroll_mode: "natural" });
     assert.equal(panel.hidden, false);
     assert.equal(kbdBtn.hidden, false);

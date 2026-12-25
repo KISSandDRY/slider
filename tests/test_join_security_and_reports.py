@@ -1,4 +1,4 @@
-"""Unit and integration tests for Phase 2: Join PIN backoff, token rotation, short-lived QR invites, redacted reports, and PySide6 Qt GUI."""
+"""Unit and integration tests for Join PIN backoff, token rotation, short-lived QR invites, redacted reports, and PySide6 Qt GUI."""
 
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ from slider.reports import (
 from slider.server import create_server
 
 
-class Phase2UnitTests(unittest.TestCase):
+class JoinSecurityAndReportsUnitTests(unittest.TestCase):
     def test_join_pin_verification_and_exponential_per_ip_backoff(self) -> None:
         now = [100.0]
         mgr = JoinSecurityManager(
@@ -355,7 +355,7 @@ class Phase2UnitTests(unittest.TestCase):
             srv.server_close()
 
 
-class Phase2HttpIntegrationTests(ServerTestBase):
+class JoinSecurityAndReportsHttpTests(ServerTestBase):
     def setUp(self) -> None:
         self.token = "p2token123456789"
         self.backend = MockBackend()

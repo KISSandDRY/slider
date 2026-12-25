@@ -7,7 +7,7 @@ import { attachSheetSwipeToClose, enhanceSelectDropdown } from "../../src/slider
 import { extractNoteCues } from "../../src/slider/web/presenter_drawer.js";
 import { isPalmContact } from "../../src/slider/web/remote_pad.js";
 
-describe("Phase 1 frontend features", () => {
+describe("UI controls and touch utilities", () => {
   it("formats admin uptime into compact human durations", () => {
     assert.equal(formatDurationHuman(0), "0s");
     assert.equal(formatDurationHuman(42.7), "42s");

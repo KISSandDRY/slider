@@ -1,4 +1,4 @@
-"""Phase 5 & Phase 6 tests: scoped reports (MD/JSON/CSV), Qt GUI redesign & helpers, TUI report export, and vector media icons."""
+"""Tests for scoped session reports (MD/JSON/CSV), Qt GUI redesign & helpers, TUI report export, and vector media icons."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ from slider.tui_source import DirectStateSource
 from slider.tui_views import build_session_info_lines
 
 
-class Phase5ReportsAndIconsTests(unittest.TestCase):
+class ScopedReportsAndIconsTests(unittest.TestCase):
     def _sample_report(self, *, redact_pii: bool = True) -> dict[str, object]:
         return build_session_report(
             qa_snapshot={
@@ -162,12 +162,12 @@ class Phase5ReportsAndIconsTests(unittest.TestCase):
                 self.assertNotIn(act.icon, forbidden)
 
 
-class Phase5QtGuiAndTuiTests(unittest.TestCase):
+class QtGuiAndTuiTests(unittest.TestCase):
     def _make_server(self, *, join_pin: str | None = "4321") -> tuple[object, object]:
         cfg = RemoteConfig(
             host="127.0.0.1",
             port=0,
-            token="secret-tok-phase5",
+            token="secret-tok-gui-tui",
             mode="presentation",
             lock_ip=True,
             admin_mode="password",
@@ -201,7 +201,7 @@ class Phase5QtGuiAndTuiTests(unittest.TestCase):
             self.assertIn("protocol_version", parsed)
             self.assertIn("health_badges", parsed)
             # Zero secret leakage (token, admin password, PIN must NEVER appear)
-            self.assertNotIn("secret-tok-phase5", summary_raw)
+            self.assertNotIn("secret-tok-gui-tui", summary_raw)
             self.assertNotIn("super-secret-password", summary_raw)
             self.assertNotIn("7890", summary_raw)
         finally:
@@ -284,7 +284,7 @@ class Phase5QtGuiAndTuiTests(unittest.TestCase):
             with patch("slider.gui_qt._load_pyside6", return_value=(fake_core, fake_gui, fake_widgets)):
                 ok = run_server_with_qt_gui(
                     srv,  # type: ignore[arg-type]
-                    remote_url=f"http://127.0.0.1:{srv.server_address[1]}/secret-tok-phase5/",  # type: ignore[attr-defined]
+                    remote_url=f"http://127.0.0.1:{srv.server_address[1]}/secret-tok-gui-tui/",  # type: ignore[attr-defined]
                 )
             self.assertTrue(ok)
             self.assertEqual(
@@ -298,7 +298,7 @@ class Phase5QtGuiAndTuiTests(unittest.TestCase):
         srv, thread = self._make_server(join_pin=None)
         try:
             port = srv.server_address[1]  # type: ignore[attr-defined]
-            url = f"http://127.0.0.1:{port}/secret-tok-phase5/"
+            url = f"http://127.0.0.1:{port}/secret-tok-gui-tui/"
             src = DirectStateSource(srv, remote_url=url)  # type: ignore[arg-type]
             tui = SliderTUI(src)
 

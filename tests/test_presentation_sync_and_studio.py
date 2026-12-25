@@ -1,4 +1,4 @@
-"""Phase 3 & Section 2 QR-switcher regression and integration tests."""
+"""Regression and integration tests for presentation sync, host studio, overlay fallback, and QR switchers."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ from slider.tui_views import build_session_info_lines
 from slider.window_info import WindowInfo, infer_icon_key
 
 
-class Phase3PresentationAndHostTests(unittest.TestCase):
+class PresentationSyncAndStudioTests(unittest.TestCase):
     def test_soffice_uses_isolated_user_installation_and_cleans_up(self) -> None:
         captured_cmd: list[str] = []
 

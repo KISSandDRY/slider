@@ -1,4 +1,4 @@
-"""Regression and integration tests for Phase 1 features and hardening."""
+"""Unit and integration tests for client moderation, Q&A, media controls, TLS, and display names."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ from slider.tls import TlsError, _san_entries, format_windows_trust_instructions
 from slider.window_info import WindowInfo
 
 
-class Phase1UnitTests(unittest.TestCase):
+class ModerationAndMediaUnitTests(unittest.TestCase):
     def test_tls_san_entries_certutil_and_missing_backend_error(self) -> None:
         san = _san_entries("192.168.1.50", extra_dns_names=("slider.local",))
         self.assertIn("IP:192.168.1.50", san)
@@ -224,9 +224,9 @@ class Phase1UnitTests(unittest.TestCase):
         self.assertEqual(mons[1]["id"], "DP-1")
 
 
-class Phase1HttpIntegrationTests(ServerTestBase):
+class ModerationAndMediaHttpTests(ServerTestBase):
     def setUp(self) -> None:
-        self.token = "phase1token123456"
+        self.token = "modmediatoken1234"
         self.backend = MockBackend()
         self.config = RemoteConfig(
             host="127.0.0.1",

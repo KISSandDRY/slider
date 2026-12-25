@@ -1,4 +1,4 @@
-"""Phase 4 / Section 4 tests: remote streaming perf, monitor selector, overlay DPI, and SW/ETag."""
+"""Tests for remote streaming performance, monitor selector, overlay DPI, and Service Worker / ETag caching."""
 
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ from slider.state import ServerState
 from slider.window_info import WindowInfo
 
 
-class Phase4RemotePerformanceAndMonitorTests(unittest.TestCase):
+class RemoteStreamingAndMonitorTests(unittest.TestCase):
     def test_remote_tile_encoder_zero_decode_rgb_and_skip_keyframe_on_delta(self) -> None:
         from PIL import Image, ImageDraw
 
@@ -191,7 +191,7 @@ class Phase4RemotePerformanceAndMonitorTests(unittest.TestCase):
             state.close()
 
 
-class Phase4OfflineResilienceHttpTests(ServerTestBase):
+class OfflineResilienceHttpTests(ServerTestBase):
     def test_token_scoped_service_worker_and_static_etag_304(self) -> None:
         st, hdrs, body = self._request("GET", f"/{self.token}/sw.js")
         self.assertEqual(st, 200)

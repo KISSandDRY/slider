@@ -182,7 +182,7 @@ test("non-admin Moderator sees Q&A moderation toolbar in presenter_qa_rehearsal"
   assert.equal(qaAdminBar.hidden, false);
 });
 
-test("presenter_drawer stops showing shimmer skeleton when thumbs_loading is false (N43)", () => {
+test("presenter_drawer stops showing shimmer skeleton when thumbs_loading is false", () => {
   const { doc } = installDomEnv();
   const slidesModal = doc.registerElement("slides-modal", new FakeNode("div"));
   slidesModal.hidden = false;
@@ -234,7 +234,7 @@ test("presenter_drawer stops showing shimmer skeleton when thumbs_loading is fal
   );
 });
 
-test("stage_ui excludes host from handoff request button and defaults label to Any presenter (N48)", () => {
+test("stage_ui excludes host from handoff request button and defaults label to Any presenter", () => {
   const { doc } = installDomEnv();
   const handoffStatus = doc.registerElement("settings-handoff-status", new FakeNode("div"));
   const handoffReqBtn = doc.registerElement("settings-handoff-req-btn", new FakeNode("button"));
@@ -258,7 +258,7 @@ test("stage_ui excludes host from handoff request button and defaults label to A
   assert.equal(handoffCancelBtn.hidden, true);
 });
 
-test("presenter_annotate inverse-maps zoomed/panned stylus coordinates and shows eager overlay fallback (N35, N50, N67)", () => {
+test("presenter_annotate inverse-maps zoomed/panned stylus coordinates and shows eager overlay fallback", () => {
   // Pure viewport math: 2x zoom panned (-100, -50) on a 400x200 stage at (10, 20).
   const rect = { left: 10, top: 20, width: 400, height: 200 };
   const clamped = clampAnnotatePan(-999, 50, 2.0, 400, 200);
@@ -305,7 +305,7 @@ test("presenter_annotate inverse-maps zoomed/panned stylus coordinates and shows
   assert.equal(toolPopover.hidden, true);
 });
 
-test("renderFilteredClients surfaces mac_unavailable_reason when MAC cannot be observed (N39)", () => {
+test("renderFilteredClients surfaces mac_unavailable_reason when MAC cannot be observed", () => {
   installDomEnv();
   const listEl = new FakeNode("div");
   renderFilteredClients({
@@ -337,7 +337,7 @@ test("renderFilteredClients surfaces mac_unavailable_reason when MAC cannot be o
   );
 });
 
-test("presenter_stage never flashes loading overlay or spinner in remote mode (N12)", () => {
+test("presenter_stage never flashes loading overlay or spinner in remote mode", () => {
   const { doc } = installDomEnv();
   const previewCard = doc.registerElement("preview-card", new FakeNode("section"));
   const previewEmpty = doc.registerElement("preview-empty", new FakeNode("div"));
@@ -370,7 +370,7 @@ test("presenter_stage never flashes loading overlay or spinner in remote mode (N
   assert.equal(previewSpinner.hidden, true);
 });
 
-test("remote_pad supports desktop client mouse/wheel and unified combined preview zoom reset (N16, N42, N63)", () => {
+test("remote_pad supports desktop client mouse/wheel and unified combined preview zoom reset", () => {
   const { doc } = installDomEnv();
   const sent = [];
   const previewCard = doc.getElementById("preview-card");
@@ -414,7 +414,7 @@ test("remote_pad supports desktop client mouse/wheel and unified combined previe
   assert.ok(sent.some((m) => m.t === "c" && m.button === "left"));
 });
 
-test("i18n bundles define every English key across all 7 locales and toggle RTL cleanly (N73)", () => {
+test("i18n bundles define every English key across all 7 locales and toggle RTL cleanly", () => {
   const enKeys = Object.keys(MESSAGES.en);
   assert.ok(enKeys.length >= 60, "Expected comprehensive English i18n dictionary");
   for (const { code } of SUPPORTED_LOCALES) {
@@ -445,7 +445,7 @@ test("i18n bundles define every English key across all 7 locales and toggle RTL 
   assert.equal(doc.documentElement.dir, "ltr");
 });
 
-test("admin_log_panel toggles line wrap (.is-nowrap) and lock-to-latest cleanly (N49)", () => {
+test("admin_log_panel toggles line wrap (.is-nowrap) and lock-to-latest cleanly", () => {
   const { doc } = installDomEnv();
   const feedEl = doc.registerElement("admin-logs-feed", new FakeNode("div"));
   const wrapBtn = doc.registerElement("admin-logs-wrap-btn", new FakeNode("button"));
@@ -475,7 +475,7 @@ test("admin_log_panel toggles line wrap (.is-nowrap) and lock-to-latest cleanly 
   assert.equal(followBtn.getAttribute("aria-pressed"), "true");
 });
 
-test("admin report export modal builds scoped URLs and hides card when session data is empty (N45, N47)", async () => {
+test("admin report export modal builds scoped URLs and hides card when session data is empty", async () => {
   const { doc } = installDomEnv();
   const adminPanel = doc.registerElement("admin-console-panel", new FakeNode("div"));
   const tabStatus = doc.registerElement("admin-tab-status", new FakeNode("div"));

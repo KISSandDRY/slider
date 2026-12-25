@@ -32,7 +32,7 @@ from slider.stage_handoff import StageHandoffManager
 from slider.telemetry import TelemetryTracker
 
 
-class Milestone2UnitTests(unittest.TestCase):
+class StageInteractivityUnitTests(unittest.TestCase):
     def test_role_capabilities_matrix_and_timed_mute_ban_expiry(self) -> None:
         self.assertTrue(role_capabilities("admin")["can_manage_server"])
         self.assertFalse(role_capabilities("moderator")["can_manage_server"])
@@ -275,7 +275,7 @@ class Milestone2UnitTests(unittest.TestCase):
             self.assertIn("completions", script)
 
 
-class Milestone2HttpIntegrationTests(ServerTestBase):
+class StageInteractivityHttpTests(ServerTestBase):
     def setUp(self) -> None:
         self.token = "m2token1234567890"
         self.backend = MockBackend()
@@ -347,7 +347,7 @@ class Milestone2HttpIntegrationTests(ServerTestBase):
         self.assertEqual(st, 200)
         self.assertEqual(json.loads(raw)["counts"]["thumbs_up"], 1)
 
-        # Host loopback cannot participate in stage handoff directly (N48),
+        # Host loopback cannot participate in stage handoff directly,
         # while remote co-presenters can request control and host Admin can pass control between them.
         st, _, raw = self._request(
             "POST",

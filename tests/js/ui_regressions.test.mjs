@@ -15,7 +15,7 @@ describe("v1.3.0 audit regressions", () => {
     globalThis.fetch = async () => ({ ok: true, json: async () => ({}) });
   });
 
-  it("P0 #1: keeps remote HUD and topbar pills hidden on /admin even when SSE events arrive", () => {
+  it("keeps remote HUD and topbar pills hidden on /admin even when SSE events arrive", () => {
     const { doc } = installDomEnv();
     let onAdminRoute = false;
     let adminRefreshes = 0;
@@ -93,7 +93,7 @@ describe("v1.3.0 audit regressions", () => {
     presenter.disconnectEvents();
   });
 
-  it("P0 #2: preserves active local paint stroke when SSE begin echo arrives mid-draw", () => {
+  it("preserves active local paint stroke when SSE begin echo arrives mid-draw", () => {
     const { doc } = installDomEnv();
     const canvas = doc.getElementById("annotate-canvas");
     canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: 200, height: 100 });
@@ -145,7 +145,7 @@ describe("v1.3.0 audit regressions", () => {
     assert.ok(appendMsg && appendMsg.points.length >= 2);
   });
 
-  it("P0 #3: preserves local Q&A upvote highlight across broadcast SSE qa updates", async () => {
+  it("preserves local Q&A upvote highlight across broadcast SSE qa updates", async () => {
     const { doc } = installDomEnv();
     globalThis.fetch = async (url) => {
       if (String(url).endsWith("/api/qa/upvote")) {
@@ -205,7 +205,7 @@ describe("v1.3.0 audit regressions", () => {
     assert.equal(afterBtn.classList.contains("active"), true);
   });
 
-  it("P1 #4 & #11: getFocusableElements skips hidden/disabled/inert and transfer modal handles 0s & Escape", () => {
+  it("getFocusableElements skips hidden/disabled/inert and transfer modal handles 0s & Escape", () => {
     const { doc } = installDomEnv();
     const container = new FakeNode("div");
     const hiddenBtn = new FakeNode("button");

@@ -9,7 +9,7 @@ import {
   detectDeepLinkView,
 } from "../../src/slider/web/stage_ui.js";
 
-describe("Milestone 2 frontend features", () => {
+describe("Stage interactivity, themes, and i18n", () => {
   it("supports multi-language bundles and RTL direction toggling", () => {
     const { doc } = installDomEnv();
     doc.documentElement = { lang: "en", dir: "ltr", dataset: {} };
