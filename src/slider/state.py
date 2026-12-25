@@ -108,6 +108,7 @@ WEB_ASSET_FILES: tuple[str, ...] = (
     "presenter_qa_rehearsal.js",
     "admin.js",
     "admin_status.js",
+    "admin_charts.js",
     "admin_clients.js",
     "admin_logs.js",
     "admin_log_panel.js",
@@ -842,7 +843,13 @@ class ServerState:
         return text
 
     def write_host_clipboard(
-        self, text: str, client_ip: str, cookie_header: str = "", ctl_header: str = ""
+        self,
+        text: str,
+        client_ip: str,
+        cookie_header: str = "",
+        ctl_header: str = "",
+        *,
+        paste: bool = False,
     ) -> None:
         if not self.clipboard_enabled:
             raise PermissionError("Clipboard sync is disabled on this server.")
@@ -852,7 +859,13 @@ class ServerState:
             raise ValueError("Clipboard text must be a string up to 4096 characters.")
         if not copy_text_to_clipboard(text):
             raise RuntimeError("Host clipboard utility unavailable.")
-        self.client_resolver.touch_fast(client_ip, action_id="clipboard:write")
+        if paste:
+            paste_keys = ["meta", "v"] if sys.platform == "darwin" else ["ctrl", "v"]
+            with self._input_lock:
+                self.backend.press_keys(paste_keys)
+        self.client_resolver.touch_fast(
+            client_ip, action_id="clipboard:paste" if paste else "clipboard:write"
+        )
 
     def list_monitors(self) -> list[dict[str, str]]:
         return list_available_monitors()
@@ -1815,6 +1828,8 @@ class ServerState:
                 "window": window.to_public_dict(),
             }
         payload["mode"] = snap.mode
+        payload["pointer_mode"] = snap.pointer_mode
+        payload["clipboard_enabled"] = self.clipboard_enabled
         payload["protocol_version"] = PROTOCOL_VERSION
         payload["seq"] = self.event_bus.version
         payload["epoch"] = self.boot_epoch

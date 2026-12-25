@@ -1080,6 +1080,9 @@ class PresentationState:
                 "jump_mode": self.jump_mode,
                 "deck_id": deck_id,
                 "deck_name": deck_name,
+                "deck_info": self.deck.to_info_dict()
+                if (is_presenting and self.deck is not None and deck_matches_win)
+                else None,
                 "thumbs_ready": thumbs_ready,
                 "thumbs_loading": thumbs_loading,
                 "current_notes": current_notes,

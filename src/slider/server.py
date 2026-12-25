@@ -74,6 +74,7 @@ STATIC_MIME_TYPES: dict[str, str] = {
     "presenter_qa_rehearsal.js": "application/javascript; charset=utf-8",
     "admin.js": "application/javascript; charset=utf-8",
     "admin_status.js": "application/javascript; charset=utf-8",
+    "admin_charts.js": "application/javascript; charset=utf-8",
     "admin_clients.js": "application/javascript; charset=utf-8",
     "admin_logs.js": "application/javascript; charset=utf-8",
     "admin_log_panel.js": "application/javascript; charset=utf-8",
@@ -593,24 +594,34 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 send_body=send_body,
             )
             return
+        with contextlib.suppress(OSError):
+            self.connection.settimeout(15.0)
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
         try:
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "audio/pcm; rate=24000; channels=1")
+            self.send_header("Transfer-Encoding", "chunked")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Connection", "close")
             self._send_security_headers()
             self.end_headers()
             if not send_body:
                 return
+            silence_keepalive = b"\x00" * 960  # 20ms silence keepalive prevents browser stall
             while not self.server.state.is_stopping() and streamer.enabled:
                 try:
                     chunk = sub_q.get(timeout=1.5)
                 except queue.Empty:
-                    continue
+                    chunk = silence_keepalive
                 if chunk is None:
                     break
-                self.wfile.write(chunk)
+                if not chunk:
+                    continue
+                header = f"{len(chunk):x}\r\n".encode("ascii")
+                self.wfile.write(header + chunk + b"\r\n")
                 self.wfile.flush()
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, TimeoutError, ssl.SSLError, OSError):
             logger.debug("Audio stream client disconnected (%s)", self.client_address[0])
         finally:
@@ -1576,6 +1587,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 client_ip,
                 self.headers.get("Cookie", ""),
                 self.headers.get("X-Slider-Ctl", ""),
+                paste=bool(payload.get("paste")),
             )
         except PermissionError as exc:
             self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
@@ -1586,7 +1598,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         except RuntimeError as exc:
             self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": str(exc)})
             return
-        self._send_json(HTTPStatus.OK, {"ok": True})
+        self._send_json(HTTPStatus.OK, {"ok": True, "pasted": bool(payload.get("paste"))})
 
     def _handle_trigger_post(self, subpath: list[str], client_ip: str, user_agent: str) -> None:
         action_id: str | None = None

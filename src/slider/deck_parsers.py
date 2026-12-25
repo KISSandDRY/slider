@@ -159,6 +159,7 @@ class PresentationDeck:
     deck_type: str
     slides: list[SlideInfo]
     deck_title: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
     _thumb_dir: tempfile.TemporaryDirectory[str] | None = None
     thumbs_ready: bool = False
     thumbs_loading: bool = False
@@ -187,6 +188,34 @@ class PresentationDeck:
     @property
     def total_slides(self) -> int:
         return len(self.slides)
+
+    def to_info_dict(self) -> dict[str, Any]:
+        """Return sanitized presentation file metadata for the Deck Info modal."""
+        size_bytes = 0
+        modified_ts = 0.0
+        try:
+            st = self.source_path.stat()
+            size_bytes = int(st.st_size)
+            modified_ts = round(float(st.st_mtime), 3)
+        except OSError:
+            pass
+        notes_count = sum(1 for s in self.slides if bool(s.notes and s.notes.strip()))
+        meta = dict(self.metadata) if self.metadata else {}
+        if self.deck_title and not meta.get("title"):
+            meta["title"] = self.deck_title
+        return {
+            "deck_id": self.deck_id,
+            "file_name": self.source_path.name,
+            "file_path": str(self.source_path),
+            "format": self.deck_type.upper(),
+            "size_bytes": size_bytes,
+            "modified_ts": modified_ts,
+            "total_slides": len(self.slides),
+            "notes_count": notes_count,
+            "thumbs_ready": bool(self.thumbs_ready),
+            "thumbs_loading": bool(self.thumbs_loading),
+            "metadata": meta,
+        }
 
     def _compute_slide_sig(self, slide_num: int) -> tuple[tuple[float, ...], tuple[float, ...]] | None:
         if self._closed.is_set():
@@ -1214,6 +1243,127 @@ def _render_deck_thumbnails_worker(
             deck.on_thumbs_ready()
 
 
+def _extract_xml_text_by_suffix(root: ET.Element, suffix: str) -> str:
+    for elem in root.iter():
+        if (elem.tag.endswith(f"}}{suffix}") or elem.tag == suffix) and elem.text:
+            cleaned = elem.text.strip()
+            if cleaned:
+                return cleaned[:200]
+    return ""
+
+
+def _extract_pptx_metadata(path: Path) -> dict[str, str]:
+    """Read standard Dublin Core & Office metadata from ``docProps/core.xml`` and ``app.xml``."""
+    meta: dict[str, str] = {}
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            names = set(zf.namelist())
+            budget = [0]
+            if "docProps/core.xml" in names:
+                core = _parse_xml_safe(
+                    _read_zip_xml_limited(zf, "docProps/core.xml", path, budget=budget)
+                )
+                for key, tag in (
+                    ("title", "title"),
+                    ("author", "creator"),
+                    ("subject", "subject"),
+                    ("last_modified_by", "lastModifiedBy"),
+                    ("created", "created"),
+                    ("modified", "modified"),
+                ):
+                    val = _extract_xml_text_by_suffix(core, tag)
+                    if val:
+                        meta[key] = val
+            if "docProps/app.xml" in names:
+                app = _parse_xml_safe(_read_zip_xml_limited(zf, "docProps/app.xml", path, budget=budget))
+                for key, tag in (
+                    ("application", "Application"),
+                    ("format_hint", "PresentationFormat"),
+                    ("company", "Company"),
+                ):
+                    val = _extract_xml_text_by_suffix(app, tag)
+                    if val:
+                        meta[key] = val
+    except (zipfile.BadZipFile, ET.ParseError, DeckError, OSError):
+        pass
+    return meta
+
+
+def _extract_odp_metadata(path: Path) -> dict[str, str]:
+    """Read OpenDocument metadata from ``meta.xml`` inside an ``.odp`` archive."""
+    meta: dict[str, str] = {}
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            if "meta.xml" not in zf.namelist():
+                return meta
+            budget = [0]
+            root = _parse_xml_safe(_read_zip_xml_limited(zf, "meta.xml", path, budget=budget))
+            for key, tag in (
+                ("title", "title"),
+                ("author", "initial-creator"),
+                ("subject", "subject"),
+                ("application", "generator"),
+                ("created", "creation-date"),
+                ("modified", "date"),
+            ):
+                val = _extract_xml_text_by_suffix(root, tag)
+                if val:
+                    meta[key] = val
+            if "author" not in meta:
+                creator = _extract_xml_text_by_suffix(root, "creator")
+                if creator:
+                    meta["author"] = creator
+    except (zipfile.BadZipFile, ET.ParseError, DeckError, OSError):
+        pass
+    return meta
+
+
+def _extract_pdf_extra_metadata(
+    path: Path,
+    *,
+    which: Callable[[str], str | None] = shutil.which,
+    run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> dict[str, str]:
+    """Read extra PDF metadata (Author, Creator, Producer, Page size) via ``pdfinfo`` if available."""
+    meta: dict[str, str] = {}
+    pdfinfo = which("pdfinfo")
+    if not pdfinfo:
+        return meta
+    try:
+        res = run(
+            [pdfinfo, "--", str(path.resolve())],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=5,
+            check=False,
+        )
+        if res.returncode != 0:
+            return meta
+        field_map = {
+            "Title": "title",
+            "Author": "author",
+            "Subject": "subject",
+            "Creator": "application",
+            "Producer": "producer",
+            "Page size": "page_size",
+            "CreationDate": "created",
+            "ModDate": "modified",
+        }
+        for line in res.stdout.splitlines():
+            if ":" not in line:
+                continue
+            raw_k, raw_v = line.split(":", 1)
+            mapped = field_map.get(raw_k.strip())
+            val = raw_v.strip()
+            if mapped and val:
+                meta[mapped] = val[:200]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return meta
+
+
 def load_deck(
     path: str | Path,
     *,
@@ -1234,12 +1384,20 @@ def load_deck(
     plat = platform if platform is not None else sys.platform
     suffix = deck_path.suffix.lower()
     deck_title = ""
+    deck_meta: dict[str, Any] = {}
     if suffix == ".pptx":
         slides = _extract_pptx_slides(deck_path)
+        deck_meta = _extract_pptx_metadata(deck_path)
+        deck_title = str(deck_meta.get("title") or "")
     elif suffix == ".odp":
         slides = _extract_odp_slides(deck_path)
+        deck_meta = _extract_odp_metadata(deck_path)
+        deck_title = str(deck_meta.get("title") or "")
     elif suffix == ".pdf":
         page_count, deck_title = _read_pdf_metadata_and_pages(deck_path, which=which, run=run)
+        deck_meta = _extract_pdf_extra_metadata(deck_path, which=which, run=run)
+        if deck_title and not deck_meta.get("title"):
+            deck_meta["title"] = deck_title
         slides = [SlideInfo(number=i) for i in range(1, page_count + 1)]
     else:
         raise DeckError(f"Unsupported deck format {suffix!r}; expected '.pptx', '.odp', or '.pdf'.")
@@ -1258,6 +1416,7 @@ def load_deck(
             deck_type=suffix.lstrip("."),
             slides=slides,
             deck_title=deck_title,
+            metadata=deck_meta,
             on_thumbs_ready=on_thumbs_ready,
         )
         if _load_cached_deck_artifacts(resolved_cache_root / key, cached_deck):
@@ -1271,6 +1430,7 @@ def load_deck(
         deck_type=suffix.lstrip("."),
         slides=slides,
         deck_title=deck_title,
+        metadata=deck_meta,
         on_thumbs_ready=on_thumbs_ready,
         _thumb_dir=thumb_dir,
     )

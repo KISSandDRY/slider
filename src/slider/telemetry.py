@@ -11,6 +11,8 @@ from typing import Any
 MAX_RTT_SAMPLES = 128
 MAX_ENCODE_SAMPLES = 256
 MAX_TRACKED_CLIENTS = 64
+MAX_HISTORY_POINTS = 60
+HISTORY_SAMPLE_INTERVAL_S = 1.0
 FPS_WINDOW_S = 3.0
 
 
@@ -80,6 +82,9 @@ class TelemetryTracker:
         self._encode_bytes_total = 0
         self._encode_packets_total = 0
         self._encode_frame_times: deque[float] = deque(maxlen=180)
+        self._encode_byte_events: deque[tuple[float, int]] = deque(maxlen=180)
+        self._history: deque[dict[str, Any]] = deque(maxlen=MAX_HISTORY_POINTS)
+        self._last_history_mono: float = 0.0
         self._dropped_strokes: dict[str, int] = {}
         self._rate_limits: dict[str, int] = {}
 
@@ -153,17 +158,20 @@ class TelemetryTracker:
         with self._lock:
             self._encode_ms.append(val)
             self._encode_buckets[bucket] += 1
+            now_mono = time.monotonic()
             if skipped:
                 self._encode_skipped += 1
             elif is_keyframe:
                 self._encode_keyframes += 1
-                self._encode_frame_times.append(time.monotonic())
+                self._encode_frame_times.append(now_mono)
             else:
                 self._encode_deltas += 1
-                self._encode_frame_times.append(time.monotonic())
+                self._encode_frame_times.append(now_mono)
             if packet_bytes > 0:
                 self._encode_bytes_total += int(packet_bytes)
                 self._encode_packets_total += 1
+                self._encode_byte_events.append((now_mono, int(packet_bytes)))
+            self._maybe_append_history_locked(now_mono)
 
     def record_backpressure(self, count: int = 1) -> None:
         if count <= 0:
@@ -181,13 +189,56 @@ class TelemetryTracker:
         with self._lock:
             self._rate_limits[key] = self._rate_limits.get(key, 0) + 1
 
+    def _live_fps_and_kbps_locked(self, now_mono: float) -> tuple[float, float]:
+        cutoff = now_mono - FPS_WINDOW_S
+        while self._encode_frame_times and self._encode_frame_times[0] < cutoff:
+            self._encode_frame_times.popleft()
+        while self._encode_byte_events and self._encode_byte_events[0][0] < cutoff:
+            self._encode_byte_events.popleft()
+        live_fps = round(len(self._encode_frame_times) / FPS_WINDOW_S, 1)
+        window_bytes = sum(b for _, b in self._encode_byte_events)
+        live_kbps = round((window_bytes / 1024.0) / FPS_WINDOW_S, 1)
+        return live_fps, live_kbps
+
+    def _maybe_append_history_locked(
+        self,
+        now_mono: float,
+        *,
+        queue_depth: int = 0,
+        server_dropped: int = 0,
+    ) -> None:
+        if self._history and (now_mono - self._last_history_mono) < HISTORY_SAMPLE_INTERVAL_S:
+            return
+        self._last_history_mono = now_mono
+        live_fps, live_kbps = self._live_fps_and_kbps_locked(now_mono)
+        self._history.append(
+            {
+                "ts": int(time.time() * 1000),
+                "fps": live_fps,
+                "rtt_ms": self._last_rtt_ms,
+                "jitter_ms": round(self._global_jitter_ms, 1) if len(self._rtt_ms) >= 2 else 0.0,
+                "encode_ms": self._encode_ms[-1] if self._encode_ms else 0.0,
+                "kbps": live_kbps,
+                "dropped": server_dropped + self._client_dropped_frames,
+                "queue_depth": queue_depth,
+            }
+        )
+
     def snapshot(
         self,
         *,
         queue_metrics: dict[str, int] | None = None,
         include_client_ips: bool = True,
     ) -> dict[str, Any]:
+        qm = queue_metrics or {}
+        server_dropped = int(qm.get("dropped_frames", 0))
+        frames_sent = int(qm.get("frames_sent", 0))
+        q_depth = int(qm.get("queue_depth", 0))
         with self._lock:
+            now_mono = time.monotonic()
+            self._maybe_append_history_locked(
+                now_mono, queue_depth=q_depth, server_dropped=server_dropped
+            )
             samples = sorted(self._rtt_ms)
             last_rtt = self._last_rtt_ms
             avg_rtt = round(sum(samples) / len(samples), 1) if samples else None
@@ -219,11 +270,7 @@ class TelemetryTracker:
             enc_kf = self._encode_keyframes
             enc_delta = self._encode_deltas
             enc_skip = self._encode_skipped
-            now_mono = time.monotonic()
-            cutoff = now_mono - FPS_WINDOW_S
-            while self._encode_frame_times and self._encode_frame_times[0] < cutoff:
-                self._encode_frame_times.popleft()
-            live_fps = round(len(self._encode_frame_times) / FPS_WINDOW_S, 1)
+            live_fps, live_kbps = self._live_fps_and_kbps_locked(now_mono)
             avg_kb = (
                 round((self._encode_bytes_total / self._encode_packets_total) / 1024.0, 2)
                 if self._encode_packets_total > 0
@@ -231,10 +278,8 @@ class TelemetryTracker:
             )
             dropped_strokes = dict(self._dropped_strokes)
             rate_limits = dict(self._rate_limits)
+            history = list(self._history)
 
-        qm = queue_metrics or {}
-        server_dropped = int(qm.get("dropped_frames", 0))
-        frames_sent = int(qm.get("frames_sent", 0))
         total_frames = frames_sent + server_dropped
         loss_pct = round((server_dropped / total_frames) * 100.0, 2) if total_frames > 0 else 0.0
         return {
@@ -253,6 +298,7 @@ class TelemetryTracker:
                 "p50": enc_p50,
                 "p95": enc_p95,
                 "fps": live_fps,
+                "kbps": live_kbps,
                 "samples": len(enc_samples),
                 "buckets": enc_buckets,
                 "keyframes": enc_kf,
@@ -260,6 +306,7 @@ class TelemetryTracker:
                 "skipped_identical": enc_skip,
                 "avg_kb": avg_kb,
             },
+            "history": history,
             "frames_sent": frames_sent,
             "dropped_frames": server_dropped + client_dropped,
             "server_dropped_frames": server_dropped,

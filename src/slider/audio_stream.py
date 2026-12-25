@@ -21,16 +21,43 @@ MAX_AUDIO_LISTENERS = 8
 MAX_LISTENER_QUEUE = 12  # ~480ms max buffer before dropping oldest frame
 
 
+def _resolve_linux_monitor_device(
+    *,
+    which: Callable[[str], str | None] = shutil.which,
+    run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> str:
+    """Resolve the active default sink's monitor source on PipeWire/PulseAudio."""
+    pactl = which("pactl")
+    if pactl:
+        try:
+            res = run(
+                [pactl, "get-default-sink"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            sink = (res.stdout or "").strip()
+            if res.returncode == 0 and sink and "\n" not in sink:
+                return sink if sink.endswith(".monitor") else f"{sink}.monitor"
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return "@DEFAULT_MONITOR@"
+
+
 def detect_audio_capture_command(
     *,
     platform: str | None = None,
     which: Callable[[str], str | None] = shutil.which,
+    run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> tuple[list[str], str] | None:
     """Return ``(argv, backend_name)`` for capturing host loopback audio, or None if unavailable."""
     plat = platform if platform is not None else sys.platform
     if plat.startswith("linux"):
         parec = which("parec")
         if parec:
+            monitor_dev = _resolve_linux_monitor_device(which=which, run=run)
             return (
                 [
                     parec,
@@ -39,12 +66,13 @@ def detect_audio_capture_command(
                     f"--channels={AUDIO_CHANNELS}",
                     "--latency-msec=40",
                     "-d",
-                    "@DEFAULT_MONITOR@",
+                    monitor_dev,
                 ],
                 "parec",
             )
         ffmpeg = which("ffmpeg")
         if ffmpeg:
+            monitor_dev = _resolve_linux_monitor_device(which=which, run=run)
             return (
                 [
                     ffmpeg,
@@ -53,7 +81,7 @@ def detect_audio_capture_command(
                     "-f",
                     "pulse",
                     "-i",
-                    "default",
+                    monitor_dev,
                     "-ac",
                     str(AUDIO_CHANNELS),
                     "-ar",
@@ -177,7 +205,13 @@ class HostAudioStreamer:
                 self._stop_capture_locked()
 
     def _ensure_capture_locked(self) -> None:
-        if self._proc is not None or self._detected is None:
+        if self._proc is not None:
+            return
+        # Re-resolve active sink/monitor right before spawning so output switches take effect immediately.
+        refreshed = self._command_detector()
+        if refreshed is not None:
+            self._detected = refreshed
+        if self._detected is None:
             return
         argv, backend_name = self._detected
         try:
