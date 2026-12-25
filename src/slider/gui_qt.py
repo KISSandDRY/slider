@@ -486,7 +486,7 @@ def build_sanitized_debug_summary(server: SliderHTTPServer) -> str:
         "online_clients": snap.get("online_client_count", 0),
         "ws_clients": snap.get("ws_clients", 0),
         "sse_subscribers": snap.get("sse_subscribers", 0),
-        "telemetry": snap.get("telemetry") or {},
+        "telemetry": server.state.get_telemetry_snapshot(include_client_ips=False),
         "health_badges": build_gui_health_badges(server),
         "recent_logs": recent_logs,
     }
@@ -1530,10 +1530,18 @@ def _build_dev_tab(
 
     def _refresh(snap: dict[str, Any]) -> None:
         tel = snap.get("telemetry") or {}
+        rtt_info = tel.get("rtt_ms") or {}
+        enc_info = tel.get("encode_ms") or {}
+        rl_info = tel.get("rate_limits") or {}
+        rtt_p50 = rtt_info.get("p50")
+        jitter = rtt_info.get("jitter", 0)
+        enc_p50 = enc_info.get("p50")
+        rtt_txt = f"{rtt_p50}ms (±{jitter}ms)" if rtt_p50 is not None else "—"
+        enc_txt = f"{enc_p50}ms" if enc_p50 is not None else "—"
         summary_lbl.setText(
             f"Protocol v{PROTOCOL_VERSION} · Backend: {snap.get('backend', '?')} · "
-            f"RTT: {tel.get('rtt_avg_ms', 0)}ms · Dropped: {tel.get('dropped_frames', 0)} · "
-            f"WS Queue: {tel.get('ws_queue_depth', 0)}"
+            f"RTT: {rtt_txt} · Encode: {enc_txt} · Dropped: {tel.get('dropped_frames', 0)} · "
+            f"Queue: {tel.get('queue_depth', 0)} · Rate Limits: {rl_info.get('total', 0)}"
         )
         raw_view.setPlainText(build_sanitized_debug_summary(server))
 

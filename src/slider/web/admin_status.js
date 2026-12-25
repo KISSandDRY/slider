@@ -142,7 +142,18 @@ export function buildStatusSections(
       ? [
           [
             "LAN RTT (p50/p95)",
-            `${data.telemetry.rtt_ms.p50}ms / ${data.telemetry.rtt_ms.p95 ?? "—"}ms`,
+            `${data.telemetry.rtt_ms.p50}ms / ${data.telemetry.rtt_ms.p95 ?? "—"}ms${data.telemetry.rtt_ms.jitter ? ` (±${data.telemetry.rtt_ms.jitter}ms)` : ""}`,
+          ],
+        ]
+      : []),
+    ...(data.telemetry &&
+    data.telemetry.encode_ms &&
+    data.telemetry.encode_ms.p50 !== null &&
+    data.telemetry.encode_ms.p50 !== undefined
+      ? [
+          [
+            "Encode (p50/p95)",
+            `${data.telemetry.encode_ms.p50}ms / ${data.telemetry.encode_ms.p95 ?? "—"}ms (${data.telemetry.encode_ms.avg_kb ?? 0} KB)`,
           ],
         ]
       : []),

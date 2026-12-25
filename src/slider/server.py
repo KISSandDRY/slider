@@ -289,6 +289,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         client_ip = self.client_address[0]
         user_agent = self.headers.get("User-Agent", "")
         if self.server.state.is_token_rate_limited(client_ip):
+            self.server.state.telemetry.record_rate_limit("token")
             self._send_json(
                 HTTPStatus.TOO_MANY_REQUESTS,
                 {"ok": False, "error": "Too many failed authorization attempts."},
@@ -639,9 +640,17 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, payload, send_body=send_body)
             return True
         if subpath == ["api", "telemetry"]:
+            is_adm = self.server.state.is_admin_request(
+                self.client_address[0],
+                self.headers.get("Cookie", ""),
+                self.headers.get("X-Slider-Ctl", ""),
+            )
             self._send_json(
                 HTTPStatus.OK,
-                {"ok": True, "telemetry": self.server.state.get_telemetry_snapshot()},
+                {
+                    "ok": True,
+                    "telemetry": self.server.state.get_telemetry_snapshot(include_client_ips=is_adm),
+                },
                 send_body=send_body,
             )
             return True
@@ -1626,16 +1635,26 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             int(body.get("dropped_frames", 0)) if is_strict_int(body.get("dropped_frames", 0)) else 0
         )
         transport = str(body.get("transport") or "ws")
+        client_ip = self.client_address[0]
+        is_adm = self.server.state.is_admin_request(
+            client_ip,
+            self.headers.get("Cookie", ""),
+            self.headers.get("X-Slider-Ctl", ""),
+        )
         self.server.state.telemetry.record_client_report(
             rtt_ms=rtt_val,
             dropped_frames=dropped,
             transport=transport,
             fallback=bool(body.get("fallback", False)),
             reconnect=bool(body.get("reconnect", False)),
+            client_ip=client_ip,
         )
         self._send_json(
             HTTPStatus.OK,
-            {"ok": True, "telemetry": self.server.state.get_telemetry_snapshot()},
+            {
+                "ok": True,
+                "telemetry": self.server.state.get_telemetry_snapshot(include_client_ips=is_adm),
+            },
         )
 
     def _handle_handoff_post(self, action: str, client_ip: str) -> None:
@@ -1717,6 +1736,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         client_ip = self.client_address[0]
         user_agent = self.headers.get("User-Agent", "")
         if self.server.state.is_token_rate_limited(client_ip):
+            self.server.state.telemetry.record_rate_limit("token")
             self._send_json(
                 HTTPStatus.TOO_MANY_REQUESTS,
                 {"ok": False, "error": "Too many failed authorization attempts."},
@@ -1765,6 +1785,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         try:
             ok, val, rem_attempts = self.server.state.verify_join_pin(client_ip, body["pin"])
         except PinRateLimitError as exc:
+            self.server.state.telemetry.record_rate_limit("pin")
             self._send_json(
                 HTTPStatus.TOO_MANY_REQUESTS,
                 {"ok": False, "error": str(exc), "retry_after_s": exc.retry_after_s},

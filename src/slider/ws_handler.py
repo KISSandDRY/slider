@@ -177,7 +177,7 @@ def dispatch_ws_message(
                 and not isinstance(raw_rtt, bool)
                 and isinstance(raw_rtt, int | float)
             ):
-                state.telemetry.record_rtt(float(raw_rtt), transport="ws")
+                state.telemetry.record_rtt(float(raw_rtt), transport="ws", client_ip=client_ip)
             pong: dict[str, Any] = {"t": "pong", "protocol_version": 2, "epoch": state.boot_epoch}
             if "ts" in msg and not isinstance(msg["ts"], bool) and isinstance(msg["ts"], int | float):
                 pong["ts"] = msg["ts"]

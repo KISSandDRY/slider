@@ -308,6 +308,7 @@ class ServerState:
             get_has_muted_clients=self.access.has_muted_clients,
             get_pending_transfer=self.get_pending_transfer_public,
             on_slide_observed=self._on_slide_observed,
+            telemetry=self.telemetry,
         )
         self.presentation.on_change = self.watcher.on_presentation_async_update
         self.presentation.on_deck_reloaded = self._on_deck_reloaded
@@ -1370,6 +1371,7 @@ class ServerState:
             )
             return self.annotations.snapshot(key_str) if need_snapshot else {}
         if not is_admin and not self.client_paint_enabled:
+            self.telemetry.record_dropped_stroke("disabled")
             raise PermissionError("Client drawing is currently disabled by the admin.")
         client_name = self.get_client_display_name(client_ip)
         if op == "begin":
@@ -1739,8 +1741,11 @@ class ServerState:
         self.notify_state_changed(invalidate_preview=False)
         return self.get_mdns_status()
 
-    def get_telemetry_snapshot(self) -> dict[str, Any]:
-        return self.telemetry.snapshot(queue_metrics=self.presence.queue_metrics())
+    def get_telemetry_snapshot(self, *, include_client_ips: bool = True) -> dict[str, Any]:
+        return self.telemetry.snapshot(
+            queue_metrics=self.presence.queue_metrics(),
+            include_client_ips=include_client_ips,
+        )
 
     def set_privacy_guardrails(
         self, *, mute_audio: bool | None = None, dnd: bool | None = None

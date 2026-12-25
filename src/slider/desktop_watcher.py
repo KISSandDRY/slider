@@ -17,6 +17,7 @@ from .window_info import WindowInfo, WindowInspector
 
 if TYPE_CHECKING:
     from .state import _ModeSnapshot
+    from .telemetry import TelemetryTracker
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +50,7 @@ class DesktopWatcher:
         get_has_muted_clients: Callable[[], bool] | None = None,
         get_pending_transfer: Callable[[], dict[str, Any] | None],
         on_slide_observed: Callable[[int, int, str, bool], None] | None = None,
+        telemetry: TelemetryTracker | None = None,
     ) -> None:
         self._get_mode_snapshot = get_mode_snapshot
         self._is_preview_enabled = is_preview_enabled
@@ -63,6 +65,7 @@ class DesktopWatcher:
         self._get_has_muted_clients = get_has_muted_clients or get_clients_muted
         self._get_pending_transfer = get_pending_transfer
         self._on_slide_observed = on_slide_observed
+        self._telemetry = telemetry
 
         self._timer_lock = threading.Lock()
         self._watcher_lock = threading.Lock()
@@ -216,22 +219,34 @@ class DesktopWatcher:
         if frame is None:
             return
 
+        enc_t0 = time.monotonic()
         encoded = self._tile_encoder.encode_frame(
             frame,
             tile_quality=quality,
             force_keyframe=force_keyframe,
             include_keyframe=need_kf,
         )
+        enc_ms = (time.monotonic() - enc_t0) * 1000.0
         if encoded is not None:
             delta_pkt, kf_pkt = encoded
             if delta_pkt is None:
+                if self._telemetry is not None:
+                    self._telemetry.record_encode(enc_ms, skipped=True)
                 return
+            if self._telemetry is not None:
+                self._telemetry.record_encode(
+                    enc_ms,
+                    is_keyframe=bool(kf_pkt and delta_pkt == kf_pkt),
+                    packet_bytes=len(delta_pkt),
+                )
             self._presence.broadcast_ws_preview(
                 frame,
                 delta_packet=delta_pkt,
                 keyframe_packet=kf_pkt or None,
             )
         elif frame.data:
+            if self._telemetry is not None:
+                self._telemetry.record_encode(enc_ms, is_keyframe=True, packet_bytes=len(frame.data))
             self._presence.broadcast_ws_preview(frame)
 
         if wants_sse_push and frame.data:
@@ -258,6 +273,8 @@ class DesktopWatcher:
                 active_motion = since_pointer < POINTER_BOOST_WINDOW_S
                 max_q, _dropped = self._presence.ws_queue_pressure()
                 congested = max_q >= 2
+                if congested and self._telemetry is not None:
+                    self._telemetry.record_backpressure()
 
                 if active_motion:
                     needs_refine = True

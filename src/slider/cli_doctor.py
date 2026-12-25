@@ -304,6 +304,16 @@ def _sanitize_debug_state(snapshot: dict[str, Any], token: str) -> dict[str, Any
                 for item in raw_items
             ]
         clean["qa"] = qa_copy
+    raw_tel = clean.get("telemetry")
+    if isinstance(raw_tel, dict):
+        tel_copy = dict(raw_tel)
+        raw_pc = tel_copy.get("per_client_rtt")
+        if isinstance(raw_pc, dict):
+            tel_copy["per_client_rtt"] = {
+                f"client-{idx}": dict(val) if isinstance(val, dict) else val
+                for idx, val in enumerate(raw_pc.values(), start=1)
+            }
+        clean["telemetry"] = tel_copy
     return clean
 
 
