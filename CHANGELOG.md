@@ -6,6 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Full PySide6 (Qt 6) Desktop Control App & Guided Setup:** Redesigned `gui_qt.py` with a non-technical Quick Start configurator (`build_config_from_gui_options`, `run_qt_guided_setup`), live header health badges (`ydotoold`/input backend, TLS/HTTP, Port/IP Lock with plain-English tooltips), secret-free **Copy Debug**, 6 full-parity tabs (`Session & QR`, `Room & Tools`, `Clients` with OUI Vendor/Role/Clear Paints, `Q&A & Reports` with pending moderation & dynamic scoped export, `Logs` with search/wrap, and `Dev Mode`), and tray **Panic Clear Overlay**.
+- **Per-Client Telemetry, Encoder Histograms & Performance Checks:** Extended `telemetry.py` with per-client RTT & RFC 3550-style EWMA jitter (anonymized for non-admin callers and debug bundles), PSF2 encode/diff latency histograms (`<5ms` to `>60ms`), WS backpressure counters, dropped-stroke & rate-limit counters, and automated performance budget tests (`tests/test_performance_and_telemetry.py`).
+- **Unified Scoped Session Reports (Web, Qt GUI, TUI):** Added `ModerationAuditLog` and full `scope` (`combined`, `qa`, `rehearsal`, `moderation`) filtering across Markdown, JSON, and CSV exports with IP/MAC redaction; added dynamic `#admin-reports-card` + `#report-export-modal` in Web Admin, Scope selector in Qt GUI, and `:export` / `:report` commands + dynamic summary in TUI.
+- **Host Local Studio, Multi-Monitor Targeting & Global Overlay Panic-Clear:** Added loopback Host Local Studio view (preventing OBS-style mirror recursion while excluding host from client counts and stage handoff), cross-platform monitor targeting across previews & overlays (`--monitor`, Admin Console, Qt GUI), and global host overlay panic-clear (`Ctrl+Shift+Alt+X` on Win32, `SIGUSR2` on Linux, Tray/GUI/TUI).
+- **Sphinx Codebase Documentation & Schema v2 Config Guide:** Added `docs/` (`conf.py`, architecture, config, CLI, protocol, telemetry) and full TOML/JSON schema v2 documentation in `README.md`.
+
+### Changed
+- **Web UI/UX Rework & Full Light Theme Audit:** Replaced hardcoded dark colors with WCAG-AA/AAA semantic theme tokens (`tokens.css`), added a 4th Admin **About** tab, added Log **Wrap Lines** (with scroll-anchor preservation) and **Lock Latest** toggles, reordered Settings from most-used to least-used, replaced OS emoji media icons with inline SVGs, unified CRD-style remote gestures + desktop client mouse/wheel support, compacted the Slide Paint toolbar with zoom/pan/stylus support, and completed 7-locale i18n/RTL coverage.
+- **Security & RBAC Hardening:** Enforced Join PIN before first-join admission/IP-lock, added `kick_guests` token rotation, locked Host Clipboard and Monitor endpoints strictly to Admin, added role/1-use QR switchers across Web/TUI/Qt, added IEEE MAC OUI vendor lookup + MAC limitation hints, and moved experimental Linux hotspot support to the dedicated `feature/hotspot` branch while removing `--slides` and "Return to presentation".
+
+### Performance
+- Eliminated the 10× Wayland software scaling bottleneck (`grim -t ppm -` + Pillow C resize), zero-decode `PreviewFrame.rgb_image`, `diff_gray.getbbox()` tile culling, steady-state keyframe skipping, and queue-pressure adaptive pacing (`312.8ms -> 28.4ms` capture+encode, `0 KB` static screen bandwidth, `0.97 KB` active cursor deltas).
+
+### Fixed
+- Fixed Windows `--tls` via in-process `cryptography` fallback + `certutil` instructions, abrupt terminal close cleanup (`CTRL_CLOSE_EVENT` / `SIGHUP`), LibreOffice Impress profile lock in All Slides thumbnail rendering, tablet slide-advance bounce-back during media/animations, remote preview dark-flash flicker, Black Screen safety outside slideshows, modal open transitions, and Speaker Notes badge height alignment.
+
 ## [1.3.1] - 2026-12-21
 
 ### Fixed

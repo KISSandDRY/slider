@@ -57,13 +57,13 @@ src/slider/
 ├── qr.py                       # Pure-Python ISO/IEC 18004 QR encoder (Versions 1-9, Unicode/ASCII/SVG)
 ├── reactions.py                # Decaying audience quick reactions & confidence pulses
 ├── rehearsal.py                # Opt-in per-slide rehearsal timing, pacing gauge, overtime & safe CSV export
-├── reports.py                  # Schema-versioned Q&A & Rehearsal exports (MD/JSON/CSV) w/ IP/MAC redaction
+├── reports.py                  # Schema-versioned scoped Q&A/Rehearsal/Moderation exports (MD/JSON/CSV) w/ PII redaction
 ├── retention.py                # Timed auto-purge worker & zero-trace ephemeral public-PC cleanup
 ├── server.py                   # ThreadingHTTPServer (HTTP/HTTPS), static/API routing & shutdown hardening
 ├── session_file.py             # Schema-guarded owner-only session.json persistence & Win32/POSIX PID checks
 ├── stage_handoff.py            # Co-presenter "Request Control" / "Pass Control" queue & Next Speaker cue
 ├── state.py                    # Thread-safe ServerState coordinator composing focused collaborators
-├── telemetry.py                # Lightweight LAN RTT, dropped frame & queue depth telemetry tracker
+├── telemetry.py                # Per-client RTT/jitter, encoder/diff histograms, backpressure & rate-limit telemetry
 ├── tls.py                      # Custom PEM & ephemeral openssl/cryptography self-signed LAN TLS helpers
 ├── tray.py                     # Optional pystray + Pillow desktop tray coordinator & TTY commands
 ├── tray_appindicator.py        # Hardened standalone Linux AppIndicator bridge launched with python -I
@@ -88,7 +88,8 @@ src/slider/
 │   ├── linux_wtype.py          # Wayland wtype
 │   └── mock.py                 # In-memory dry-run backend for testing
 └── web/                        # Modular CSS (tokens/style/presenter/admin), SPA routing, fullscreen/dom utils & ES modules + SVG favicon
-tests/                          # Zero-dep stdlib unittest suite + tests/js/ node --test frontend suite
+docs/                           # Sphinx documentation (architecture, config schema v2, CLI, protocol, telemetry)
+tests/                          # Domain-organized unittest + performance suite & tests/js/ node --test frontend suite
 ```
 
 ## Core Engineering Rules
