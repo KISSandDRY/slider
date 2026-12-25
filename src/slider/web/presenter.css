@@ -439,12 +439,15 @@ body.is-combined-remote .preview-canvas {
 }
 
 .annotate-stage-wrap {
+  position: relative;
   flex: 1;
   min-height: 0;
   container-type: size;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
+  gap: 6px;
   background: var(--surface-well);
   border: 1px solid var(--border);
   border-radius: 14px;
@@ -463,6 +466,14 @@ body.is-combined-remote .preview-canvas {
   border-radius: 10px;
   overflow: hidden;
   border: 1px solid var(--border);
+  touch-action: none;
+}
+
+.annotate-viewport {
+  position: absolute;
+  inset: 0;
+  transform-origin: 0 0;
+  will-change: transform;
 }
 
 .annotate-bg-img {
@@ -484,12 +495,78 @@ body.is-combined-remote .preview-canvas {
   cursor: crosshair;
 }
 
-.annotate-toolbar {
+.annotate-dock {
+  position: relative;
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
+  justify-content: center;
+  flex-wrap: nowrap;
+  gap: 6px;
+  padding: 4px 2px 0;
+}
+
+.annotate-dock-btn {
+  min-height: 38px;
+  min-width: 38px;
+  padding: 6px 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.annotate-zoom-btn {
+  font-variant-numeric: tabular-nums;
+  font-size: 0.78rem;
+  min-width: 52px;
+}
+
+.annotate-zoom-btn.is-zoomed {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+.annotate-color-dot {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: #ef4444;
+  border: 2px solid var(--text);
+  display: inline-block;
+}
+
+.annotate-popover-anchor {
+  position: relative;
+  display: inline-flex;
+}
+
+.annotate-popover {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 40;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 8px;
+  display: flex;
+  align-items: center;
   gap: 8px;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+  white-space: nowrap;
+}
+
+.annotate-popover[hidden] {
+  display: none;
+}
+
+.annotate-popover-right {
+  left: auto;
+  right: 0;
+  transform: none;
 }
 
 .annotate-tool-seg .seg-btn {

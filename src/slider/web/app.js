@@ -50,6 +50,9 @@ const hostStudioDebugBtn = document.getElementById("host-studio-debug-btn");
 const hostStudioExitDebugBtn = document.getElementById("host-studio-exit-debug-btn");
 const hostStudioDeckNameEl = document.getElementById("host-studio-deck-name");
 const hostStudioSlideBadgeEl = document.getElementById("host-studio-slide-badge");
+const hostStudioDiagModeEl = document.getElementById("host-studio-diag-mode");
+const hostStudioDiagOverlayEl = document.getElementById("host-studio-diag-overlay");
+const hostStudioDiagPhaseEl = document.getElementById("host-studio-diag-phase");
 const hostStudioNotesBodyEl = document.getElementById("host-studio-notes-body");
 const pinModalEl = document.getElementById("pin-modal");
 const pinVerifyForm = document.getElementById("pin-verify-form");
@@ -143,6 +146,27 @@ function syncHostStudioState(state) {
     } else {
       hostStudioSlideBadgeEl.textContent = total > 0 ? `Slide ${cur}/${total}` : `Slide ${cur}`;
     }
+  }
+  if (hostStudioDiagModeEl) {
+    const modeName = state.mode || (lastRenderedConfig && lastRenderedConfig.mode) || "—";
+    hostStudioDiagModeEl.textContent = `Mode: ${modeName}`;
+  }
+  if (hostStudioDiagOverlayEl) {
+    const ov = state.overlay_status;
+    if (!ov || !ov.enabled) {
+      hostStudioDiagOverlayEl.textContent = "Overlay: disabled";
+    } else if (ov.failed || ov.available === false) {
+      hostStudioDiagOverlayEl.textContent = "Overlay: browser fallback";
+      hostStudioDiagOverlayEl.title = ov.fallback_reason || "Native overlay unavailable";
+    } else if (ov.active) {
+      hostStudioDiagOverlayEl.textContent = `Overlay: ${ov.backend || "active"}`;
+    } else {
+      hostStudioDiagOverlayEl.textContent = "Overlay: ready (idle)";
+    }
+  }
+  if (hostStudioDiagPhaseEl) {
+    const phase = state.presentation_phase || (isPres ? "presenting" : "idle");
+    hostStudioDiagPhaseEl.textContent = `Stage: ${phase}`;
   }
   if (hostStudioNotesBodyEl) {
     const notes = typeof state.current_notes === "string" ? state.current_notes.trim() : "";

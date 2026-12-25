@@ -126,6 +126,11 @@
           <span id="host-studio-deck-name">No active deck detected</span>
           <span id="host-studio-slide-badge" class="notes-slide-badge">Standby</span>
         </div>
+        <div class="host-studio-diag-row">
+          <span id="host-studio-diag-mode" class="device-badge">Mode: —</span>
+          <span id="host-studio-diag-overlay" class="device-badge">Overlay: idle</span>
+          <span id="host-studio-diag-phase" class="device-badge">Stage: idle</span>
+        </div>
         <div id="host-studio-notes-body" class="speaker-notes-body rtl-auto is-empty">Speaker notes for the active slide will appear here automatically.</div>
       </div>
     </div>
@@ -349,35 +354,67 @@
       </div>
       <div class="annotate-stage-wrap">
         <div id="annotate-overlay-warn" class="overlay-warn-banner" role="status" hidden>
-          Host screen overlay unavailable — drawing on browser canvas only.
+          Host screen overlay unavailable — falling back to browser-only ink.
         </div>
-        <div class="annotate-stage">
-          <img id="annotate-bg-img" class="annotate-bg-img" alt="Current slide background" hidden>
-          <canvas id="annotate-canvas" class="annotate-canvas" aria-label="Slide drawing surface"></canvas>
+        <div id="annotate-stage" class="annotate-stage">
+          <div id="annotate-viewport" class="annotate-viewport">
+            <img id="annotate-bg-img" class="annotate-bg-img" alt="Current slide background" hidden>
+            <canvas id="annotate-canvas" class="annotate-canvas" aria-label="Slide drawing surface"></canvas>
+          </div>
         </div>
       </div>
-      <div class="annotate-toolbar">
-        <div id="annotate-tools" class="segmented annotate-tool-seg" role="group" aria-label="Annotation tool">
-          <button class="seg-btn" type="button" aria-pressed="false" data-annotate-tool="laser"><span aria-hidden="true">◉</span> Laser</button>
-          <button class="seg-btn active" type="button" aria-pressed="true" data-annotate-tool="pen"><span aria-hidden="true">✎</span> Pen</button>
-          <button class="seg-btn" type="button" aria-pressed="false" data-annotate-tool="highlighter"><span aria-hidden="true">🖍</span> Highlight</button>
-        </div>
-        <div id="annotate-colors" class="annotate-colors" role="group" aria-label="Ink color">
-          <button class="color-swatch active" type="button" aria-pressed="true" aria-label="Red" data-annotate-color="#ef4444"></button>
-          <button class="color-swatch" type="button" aria-pressed="false" aria-label="Yellow" data-annotate-color="#facc15"></button>
-          <button class="color-swatch" type="button" aria-pressed="false" aria-label="Cyan" data-annotate-color="#38bdf8"></button>
-          <button class="color-swatch" type="button" aria-pressed="false" aria-label="Green" data-annotate-color="#4ade80"></button>
-          <button class="color-swatch" type="button" aria-pressed="false" aria-label="White" data-annotate-color="#ffffff"></button>
-        </div>
-        <div class="annotate-actions">
-          <div id="annotate-sizes" class="segmented annotate-sizes" role="group" aria-label="Stroke size">
-            <button class="seg-btn size-dot-btn" type="button" aria-pressed="false" aria-label="Small stroke" data-annotate-size="0"><span class="size-dot size-dot-sm" aria-hidden="true"></span></button>
-            <button class="seg-btn size-dot-btn active" type="button" aria-pressed="true" aria-label="Medium stroke" data-annotate-size="1"><span class="size-dot size-dot-md" aria-hidden="true"></span></button>
-            <button class="seg-btn size-dot-btn" type="button" aria-pressed="false" aria-label="Large stroke" data-annotate-size="2"><span class="size-dot size-dot-lg" aria-hidden="true"></span></button>
+      <div class="annotate-dock" role="toolbar" aria-label="Slide paint tools">
+        <div class="annotate-popover-anchor">
+          <button id="annotate-tool-toggle" class="mini-btn annotate-dock-btn primary" type="button" aria-expanded="false" aria-controls="annotate-tool-popover" title="Brush type (Pen, Highlight, Laser)">
+            <span id="annotate-tool-icon" aria-hidden="true">✎</span>
+            <span id="annotate-tool-label">Pen</span>
+          </button>
+          <div id="annotate-tool-popover" class="annotate-popover" hidden>
+            <div id="annotate-tools" class="segmented annotate-tool-seg" role="group" aria-label="Annotation tool">
+              <button class="seg-btn" type="button" aria-pressed="false" data-annotate-tool="laser"><span aria-hidden="true">◉</span> Laser</button>
+              <button class="seg-btn active" type="button" aria-pressed="true" data-annotate-tool="pen"><span aria-hidden="true">✎</span> Pen</button>
+              <button class="seg-btn" type="button" aria-pressed="false" data-annotate-tool="highlighter"><span aria-hidden="true">🖍</span> Highlight</button>
+            </div>
           </div>
-          <button id="annotate-undo-btn" class="mini-btn" type="button" title="Undo last stroke"><span aria-hidden="true">↶</span> Undo</button>
-          <button id="annotate-clear-slide-btn" class="mini-btn" type="button" title="Clear current slide">Clear Slide</button>
-          <button id="annotate-clear-all-btn" class="mini-btn danger-outline" type="button" title="Clear all slides">Clear All</button>
+        </div>
+
+        <div class="annotate-popover-anchor">
+          <button id="annotate-color-toggle" class="mini-btn annotate-dock-btn" type="button" aria-expanded="false" aria-controls="annotate-color-popover" aria-label="Ink color" title="Ink color">
+            <span id="annotate-color-preview" class="annotate-color-dot" aria-hidden="true"></span>
+          </button>
+          <div id="annotate-color-popover" class="annotate-popover" hidden>
+            <div id="annotate-colors" class="annotate-colors" role="group" aria-label="Ink color">
+              <button class="color-swatch active" type="button" aria-pressed="true" aria-label="Red" data-annotate-color="#ef4444"></button>
+              <button class="color-swatch" type="button" aria-pressed="false" aria-label="Yellow" data-annotate-color="#facc15"></button>
+              <button class="color-swatch" type="button" aria-pressed="false" aria-label="Cyan" data-annotate-color="#38bdf8"></button>
+              <button class="color-swatch" type="button" aria-pressed="false" aria-label="Green" data-annotate-color="#4ade80"></button>
+              <button class="color-swatch" type="button" aria-pressed="false" aria-label="White" data-annotate-color="#ffffff"></button>
+            </div>
+          </div>
+        </div>
+
+        <div class="annotate-popover-anchor">
+          <button id="annotate-size-toggle" class="mini-btn annotate-dock-btn" type="button" aria-expanded="false" aria-controls="annotate-size-popover" aria-label="Brush size" title="Brush size">
+            <span id="annotate-size-preview" class="size-dot size-dot-md" aria-hidden="true"></span>
+          </button>
+          <div id="annotate-size-popover" class="annotate-popover" hidden>
+            <div id="annotate-sizes" class="segmented annotate-sizes" role="group" aria-label="Stroke size">
+              <button class="seg-btn size-dot-btn" type="button" aria-pressed="false" aria-label="Small stroke" data-annotate-size="0"><span class="size-dot size-dot-sm" aria-hidden="true"></span></button>
+              <button class="seg-btn size-dot-btn active" type="button" aria-pressed="true" aria-label="Medium stroke" data-annotate-size="1"><span class="size-dot size-dot-md" aria-hidden="true"></span></button>
+              <button class="seg-btn size-dot-btn" type="button" aria-pressed="false" aria-label="Large stroke" data-annotate-size="2"><span class="size-dot size-dot-lg" aria-hidden="true"></span></button>
+            </div>
+          </div>
+        </div>
+
+        <button id="annotate-zoom-btn" class="mini-btn annotate-dock-btn annotate-zoom-btn" type="button" title="Pinch to zoom/pan · Tap to reset 100%" aria-label="Reset zoom to 100%">100%</button>
+        <button id="annotate-undo-btn" class="mini-btn annotate-dock-btn" type="button" title="Undo last stroke" aria-label="Undo last stroke"><span aria-hidden="true">↶</span></button>
+
+        <div class="annotate-popover-anchor">
+          <button id="annotate-clear-toggle" class="mini-btn annotate-dock-btn danger-outline" type="button" aria-expanded="false" aria-controls="annotate-clear-popover" title="Clear drawings">Clear ▾</button>
+          <div id="annotate-clear-popover" class="annotate-popover annotate-popover-right" hidden>
+            <button id="annotate-clear-slide-btn" class="mini-btn" type="button" title="Clear current slide">Clear Slide</button>
+            <button id="annotate-clear-all-btn" class="mini-btn danger-outline" type="button" title="Clear all slides">Clear All</button>
+          </div>
         </div>
       </div>
     </div>

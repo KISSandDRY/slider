@@ -5,6 +5,11 @@ import { renderFilteredClients } from "../../src/slider/web/admin_clients.js";
 import { createAdminModalsController } from "../../src/slider/web/admin_modals.js";
 import { buildStatusSections } from "../../src/slider/web/admin_status.js";
 import { formatSlideDiffToast } from "../../src/slider/web/presenter.js";
+import {
+  clampAnnotatePan,
+  createAnnotateController,
+  transformViewportPoint,
+} from "../../src/slider/web/presenter_annotate.js";
 import { createPresenterDrawerController } from "../../src/slider/web/presenter_drawer.js";
 import { createQaRehearsalController } from "../../src/slider/web/presenter_qa_rehearsal.js";
 import { decodeBinaryPreviewPacket } from "../../src/slider/web/presenter_stage.js";
@@ -244,4 +249,83 @@ test("stage_ui excludes host from handoff request button and defaults label to A
   assert.equal(handoffStatus.textContent, "On stage: Any presenter");
   assert.equal(handoffReqBtn.hidden, true);
   assert.equal(handoffCancelBtn.hidden, true);
+});
+
+test("presenter_annotate inverse-maps zoomed/panned stylus coordinates and shows eager overlay fallback (N35, N50, N67)", () => {
+  // Pure viewport math: 2x zoom panned (-100, -50) on a 400x200 stage at (10, 20).
+  const rect = { left: 10, top: 20, width: 400, height: 200 };
+  const clamped = clampAnnotatePan(-999, 50, 2.0, 400, 200);
+  assert.deepEqual(clamped, { scale: 2.0, panX: -400, panY: 0 });
+
+  // Screen click at (110, 70) -> local (100, 50) -> minus pan (-100, -50) = (200, 100) / 2 = (100, 50) -> (0.25, 0.25)
+  const pt = transformViewportPoint(110, 70, rect, { scale: 2.0, panX: -100, panY: -50 });
+  assert.deepEqual(pt, [0.25, 0.25]);
+
+  // Controller eager fallback banner + contextual dock popover toggle
+  const { doc } = installDomEnv();
+  const modal = doc.registerElement("annotate-modal", new FakeNode("div"));
+  modal.hidden = false;
+  const warnEl = doc.registerElement("annotate-overlay-warn", new FakeNode("div"));
+  warnEl.hidden = true;
+  const toolToggle = doc.registerElement("annotate-tool-toggle", new FakeNode("button"));
+  const toolPopover = doc.registerElement("annotate-tool-popover", new FakeNode("div"));
+  toolPopover.hidden = true;
+
+  const ctrl = createAnnotateController({
+    basePath: "/tok",
+    sendWs: () => false,
+    isWsOpen: () => false,
+    postJson: async () => ({}),
+    openModal: () => {},
+    closeModal: () => {},
+    haptic: () => {},
+  });
+
+  ctrl.syncFromPresenterState({
+    overlay_status: {
+      enabled: true,
+      available: false,
+      failed: false,
+      fallback_reason: "GTK3 missing",
+    },
+  });
+  assert.equal(warnEl.hidden, false);
+  assert.ok(warnEl.textContent.includes("GTK3 missing"));
+
+  toolToggle.dispatchEvent("click", { stopPropagation: () => {} });
+  assert.equal(toolPopover.hidden, false);
+  toolToggle.dispatchEvent("click", { stopPropagation: () => {} });
+  assert.equal(toolPopover.hidden, true);
+});
+
+test("renderFilteredClients surfaces mac_unavailable_reason when MAC cannot be observed (N39)", () => {
+  installDomEnv();
+  const listEl = new FakeNode("div");
+  renderFilteredClients({
+    listEl,
+    clients: [
+      {
+        ip: "10.20.30.40",
+        display_name: "Calm-Owl",
+        mac: null,
+        mac_unavailable_reason: "routed subnet or OS ARP restriction (LAN segment only)",
+        vendor: "",
+        role: "viewer",
+        online: true,
+        ws: false,
+        requests: 2,
+        last_seen_ago_s: 1,
+      },
+    ],
+    activeFilters: new Set(),
+    pendingTransferState: null,
+    adminMode: "first",
+    trustStoreEnabled: false,
+    postAdmin: () => {},
+    confirmAction: async () => true,
+  });
+  assert.ok(
+    (listEl.textContent || "").includes("routed subnet"),
+    `Expected MAC limitation hint in: ${listEl.textContent}`
+  );
 });

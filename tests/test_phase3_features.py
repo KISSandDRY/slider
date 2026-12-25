@@ -12,12 +12,15 @@ from unittest.mock import MagicMock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from slider.backends.mock import MockBackend
-from slider.client_info import ClientResolver
+from slider.client_info import ClientIdentity, ClientResolver, classify_mac_unavailable_reason
 from slider.config import RemoteConfig
 from slider.deck_parsers import _convert_deck_to_pdf_via_soffice
+from slider.overlay import OverlayCapability, ScreenOverlayController
+from slider.overlay_win32 import bind_win32_overlay_apis
 from slider.presentation import PresentationDeck, PresentationState, SlideInfo
 from slider.preview import PreviewCache
 from slider.state import ServerState
+from slider.tray import handle_tty_command
 from slider.tui import SliderTUI
 from slider.tui_source import DirectStateSource
 from slider.tui_views import build_session_info_lines
@@ -288,6 +291,104 @@ class Phase3PresentationAndHostTests(unittest.TestCase):
             frame = tui.render_frame(width=100, height=30, snap=src.get_snapshot(), logs=[])
             self.assertIn("3 Clients (1)", frame)
             _ = time.monotonic()
+        finally:
+            state.close()
+
+    def test_mac_unavailable_reasons_and_public_dict(self) -> None:
+        self.assertIn("loopback", classify_mac_unavailable_reason("127.0.0.1"))
+        self.assertIn("IPv6", classify_mac_unavailable_reason("fe80::1"))
+        self.assertIn("LAN segment", classify_mac_unavailable_reason("198.51.100.42", platform="win32"))
+
+        ident_no_mac = ClientIdentity(ip="198.51.100.42", display_name="Swift-Fox")
+        pub = ident_no_mac.to_public_dict()
+        self.assertEqual(pub["display_name"], "Swift-Fox")
+        self.assertTrue(pub["mac_unavailable_reason"])
+
+        ident_mac = ClientIdentity(ip="192.168.1.20", display_name="Calm-Owl", mac="3c:22:fb:11:22:33")
+        pub_mac = ident_mac.to_public_dict()
+        self.assertEqual(pub_mac["mac_unavailable_reason"], "")
+        self.assertEqual(pub_mac["vendor"], "Apple")
+
+    def test_overlay_eager_fallback_panic_clear_and_win32_hotkey_binding(self) -> None:
+        # 1. Eager capability fallback surfaces immediately before any stroke is drawn.
+        with patch(
+            "slider.overlay.detect_overlay_capability",
+            return_value=OverlayCapability(
+                backend="none", ready=False, detail="GTK3 missing on test host"
+            ),
+        ):
+            ctrl = ScreenOverlayController(enabled=True)
+            st = ctrl.status_dict()
+            self.assertFalse(st["available"])
+            self.assertFalse(ctrl.can_render)
+            self.assertIn("GTK3 missing", st["fallback_reason"])
+            self.assertTrue(st["panic_hotkey"])
+
+        # 2. Win32 API binder binds RegisterHotKey / UnregisterHotKey cleanly.
+        user32, gdi32, gdiplus, kernel32 = MagicMock(), MagicMock(), MagicMock(), MagicMock()
+        bind_win32_overlay_apis(user32, gdi32, gdiplus, kernel32)
+        self.assertEqual(len(user32.RegisterHotKey.argtypes), 4)
+        self.assertEqual(len(user32.UnregisterHotKey.argtypes), 2)
+
+        # 3. ServerState.panic_clear_overlay clears all strokes + laser, broadcasts SSE, logs audit,
+        # and works from both TUI (:clear-ink) and Tray TTY (clear-ink).
+        cfg = RemoteConfig(mode="presentation", token="tok-panic-1234", lock_ip=False)
+        state = ServerState(
+            cfg,
+            MockBackend(),
+            client_resolver=ClientResolver(enable_dns=False),
+            preview_cache=PreviewCache(enabled=False),
+        )
+        try:
+            state.annotations.begin_stroke(
+                slide_key="0:1",
+                stroke_id="s1",
+                tool="pen",
+                color="#ef4444",
+                width=0.006,
+                points=[(0.1, 0.1), (0.3, 0.3)],
+            )
+            state.annotations.set_laser(active=True, x=0.5, y=0.5)
+            sub = state.event_bus.subscribe()
+            try:
+                removed = state.panic_clear_overlay()
+                self.assertEqual(removed, 1)
+                snap = state.annotations.snapshot()
+                self.assertEqual(len(snap["strokes"]), 0)
+                self.assertFalse(snap["laser"]["active"])
+                evt = sub.get(timeout=0.5)
+                self.assertIsNotNone(evt)
+                assert evt is not None
+                self.assertEqual(evt.event, "annotation")
+            finally:
+                state.event_bus.unsubscribe(sub)
+
+            self.assertTrue(
+                any(e["action"] == "panic_clear_overlay" for e in state.moderation_log.snapshot())
+            )
+
+            # TUI :clear-ink and Tray TTY clear-ink both trigger panic_clear_overlay.
+            fake_server = MagicMock()
+            fake_server.state = state
+            src = DirectStateSource(fake_server, remote_url="http://127.0.0.1:41458/tok/", no_qr=True)
+            tui = SliderTUI(src, unicode_blocks=False, browser_opener=lambda _: True)
+            self.assertIn("Panic-cleared", tui.execute_command("clear-ink"))
+
+            import io
+
+            buf = io.StringIO()
+            keep = handle_tty_command(
+                "clear-ink",
+                server=fake_server,
+                remote_url="http://127.0.0.1:41458/tok/",
+                admin_url="http://127.0.0.1:41458/tok/admin",
+                on_show_qr=lambda: None,
+                on_open_url=lambda _u: None,
+                on_quit=lambda: None,
+                out=buf,
+            )
+            self.assertTrue(keep)
+            self.assertIn("Panic-cleared", buf.getvalue())
         finally:
             state.close()
 

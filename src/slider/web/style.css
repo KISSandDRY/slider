@@ -1336,6 +1336,12 @@ body.is-moderator-role #drawer-pane-notes {
   gap: 10px;
 }
 
+.host-studio-diag-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
 .host-studio-debug-bar {
   display: flex;
   flex-wrap: wrap;

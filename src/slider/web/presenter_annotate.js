@@ -5,18 +5,50 @@ import { isModalVisible } from "./dom_utils.js";
 const PALETTE_COLORS = ["#ef4444", "#facc15", "#38bdf8", "#4ade80", "#ffffff"];
 
 const SIZE_LEVELS = [
-  { id: "S", pen: 0.0035, highlighter: 0.02 },
-  { id: "M", pen: 0.006, highlighter: 0.032 },
-  { id: "L", pen: 0.011, highlighter: 0.048 },
+  { id: "S", pen: 0.0035, highlighter: 0.02, laser: 0.7, dotCls: "size-dot-sm" },
+  { id: "M", pen: 0.006, highlighter: 0.032, laser: 1.0, dotCls: "size-dot-md" },
+  { id: "L", pen: 0.011, highlighter: 0.048, laser: 1.5, dotCls: "size-dot-lg" },
 ];
 
-export function normalizeCanvasPoint(clientX, clientY, rect) {
-  if (!rect || rect.width <= 0 || rect.height <= 0) {
+const TOOL_META = {
+  pen: { icon: "✎", label: "Pen" },
+  highlighter: { icon: "🖍", label: "Highlight" },
+  laser: { icon: "◉", label: "Laser" },
+};
+
+const MIN_ANNOTATE_SCALE = 1.0;
+const MAX_ANNOTATE_SCALE = 4.0;
+
+export function clampAnnotatePan(panX, panY, scale, stageW, stageH) {
+  const s = Math.max(MIN_ANNOTATE_SCALE, Math.min(MAX_ANNOTATE_SCALE, Number(scale) || 1));
+  if (s <= 1.001 || stageW <= 0 || stageH <= 0) {
+    return { scale: 1, panX: 0, panY: 0 };
+  }
+  const minX = stageW - stageW * s;
+  const minY = stageH - stageH * s;
+  return {
+    scale: s,
+    panX: Math.min(0, Math.max(minX, Number(panX) || 0)),
+    panY: Math.min(0, Math.max(minY, Number(panY) || 0)),
+  };
+}
+
+export function transformViewportPoint(clientX, clientY, stageRect, viewport = null) {
+  if (!stageRect || stageRect.width <= 0 || stageRect.height <= 0) {
     return null;
   }
-  const x = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
-  const y = Math.min(1, Math.max(0, (clientY - rect.top) / rect.height));
+  const scale = viewport && viewport.scale > 1 ? viewport.scale : 1;
+  const panX = viewport ? Number(viewport.panX) || 0 : 0;
+  const panY = viewport ? Number(viewport.panY) || 0 : 0;
+  const localX = (clientX - stageRect.left - panX) / scale;
+  const localY = (clientY - stageRect.top - panY) / scale;
+  const x = Math.min(1, Math.max(0, localX / stageRect.width));
+  const y = Math.min(1, Math.max(0, localY / stageRect.height));
   return [Number(x.toFixed(5)), Number(y.toFixed(5))];
+}
+
+export function normalizeCanvasPoint(clientX, clientY, rect) {
+  return transformViewportPoint(clientX, clientY, rect, null);
 }
 
 export function strokeWidthForTool(tool, sizeIdx) {
@@ -38,6 +70,8 @@ export function createAnnotateController({
 }) {
   const modal = document.getElementById("annotate-modal");
   const overlayWarnEl = document.getElementById("annotate-overlay-warn");
+  const stageEl = document.getElementById("annotate-stage");
+  const viewportEl = document.getElementById("annotate-viewport");
   const canvas = document.getElementById("annotate-canvas");
   const bgImg = document.getElementById("annotate-bg-img");
   const slideLabelEl = document.getElementById("annotate-slide-label");
@@ -50,40 +84,110 @@ export function createAnnotateController({
   const clearAllBtn = document.getElementById("annotate-clear-all-btn");
   const toolGroup = document.getElementById("annotate-tools");
   const colorGroup = document.getElementById("annotate-colors");
+  const zoomBtn = document.getElementById("annotate-zoom-btn");
+  const toolIconEl = document.getElementById("annotate-tool-icon");
+  const toolLabelEl = document.getElementById("annotate-tool-label");
+  const colorPreviewEl = document.getElementById("annotate-color-preview");
+  const sizePreviewEl = document.getElementById("annotate-size-preview");
+  const popovers = [
+    {
+      toggle: document.getElementById("annotate-tool-toggle"),
+      panel: document.getElementById("annotate-tool-popover"),
+    },
+    {
+      toggle: document.getElementById("annotate-color-toggle"),
+      panel: document.getElementById("annotate-color-popover"),
+    },
+    {
+      toggle: document.getElementById("annotate-size-toggle"),
+      panel: document.getElementById("annotate-size-popover"),
+    },
+    {
+      toggle: document.getElementById("annotate-clear-toggle"),
+      panel: document.getElementById("annotate-clear-popover"),
+    },
+  ].filter((p) => p.toggle && p.panel);
 
   let activeTool = "pen";
   let activeColor = PALETTE_COLORS[0];
   let sizeIdx = 1;
   let currentSlideKey = "0:1";
   let strokes = [];
-  let laserState = { active: false, x: 0.5, y: 0.5, color: "#ef4444" };
+  let laserState = { active: false, x: 0.5, y: 0.5, color: "#ef4444", size: 1.0 };
   let activePointerId = null;
   let activeStrokeId = null;
+  let activeStrokeStartedAt = 0;
   let pendingPoints = [];
   let flushTimer = null;
   let lastLaserSentAt = 0;
   let strokeSeq = 0;
-  let cachedCanvasRect = null;
+  let cachedStageRect = null;
   let drawRafId = null;
   let laserHttpInFlight = false;
   let queuedLaserHttpPayload = null;
   let lastBgSrc = "";
+  let vpScale = 1.0;
+  let vpPanX = 0;
+  let vpPanY = 0;
+  const activeTouches = new Map();
+  let pinchState = null;
 
   const isOpen = () => isModalVisible(modal);
 
-  function refreshCanvasRect() {
-    cachedCanvasRect =
-      canvas && typeof canvas.getBoundingClientRect === "function"
-        ? canvas.getBoundingClientRect()
+  function closePopovers() {
+    for (const p of popovers) {
+      p.panel.hidden = true;
+      p.toggle.setAttribute("aria-expanded", "false");
+    }
+  }
+
+  function refreshStageRect() {
+    const target = stageEl || canvas;
+    cachedStageRect =
+      target && typeof target.getBoundingClientRect === "function"
+        ? target.getBoundingClientRect()
         : null;
-    return cachedCanvasRect;
+    return cachedStageRect;
+  }
+
+  function applyViewportTransform() {
+    if (viewportEl && viewportEl.style) {
+      viewportEl.style.transform =
+        vpScale <= 1.001
+          ? ""
+          : `translate3d(${vpPanX.toFixed(1)}px, ${vpPanY.toFixed(1)}px, 0) scale(${vpScale.toFixed(4)})`;
+    }
+    if (zoomBtn) {
+      const pct = Math.round(vpScale * 100);
+      zoomBtn.textContent = `${pct}%`;
+      zoomBtn.classList.toggle("is-zoomed", vpScale > 1.01);
+    }
+  }
+
+  function resetZoom() {
+    vpScale = 1.0;
+    vpPanX = 0;
+    vpPanY = 0;
+    pinchState = null;
+    applyViewportTransform();
+  }
+
+  function setViewport(nextScale, nextPanX, nextPanY) {
+    const rect = cachedStageRect || refreshStageRect();
+    const w = rect ? rect.width : 1000;
+    const h = rect ? rect.height : 562;
+    const clamped = clampAnnotatePan(nextPanX, nextPanY, nextScale, w, h);
+    vpScale = clamped.scale;
+    vpPanX = clamped.panX;
+    vpPanY = clamped.panY;
+    applyViewportTransform();
   }
 
   function resizeCanvas() {
     if (!canvas || typeof canvas.getBoundingClientRect !== "function") {
       return;
     }
-    const rect = cachedCanvasRect || refreshCanvasRect();
+    const rect = cachedStageRect || refreshStageRect();
     if (!rect) {
       return;
     }
@@ -157,18 +261,7 @@ export function createAnnotateController({
       const sizeMul = Math.max(0.5, Math.min(2.2, Number(laserState.size) || 1.0));
       const r = Math.max(9, scale * 0.028 * sizeMul);
       const col = laserState.color || "#ef4444";
-      const trail = Array.isArray(laserState.trail) ? laserState.trail : [];
       ctx.save();
-      for (let i = 0; i < trail.length - 1; i += 1) {
-        const pt = trail[i];
-        if (!Array.isArray(pt) || pt.length < 2) continue;
-        const alpha = pt.length >= 3 ? Number(pt[2]) : (i + 1) / Math.max(1, trail.length);
-        ctx.globalAlpha = Math.max(0.06, Math.min(0.55, alpha * 0.45));
-        ctx.fillStyle = col;
-        ctx.beginPath();
-        ctx.arc(pt[0] * w, pt[1] * h, Math.max(3, r * 0.45 * alpha), 0, Math.PI * 2);
-        ctx.fill();
-      }
       ctx.globalAlpha = 1;
       const lx = laserState.x * w;
       const ly = laserState.y * h;
@@ -225,11 +318,13 @@ export function createAnnotateController({
   }
 
   function sendLaser(active, x, y) {
+    const laserSize = SIZE_LEVELS[sizeIdx] ? SIZE_LEVELS[sizeIdx].laser : 1.0;
     laserState = {
       active: Boolean(active),
       x: x !== undefined ? x : laserState.x,
       y: y !== undefined ? y : laserState.y,
       color: activeColor,
+      size: laserSize,
     };
     scheduleDraw();
     const now = performance.now();
@@ -237,7 +332,14 @@ export function createAnnotateController({
       return;
     }
     lastLaserSentAt = now;
-    const msg = { t: "lz", active: laserState.active, x: laserState.x, y: laserState.y, color: activeColor };
+    const msg = {
+      t: "lz",
+      active: laserState.active,
+      x: laserState.x,
+      y: laserState.y,
+      color: activeColor,
+      size: laserSize,
+    };
     if (isWsOpen && isWsOpen() && sendWs && sendWs(msg)) {
       return;
     }
@@ -247,6 +349,7 @@ export function createAnnotateController({
       x: laserState.x,
       y: laserState.y,
       color: activeColor,
+      size: laserSize,
       fast: true,
     });
   }
@@ -293,6 +396,20 @@ export function createAnnotateController({
         btn.classList.toggle("active", match);
         btn.setAttribute("aria-pressed", String(match));
       });
+    }
+    const meta = TOOL_META[activeTool] || TOOL_META.pen;
+    if (toolIconEl) {
+      toolIconEl.textContent = meta.icon;
+    }
+    if (toolLabelEl) {
+      toolLabelEl.textContent = meta.label;
+    }
+    if (colorPreviewEl && colorPreviewEl.style) {
+      colorPreviewEl.style.background = activeColor;
+    }
+    if (sizePreviewEl) {
+      const level = SIZE_LEVELS[sizeIdx] || SIZE_LEVELS[1];
+      sizePreviewEl.className = `size-dot ${level.dotCls}`;
     }
   }
 
@@ -414,10 +531,15 @@ export function createAnnotateController({
     }
     if (overlayWarnEl && state.overlay_status) {
       const ov = state.overlay_status;
-      overlayWarnEl.hidden = !(ov.enabled && ov.failed);
+      const fallbackActive = Boolean(ov.enabled && (ov.failed || ov.available === false));
+      overlayWarnEl.hidden = !fallbackActive;
+      if (fallbackActive && ov.fallback_reason) {
+        overlayWarnEl.textContent = `Host overlay unavailable (${ov.fallback_reason}) — browser-only ink active.`;
+      }
     }
     if (state.annotation_slide_key && state.annotation_slide_key !== currentSlideKey) {
       currentSlideKey = state.annotation_slide_key;
+      resetZoom();
       if (isOpen()) {
         fetchAnnotations();
       }
@@ -450,19 +572,82 @@ export function createAnnotateController({
     }
   }
 
+  function startPinchFromTouches() {
+    const pts = Array.from(activeTouches.values());
+    if (pts.length < 2) {
+      return;
+    }
+    const [a, b] = pts;
+    const dist = Math.max(12, Math.hypot(b.x - a.x, b.y - a.y));
+    const midX = (a.x + b.x) / 2;
+    const midY = (a.y + b.y) / 2;
+    const rect = refreshStageRect();
+    pinchState = {
+      startDist: dist,
+      startMidX: midX,
+      startMidY: midY,
+      startScale: vpScale,
+      startPanX: vpPanX,
+      startPanY: vpPanY,
+      rectLeft: rect ? rect.left : 0,
+      rectTop: rect ? rect.top : 0,
+    };
+  }
+
+  function abortIncipientStrokeForPinch() {
+    if (activePointerId === null) {
+      return;
+    }
+    const quick = Date.now() - activeStrokeStartedAt < 180;
+    const cur = activeStrokeId ? strokes.find((s) => s.id === activeStrokeId) : null;
+    if (activeTool === "laser") {
+      activePointerId = null;
+      sendLaser(false);
+      return;
+    }
+    if (quick && cur && cur.points.length <= 5) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+      pendingPoints = [];
+      strokes = strokes.filter((s) => s.id !== activeStrokeId);
+      activeStrokeId = null;
+      activePointerId = null;
+      scheduleDraw();
+      sendAnnotate({ op: "undo", slide_key: currentSlideKey });
+      return;
+    }
+    finishPointer();
+  }
+
   function handlePointerDown(e) {
-    if (activePointerId !== null) {
+    closePopovers();
+    const pid = e.pointerId !== undefined ? e.pointerId : 1;
+    const isTouch = e.pointerType === "touch";
+    if (isTouch) {
+      activeTouches.set(pid, { x: e.clientX, y: e.clientY });
+      if (activeTouches.size >= 2) {
+        e.preventDefault();
+        abortIncipientStrokeForPinch();
+        startPinchFromTouches();
+        return;
+      }
+    }
+    if (activePointerId !== null || pinchState !== null) {
       return;
     }
     e.preventDefault();
     if (onEnsureWs) {
       onEnsureWs();
     }
-    const pt = normalizeCanvasPoint(e.clientX, e.clientY, refreshCanvasRect());
+    const pt = transformViewportPoint(e.clientX, e.clientY, refreshStageRect(), {
+      scale: vpScale,
+      panX: vpPanX,
+      panY: vpPanY,
+    });
     if (!pt) {
       return;
     }
-    activePointerId = e.pointerId !== undefined ? e.pointerId : 1;
+    activePointerId = pid;
     if (typeof canvas.setPointerCapture === "function" && e.pointerId !== undefined) {
       try {
         canvas.setPointerCapture(e.pointerId);
@@ -475,6 +660,7 @@ export function createAnnotateController({
     strokeSeq += 1;
     const sid = `s${Date.now().toString(36)}_${strokeSeq}`;
     activeStrokeId = sid;
+    activeStrokeStartedAt = Date.now();
     const width = strokeWidthForTool(activeTool, sizeIdx);
     const stroke = { id: sid, tool: activeTool, color: activeColor, width, points: [pt] };
     strokes.push(stroke);
@@ -496,11 +682,36 @@ export function createAnnotateController({
 
   function handlePointerMove(e) {
     const pid = e.pointerId !== undefined ? e.pointerId : 1;
+    if (activeTouches.has(pid)) {
+      activeTouches.set(pid, { x: e.clientX, y: e.clientY });
+      if (pinchState && activeTouches.size >= 2) {
+        e.preventDefault();
+        const [a, b] = Array.from(activeTouches.values());
+        const dist = Math.max(12, Math.hypot(b.x - a.x, b.y - a.y));
+        const midX = (a.x + b.x) / 2;
+        const midY = (a.y + b.y) / 2;
+        const ratio = dist / pinchState.startDist;
+        const nextScale = Math.max(
+          MIN_ANNOTATE_SCALE,
+          Math.min(MAX_ANNOTATE_SCALE, pinchState.startScale * ratio)
+        );
+        const anchorX = (pinchState.startMidX - pinchState.rectLeft - pinchState.startPanX) / pinchState.startScale;
+        const anchorY = (pinchState.startMidY - pinchState.rectTop - pinchState.startPanY) / pinchState.startScale;
+        const nextPanX = midX - pinchState.rectLeft - anchorX * nextScale;
+        const nextPanY = midY - pinchState.rectTop - anchorY * nextScale;
+        setViewport(nextScale, nextPanX, nextPanY);
+        return;
+      }
+    }
     if (activePointerId === null || pid !== activePointerId) {
       return;
     }
     e.preventDefault();
-    const pt = normalizeCanvasPoint(e.clientX, e.clientY, cachedCanvasRect || refreshCanvasRect());
+    const pt = transformViewportPoint(e.clientX, e.clientY, cachedStageRect || refreshStageRect(), {
+      scale: vpScale,
+      panX: vpPanX,
+      panY: vpPanY,
+    });
     if (!pt) {
       return;
     }
@@ -526,7 +737,19 @@ export function createAnnotateController({
     }
   }
 
-  function finishPointer() {
+  function finishPointer(e) {
+    if (e && e.pointerId !== undefined) {
+      activeTouches.delete(e.pointerId);
+      if (pinchState && activeTouches.size < 2) {
+        pinchState = null;
+      }
+      if (activePointerId !== null && e.pointerId !== activePointerId) {
+        return;
+      }
+    } else {
+      activeTouches.clear();
+      pinchState = null;
+    }
     if (activePointerId === null) {
       return;
     }
@@ -543,17 +766,59 @@ export function createAnnotateController({
     }
   }
 
+  function handleStageWheel(e) {
+    if (!isOpen()) {
+      return;
+    }
+    const rect = refreshStageRect();
+    if (!rect) {
+      return;
+    }
+    if (e.ctrlKey || e.metaKey) {
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+      const nextScale = Math.max(MIN_ANNOTATE_SCALE, Math.min(MAX_ANNOTATE_SCALE, vpScale * factor));
+      const anchorX = (e.clientX - rect.left - vpPanX) / vpScale;
+      const anchorY = (e.clientY - rect.top - vpPanY) / vpScale;
+      setViewport(nextScale, e.clientX - rect.left - anchorX * nextScale, e.clientY - rect.top - anchorY * nextScale);
+    } else if (vpScale > 1.01) {
+      e.preventDefault();
+      setViewport(vpScale, vpPanX - (e.deltaX || 0), vpPanY - (e.deltaY || 0));
+    }
+  }
+
   if (canvas) {
     canvas.addEventListener("pointerdown", handlePointerDown);
     canvas.addEventListener("pointermove", handlePointerMove);
     canvas.addEventListener("pointerup", finishPointer);
     canvas.addEventListener("pointercancel", finishPointer);
   }
+  if (stageEl && typeof stageEl.addEventListener === "function") {
+    stageEl.addEventListener("wheel", handleStageWheel, { passive: false });
+  }
+  for (const pop of popovers) {
+    pop.toggle.addEventListener("click", (e) => {
+      e.stopPropagation();
+      haptic();
+      const willOpen = pop.panel.hidden;
+      closePopovers();
+      pop.panel.hidden = !willOpen;
+      pop.toggle.setAttribute("aria-expanded", String(willOpen));
+    });
+  }
+  if (zoomBtn) {
+    zoomBtn.addEventListener("click", () => {
+      haptic();
+      closePopovers();
+      resetZoom();
+    });
+  }
   if (toolGroup) {
     toolGroup.querySelectorAll("[data-annotate-tool]").forEach((btn) => {
       btn.addEventListener("click", () => {
         haptic();
         setTool(btn.getAttribute("data-annotate-tool"));
+        closePopovers();
       });
     });
   }
@@ -562,6 +827,7 @@ export function createAnnotateController({
       btn.addEventListener("click", () => {
         haptic();
         setColor(btn.getAttribute("data-annotate-color"));
+        closePopovers();
       });
     });
   }
@@ -570,6 +836,7 @@ export function createAnnotateController({
       btn.addEventListener("click", () => {
         haptic();
         setSize(btn.getAttribute("data-annotate-size"));
+        closePopovers();
       });
     });
   }
@@ -667,16 +934,26 @@ export function createAnnotateController({
     });
   }
   if (undoBtn) {
-    undoBtn.addEventListener("click", undo);
+    undoBtn.addEventListener("click", () => {
+      closePopovers();
+      undo();
+    });
   }
   if (clearSlideBtn) {
-    clearSlideBtn.addEventListener("click", clearSlide);
+    clearSlideBtn.addEventListener("click", () => {
+      closePopovers();
+      clearSlide();
+    });
   }
   if (clearAllBtn) {
-    clearAllBtn.addEventListener("click", clearAll);
+    clearAllBtn.addEventListener("click", () => {
+      closePopovers();
+      clearAll();
+    });
   }
   if (prevBtn) {
     prevBtn.addEventListener("click", () => {
+      closePopovers();
       if (onTriggerAction) {
         onTriggerAction("prev", prevBtn);
       }
@@ -684,6 +961,7 @@ export function createAnnotateController({
   }
   if (nextBtn) {
     nextBtn.addEventListener("click", () => {
+      closePopovers();
       if (onTriggerAction) {
         onTriggerAction("next", nextBtn);
       }
@@ -691,12 +969,14 @@ export function createAnnotateController({
   }
   window.addEventListener("resize", () => {
     if (isOpen()) {
-      refreshCanvasRect();
+      refreshStageRect();
+      setViewport(vpScale, vpPanX, vpPanY);
       scheduleDraw();
     }
   });
 
   syncToolbarUi();
+  applyViewportTransform();
 
   return {
     open(triggerEl, latestState) {
@@ -704,6 +984,8 @@ export function createAnnotateController({
         return;
       }
       lastBgSrc = "";
+      closePopovers();
+      resetZoom();
       openModal(modal, triggerEl);
       if (onEnsureWs) {
         onEnsureWs();
@@ -711,18 +993,20 @@ export function createAnnotateController({
       syncFromPresenterState(latestState);
       fetchAnnotations();
       requestAnimationFrame(() => {
-        refreshCanvasRect();
+        refreshStageRect();
         drawCanvas();
       });
       setTimeout(() => {
         if (isOpen()) {
-          refreshCanvasRect();
+          refreshStageRect();
           drawCanvas();
         }
       }, 300);
     },
     close() {
+      closePopovers();
       finishPointer();
+      resetZoom();
       if (laserState.active) {
         sendLaser(false);
       }
@@ -731,7 +1015,9 @@ export function createAnnotateController({
       }
     },
     onModalClosed() {
+      closePopovers();
       finishPointer();
+      resetZoom();
       if (laserState.active) {
         sendLaser(false);
       }
@@ -744,12 +1030,15 @@ export function createAnnotateController({
     undo,
     clearSlide,
     clearAll,
+    resetZoom,
+    getViewport: () => ({ scale: vpScale, panX: vpPanX, panY: vpPanY }),
     getState: () => ({
       tool: activeTool,
       color: activeColor,
       size: SIZE_LEVELS[sizeIdx].id,
       slideKey: currentSlideKey,
       strokeCount: strokes.length,
+      zoom: vpScale,
     }),
     isOpen,
     modalElement: modal,
