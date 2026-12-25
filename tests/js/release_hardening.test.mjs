@@ -410,10 +410,12 @@ test("remote_pad supports desktop client mouse/wheel and unified combined previe
   zoomResetBtn.click();
   assert.equal(zoomResetBtn.hidden, true);
 
-  // Desktop left-click on combined preview dispatches WS left click
+  // Desktop left-click on combined preview dispatches VM-direct absolute click (or fallback click)
   previewCard.dispatchEvent("mousedown", { button: 0, clientX: 50, clientY: 50, preventDefault() {} });
   previewCard.dispatchEvent("mouseup", { button: 0, clientX: 50, clientY: 50 });
-  assert.ok(sent.some((m) => m.t === "c" && m.button === "left"));
+  assert.ok(
+    sent.some((m) => (m.t === "c" || m.t === "tc") && m.button === "left")
+  );
 });
 
 test("i18n bundles define every English key across all 7 locales and toggle RTL cleanly", () => {

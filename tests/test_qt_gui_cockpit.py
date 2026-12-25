@@ -1,0 +1,1041 @@
+"""Offscreen PySide6 (Qt 6) cockpit, pyqtgraph telemetry, models, animations & updater tests."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from slider.backends.mock import MockBackend
+from slider.client_info import ClientResolver
+from slider.config import RemoteConfig
+from slider.gui_qt import (
+    build_qt_tray_icon,
+    detect_qt_capability,
+    render_qr_matrix_to_pixmap,
+)
+from slider.preview import PreviewCache
+from slider.qt_gui.bridge import InProcessBackend
+from slider.qt_gui.theme import (
+    VALID_THEMES,
+    GuiPreferences,
+    build_stylesheet,
+    get_theme,
+    load_gui_preferences,
+    save_gui_preferences,
+)
+from slider.server import create_server
+from slider.updates import (
+    ReleaseAsset,
+    check_github_releases,
+    download_and_verify_asset,
+    is_newer_version,
+    parse_sha256_manifest,
+)
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _server_helpers import start_http_server, stop_http_server
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("QT_API", "pyside6")
+
+_HAS_PYSIDE6 = importlib.util.find_spec("PySide6") is not None
+
+
+def _ensure_qapp() -> object:
+    from PySide6 import QtWidgets
+
+    app = QtWidgets.QApplication.instance()
+    if app is None:
+        app = QtWidgets.QApplication(["slider-test"])
+    return app
+
+
+class QtGuiUnitAndUpdaterTests(unittest.TestCase):
+    def test_theme_tokens_and_ephemeral_preferences_persistence(self) -> None:
+        for name in VALID_THEMES:
+            tokens = get_theme(name)
+            qss = build_stylesheet(tokens)
+            self.assertIn("QFrame#Card", qss)
+            self.assertIn(tokens.bg, qss)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pref_path = Path(tmp) / "gui_prefs.json"
+            prefs = GuiPreferences(
+                theme="light",
+                reduce_motion=True,
+                dev_mode=True,
+                close_to_tray=False,
+                check_updates_opt_in=True,
+                include_prerelease=True,
+                telemetry_interval_ms=1000,
+            )
+            # Ephemeral mode must NEVER write to disk
+            self.assertFalse(save_gui_preferences(prefs, ephemeral=True, path=pref_path))
+            self.assertFalse(pref_path.exists())
+
+            # Normal mode persists and reloads cleanly
+            self.assertTrue(save_gui_preferences(prefs, ephemeral=False, path=pref_path))
+            loaded = load_gui_preferences(ephemeral=False, path=pref_path)
+            self.assertEqual(loaded.theme, "light")
+            self.assertTrue(loaded.reduce_motion)
+            self.assertTrue(loaded.dev_mode)
+            self.assertEqual(loaded.telemetry_interval_ms, 1000)
+
+    def test_updates_manifest_semver_and_verified_download(self) -> None:
+        self.assertTrue(is_newer_version("1.4.0", "1.3.1"))
+        self.assertFalse(is_newer_version("1.3.1", "1.3.1"))
+        self.assertTrue(is_newer_version("1.4.0", "1.4.0rc1"))
+
+        manifest_text = (
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  slider-linux.bin\n"
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *dir/slider-win.exe\n"
+        )
+        parsed = parse_sha256_manifest(manifest_text)
+        self.assertEqual(parsed["slider-linux.bin"], "a" * 64)
+        self.assertEqual(parsed["slider-win.exe"], "b" * 64)
+
+        fake_payload = {
+            "tag_name": "v2.0.0",
+            "html_url": "https://github.com/KISSandDRY/slider/releases/tag/v2.0.0",
+            "body": "## Highlights\n- New Qt 6 Cockpit",
+            "published_at": "2026-12-25T00:00:00Z",
+            "prerelease": False,
+            "assets": [
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": "https://github.com/KISSandDRY/slider/releases/download/v2.0.0/SHA256SUMS.txt",
+                    "size": 128,
+                },
+                {
+                    "name": "slider-linux.bin",
+                    "browser_download_url": "https://github.com/KISSandDRY/slider/releases/download/v2.0.0/slider-linux.bin",
+                    "size": 4096,
+                    "digest": "sha256:" + ("c" * 64),
+                },
+            ],
+        }
+        res = check_github_releases(
+            current_version="1.3.1",
+            fetch_json=lambda _u, _t: fake_payload,
+        )
+        self.assertTrue(res.update_available)
+        self.assertEqual(res.latest_version, "2.0.0")
+        self.assertIn("New Qt 6 Cockpit", res.release_notes)
+        self.assertEqual(len(res.assets), 2)
+        self.assertTrue(res.sha256_manifest_url.endswith("SHA256SUMS.txt"))
+
+        # Reject untrusted download host
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_asset = ReleaseAsset(name="evil.bin", download_url="https://evil.example/a.bin")
+            dl_bad = download_and_verify_asset(bad_asset, Path(tmp))
+            self.assertFalse(dl_bad.ok)
+            self.assertIn("untrusted", dl_bad.error.lower())
+
+
+@unittest.skipUnless(detect_qt_capability().can_launch, "PySide6 offscreen display unavailable")
+@unittest.skipUnless(_HAS_PYSIDE6, "PySide6 not installed")
+class QtGuiOffscreenCockpitTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._app = _ensure_qapp()
+        cfg = RemoteConfig(
+            host="127.0.0.1",
+            port=0,
+            token="offscreen-secret-tok-999",
+            mode="presentation",
+            lock_ip=True,
+            admin_mode="password",
+            admin_password="secret-admin-pass",
+            join_pin="5678",
+            enable_overlay=False,
+            ephemeral=True,
+        )
+        self.srv = create_server(
+            cfg,
+            MockBackend(),
+            client_resolver=ClientResolver(enable_dns=False),
+            preview_cache=PreviewCache(enabled=False),
+        )
+        self.thread = start_http_server(self.srv)
+        self.url = f"http://127.0.0.1:{self.srv.server_address[1]}/offscreen-secret-tok-999/"
+        self.srv.state.invite_url = self.url
+
+    def tearDown(self) -> None:
+        stop_http_server(self.srv, self.thread)
+
+    def test_cockpit_window_navigation_themes_charts_models_and_redaction(self) -> None:
+        from PySide6 import QtWidgets
+
+        from slider.qt_gui.charts import HAS_PYQTGRAPH
+        from slider.qt_gui.icons import get_icon
+        from slider.qt_gui.palette import CommandPaletteDialog, PaletteAction
+        from slider.qt_gui.window import SliderMainWindow
+
+        # Record sample telemetry + QA + client data so charts & models have live rows
+        self.srv.state.telemetry.record_rtt(14.5, transport="ws", client_ip="192.168.1.42")
+        self.srv.state.telemetry.record_encode(8.2, is_keyframe=True, packet_bytes=12_000)
+        self.srv.state.set_qa_enabled(True)
+        self.srv.state.submit_qa_question(
+            "Does pyqtgraph work?", client_id="192.168.1.42", author="Alice"
+        )
+
+        backend = InProcessBackend(self.srv, remote_url=self.url)
+        win = SliderMainWindow(backend, app=self._app)  # type: ignore[arg-type]
+        try:
+            # Default landing page is Home & QR (no pre-flight modal!)
+            self.assertEqual(win.stack.currentIndex(), win._page_indices["home"])
+            self.assertFalse(render_qr_matrix_to_pixmap(self.url, size_px=160).isNull())
+            self.assertFalse(build_qt_tray_icon(64, client_count=2).isNull())
+            self.assertFalse(get_icon("home").isNull())
+
+            # Enable Dev Mode and navigate through every single cockpit page
+            win._prefs.dev_mode = True
+            win.nav_rail.set_item_visible("dev", True)
+            for page_key in ("home", "room", "clients", "config", "dev"):
+                win.navigate_to(page_key)
+                self.assertEqual(win.stack.currentIndex(), win._page_indices[page_key])
+            # Legacy routes ('reports' -> 'room', 'logs' -> 'dev') route cleanly
+            win.navigate_to("reports")
+            self.assertEqual(win.stack.currentIndex(), win._page_indices["room"])
+            win.navigate_to("logs")
+            self.assertEqual(win.stack.currentIndex(), win._page_indices["dev"])
+
+            # Verify pyqtgraph is active and charts refresh cleanly
+            self.assertTrue(HAS_PYQTGRAPH)
+            snap = backend.snapshot()
+            win.page_logs.refresh_telemetry(snap)
+            win.page_logs.reload_logs(full=True)
+            win.page_logs._on_wrap_toggled(True)
+            win.page_logs._on_wrap_toggled(False)
+
+            # Verify Dev state JSON redacts secret token and PIN
+            win.page_dev.refresh_state_json()
+            state_txt = win.page_dev.state_out.toPlainText()
+            self.assertNotIn("offscreen-secret-tok-999", state_txt)
+            self.assertNotIn("5678", state_txt)
+            self.assertNotIn("secret-admin-pass", state_txt)
+
+            # Verify Dev Mode omits removed CLI Command Runner & Shell Completions tabs
+            dev_tab_names = [win.page_dev.tabs.tabText(i) for i in range(win.page_dev.tabs.count())]
+            self.assertNotIn("CLI Command Runner", dev_tab_names)
+            self.assertNotIn("Shell Completions", dev_tab_names)
+
+            # Verify Settings single-page outline navigation & no CLI preview widget
+            self.assertFalse(hasattr(win.page_config, "cli_preview"))
+            win.page_config.scroll_to_section("diagnostics")
+            self.assertTrue(bool(win.page_config._outline_btns["diagnostics"].property("active")))
+
+            # Verify theme cycling across Dark -> Light -> High Contrast -> Dark + Reduce Motion
+            win._prefs.reduce_motion = True
+            win._motion.reduce_motion = True
+            for _ in range(3):
+                win._cycle_theme()
+
+            # Verify Command Palette fuzzy search & execution
+            called: list[str] = []
+            pal = CommandPaletteDialog(
+                [
+                    PaletteAction("Switch mode to remote", "Mode", "", lambda: called.append("remote")),
+                    PaletteAction("Open Settings", "Settings", "", lambda: called.append("settings")),
+                ],
+                parent=win,
+            )
+            pal._apply_filter("remote")
+            self.assertEqual(pal.list_widget.count(), 1)
+            pal._execute_current()
+            self.assertEqual(called, ["remote"])
+
+            # Verify PyInstaller args include pyqtgraph, numpy, qtawesome & slider.qt_gui
+            scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            import build_exe
+
+            pyi_args = build_exe.build_pyinstaller_args(
+                stem="slider-test",
+                include_optional=True,
+                has_dist_metadata=False,
+            )
+            joined = " ".join(pyi_args)
+            self.assertIn("pyqtgraph", joined)
+            self.assertIn("qtawesome", joined)
+            self.assertIn("slider.qt_gui.window", joined)
+            QtWidgets.QApplication.processEvents()
+        finally:
+            win._force_quit = True
+            win._poll_timer.stop()
+            win._unsubscribe_event_bus()
+            win._tray.hide()
+            win.close()
+
+    def test_download_and_verify_asset_checksum_match_and_mismatch(self) -> None:
+        payload = b"slider-release-binary-payload"
+        good_sha = hashlib.sha256(payload).hexdigest()
+
+        class _FakeResp:
+            def __init__(self) -> None:
+                self.url = "https://github.com/KISSandDRY/slider/releases/download/v2.0.0/slider.bin"
+                self.headers = {"content-length": str(len(payload))}
+
+            def raise_for_status(self) -> None:
+                pass
+
+            def iter_bytes(self, _chunk: int) -> list[bytes]:
+                return [payload]
+
+            def __enter__(self) -> _FakeResp:
+                return self
+
+            def __exit__(self, *_a: object) -> None:
+                pass
+
+        class _FakeClient:
+            def __init__(self, **_kw: object) -> None:
+                pass
+
+            def stream(self, _m: str, _u: str, **_kw: object) -> _FakeResp:
+                return _FakeResp()
+
+            def __enter__(self) -> _FakeClient:
+                return self
+
+            def __exit__(self, *_a: object) -> None:
+                pass
+
+        asset = ReleaseAsset(
+            name="slider.bin",
+            download_url="https://github.com/KISSandDRY/slider/releases/download/v2.0.0/slider.bin",
+            size=len(payload),
+        )
+        with tempfile.TemporaryDirectory() as tmp, patch("httpx.Client", _FakeClient):
+            ok_res = download_and_verify_asset(asset, Path(tmp), expected_sha256=good_sha)
+            self.assertTrue(ok_res.ok)
+            self.assertTrue(ok_res.verified)
+            self.assertIsNotNone(ok_res.path)
+            assert ok_res.path is not None
+            self.assertEqual(ok_res.path.read_bytes(), payload)
+
+            bad_res = download_and_verify_asset(asset, Path(tmp), expected_sha256="0" * 64)
+            self.assertFalse(bad_res.ok)
+            self.assertIn("SHA-256 mismatch", bad_res.error)
+
+    def test_inprocess_and_daemon_backends_full_operations(self) -> None:
+        from unittest.mock import MagicMock
+
+        from slider.qt_gui.bridge import DaemonBackend
+        from slider.session_file import LocalSessionInfo
+
+        backend = InProcessBackend(self.srv, remote_url=self.url)
+        self.assertEqual(backend.set_mode("remote"), "remote")
+        self.assertEqual(backend.set_mode("presentation"), "presentation")
+        self.assertEqual(backend.set_join_policy("viewer"), "viewer")
+        self.assertEqual(backend.set_join_policy("allow"), "allow")
+        self.assertEqual(backend.set_monitor("primary"), "primary")
+        self.assertIsInstance(backend.list_monitors(), list)
+        self.assertTrue(backend.toggle_join_pin(enable=True, pin="4321")["enabled"])
+        self.assertFalse(backend.toggle_join_pin(enable=False)["enabled"])
+        inv = backend.mint_one_use_invite(role="viewer")
+        self.assertIn("/i/", inv["url"])
+        rot = backend.rotate_token(kick_existing=False)
+        self.assertTrue(rot.get("token"))
+        backend.release_ip_lock()
+        self.assertGreaterEqual(backend.panic_clear_overlay(), 0)
+        self.srv.state.authorize(self.srv.state.config.token, "198.51.100.77")
+        backend.mute_client("198.51.100.77", True)
+        backend.mute_all(False)
+        backend.ban_client("198.51.100.77", True)
+        backend.ban_client("198.51.100.77", False)
+        backend.set_client_role("198.51.100.77", "moderator")
+        self.assertEqual(backend.clear_client_paints("198.51.100.77"), 0)
+        with self.assertRaises(ValueError):
+            backend.trust_mac("aa:bb:cc:dd:ee:ff", label="StagePad")
+        self.assertIsInstance(backend.list_trusted_macs(), list)
+        with self.assertRaises(ValueError):
+            backend.untrust_mac("aa:bb:cc:dd:ee:ff")
+        backend.set_black_screen(False)
+        self.assertGreaterEqual(backend.jump_to_slide(1), 1)
+        backend.control_rehearsal("start", target_minutes=10.0, has_target=True)
+        backend.control_rehearsal("pause")
+        backend.set_qa_enabled(True)
+        q = self.srv.state.submit_qa_question("Backend test Q?", client_id="198.51.100.77", author="Bob")
+        backend.moderate_qa(str(q["id"]), "star")
+        for flag in (
+            "client_paint",
+            "clipboard",
+            "mdns",
+            "mod_can_mute",
+            "qa_moderation",
+            "handoff",
+            "reactions",
+        ):
+            backend.set_feature_flag(flag, True)
+            backend.set_feature_flag(flag, False)
+        backend.update_retention(retention_minutes=5.0, purge_on_exit=True)
+        backend.set_lock_ip(False)
+        with tempfile.TemporaryDirectory() as tmp:
+            out_md = Path(tmp) / "rep.md"
+            text, written = backend.export_report(scope="combined", fmt="md", redact=True, dest=out_md)
+            self.assertIn("Backend test Q?", text)
+            self.assertEqual(written, out_md)
+        backend.purge_session()
+        backend.clear_logs()
+
+        # Exercise DaemonBackend against a mocked LoopbackControlClient
+        sess = LocalSessionInfo(
+            pid=os.getpid(),
+            host="127.0.0.1",
+            port=41458,
+            connect_host="127.0.0.1",
+            is_tls=False,
+            tls_sha256="",
+            token="tok",
+            ctl_secret="sec",
+            invite_url="http://127.0.0.1:41458/tok/",
+            mode="presentation",
+            admin_mode="first",
+            started_at=1.0,
+        )
+        d = DaemonBackend(sess)
+        d.client = MagicMock()
+        d.client.get_state.return_value = {"mode": "presentation", "monitors": [], "trusted_macs": []}
+        d.client.get_invite.return_value = {"url": "http://127.0.0.1:41458/tok/", "role_urls": {}}
+        d.client.get_logs_page.return_value = {"entries": [], "latest_seq": 0}
+        d.client.clear_logs.return_value = 0
+        d.client.set_mode.return_value = "remote"
+        d.client.set_join_policy.return_value = "viewer"
+        d.client.create_one_use_invite.return_value = "http://127.0.0.1:41458/i/abc"
+        d.client.release_ip_lock.return_value = None
+        d.client.toggle_join_pin.return_value = {"pin_enabled": True}
+        d.client._request_json.return_value = {"ok": True, "cleared": 0, "slide": 2, "trusted": True}
+        d.client._request_bytes.return_value = b"# Report"
+        self.assertTrue(d.is_daemon)
+        self.assertFalse(d.is_ephemeral)
+        self.assertIn("remote", d.invite_urls())
+        self.assertEqual(d.set_mode("remote"), "remote")
+        self.assertEqual(d.set_join_policy("viewer"), "viewer")
+        d.set_monitor("auto")
+        d.list_monitors()
+        d.toggle_join_pin()
+        d.toggle_join_pin(enable=True, pin="1234")
+        d.rotate_token(kick_existing=True)
+        d.mint_one_use_invite(role="moderator")
+        d.release_ip_lock()
+        d.panic_clear_overlay()
+        d.purge_session()
+        d.mute_client("10.0.0.2", True, duration_s=60.0)
+        d.mute_all(False)
+        d.ban_client("10.0.0.2", True, duration_s=60.0)
+        d.set_client_role("10.0.0.2", "viewer")
+        d.clear_client_paints("10.0.0.2")
+        d.transfer_admin("10.0.0.2", password="pw")
+        d.trust_mac("aa:bb:cc:dd:ee:01", label="Pad")
+        d.untrust_mac("aa:bb:cc:dd:ee:01")
+        d.list_trusted_macs()
+        d.set_black_screen(True)
+        d.jump_to_slide(2)
+        d.control_rehearsal("start", target_minutes=5.0, has_target=True)
+        d.set_qa_enabled(True)
+        d.moderate_qa("q1", "approve")
+        d.set_feature_flag("clipboard", True)
+        d.update_retention(retention_minutes=10.0, purge_on_exit=True)
+        d.set_lock_ip(True)
+        rep_txt, _ = d.export_report(scope="combined", fmt="md", redact=True)
+        self.assertEqual(rep_txt, "# Report")
+        d.stop_server()
+
+    def test_models_animations_settings_and_updater_dialogs(self) -> None:
+        from PySide6 import QtCore, QtWidgets
+
+        from slider.qt_gui.animations import (
+            AnimatedProgressBar,
+            CollapsibleDrawer,
+            MotionConfig,
+            PulseStatusDot,
+            ToastManager,
+            animate_qr_reveal,
+            fade_in_staggered,
+            pulse_card_feedback,
+        )
+        from slider.qt_gui.bridge import create_task_runner
+        from slider.qt_gui.charts import _FallbackSparkline
+        from slider.qt_gui.models import ClientsFilterProxyModel, ClientsTableModel, LogsListModel
+        from slider.qt_gui.settings_dialog import SettingsDialog
+        from slider.qt_gui.updater_dialog import UpdaterDialog
+        from slider.updates import UpdateCheckResult
+
+        # Virtualized clients model & filter proxy
+        model = ClientsTableModel()
+        model.set_clients(
+            [
+                {
+                    "ip": "192.168.1.10",
+                    "display_name": "StagePhone",
+                    "hostname": "iphone.lan",
+                    "role": "admin",
+                    "online": True,
+                    "is_admin": True,
+                    "mac": "00:11:22:33:44:55",
+                    "mac_vendor": "Apple",
+                    "mac_randomized": False,
+                    "trusted": True,
+                    "requests_per_min": 12,
+                    "stroke_count": 3,
+                    "last_action": "next",
+                },
+                {
+                    "ip": "192.168.1.20",
+                    "display_name": "GuestTab",
+                    "role": "viewer",
+                    "online": False,
+                    "muted": True,
+                    "banned": False,
+                    "mac": "aa:bb:cc:dd:ee:ff",
+                    "mac_randomized": True,
+                },
+                {
+                    "ip": "192.168.1.30",
+                    "display_name": "BadActor",
+                    "role": "presenter",
+                    "online": False,
+                    "banned": True,
+                },
+            ]
+        )
+        self.assertEqual(model.rowCount(), 3)
+        self.assertEqual(model.columnCount(), 8)
+        for col in range(8):
+            self.assertIsNotNone(model.headerData(col, QtCore.Qt.Orientation.Horizontal))
+            for row in range(3):
+                idx = model.index(row, col)
+                self.assertIsNotNone(model.data(idx, int(QtCore.Qt.ItemDataRole.DisplayRole)))
+                model.data(idx, int(QtCore.Qt.ItemDataRole.ForegroundRole))
+                model.data(idx, int(QtCore.Qt.ItemDataRole.UserRole))
+
+        proxy = ClientsFilterProxyModel()
+        proxy.setSourceModel(model)
+        for flt, expected in (
+            ("all", 3),
+            ("online", 1),
+            ("muted", 1),
+            ("banned", 1),
+            ("trusted", 1),
+            ("admin", 1),
+            ("viewer", 1),
+        ):
+            proxy.set_status_filter(flt)
+            self.assertEqual(proxy.rowCount(), expected)
+        proxy.set_status_filter("all")
+        proxy.set_search("Apple")
+        self.assertEqual(proxy.rowCount(), 1)
+
+        # Logs model
+        logs = LogsListModel(max_entries=3)
+        logs.replace_entries([{"time": "10:00:00", "level": "INFO", "logger": "srv", "message": "boot"}])
+        logs.append_entries(
+            [
+                {"time": "10:00:01", "level": "WARNING", "logger": "srv", "message": "warn"},
+                {"time": "10:00:02", "level": "ERROR", "logger": "srv", "message": "err"},
+                {"time": "10:00:03", "level": "DEBUG", "logger": "srv", "message": "dbg"},
+            ]
+        )
+        self.assertEqual(logs.rowCount(), 3)
+        for r in range(3):
+            idx = logs.index(r, 0)
+            self.assertTrue(logs.data(idx, int(QtCore.Qt.ItemDataRole.DisplayRole)))
+            logs.data(idx, int(QtCore.Qt.ItemDataRole.ForegroundRole))
+        logs.clear()
+        self.assertEqual(logs.rowCount(), 0)
+
+        # Animations, ToastManager, Drawer, Sparkline fallback, Settings & Updater Dialogs
+        tokens = get_theme("dark")
+        motion = MotionConfig(reduce_motion=False)
+        host = QtWidgets.QWidget()
+        host.resize(800, 600)
+        dot = PulseStatusDot(motion, host)
+        dot.set_state("connecting")
+        dot.set_state("degraded")
+        dot.set_state("offline")
+        bar = AnimatedProgressBar(motion, host)
+        bar.setValueAnimated(75)
+        drawer = CollapsibleDrawer(motion, parent=host)
+        drawer.set_open(True)
+        drawer.set_open(False)
+        tm = ToastManager(host, motion, tokens)
+        tm.show_toast("Saved!", kind="ok")
+        tm.on_host_resized()
+        animate_qr_reveal(bar, motion)
+        pulse_card_feedback(bar, motion)
+        fade_in_staggered([bar, dot], motion)
+        spark = _FallbackSparkline("Test", tokens, host)
+        spark.set_values([1.0, 4.0, 2.5], bar=False)
+        spark.repaint()
+        spark.set_values([1.0, 4.0, 2.5], bar=True)
+        spark.repaint()
+
+        saved_prefs: list[GuiPreferences] = []
+        sdlg = SettingsDialog(
+            GuiPreferences(theme="dark"),
+            is_ephemeral=True,
+            on_apply=saved_prefs.append,
+            parent=host,
+        )
+        sdlg._save()
+        self.assertEqual(len(saved_prefs), 1)
+
+        udlg = UpdaterDialog(motion, create_task_runner(), parent=host)
+        udlg._render_result(
+            UpdateCheckResult(
+                current_version="1.3.1",
+                latest_version="1.5.0",
+                update_available=True,
+                release_url="https://github.com/KISSandDRY/slider/releases/tag/v1.5.0",
+                release_notes="### What's New\n- Fast charts",
+                assets=(
+                    ReleaseAsset(
+                        name="slider-linux.bin",
+                        download_url="https://github.com/KISSandDRY/slider/releases/download/v1.5.0/slider-linux.bin",
+                        size=2_500_000,
+                        sha256="a" * 64,
+                    ),
+                ),
+            )
+        )
+        self.assertEqual(udlg.assets_table.rowCount(), 1)
+        udlg._on_progress(50, 100)
+        udlg._on_close()
+        QtWidgets.QApplication.processEvents()
+
+    def test_interactive_pages_config_clients_reports_dev_and_session(self) -> None:
+        from PySide6 import QtWidgets
+
+        from slider.qt_gui.window import SliderMainWindow
+
+        self.srv.state.authorize(self.srv.state.config.token, "198.51.100.88")
+        self.srv.state.set_qa_enabled(True)
+        self.srv.state.submit_qa_question("Interactive Q?", client_id="198.51.100.88", author="Dan")
+        backend = InProcessBackend(self.srv, remote_url=self.url)
+        win = SliderMainWindow(backend, app=self._app)  # type: ignore[arg-type]
+        try:
+            # SessionHomePage QR role switching & URL copy
+            for role in ("admin", "co_presenter", "moderator", "viewer", "remote"):
+                win.page_home._on_role_selected(role)
+            win.page_home._copy_active_url()
+            win.page_home._copy_debug()
+
+            # ClientsTrustPage refresh + inspector
+            snap = backend.snapshot()
+            win.page_clients.refresh(snap)
+            if snap.get("clients"):
+                win.page_clients._populate_inspector(snap["clients"][0])
+
+            # ReportsQaPage refresh + preview
+            win.page_reports.refresh(snap)
+            win.page_reports._preview_report()
+
+            # ConfigStudioPage live apply and config lint/migrate
+            win.page_config.load_from_backend()
+            win.page_config._apply_live()
+            with tempfile.TemporaryDirectory() as tmp:
+                toml_path = Path(tmp) / "slider.toml"
+                toml_path.write_text('schema_version = 2\nmode = "presentation"\n', encoding="utf-8")
+                win.page_config.config_file_edit.setText(str(toml_path))
+                win.page_config._run_lint()
+                win.page_config._run_migrate(dry_run=True)
+
+            # Verify Clients multi-tag filtering + fuzzy search mode
+            win.page_clients.model.set_clients(
+                [
+                    {
+                        "ip": "198.51.100.10",
+                        "display_name": "Swift-Fox",
+                        "role": "presenter",
+                        "online": True,
+                        "muted": False,
+                    },
+                    {
+                        "ip": "198.51.100.20",
+                        "display_name": "Calm-Owl",
+                        "role": "viewer",
+                        "online": False,
+                        "muted": True,
+                    },
+                ]
+            )
+            win.page_clients.toggle_filter_tag("online")
+            self.assertEqual(win.page_clients.proxy.rowCount(), 1)
+            win.page_clients.toggle_filter_tag("offline")
+            self.assertEqual(win.page_clients.proxy.rowCount(), 1)
+            win.page_clients.toggle_filter_tag("all")
+            self.assertEqual(win.page_clients.proxy.rowCount(), 2)
+            win.page_clients.search_edit.setText("swfx")
+            self.assertEqual(win.page_clients.proxy.rowCount(), 0)
+            win.page_clients.search_mode_seg.set_current("fuzzy", emit=True)
+            self.assertEqual(win.page_clients.proxy.rowCount(), 1)
+
+            # Verify JoinPinDialog random/enable/disable flow
+            from slider.qt_gui.dialogs import JoinPinDialog
+
+            pdlg = JoinPinDialog(win._tokens, win._motion, enabled=True, current_pin="1234", parent=win)
+            pdlg._generate_random()
+            self.assertEqual(len(pdlg.pin_edit.text()), 6)
+            pdlg._on_enable()
+            self.assertEqual(pdlg.result_action, "enable")
+            self.assertEqual(len(pdlg.result_pin), 6)
+            pdlg._on_disable()
+            self.assertEqual(pdlg.result_action, "disable")
+            pdlg.close()
+            QtWidgets.QApplication.processEvents()
+        finally:
+            win._force_quit = True
+            win._poll_timer.stop()
+            win._unsubscribe_event_bus()
+            win._tray.hide()
+            win.close()
+
+    def test_polish_mnemonics_rgba_light_theme_breakpoints_dialogs_and_dev_diagnostics(self) -> None:
+        import re
+
+        from PySide6 import QtGui, QtWidgets
+
+        from slider.qt_gui.dialogs import AboutDialog, ConfirmDialog, HelpDialog
+        from slider.qt_gui.icons import qt_text
+        from slider.qt_gui.theme import parse_qcolor
+        from slider.qt_gui.window import SliderMainWindow
+
+        # 1. parse_qcolor parses CSS rgba() cleanly (fixes Light Theme black nav pill!)
+        light_tokens = get_theme("light")
+        pill_col = parse_qcolor(light_tokens.nav_pill, QtGui)
+        self.assertTrue(pill_col.isValid())
+        self.assertEqual((pill_col.red(), pill_col.green(), pill_col.blue()), (29, 78, 216))
+        self.assertGreater(pill_col.alpha(), 0)
+        self.assertEqual(qt_text("Home & QR"), "Home && QR")
+        self.assertEqual(qt_text("Home && QR"), "Home && QR")
+
+        backend = InProcessBackend(self.srv, remote_url=self.url)
+        win = SliderMainWindow(backend, app=self._app)  # type: ignore[arg-type]
+        try:
+            # 2. Zero unintended single-& mnemonics & clean single-word nav labels
+            single_amp = re.compile(r"(?<!&)&(?!&)")
+            self.assertEqual(
+                [win.nav_rail._labels[k] for k in ("home", "room", "clients", "config", "dev")],
+                ["Home", "Stage", "Clients", "Settings", "Dev"],
+            )
+            for btn in win.nav_rail._buttons.values():
+                self.assertIsNone(single_amp.search(btn.text()), f"Unescaped & in nav: {btn.text()!r}")
+            for tab_w in (
+                win.page_reports.tabs,
+                win.page_logs.tabs,
+                win.page_dev.tabs,
+            ):
+                for i in range(tab_w.count()):
+                    lbl = tab_w.tabText(i)
+                    self.assertIsNone(single_amp.search(lbl), f"Unescaped & in tab: {lbl!r}")
+            for chk in win.findChildren(QtWidgets.QCheckBox):
+                self.assertIsNone(
+                    single_amp.search(chk.text()), f"Unescaped & in checkbox: {chk.text()!r}"
+                )
+            for act in win.menuBar().actions():
+                self.assertIsNone(single_amp.search(act.text()), f"Unescaped & in menu: {act.text()!r}")
+
+            # 3. Responsive breakpoints for Tiling WMs (900px Sway half-tile = compact) & desktop resizes
+            win._apply_responsive_layout(900)
+            self.assertEqual(win._layout_mode, "compact")
+            self.assertTrue(win.nav_rail.is_collapsed)
+            self.assertEqual(win.page_home.role_seg._orientation, "horizontal")
+            win._apply_responsive_layout(1080)
+            self.assertEqual(win._layout_mode, "tiled")
+            self.assertFalse(win.nav_rail.is_collapsed)
+            self.assertEqual(win.page_home.role_seg._orientation, "vertical")
+            win._apply_responsive_layout(1360)
+            self.assertEqual(win._layout_mode, "wide")
+            self.assertFalse(win.hdr_status.isVisible())  # No redundant Online pill
+            self.assertIn("Up ", win.sb_uptime.text())
+            win.toggle_sidebar()
+            self.assertTrue(win.nav_rail.is_collapsed)
+            win.toggle_sidebar()
+            self.assertFalse(win.nav_rail.is_collapsed)
+
+            # 4. Integrated Settings auto-applies theme & default search mode without save buttons!
+            win.open_settings()
+            self.assertEqual(win.stack.currentIndex(), win._page_indices["config"])
+            win.page_config.theme_seg.set_current("light", emit=True)
+            self.assertEqual(win._tokens.name, "light")
+            self.assertIn(light_tokens.accent_text, win.hdr_ver.styleSheet())
+            win.page_config.search_mode_seg.set_current("fuzzy", emit=True)
+            self.assertEqual(win._prefs.default_search_mode, "fuzzy")
+            self.assertEqual(win.page_clients.search_mode_seg.current_key(), "fuzzy")
+            self.assertEqual(win.page_logs.log_search_mode_seg.current_key(), "fuzzy")
+
+            # 5. pyqtgraph charts disable SI auto-prefix (no x0.001) and support latency probe
+            win.navigate_to("logs")
+            if win.page_logs.rtt_chart._plot is not None:
+                self.assertFalse(win.page_logs.rtt_chart._plot.getAxis("left").autoSIPrefix)
+            win.page_logs._run_latency_probe()
+
+            # 6. Upgraded Dev Mode Diagnostics cards + state filter + trace tail
+            win.navigate_to("dev")
+            win.page_dev._populate_doctor_cards(
+                {
+                    "python": "3.14.0",
+                    "os": "Linux",
+                    "lan_ip": "192.168.1.10",
+                    "auto_backend": "ydotool",
+                    "mdns": {"hostname": "slider.local"},
+                    "window_tracker": {"available": True, "source": "sway"},
+                    "preview": {"backend": "grim"},
+                    "firewall": {"tool": "firewalld", "status": "active"},
+                    "tls": {"openssl": "/usr/bin/openssl", "cryptography": True},
+                    "overlay": {"available": True, "backend": "gtk3"},
+                }
+            )
+            self.assertEqual(win.page_dev._diag_badges["network"].text(), "LAN Ready")
+            # Raw JSON drawer is hidden by default; parsed tree filters cleanly
+            self.assertTrue(win.page_dev.raw_json_out.isHidden())
+            win.page_dev.state_filter.setText("telemetry")
+            self.assertEqual(win.page_dev.state_tree.topLevelItemCount(), 1)
+            self.assertIn("Telemetry", win.page_dev.state_tree.topLevelItem(0).text(0))
+            win.page_dev.raw_json_toggle.setChecked(True)
+            self.assertFalse(win.page_dev.raw_json_out.isHidden())
+            self.assertIn("telemetry", win.page_dev.raw_json_out.toPlainText())
+            win.page_dev.refresh_trace_tail()
+
+            # 7. Polished custom dialogs construct & clean up cleanly
+            cdlg = ConfirmDialog(
+                win, "Test Confirm?", "Proceed safely?", tokens=win._tokens, motion=win._motion
+            )
+            adlg = AboutDialog(win._tokens, win._motion, parent=win)
+            self.assertFalse(adlg.icon_lbl.pixmap().isNull())
+            self.assertEqual(adlg.icon_lbl.pixmap().width(), 48)
+            hdlg = HelpDialog(win._tokens, win._motion, parent=win)
+            cdlg.close()
+            adlg.close()
+            hdlg.close()
+            QtWidgets.QApplication.processEvents()
+        finally:
+            win._force_quit = True
+            win._poll_timer.stop()
+            win._unsubscribe_event_bus()
+            win._tray.hide()
+            win.close()
+
+    def test_refinements_wayland_opacity_attach_font_size_commits_and_controls(self) -> None:
+        # 1. Zero setWindowOpacity calls anywhere under src/slider/qt_gui (fixes Wayland spam)
+        import ast
+        from unittest.mock import MagicMock
+
+        from PySide6 import QtWidgets
+
+        from slider import cli
+        from slider.cli_args import build_parser
+        from slider.qt_gui.animations import MotionConfig
+        from slider.qt_gui.bridge import DaemonBackend, create_task_runner
+        from slider.qt_gui.palette import CommandPaletteDialog, PaletteAction
+        from slider.qt_gui.updater_dialog import UpdaterDialog
+        from slider.qt_gui.widgets import AnimatedCheckBox, SegmentedControl, StyledComboBox
+        from slider.qt_gui.window import SliderMainWindow
+        from slider.session_file import LocalSessionInfo
+        from slider.updates import CommitSummary, UpdateCheckResult, check_github_commits_ahead
+
+        qt_dir = Path(__file__).resolve().parents[1] / "src" / "slider" / "qt_gui"
+        for py_file in qt_dir.glob("*.py"):
+            tree = ast.parse(py_file.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Attribute) and node.attr == "setWindowOpacity":
+                    self.fail(f"Found .setWindowOpacity attribute access in {py_file.name}")
+                if isinstance(node, ast.Constant) and node.value == b"windowOpacity":
+                    self.fail(f"Found windowOpacity animation in {py_file.name}")
+
+        # 2. DaemonBackend.try_detect ignores own PID (fixes false self-attach)
+        own_sess = LocalSessionInfo(
+            pid=os.getpid(),
+            host="127.0.0.1",
+            port=41458,
+            connect_host="127.0.0.1",
+            is_tls=False,
+            tls_sha256="",
+            token="tok",
+            ctl_secret="sec",
+            invite_url="http://127.0.0.1:41458/tok/",
+            mode="presentation",
+            admin_mode="first",
+            started_at=1.0,
+        )
+        with patch("slider.qt_gui.bridge.read_active_session", return_value=own_sess):
+            self.assertIsNone(DaemonBackend.try_detect())
+
+        other_sess = LocalSessionInfo(
+            pid=os.getpid() + 99999,
+            host="127.0.0.1",
+            port=41458,
+            connect_host="127.0.0.1",
+            is_tls=False,
+            tls_sha256="",
+            token="tok",
+            ctl_secret="sec",
+            invite_url="http://127.0.0.1:41458/tok/",
+            mode="presentation",
+            admin_mode="first",
+            started_at=1.0,
+        )
+        with patch("slider.qt_gui.bridge.read_active_session", return_value=other_sess):
+            detected = DaemonBackend.try_detect()
+            self.assertIsNotNone(detected)
+            assert detected is not None
+            self.assertEqual(detected.session.pid, other_sess.pid)
+
+        # 3. cli auto-attach avoids launching duplicate backend/ydotoold when server already runs
+        parser = build_parser()
+        args_gui = parser.parse_args(["--gui"])
+        self.assertFalse(cli._requests_isolated_server_instance(args_gui))
+        args_port = parser.parse_args(["--gui", "--port", "49999"])
+        self.assertTrue(cli._requests_isolated_server_instance(args_port))
+
+        with (
+            patch("slider.cli._detect_external_running_session", return_value=other_sess),
+            patch("slider.cli.create_backend") as mock_backend,
+            patch("slider.cli.run_attached_qt_gui", return_value=True) as mock_attach,
+        ):
+            rc = cli.main(["--gui"])
+            self.assertEqual(rc, 0)
+            mock_attach.assert_called_once_with(other_sess)
+            mock_backend.assert_not_called()
+
+        # 4. Attached window (owned_server=False) does NOT stop the external CLI server on close
+        d_backend = DaemonBackend(other_sess)
+        d_backend.client = MagicMock()
+        d_backend.client.get_state.return_value = {"mode": "presentation", "clients": []}
+        d_backend.client.get_invite.return_value = {"url": other_sess.invite_url, "role_urls": {}}
+        win_att = SliderMainWindow(d_backend, app=self._app, owned_server=False)  # type: ignore[arg-type]
+        self.assertIn("Detach", win_att.stop_btn.text())
+        win_att.close()
+        d_backend.client.stop_server.assert_not_called()
+
+        # 5. GitHub commits-ahead check + UpdaterDialog strictly gates downloads on new Releases
+        def _fake_compare(_url: str, _timeout: float) -> dict[str, object]:
+            return {
+                "ahead_by": 2,
+                "html_url": "https://github.com/KISSandDRY/slider/compare/v1.3.1...main",
+                "commits": [
+                    {
+                        "sha": "abc123456789",
+                        "commit": {
+                            "message": "feat: polish Qt GUI\n\nbody",
+                            "author": {"name": "dev", "date": "2026-12-25T10:00:00Z"},
+                        },
+                    },
+                    {
+                        "sha": "def789012345",
+                        "commit": {
+                            "message": "fix: Wayland opacity",
+                            "author": {"name": "dev", "date": "2026-12-25T11:00:00Z"},
+                        },
+                    },
+                ],
+            }
+
+        ahead, commits, cmp_url = check_github_commits_ahead(base_ref="v1.3.1", fetch_json=_fake_compare)
+        self.assertEqual(ahead, 2)
+        self.assertEqual(len(commits), 2)
+        self.assertEqual(commits[0].sha, "def7890")
+        self.assertEqual(commits[1].sha, "abc1234")
+        self.assertIn("compare", cmp_url)
+
+        udlg = UpdaterDialog(MotionConfig(reduce_motion=True), create_task_runner())
+        udlg._render_result(
+            UpdateCheckResult(
+                current_version="1.3.1",
+                latest_version="1.3.1",
+                update_available=False,
+                release_url="https://github.com/KISSandDRY/slider/releases/tag/v1.3.1",
+                assets=(
+                    ReleaseAsset(
+                        name="slider-linux.bin",
+                        download_url="https://github.com/KISSandDRY/slider/releases/download/v1.3.1/slider-linux.bin",
+                        size=1024,
+                    ),
+                ),
+                commits_ahead=2,
+                dev_commits=(
+                    CommitSummary(sha="abc1234", message="feat: polish Qt GUI", date="2026-12-25"),
+                ),
+                compare_url="https://github.com/KISSandDRY/slider/compare/v1.3.1...main",
+            )
+        )
+        self.assertFalse(udlg.dl_btn.isEnabled())
+        self.assertFalse(udlg.dev_commits_box.isHidden())
+        udlg.dev_commits_toggle.setChecked(True)
+        self.assertFalse(udlg.dev_commits_view.isHidden())
+        self.assertIn("abc1234", udlg.dev_commits_view.toPlainText())
+        udlg.close()
+
+        # 6. Font size scaling, StyledComboBox, AnimatedCheckBox, SegmentedControl wrap & adaptive Palette
+        qss_16 = build_stylesheet(get_theme("dark"), font_size=16)
+        self.assertIn("font-size: 16px;", qss_16)
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "prefs.json"
+            save_gui_preferences(GuiPreferences(ui_font_size=16), ephemeral=False, path=p)
+            self.assertEqual(load_gui_preferences(ephemeral=False, path=p).ui_font_size, 16)
+
+        combo = StyledComboBox()
+        combo.addItems(["auto", "primary"])
+        combo.repaint()
+        chk = AnimatedCheckBox("Animated test", motion=MotionConfig(reduce_motion=False))
+        chk.setChecked(True)
+        chk.repaint()
+
+        seg = SegmentedControl(
+            [
+                ("a", "Remote"),
+                ("b", "Admin"),
+                ("c", "Co-Pres"),
+                ("d", "Mod"),
+                ("e", "Viewer"),
+                ("f", "1-Use"),
+            ],
+            MotionConfig(reduce_motion=True),
+            get_theme("dark"),
+        )
+        seg.resize(340, 80)
+        seg._apply_grid_layout(two_row=True)
+        self.assertTrue(seg._two_row)
+        self.assertEqual(seg.height(), 75)
+        seg.resize(520, 44)
+        seg._apply_grid_layout(two_row=False)
+        self.assertFalse(seg._two_row)
+        self.assertEqual(seg.height(), 40)
+        seg.set_orientation("vertical")
+        self.assertEqual(seg._orientation, "vertical")
+        self.assertGreater(seg.height(), 180)
+
+        backend = InProcessBackend(self.srv, remote_url=self.url)
+        win = SliderMainWindow(backend, app=self._app)  # type: ignore[arg-type]
+        try:
+            win.resize(1280, 800)
+            self.assertEqual(win._prefs.ui_font_size, 15)
+            win._adjust_font_size(2)
+            self.assertEqual(win._prefs.ui_font_size, 17)
+            win._reset_font_size()
+            self.assertEqual(win._prefs.ui_font_size, 15)
+            pal = CommandPaletteDialog(
+                [PaletteAction("Test", "Mode", "Ctrl+1", lambda: None)],
+                parent=win,
+            )
+            self.assertGreaterEqual(pal.width(), 540)
+            self.assertGreaterEqual(pal.height(), 440)
+            pal.close()
+            QtWidgets.QApplication.processEvents()
+        finally:
+            win._force_quit = True
+            win._poll_timer.stop()
+            win._unsubscribe_event_bus()
+            win._tray.hide()
+            win.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

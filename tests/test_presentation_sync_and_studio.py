@@ -263,7 +263,9 @@ class PresentationSyncAndStudioTests(unittest.TestCase):
             )
             tui = SliderTUI(src, unicode_blocks=False, browser_opener=lambda _: True)
 
-            # Cycle QR mode via 'r' hotkey and explicit ':qr' command.
+            # Cycle QR mode via 'r' hotkey (Session -> Admin -> Co-Presenter) and ':qr' command.
+            self.assertTrue(tui.handle_key("r"))
+            self.assertIn("Admin", tui.status_message)
             self.assertTrue(tui.handle_key("r"))
             self.assertIn("Co-Presenter", tui.status_message)
             msg = tui.execute_command("qr moderator")

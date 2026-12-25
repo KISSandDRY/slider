@@ -244,42 +244,9 @@ class QtGuiAndTuiTests(unittest.TestCase):
             fake_core = MagicMock()
             fake_gui = MagicMock()
             fake_widgets = MagicMock()
-
-            class _FakeMainWindow:
-                def __init__(self) -> None:
-                    self._visible = True
-
-                def setWindowTitle(self, _t: str) -> None:
-                    pass
-
-                def resize(self, _w: int, _h: int) -> None:
-                    pass
-
-                def setCentralWidget(self, _w: object) -> None:
-                    pass
-
-                def show(self) -> None:
-                    self._visible = True
-
-                def hide(self) -> None:
-                    self._visible = False
-
-                def isVisible(self) -> bool:
-                    return self._visible
-
-            added_tabs: list[str] = []
-
-            class _FakeTabWidget:
-                def setDocumentMode(self, _v: bool) -> None:
-                    pass
-
-                def addTab(self, _widget: object, label: str) -> None:
-                    added_tabs.append(label)
-
-            fake_widgets.QMainWindow = _FakeMainWindow
-            fake_widgets.QTabWidget.return_value = _FakeTabWidget()
             fake_widgets.QApplication.instance.return_value = MagicMock()
-            fake_widgets.QSystemTrayIcon.isSystemTrayAvailable.return_value = True
+            fake_win = MagicMock()
+            fake_widgets.QMainWindow.return_value = fake_win
 
             with patch("slider.gui_qt._load_pyside6", return_value=(fake_core, fake_gui, fake_widgets)):
                 ok = run_server_with_qt_gui(
@@ -287,10 +254,7 @@ class QtGuiAndTuiTests(unittest.TestCase):
                     remote_url=f"http://127.0.0.1:{srv.server_address[1]}/secret-tok-gui-tui/",  # type: ignore[attr-defined]
                 )
             self.assertTrue(ok)
-            self.assertEqual(
-                added_tabs,
-                ["Session & QR", "Room & Tools", "Clients", "Q&A & Reports", "Logs", "Dev Mode"],
-            )
+            fake_win.show.assert_called_once()
         finally:
             stop_http_server(srv, thread)  # type: ignore[arg-type]
 

@@ -116,15 +116,16 @@ describe("remote_pad.js multi-touch gestures", () => {
     );
     assert.ok(pinchMsgs.some((m) => m.phase === "end"), "expected pinch end");
 
-    // 5) Toggle button hides/shows physical mouse buttons and persists choice
+    // 5) Toggle button starts hidden by default in remote mode, then shows/hides physical mouse buttons
     const mouseRow = doc.getElementById("mouse-buttons");
     const toggleBtn = doc.getElementById("mouse-btns-toggle-btn");
-    assert.equal(mouseRow.hidden, false);
-    toggleBtn.click();
     assert.equal(mouseRow.hidden, true);
     assert.equal(ctrl.isMouseButtonsVisible(), false);
     toggleBtn.click();
     assert.equal(mouseRow.hidden, false);
+    assert.equal(ctrl.isMouseButtonsVisible(), true);
+    toggleBtn.click();
+    assert.equal(mouseRow.hidden, true);
   });
 
   it("presentation laser surface emits only visual laser frames (no OS mouse/click/scroll)", () => {

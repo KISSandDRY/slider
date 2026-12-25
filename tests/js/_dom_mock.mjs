@@ -355,9 +355,11 @@ export class FakeNode {
 export function installDomEnv() {
   const byId = new Map();
   const storage = new Map();
+  const winListeners = new Map();
   const doc = {
     activeElement: null,
     visibilityState: "visible",
+    documentElement: new FakeNode("html"),
     body: new FakeNode("body"),
     createElement(tag) {
       return new FakeNode(tag);
@@ -385,6 +387,12 @@ export function installDomEnv() {
       return node;
     },
     _byId: byId,
+    querySelector() {
+      return null;
+    },
+    querySelectorAll() {
+      return [];
+    },
     addEventListener() {},
     removeEventListener() {},
   };
@@ -394,8 +402,21 @@ export function installDomEnv() {
   globalThis.window = {
     innerWidth: 390,
     innerHeight: 844,
-    addEventListener() {},
-    removeEventListener() {},
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = winListeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+    dispatchEvent(evt) {
+      const type = evt && evt.type ? evt.type : String(evt);
+      for (const fn of winListeners.get(type) || []) fn(evt);
+      return true;
+    },
     matchMedia: () => ({ matches: false, addEventListener() {} }),
   };
   globalThis.localStorage = {

@@ -377,9 +377,12 @@ class TuiWidgetAndLoopTests(unittest.TestCase):
         self.assertIn("Scan on Phone", frame)
         self.assertIn("█", frame)
 
-        # Narrow stacked layout also fits full QR without clipping URL
+        # Narrow stacked layout also fits full QR + visible multi-role QR selector bar
         narrow = _strip_ansi(tui.render_frame(width=82, height=45, snap=src.snap, logs=src.logs))
-        self.assertIn("Scan QR Code", narrow)
+        self.assertIn("Scan on Phone", narrow)
+        self.assertIn("QR Roles:", narrow)
+        self.assertIn("[Admin]", narrow)
+        self.assertIn("[Co-Pres]", narrow)
 
         # Short terminal triggers fallback instead of truncating QR modules
         small = _strip_ansi(tui.render_frame(width=90, height=14, snap=src.snap, logs=src.logs))

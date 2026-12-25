@@ -37,8 +37,8 @@ class StageInteractivityUnitTests(unittest.TestCase):
         self.assertTrue(role_capabilities("admin")["can_manage_server"])
         self.assertFalse(role_capabilities("moderator")["can_manage_server"])
         self.assertTrue(role_capabilities("moderator")["can_moderate_qa"])
-        self.assertTrue(role_capabilities("moderator")["can_wipe_paint"])
-        self.assertTrue(
+        self.assertFalse(role_capabilities("moderator")["can_wipe_paint"])
+        self.assertFalse(
             role_capabilities("moderator", moderator_can_moderate_clients=True)["can_moderate_clients"]
         )
         self.assertFalse(

@@ -44,23 +44,30 @@ describe("admin_status.js", () => {
       onJumpToTrusted() {},
     };
 
-    const sections1 = buildStatusSections(baseData, opts);
+    const sections1 = buildStatusSections(
+      { ...baseData, host_health: { cpu_pct: 12.5, ram_used_gb: 4.2, ram_total_gb: 16.0, ram_pct: 26 } },
+      opts
+    );
     assert.deepEqual(
       sections1.map((s) => s.key),
-      ["overview", "desktop"]
+      ["overview"]
     );
     const key1 = updateStatusCardsInPlace(container, sections1, "");
-    assert.equal(container.children.length, 2);
+    assert.equal(container.children.length, 1);
     const overviewEl = container.children[0];
 
     // Second render with changed uptime updates text in-place without recreating section DOM
-    const sections2 = buildStatusSections({ ...baseData, uptime_s: 42 }, { ...opts, clientsMuted: true });
+    const sections2 = buildStatusSections(
+      { ...baseData, uptime_s: 42, host_health: { cpu_pct: 18.0, ram_used_gb: 4.5, ram_total_gb: 16.0, ram_pct: 28 } },
+      { ...opts, clientsMuted: true }
+    );
     const key2 = updateStatusCardsInPlace(container, sections2, key1);
     assert.equal(key2, key1);
     assert.equal(container.children[0], overviewEl);
     const values = overviewEl.querySelectorAll(".admin-v").map((el) => el.textContent);
     assert.ok(values.includes("42s"));
-    assert.ok(values.includes("Muted (view-only)"));
+    assert.ok(values.includes("Muted"));
+    assert.ok(values.includes("18.0%"));
   });
 
   it("syncs mode switch and join policy segmented controls", () => {
