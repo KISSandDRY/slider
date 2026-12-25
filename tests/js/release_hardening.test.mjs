@@ -12,7 +12,11 @@ import {
 } from "../../src/slider/web/presenter_annotate.js";
 import { createPresenterDrawerController } from "../../src/slider/web/presenter_drawer.js";
 import { createQaRehearsalController } from "../../src/slider/web/presenter_qa_rehearsal.js";
-import { decodeBinaryPreviewPacket } from "../../src/slider/web/presenter_stage.js";
+import {
+  createPresenterStageController,
+  decodeBinaryPreviewPacket,
+} from "../../src/slider/web/presenter_stage.js";
+import { createPointerController } from "../../src/slider/web/remote_pad.js";
 import { createStageUiController } from "../../src/slider/web/stage_ui.js";
 import { FakeNode, installDomEnv } from "./_dom_mock.mjs";
 
@@ -328,4 +332,81 @@ test("renderFilteredClients surfaces mac_unavailable_reason when MAC cannot be o
     (listEl.textContent || "").includes("routed subnet"),
     `Expected MAC limitation hint in: ${listEl.textContent}`
   );
+});
+
+test("presenter_stage never flashes loading overlay or spinner in remote mode (N12)", () => {
+  const { doc } = installDomEnv();
+  const previewCard = doc.registerElement("preview-card", new FakeNode("section"));
+  const previewEmpty = doc.registerElement("preview-empty", new FakeNode("div"));
+  const previewSpinner = doc.registerElement("preview-spinner", new FakeNode("span"));
+  previewSpinner.hidden = true;
+  doc.registerElement("preview-toggle-btn", new FakeNode("button"));
+  doc.registerElement("preview-refresh-btn", new FakeNode("button"));
+  doc.registerElement("window-icon", new FakeNode("span"));
+  doc.registerElement("presenter-stage", new FakeNode("section"));
+  void previewEmpty;
+
+  const stage = createPresenterStageController({
+    basePath: "/tok",
+    getFlags: () => ({
+      presentationHud: false,
+      pointerMode: true,
+      isPresenting: false,
+      isBlacked: false,
+      previewEnabled: true,
+      latestState: null,
+    }),
+  });
+
+  stage.loadPreviewFrame(1, { force: false });
+  assert.equal(previewCard.classList.contains("is-loading"), false);
+  assert.equal(previewSpinner.hidden, true);
+
+  stage.loadPreviewFrame(2, { force: true });
+  assert.equal(previewCard.classList.contains("is-loading"), false);
+  assert.equal(previewSpinner.hidden, true);
+});
+
+test("remote_pad supports desktop client mouse/wheel and unified combined preview zoom reset (N16, N42, N63)", () => {
+  const { doc } = installDomEnv();
+  const sent = [];
+  const previewCard = doc.getElementById("preview-card");
+  const zoomResetBtn = doc.getElementById("preview-zoom-reset-btn");
+  zoomResetBtn.hidden = true;
+
+  const ctrl = createPointerController({
+    sendWs: (msg) => {
+      sent.push(msg);
+      return true;
+    },
+    isWsOpen: () => true,
+    postJson: async () => ({}),
+    postFastMouse: async () => true,
+    setStatus() {},
+    haptic() {},
+    openModal() {},
+    closeModal() {},
+    isTouchDevice: () => false,
+  });
+
+  ctrl.applyConfig({ pointer_mode: true, is_host_client: false, scroll_mode: "natural" });
+  assert.equal(ctrl.isEnabled(), true);
+
+  // Desktop Ctrl+wheel zooms local preview smoothly and reveals zoom reset badge
+  previewCard.dispatchEvent("wheel", {
+    ctrlKey: true,
+    deltaY: -120,
+    preventDefault() {},
+  });
+  assert.equal(zoomResetBtn.hidden, false);
+  assert.ok(zoomResetBtn.textContent.includes("%"));
+
+  // Clicking zoom reset returns to 100% and hides badge
+  zoomResetBtn.click();
+  assert.equal(zoomResetBtn.hidden, true);
+
+  // Desktop left-click on combined preview dispatches WS left click
+  previewCard.dispatchEvent("mousedown", { button: 0, clientX: 50, clientY: 50, preventDefault() {} });
+  previewCard.dispatchEvent("mouseup", { button: 0, clientX: 50, clientY: 50 });
+  assert.ok(sent.some((m) => m.t === "c" && m.button === "left"));
 });

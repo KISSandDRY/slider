@@ -63,6 +63,9 @@ export function createAdminController({
   const adminRawWrapEl = adminRawEl ? adminRawEl.closest("details") : null;
   const adminRefreshBtn = document.getElementById("admin-refresh-btn");
   const adminModeSwitchEl = document.getElementById("admin-mode-switch");
+  const adminMonitorRowEl = document.getElementById("admin-monitor-row");
+  const adminMonitorSelectEl = document.getElementById("admin-monitor-select");
+  const adminMonitorDropdown = enhanceSelectDropdown(adminMonitorSelectEl);
   const adminRehearsalToggleBtn = document.getElementById("admin-rehearsal-toggle");
   const adminQaToggleBtn = document.getElementById("admin-qa-toggle");
   const adminQaModToggleBtn = document.getElementById("admin-qa-mod-toggle");
@@ -305,6 +308,55 @@ export function createAdminController({
     adminQaPendingList.replaceChildren(frag);
   }
 
+  let lastAdminMonitorSig = "";
+
+  async function refreshAdminMonitors(selectedMonitor) {
+    if (!adminMonitorRowEl || !adminMonitorSelectEl) {
+      return;
+    }
+    try {
+      const resp = await fetch(`${basePath}/api/monitors`);
+      if (!resp.ok) {
+        adminMonitorRowEl.hidden = true;
+        return;
+      }
+      const data = await resp.json();
+      const list = Array.isArray(data.monitors) ? data.monitors : [];
+      adminMonitorRowEl.hidden = list.length <= 1;
+      const sig = list.map((m) => `${m.id}:${m.label}`).join("|");
+      if (sig !== lastAdminMonitorSig) {
+        lastAdminMonitorSig = sig;
+        const frag = document.createDocumentFragment();
+        list.forEach((m) => {
+          const opt = document.createElement("option");
+          opt.value = m.id;
+          opt.textContent = m.label || m.id;
+          frag.appendChild(opt);
+        });
+        adminMonitorSelectEl.replaceChildren(frag);
+      }
+      adminMonitorSelectEl.value = selectedMonitor || data.selected || "auto";
+      adminMonitorDropdown.sync();
+    } catch (_) {}
+  }
+
+  if (adminMonitorSelectEl) {
+    adminMonitorSelectEl.addEventListener("change", async () => {
+      const mon = adminMonitorSelectEl.value || "auto";
+      try {
+        const resp = await fetch(`${basePath}/api/monitor`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ monitor: mon }),
+        });
+        if (resp.ok) {
+          showToast(`Display monitor set to ${mon}`);
+          loadAdminState();
+        }
+      } catch (_) {}
+    });
+  }
+
   function renderAdminState(data) {
     lastAdminStateData = data;
     adminSummaryEl.textContent = `v${data.version_full || data.version || "?"} • ${data.mode || "?"} • ${data.backend || "?"} • ${data.admin_mode || "first"}`;
@@ -319,6 +371,7 @@ export function createAdminController({
     pendingTransferState = data.pending_transfer || null;
     syncModeSwitchUi(adminModeSwitchEl, data.available_modes, currentMode);
     syncJoinPolicyUi(adminJoinPolicyEl, currentJoinPolicy);
+    refreshAdminMonitors(data.selected_monitor);
     currentRehearsalEnabled = Boolean(data.rehearsal && data.rehearsal.enabled);
     currentQaEnabled = Boolean(data.qa && data.qa.enabled);
     currentQaModEnabled = Boolean(data.qa && data.qa.moderation_required);

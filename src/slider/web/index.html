@@ -158,8 +158,7 @@
   <section id="presenter-stage" class="presenter-stage" hidden>
     <section id="preview-card" class="preview-card" hidden>
       <div id="preview-surface-bar" class="preview-surface-bar" hidden>
-        <button id="preview-mode-cursor-btn" class="mini-btn active" type="button" aria-pressed="true" title="Cursor and Scroll on preview">Cursor</button>
-        <button id="preview-mode-zoom-btn" class="mini-btn" type="button" aria-pressed="false" title="Pinch zoom and inspect preview locally">Zoom</button>
+        <button id="preview-zoom-reset-btn" class="mini-btn active" type="button" title="Reset preview zoom to 100%" hidden>100% · Reset</button>
       </div>
       <div id="preview-empty" class="preview-empty" hidden>Preview unavailable for current window</div>
       <div id="preview-black" class="preview-black" hidden>Screen blacked</div>
@@ -304,11 +303,6 @@
         <button class="modal-close" type="button" data-close="laser-modal" aria-label="Close">✕</button>
       </div>
       <div class="pointer-settings laser-tuning-bar">
-        <label class="speed-bar">
-          <span>Speed</span>
-          <input id="laser-speed" type="range" min="0.5" max="3.0" step="0.25" value="1.5">
-          <span id="laser-speed-val">1.5x</span>
-        </label>
         <div id="laser-colors" class="annotate-colors laser-colors" role="group" aria-label="Laser color">
           <button class="color-swatch active" type="button" aria-pressed="true" aria-label="Red laser" data-laser-color="#ef4444"></button>
           <button class="color-swatch" type="button" aria-pressed="false" aria-label="Green laser" data-laser-color="#22c55e"></button>
@@ -542,6 +536,12 @@
               <button class="seg-btn" type="button" aria-pressed="false" data-mode="navigation">Nav</button>
               <button class="seg-btn" type="button" aria-pressed="false" data-mode="simple">Simple</button>
             </div>
+          </div>
+          <div id="admin-monitor-row" class="join-policy-row" hidden>
+            <span class="join-policy-label">Display monitor</span>
+            <select id="admin-monitor-select" aria-label="Target host display monitor">
+              <option value="auto">Auto (Active / Primary)</option>
+            </select>
           </div>
           <div class="join-policy-row feature-toggle-row">
             <span class="join-policy-label">Presenter tools</span>

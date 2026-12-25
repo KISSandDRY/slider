@@ -103,7 +103,7 @@ describe("remote_pad.js", () => {
     installDomEnv();
   });
 
-  it("hides touchpad/laser on desktop browsers and enables them on mobile touch devices", () => {
+  it("hides touchpad on host desktop, enables desktop mouse on remote laptops, and supports mobile touch", () => {
     const { doc } = installDomEnv();
     let isTouch = false;
     let openedModal = null;
@@ -131,24 +131,31 @@ describe("remote_pad.js", () => {
     const kbdBtn = doc.getElementById("kbd-toggle-btn");
     const kbdDrawer = doc.getElementById("kbd-drawer");
 
-    ctrl.applyConfig({ pointer_mode: true, scroll_mode: "natural" });
+    // Host desktop (loopback) hides touchpad & keyboard
+    ctrl.applyConfig({ pointer_mode: true, is_host_client: true, scroll_mode: "natural" });
     assert.equal(panel.hidden, true);
     assert.equal(kbdBtn.hidden, true);
     assert.equal(kbdDrawer.hidden, true);
     assert.equal(ctrl.isEnabled(), false);
 
-    ctrl.applyConfig({ pointer_mode: false, scroll_mode: "natural" });
+    // Non-host remote laptop/desktop enables remote pointer & keyboard control (N63)
+    ctrl.applyConfig({ pointer_mode: true, is_host_client: false, scroll_mode: "natural" });
+    assert.equal(panel.hidden, false);
+    assert.equal(kbdBtn.hidden, false);
+    assert.equal(ctrl.isEnabled(), true);
+
+    ctrl.applyConfig({ pointer_mode: false, is_host_client: false, scroll_mode: "natural" });
     ctrl.openLaserModal(null);
     assert.equal(openedModal, null);
     assert.equal(laserModal.hidden, true);
 
     isTouch = true;
-    ctrl.applyConfig({ pointer_mode: true, scroll_mode: "natural" });
+    ctrl.applyConfig({ pointer_mode: true, is_host_client: false, scroll_mode: "natural" });
     assert.equal(panel.hidden, false);
     assert.equal(kbdBtn.hidden, false);
     assert.equal(ctrl.isEnabled(), true);
 
-    ctrl.applyConfig({ pointer_mode: false, scroll_mode: "natural" });
+    ctrl.applyConfig({ pointer_mode: false, is_host_client: false, scroll_mode: "natural" });
     ctrl.openLaserModal(null);
     assert.equal(laserModal.hidden, false);
     assert.equal(ctrl.isEnabled(), true);

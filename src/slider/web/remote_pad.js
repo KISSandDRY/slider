@@ -89,8 +89,6 @@ export function createPointerController({
   const laserModal = document.getElementById("laser-modal");
   const laserSurface = document.getElementById("laser-surface");
   const laserReticle = document.getElementById("laser-reticle");
-  const laserSpeedInput = document.getElementById("laser-speed");
-  const laserSpeedVal = document.getElementById("laser-speed-val");
   const kbdToggleBtn = document.getElementById("kbd-toggle-btn");
   const kbdDrawer = document.getElementById("kbd-drawer");
   const kbdInput = document.getElementById("kbd-input");
@@ -109,20 +107,19 @@ export function createPointerController({
   const scrollRegularBtn = document.getElementById("scroll-regular-btn");
   const previewCard = document.getElementById("preview-card");
   const previewSurfaceBar = document.getElementById("preview-surface-bar");
-  const previewModeCursorBtn = document.getElementById("preview-mode-cursor-btn");
-  const previewModeZoomBtn = document.getElementById("preview-mode-zoom-btn");
+  const previewZoomResetBtn = document.getElementById("preview-zoom-reset-btn");
   const settingsCombinedBtn = document.getElementById("settings-combined-btn");
   const settingsSnailBtn = document.getElementById("settings-snail-btn");
   const settingsPalmBtn = document.getElementById("settings-palm-btn");
 
   let pointerMode = false;
+  let isHostClient = false;
   let scrollMode = "natural";
   let currentSpeed = 1.5;
   let mouseBtnsVisible = true;
   let combinedMode = true;
   let snailMode = false;
   let palmRejection = true;
-  let previewInspectMode = false;
   let inspectScale = 1.0;
   let inspectTx = 0;
   let inspectTy = 0;
@@ -139,7 +136,7 @@ export function createPointerController({
   let pinchBaseDist = 0;
   let lastPinchScale = 1.0;
   let pendingPinchScale = null;
-  const canUseTouchPointer = () => Boolean(pointerMode && isTouchDevice());
+  const canUseTouchPointer = () => Boolean(pointerMode && (isTouchDevice() || !isHostClient));
 
   function setScrollMode(mode, { persist = true } = {}) {
     scrollMode = mode === "regular" ? "regular" : "natural";
@@ -157,12 +154,6 @@ export function createPointerController({
     currentSpeed = Number.isFinite(num) ? Math.min(3.0, Math.max(0.5, num)) : 1.5;
     pointerSpeedInput.value = String(currentSpeed);
     pointerSpeedVal.textContent = `${pointerSpeedInput.value}x`;
-    if (laserSpeedInput) {
-      laserSpeedInput.value = String(currentSpeed);
-    }
-    if (laserSpeedVal) {
-      laserSpeedVal.textContent = `${pointerSpeedInput.value}x`;
-    }
     if (persist) {
       safeStorageSet(typeof localStorage !== "undefined" ? localStorage : null, SPEED_PREF_KEY, currentSpeed);
     }
@@ -196,46 +187,47 @@ export function createPointerController({
     if (!previewCard) {
       return;
     }
+    const zoomed = inspectScale > 1.01;
     const targets = [
       previewCard.querySelector("#preview-img"),
       previewCard.querySelector("#preview-canvas"),
     ].filter(Boolean);
-    if (targets.length === 0) {
-      return;
-    }
-    if (!previewInspectMode || inspectScale <= 1.01) {
+    if (!zoomed) {
       inspectScale = 1.0;
       inspectTx = 0;
       inspectTy = 0;
-      targets.forEach((node) => {
-        node.style.transform = "";
-      });
-      return;
+    } else {
+      const rect =
+        typeof previewCard.getBoundingClientRect === "function"
+          ? previewCard.getBoundingClientRect()
+          : { width: 360, height: 220 };
+      const maxX = Math.max(120, ((rect.width || 360) * (inspectScale - 1)) / 2);
+      const maxY = Math.max(90, ((rect.height || 220) * (inspectScale - 1)) / 2);
+      inspectTx = Math.max(-maxX, Math.min(maxX, inspectTx));
+      inspectTy = Math.max(-maxY, Math.min(maxY, inspectTy));
     }
-    const tx = `translate3d(${Math.round(inspectTx)}px, ${Math.round(inspectTy)}px, 0) scale(${inspectScale.toFixed(3)})`;
+    const tx = zoomed
+      ? `translate3d(${Math.round(inspectTx)}px, ${Math.round(inspectTy)}px, 0) scale(${inspectScale.toFixed(3)})`
+      : "";
     targets.forEach((node) => {
       node.style.transform = tx;
     });
+    if (previewCard.classList) {
+      previewCard.classList.toggle("is-inspect-mode", zoomed);
+    }
+    if (previewZoomResetBtn) {
+      previewZoomResetBtn.hidden = !zoomed;
+      previewZoomResetBtn.textContent = `${Math.round(inspectScale * 100)}% · Reset`;
+    }
+    if (previewSurfaceBar) {
+      previewSurfaceBar.hidden = !zoomed;
+    }
   }
 
-  function setPreviewInspectMode(inspect) {
-    previewInspectMode = Boolean(inspect);
-    if (!previewInspectMode) {
-      inspectScale = 1.0;
-      inspectTx = 0;
-      inspectTy = 0;
-    }
-    if (previewCard) {
-      previewCard.classList.toggle("is-inspect-mode", previewInspectMode);
-    }
-    if (previewModeCursorBtn) {
-      previewModeCursorBtn.classList.toggle("active", !previewInspectMode);
-      previewModeCursorBtn.setAttribute("aria-pressed", String(!previewInspectMode));
-    }
-    if (previewModeZoomBtn) {
-      previewModeZoomBtn.classList.toggle("active", previewInspectMode);
-      previewModeZoomBtn.setAttribute("aria-pressed", String(previewInspectMode));
-    }
+  function resetPreviewZoom() {
+    inspectScale = 1.0;
+    inspectTx = 0;
+    inspectTy = 0;
     applyInspectTransform();
   }
 
@@ -698,7 +690,7 @@ export function createPointerController({
       }
     }
 
-    function handleTwoFingerMove(touches) {
+    function handleTwoFingerMove(touches, { localViewportZoom = false } = {}) {
       if (!twoFingerActive) {
         initTwoFingerState(touches);
         return;
@@ -722,11 +714,28 @@ export function createPointerController({
         twoFingerPanAccum += panDist;
         twoFingerPinchAccum += Math.abs(pinchDelta);
         twoFingerMode = classifyTwoFingerGesture(twoFingerPanAccum, twoFingerPinchAccum);
-        if (twoFingerMode === "zoom" && !pinchActive) {
+        if (twoFingerMode === "zoom" && !localViewportZoom && !pinchActive) {
           pinchBaseDist = Math.max(20, dist - pinchDelta);
           pinchActive = true;
           lastPinchScale = 1.0;
           postMouse("pinch", { phase: "begin", scale: 1.0 });
+        }
+      }
+
+      if (localViewportZoom) {
+        if (twoFingerMode === "zoom") {
+          const factor = dist / Math.max(20, dist - pinchDelta);
+          inspectScale = Math.min(4.0, Math.max(1.0, inspectScale * factor));
+          inspectTx += panDx;
+          inspectTy += panDy;
+          applyInspectTransform();
+          return;
+        }
+        if (twoFingerMode === "scroll" && inspectScale > 1.01) {
+          inspectTx += panDx;
+          inspectTy += panDy;
+          applyInspectTransform();
+          return;
         }
       }
 
@@ -744,13 +753,114 @@ export function createPointerController({
       scheduleFlush();
     }
 
+    function attachDesktopMouseSurface(surfaceEl, { isPreviewOverlay = false } = {}) {
+      if (!surfaceEl) {
+        return;
+      }
+      let mouseActive = false;
+      let mouseMoved = 0;
+      let prevMx = 0;
+      let prevMy = 0;
+      let mouseDragged = false;
+
+      surfaceEl.addEventListener("mousedown", (e) => {
+        if (!canUseTouchPointer() || isTouchDevice()) {
+          return;
+        }
+        if (isPreviewOverlay && (!pointerMode || (e.target && e.target.closest && e.target.closest("button")))) {
+          return;
+        }
+        if (e.button === 2) {
+          e.preventDefault();
+          postMouse("click", { button: "right" });
+          return;
+        }
+        if (e.button === 1) {
+          e.preventDefault();
+          postMouse("click", { button: "middle" });
+          return;
+        }
+        if (e.button !== 0) {
+          return;
+        }
+        e.preventDefault();
+        if (onTouchEnsureWs) {
+          onTouchEnsureWs();
+        }
+        mouseActive = true;
+        mouseMoved = 0;
+        mouseDragged = false;
+        prevMx = e.clientX;
+        prevMy = e.clientY;
+      });
+
+      surfaceEl.addEventListener("mousemove", (e) => {
+        if (!mouseActive) {
+          return;
+        }
+        const dx = e.clientX - prevMx;
+        const dy = e.clientY - prevMy;
+        prevMx = e.clientX;
+        prevMy = e.clientY;
+        mouseMoved += Math.hypot(dx, dy);
+        if (mouseMoved >= 4) {
+          mouseDragged = true;
+        }
+        const spd = effectiveSpeed();
+        accumDx += dx * spd;
+        accumDy += dy * spd;
+        scheduleFlush();
+      });
+
+      const endDesktopMouse = () => {
+        if (!mouseActive) {
+          return;
+        }
+        mouseActive = false;
+        flushDeltas();
+        if (!mouseDragged && mouseMoved < 6) {
+          postMouse("click", { button: "left" });
+        }
+      };
+      surfaceEl.addEventListener("mouseup", endDesktopMouse);
+      surfaceEl.addEventListener("mouseleave", endDesktopMouse);
+      surfaceEl.addEventListener("contextmenu", (e) => {
+        if (canUseTouchPointer() && !isTouchDevice() && (!isPreviewOverlay || pointerMode)) {
+          e.preventDefault();
+        }
+      });
+      surfaceEl.addEventListener(
+        "wheel",
+        (e) => {
+          if (!canUseTouchPointer() || (isPreviewOverlay && !pointerMode)) {
+            return;
+          }
+          e.preventDefault();
+          if (isPreviewOverlay && (e.ctrlKey || e.metaKey)) {
+            const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+            inspectScale = Math.min(4.0, Math.max(1.0, inspectScale * factor));
+            applyInspectTransform();
+            return;
+          }
+          if (isPreviewOverlay && inspectScale > 1.01) {
+            inspectTx -= e.deltaX || 0;
+            inspectTy -= e.deltaY || 0;
+            applyInspectTransform();
+            return;
+          }
+          const dir = scrollMode === "regular" ? -1 : 1;
+          scrollAccumX += (-(e.deltaX || 0) * dir) / 30;
+          scrollAccumY += ((e.deltaY || 0) * dir) / 30;
+          scheduleFlush();
+        },
+        { passive: false }
+      );
+    }
+
     function attachTouchSurface(surfaceEl, { isPreviewOverlay = false } = {}) {
       if (!surfaceEl) {
         return;
       }
-      let inspectStartDist = 0;
-      let inspectBaseScale = 1.0;
-      let inspectLastTapAt = 0;
       let palmRejected = false;
       let deadzonePassed = false;
       let ignoredButtonTouch = false;
@@ -773,28 +883,6 @@ export function createPointerController({
           e.preventDefault();
           if (onTouchEnsureWs) {
             onTouchEnsureWs();
-          }
-          if (isPreviewOverlay && previewInspectMode) {
-            if (e.touches.length === 2) {
-              const t0 = e.touches[0];
-              const t1 = e.touches[1];
-              inspectStartDist = Math.max(20, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY));
-              inspectBaseScale = inspectScale;
-            } else if (e.touches.length === 1) {
-              const now = Date.now();
-              if (now - inspectLastTapAt < 280) {
-                inspectScale = 1.0;
-                inspectTx = 0;
-                inspectTy = 0;
-                applyInspectTransform();
-                inspectLastTapAt = 0;
-              } else {
-                inspectLastTapAt = now;
-              }
-              lastX = e.touches[0].clientX;
-              lastY = e.touches[0].clientY;
-            }
-            return;
           }
           const rect =
             palmRejection && typeof surfaceEl.getBoundingClientRect === "function"
@@ -852,28 +940,8 @@ export function createPointerController({
           if (e.touches.length === 0) {
             return;
           }
-          if (isPreviewOverlay && previewInspectMode) {
-            if (e.touches.length >= 2) {
-              const t0 = e.touches[0];
-              const t1 = e.touches[1];
-              const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
-              inspectScale = Math.min(4.0, Math.max(1.0, (inspectBaseScale * dist) / Math.max(20, inspectStartDist)));
-              applyInspectTransform();
-            } else if (e.touches.length === 1 && inspectScale > 1.01) {
-              const t = e.touches[0];
-              inspectTx += t.clientX - lastX;
-              inspectTy += t.clientY - lastY;
-              lastX = t.clientX;
-              lastY = t.clientY;
-              const maxPan = 180 * (inspectScale - 1);
-              inspectTx = Math.max(-maxPan, Math.min(maxPan, inspectTx));
-              inspectTy = Math.max(-maxPan, Math.min(maxPan, inspectTy));
-              applyInspectTransform();
-            }
-            return;
-          }
           if (e.touches.length >= 2) {
-            handleTwoFingerMove(e.touches);
+            handleTwoFingerMove(e.touches, { localViewportZoom: isPreviewOverlay });
             return;
           }
           if (twoFingerActive) {
@@ -936,9 +1004,6 @@ export function createPointerController({
             if (e.touches.length === 0) {
               palmRejected = false;
             }
-            return;
-          }
-          if (isPreviewOverlay && previewInspectMode) {
             return;
           }
           e.preventDefault();
@@ -1035,10 +1100,12 @@ export function createPointerController({
           const dy = t.clientY - prevLy;
           prevLx = t.clientX;
           prevLy = t.clientY;
-          const w = Math.max(120, laserRect.width || 320);
-          const h = Math.max(120, laserRect.height || 320);
-          laserX = Math.min(1, Math.max(0, laserX + (dx / w) * currentSpeed));
-          laserY = Math.min(1, Math.max(0, laserY + (dy / h) * currentSpeed));
+          const w = Math.max(140, laserRect.width || 320);
+          const h = Math.max(140, laserRect.height || 320);
+          const normScale = Math.min(w, h);
+          const spd = effectiveSpeed();
+          laserX = Math.min(1, Math.max(0, laserX + (dx / normScale) * spd));
+          laserY = Math.min(1, Math.max(0, laserY + (dy / normScale) * spd));
           sendVisualLaser(true);
         },
         { passive: false }
@@ -1059,12 +1126,14 @@ export function createPointerController({
 
     attachTouchSurface(pointerSurface);
     attachTouchSurface(previewCard, { isPreviewOverlay: true });
+    attachDesktopMouseSurface(pointerSurface);
+    attachDesktopMouseSurface(previewCard, { isPreviewOverlay: true });
     attachLaserOnlySurface(laserSurface);
-    if (previewModeCursorBtn) {
-      previewModeCursorBtn.addEventListener("click", () => setPreviewInspectMode(false));
-    }
-    if (previewModeZoomBtn) {
-      previewModeZoomBtn.addEventListener("click", () => setPreviewInspectMode(true));
+    if (previewZoomResetBtn) {
+      previewZoomResetBtn.addEventListener("click", () => {
+        haptic();
+        resetPreviewZoom();
+      });
     }
     if (settingsCombinedBtn) {
       settingsCombinedBtn.addEventListener("click", () => setCombinedMode(!combinedMode));
@@ -1188,11 +1257,6 @@ export function createPointerController({
     pointerSpeedInput.addEventListener("input", () => {
       setPointerSpeed(pointerSpeedInput.value, { persist: true });
     });
-    if (laserSpeedInput) {
-      laserSpeedInput.addEventListener("input", () => {
-        setPointerSpeed(laserSpeedInput.value, { persist: true });
-      });
-    }
     scrollNaturalBtn.addEventListener("click", () => setScrollMode("natural"));
     scrollRegularBtn.addEventListener("click", () => setScrollMode("regular"));
 
@@ -1339,6 +1403,7 @@ export function createPointerController({
   return {
     applyConfig(config) {
       pointerMode = Boolean(config.pointer_mode);
+      isHostClient = Boolean(config.is_host_client);
       const canShowTouchpad = canUseTouchPointer();
       const store = typeof localStorage !== "undefined" ? localStorage : null;
       const savedScroll = safeStorageGet(store, SCROLL_PREF_KEY);
@@ -1353,11 +1418,10 @@ export function createPointerController({
       setCombinedMode(savedCombined !== "0", { persist: false });
       setSnailMode(savedSnail === "1", { persist: false });
       setPalmRejection(savedPalm !== "0", { persist: false });
-      if (previewSurfaceBar) {
-        previewSurfaceBar.hidden = !canShowTouchpad;
-      }
       if (!canShowTouchpad) {
-        setPreviewInspectMode(false);
+        resetPreviewZoom();
+      } else {
+        applyInspectTransform();
       }
 
       kbdToggleBtn.hidden = !canShowTouchpad;

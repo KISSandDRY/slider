@@ -1,7 +1,7 @@
-// Token-scoped static asset cache for slow-LAN / flaky Wi-Fi resilience.
-// Never caches /api/* responses or non-GET requests.
+// Token-scoped static asset & shell cache for slow-LAN / flaky Wi-Fi resilience.
+// Never caches /api/* responses, /invite/*, WebSockets, or non-GET requests.
 
-const CACHE_PREFIX = "slider-static-v5";
+const CACHE_PREFIX = "slider-static-v6";
 
 self.addEventListener("install", (event) => {
   event.waitUntil(self.skipWaiting());
@@ -27,17 +27,21 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin) {
     return;
   }
-  if (url.pathname.includes("/api/") || url.pathname.endsWith("/ws")) {
+  if (
+    url.pathname.includes("/api/") ||
+    url.pathname.includes("/invite/") ||
+    url.pathname.endsWith("/ws")
+  ) {
     return;
   }
-  const isStatic = /\.(?:css|js|svg)$/i.test(url.pathname);
+  const isStatic = /\.(?:css|js|svg|html)$/i.test(url.pathname) || req.mode === "navigate";
   if (!isStatic) {
     return;
   }
   event.respondWith(
     fetch(req)
       .then((resp) => {
-        if (resp && resp.ok) {
+        if (resp && resp.ok && resp.type === "basic") {
           const clone = resp.clone();
           caches.open(CACHE_PREFIX).then((cache) => cache.put(req, clone)).catch(() => {});
         }

@@ -365,7 +365,7 @@ export function createPresenterStageController({ basePath, getFlags }) {
     const reqToken = ++previewLoadSeq;
 
     // Double-buffer in Remote mode (and when a frame is already visible) to eliminate dark flash/spinner flicker.
-    if (alreadyLoaded && !force && typeof Image === "function") {
+    if ((alreadyLoaded || f.pointerMode) && typeof Image === "function") {
       const preloader = new Image();
       preloader.decoding = "async";
       preloader.onload = () => {
@@ -386,7 +386,7 @@ export function createPresenterStageController({ basePath, getFlags }) {
       return;
     }
 
-    if (!f.pointerMode || !alreadyLoaded) {
+    if (!f.pointerMode) {
       previewCard.classList.add("is-loading");
       if (previewSpinner) {
         previewSpinner.hidden = false;
