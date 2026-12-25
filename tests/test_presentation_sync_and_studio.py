@@ -226,6 +226,7 @@ class PresentationSyncAndStudioTests(unittest.TestCase):
             self.assertIn("moderator", snap["role_links"])
 
             # Host cannot request or receive stage control.
+            state.set_stage_handoff_enabled(True)
             with self.assertRaises(ValueError):
                 state.request_stage_control("127.0.0.1", note="Host")
             with self.assertRaises(ValueError):

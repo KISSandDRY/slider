@@ -14,6 +14,7 @@ import zipfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from _server_helpers import ServerTestBase, start_http_server, stop_http_server
+from slider.audio_stream import HostAudioStreamer, detect_audio_capture_command
 from slider.backends.mock import MockBackend
 from slider.cli_doctor import create_debug_bundle_bytes
 from slider.client_info import ClientResolver
@@ -343,6 +344,140 @@ class CrossSubsystemIntegrationTests(ServerTestBase):
             snap_tel = (parsed_state.get("state") or parsed_state)["telemetry"]
             self.assertNotIn("127.0.0.1", snap_tel["per_client_rtt"])
             self.assertIn("client-1", snap_tel["per_client_rtt"])
+
+
+class AudioStreamAndTuiUxTests(unittest.TestCase):
+    def test_host_audio_streamer_lazy_capture_and_cleanup(self) -> None:
+        self.assertIsNotNone(
+            detect_audio_capture_command(
+                platform="linux", which=lambda n: "/usr/bin/parec" if n == "parec" else None
+            )
+        )
+        self.assertIsNone(detect_audio_capture_command(platform="linux", which=lambda _n: None))
+
+        chunks = [b"\x01\x00" * 480, b"\x02\x00" * 480, b""]
+
+        class _FakeStdout:
+            def __init__(self) -> None:
+                self._idx = 0
+
+            def read(self, _n: int) -> bytes:
+                if self._idx >= len(chunks):
+                    return b""
+                out = chunks[self._idx]
+                self._idx += 1
+                return out
+
+            def close(self) -> None:
+                pass
+
+        class _FakeProc:
+            def __init__(self) -> None:
+                self.stdout = _FakeStdout()
+                self.terminated = False
+
+            def terminate(self) -> None:
+                self.terminated = True
+
+            def wait(self, timeout: float = 1.0) -> int:
+                return 0
+
+            def poll(self) -> int:
+                return 0
+
+        fake_proc = _FakeProc()
+        streamer = HostAudioStreamer(
+            enabled=False,
+            popen_fn=lambda *_a, **_kw: fake_proc,
+            command_detector=lambda: (["parec"], "parec"),
+        )
+        try:
+            self.assertFalse(streamer.enabled)
+            self.assertIsNone(streamer.subscribe())  # off by default
+            self.assertTrue(streamer.set_enabled(True))
+            q = streamer.subscribe()
+            self.assertIsNotNone(q)
+            assert q is not None
+            first = q.get(timeout=2.0)
+            self.assertEqual(first, chunks[0])
+            streamer.unsubscribe(q)
+            self.assertTrue(fake_proc.terminated)
+        finally:
+            streamer.close()
+
+    def test_tui_wrap_preserves_scroll_position_and_help_renders_multiline_overlay(self) -> None:
+        from slider.tui import SliderTUI
+
+        class _FakeSource:
+            supports_detach = False
+            remote_url = "http://127.0.0.1:41458/tok/"
+            admin_url = "http://127.0.0.1:41458/tok/admin"
+            no_qr = True
+
+            def get_snapshot(self) -> dict[str, object]:
+                return {"mode": "presentation", "backend": "mock", "clients": []}
+
+            def get_logs(self, **_kw: object) -> tuple[list[dict[str, object]], int]:
+                return [], 0
+
+            def get_logs_page(self, **_kw: object) -> dict[str, object]:
+                return {"entries": [], "total": 0}
+
+            def clear_logs(self) -> int:
+                return 0
+
+            def set_mode(self, m: str) -> str:
+                return m
+
+            def set_join_policy(self, p: str) -> str:
+                return p
+
+            def set_client_muted(self, t: str, _m: bool) -> str:
+                return t
+
+            def set_client_banned(self, ip: str, _b: bool) -> str:
+                return ip
+
+            def release_ip_lock(self) -> str | None:
+                return None
+
+            def request_shutdown(self) -> None:
+                pass
+
+        tui = SliderTUI(_FakeSource(), initial_view="logs", unicode_blocks=True)  # type: ignore[arg-type]
+        logs = [
+            {
+                "seq": i,
+                "ts": "12:00:00",
+                "level": "INFO",
+                "logger": "slider.test",
+                "message": f"Entry #{i} " + ("longword " * 14),
+            }
+            for i in range(1, 61)
+        ]
+        # Scroll up off the bottom, render to capture anchor, then toggle wrap
+        tui.log_scroll_offset = 25
+        tui.render_frame(
+            width=80, height=20, snap={"mode": "presentation", "backend": "mock"}, logs=logs
+        )
+        self.assertGreater(tui._last_bottom_anchor_seq, 0)
+        tui.handle_key("w")
+        self.assertFalse(tui.log_wrap)
+        tui.render_frame(
+            width=80, height=20, snap={"mode": "presentation", "backend": "mock"}, logs=logs
+        )
+        self.assertGreater(tui.log_scroll_offset, 0, "Wrap toggle must NOT reset scroll back to bottom")
+
+        # :help opens multi-line Help overlay and Esc dismisses it
+        res = tui.execute_command("help")
+        self.assertIn("Commands:", res)
+        self.assertTrue(tui.show_help_overlay)
+        frame = tui.render_frame(
+            width=96, height=28, snap={"mode": "presentation", "backend": "mock"}, logs=logs
+        )
+        self.assertIn("Slider TUI Help & Commands", frame)
+        tui.handle_key("ESC")
+        self.assertFalse(tui.show_help_overlay)
 
 
 if __name__ == "__main__":

@@ -236,7 +236,7 @@ class JoinSecurityAndReportsUnitTests(unittest.TestCase):
     def test_qt_gui_full_lifecycle_with_mocked_pyside6_and_handoff_edges(self) -> None:
         from slider.stage_handoff import StageHandoffManager
 
-        hm = StageHandoffManager()
+        hm = StageHandoffManager(enabled=True)
         hm.request_control("10.0.0.2", "Alice")
         hm.request_control("10.0.0.2", "Alice", note="Updated")
         hm.update_display_name("10.0.0.2", "Alice-Renamed")
@@ -538,6 +538,7 @@ class JoinSecurityAndReportsHttpTests(ServerTestBase):
                 ok, ck, _ = state.verify_join_pin(ip, "9988")
                 self.assertTrue(ok)
                 self.assertTrue(state.authorize("rot-kick-tok-01", ip, cookie_header=f"slider_pin={ck}"))
+            state.set_stage_handoff_enabled(True)
             state.stage_handoff.request_control("198.51.100.20", "Guest-20")
 
             # First rotation with grace window -> old token still in grace

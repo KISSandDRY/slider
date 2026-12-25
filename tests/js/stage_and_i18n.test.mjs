@@ -78,6 +78,8 @@ describe("Stage interactivity, themes, and i18n", () => {
     assert.equal(btnUp.classList.contains("has-pulses"), true);
 
     ctrl.renderHandoff({
+      enabled: true,
+      peer_count: 2,
       active_ip: "10.0.0.1",
       active_name: "Host",
       next_ip: "10.0.0.2",

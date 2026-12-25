@@ -239,7 +239,15 @@ class WebSocketTests(unittest.TestCase):
                         server.state._ws_sockets[sock] = "198.51.100.88"
                 server.state.set_client_banned("198.51.100.88", True)
                 ws4.settimeout(1.0)
-                self.assertEqual(ws4.recv(1024), b"")
+                # Drain any preview frame already queued before ban took effect; must hit EOF promptly
+                eof = False
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline:
+                    chunk = ws4.recv(65536)
+                    if chunk == b"":
+                        eof = True
+                        break
+                self.assertTrue(eof, "Banned WebSocket connection was not closed promptly")
             finally:
                 ws4.close()
         finally:

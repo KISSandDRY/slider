@@ -85,6 +85,11 @@ class StageInteractivityUnitTests(unittest.TestCase):
 
     def test_stage_handoff_queue_pass_and_next_speaker(self) -> None:
         mgr = StageHandoffManager()
+        self.assertFalse(mgr.enabled)
+        with self.assertRaises(PermissionError):
+            mgr.request_control("10.0.0.2", "Alice")
+
+        mgr.set_enabled(True)
         snap = mgr.request_control("10.0.0.2", "Alice", note="Demo part")
         self.assertEqual(snap["next_name"], "Alice")
         self.assertEqual(len(snap["queue"]), 1)
@@ -95,6 +100,15 @@ class StageInteractivityUnitTests(unittest.TestCase):
         self.assertEqual(snap["next_ip"], "10.0.0.3")
         self.assertEqual(len(snap["queue"]), 1)
 
+        # Stage-lock blocks other non-admin presenters while Alice holds the stage, but Admin retains override
+        self.assertEqual(mgr.blocking_holder_name("10.0.0.3", is_admin=False), "Alice")
+        self.assertIsNone(mgr.blocking_holder_name("10.0.0.2", is_admin=False))
+        self.assertIsNone(mgr.blocking_holder_name("10.0.0.3", is_admin=True))
+
+        # Cannot pass control to yourself as non-admin
+        with self.assertRaises(ValueError):
+            mgr.pass_control("10.0.0.2", "10.0.0.2", is_admin=False)
+
         with self.assertRaises(PermissionError):
             mgr.pass_control("10.0.0.99", "10.0.0.3", is_admin=False)
 
@@ -104,7 +118,11 @@ class StageInteractivityUnitTests(unittest.TestCase):
 
     def test_reactions_decay_and_role_rate_limits(self) -> None:
         now = [10.0]
-        hub = ReactionHub(ttl_s=15.0, clock=lambda: now[0], wall_clock=lambda: 1000.0 + now[0])
+        hub = ReactionHub(
+            enabled=True, ttl_s=15.0, clock=lambda: now[0], wall_clock=lambda: 1000.0 + now[0]
+        )
+        # Default ReactionHub starts disabled (opt-in)
+        self.assertFalse(ReactionHub().enabled)
         snap = hub.send("thumbs_up", client_id="c1", role="viewer")
         self.assertEqual(snap["counts"]["thumbs_up"], 1)
         with self.assertRaises(ReactionRateLimitError):
@@ -337,7 +355,9 @@ class StageInteractivityHttpTests(ServerTestBase):
         self.assertEqual(st, 200)
         self.assertEqual(json.loads(raw)["telemetry"]["ws_fallbacks"], 1)
 
-        # 5. Reactions + Stage Handoff HTTP flow
+        # 5. Reactions + Stage Handoff HTTP flow (both opt-in by default)
+        self.server.state.set_reactions_enabled(True)
+        self.server.state.set_stage_handoff_enabled(True)
         st, _, raw = self._request(
             "POST",
             f"/{self.token}/api/reactions",

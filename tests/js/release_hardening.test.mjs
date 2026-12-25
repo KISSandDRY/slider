@@ -553,3 +553,97 @@ test("admin report export modal builds scoped URLs and hides card when session d
   );
   ctrl.stopPolling();
 });
+
+test("presenter_drawer disables slide clicking in deck_open editor mode", () => {
+  const { doc } = installDomEnv();
+  const slidesModal = doc.registerElement("slides-modal", new FakeNode("div"));
+  slidesModal.hidden = false;
+  const slidesGrid = doc.registerElement("slides-grid", new FakeNode("div"));
+  const jumpInput = doc.registerElement("jump-input", new FakeNode("input"));
+  const jumpGoBtn = doc.registerElement("jump-go-btn", new FakeNode("button"));
+  doc.registerElement("jump-mode-select", new FakeNode("select"));
+  doc.registerElement("deck-open-hint", new FakeNode("div"));
+  doc.registerElement("drawer-tab-slides", new FakeNode("button"));
+  doc.registerElement("drawer-tab-notes", new FakeNode("button"));
+
+  let jumped = 0;
+  const drawer = createPresenterDrawerController({
+    basePath: "/tok",
+    openModal: () => {},
+    closeModal: () => {},
+    haptic: () => {},
+    onJumpToSlide: async () => {
+      jumped += 1;
+      return true;
+    },
+    onUpdateSlideSettings: async () => {},
+  });
+
+  drawer.syncSlideControls({
+    deck_id: 2,
+    deck_name: "Deck.pptx",
+    current_slide: 1,
+    presentation_phase: "deck_open",
+    slides: [
+      { number: 1, title: "Intro", has_thumbnail: false },
+      { number: 2, title: "Next", has_thumbnail: false },
+    ],
+  });
+  assert.equal(jumpInput.disabled, true);
+  assert.equal(jumpGoBtn.disabled, true);
+  assert.equal(slidesGrid.children[1].disabled, true);
+  slidesGrid.children[1].click();
+  assert.equal(jumped, 0, "Clicking slides in editor mode must not jump");
+});
+
+test("presenter_annotate shows Live Screen and hides slide arrows when presentation is unfocused", () => {
+  const { doc } = installDomEnv();
+  const labelEl = doc.registerElement("annotate-slide-label", new FakeNode("span"));
+  const prevBtn = doc.registerElement("annotate-prev-btn", new FakeNode("button"));
+  const nextBtn = doc.registerElement("annotate-next-btn", new FakeNode("button"));
+
+  const ctrl = createAnnotateController({
+    basePath: "/tok",
+    sendWs: () => false,
+    isWsOpen: () => false,
+    postJson: async () => ({}),
+    openModal: () => {},
+    closeModal: () => {},
+    haptic: () => {},
+  });
+
+  ctrl.syncFromPresenterState({
+    is_presenting: false,
+    presentation_phase: "idle",
+    current_slide: 3,
+    total_slides: 12,
+  });
+  assert.equal(labelEl.textContent, "Live Screen");
+  assert.equal(prevBtn.hidden, true);
+  assert.equal(nextBtn.hidden, true);
+});
+
+test("stage_ui hides handoff group when disabled or when solo remote client", () => {
+  const { doc } = installDomEnv();
+  const handoffGroup = doc.registerElement("settings-handoff-group", new FakeNode("div"));
+  const handoffReqBtn = doc.registerElement("settings-handoff-req-btn", new FakeNode("button"));
+  doc.registerElement("settings-handoff-status", new FakeNode("div"));
+  doc.registerElement("settings-handoff-queue", new FakeNode("div"));
+
+  const ctrl = createStageUiController({
+    basePath: "/tok",
+    showToast: () => {},
+    haptic: () => {},
+    openSettings: () => {},
+    openQaInline: () => {},
+    getMyClientIp: () => "192.168.1.50",
+    getIsAdmin: () => false,
+  });
+  ctrl.applyConfig({ is_host_client: false, presentation_hud: true, stage_handoff_enabled: false });
+  ctrl.renderHandoff({ enabled: false, peer_count: 2, queue: [] });
+  assert.equal(handoffGroup.hidden, true);
+
+  ctrl.renderHandoff({ enabled: true, peer_count: 1, queue: [] });
+  assert.equal(handoffGroup.hidden, true, "Solo client must not see Request Control");
+  assert.equal(handoffReqBtn.hidden, true);
+});
