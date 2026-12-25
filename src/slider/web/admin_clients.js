@@ -159,7 +159,11 @@ export function renderTrustedDevices({
 
 function formatClientMeta(client) {
   const vendorPart = client.vendor ? ` (${client.vendor})` : "";
-  const macText = client.mac ? `MAC: ${client.mac}${vendorPart}` : "MAC: unavailable";
+  const macText = client.mac
+    ? `MAC: ${client.mac}${vendorPart}`
+    : client.mac_unavailable_reason
+      ? `MAC: unavailable (${client.mac_unavailable_reason})`
+      : "MAC: unavailable (LAN L2 only)";
   const actText = client.last_action ? `Last: ${client.last_action}` : "No actions yet";
   const rateVal = Number(client.action_rate) || 0;
   const strokeVal = Number(client.paint_strokes) || 0;

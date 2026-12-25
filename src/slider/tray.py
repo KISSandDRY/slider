@@ -128,10 +128,14 @@ def handle_tty_command(
     if cmd in ("status", "s"):
         print(f"[STATUS] {_format_server_status(server, remote_url)}", file=stream, flush=True)
         return True
+    if cmd in ("clear-ink", "panic-clear", "panic"):
+        removed = server.state.panic_clear_overlay()
+        print(f"[TRAY] Panic-cleared overlay & paints ({removed} removed).", file=stream, flush=True)
+        return True
     if cmd in ("help", "h", "?"):
         print(
             "[TRAY] Commands: qr (show QR window), open (open Remote UI), "
-            "admin (open Admin Console), status, quit",
+            "admin (open Admin Console), clear-ink (panic clear overlay), status, quit",
             file=stream,
             flush=True,
         )
@@ -244,6 +248,7 @@ def _start_pystray_icon(
             ps_mod.MenuItem("Open Admin Console", lambda _i, _m: on_action("admin")),
             ps_mod.MenuItem("Open Remote UI", lambda _i, _m: on_action("remote")),
             ps_mod.MenuItem("Copy Remote URL", lambda _i, _m: on_action("copy")),
+            ps_mod.MenuItem("Panic Clear Overlay", lambda _i, _m: on_action("panic_clear")),
             ps_mod.Menu.SEPARATOR,
             ps_mod.MenuItem("Quit Server", lambda _i, _m: on_action("quit")),
         ]
@@ -443,6 +448,7 @@ def _dispatch_tray_cmd(
     admin_url: str,
     open_url: Callable[[str], None],
     request_quit: Callable[[], None],
+    on_panic_clear: Callable[[], Any] | None = None,
 ) -> None:
     if cmd == "show":
         ui_queue.put("show")
@@ -452,6 +458,9 @@ def _dispatch_tray_cmd(
         open_url(remote_url)
     elif cmd == "copy":
         ui_queue.put("copy") if qr_window is not None else copy_text_to_clipboard(remote_url)
+    elif cmd == "panic_clear":
+        if on_panic_clear is not None:
+            on_panic_clear()
     elif cmd == "quit":
         request_quit()
 
@@ -556,6 +565,7 @@ def run_server_with_tray(
             admin_url=admin_url,
             open_url=open_url,
             request_quit=request_quit,
+            on_panic_clear=lambda: server.state.panic_clear_overlay(),
         ),
         stream=stream,
     )

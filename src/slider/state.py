@@ -229,6 +229,7 @@ class ServerState:
             self.overlay = ScreenOverlayController(
                 enabled=self.config.enable_overlay,
                 on_status_change=lambda: self.notify_state_changed(invalidate_preview=False),
+                on_panic_clear=lambda: self.panic_clear_overlay(),
             )
         self.rehearsal = RehearsalTracker(
             enabled=bool(self.config.rehearsal_mode),
@@ -872,6 +873,20 @@ class ServerState:
         self.stage_handoff.clear_client(target_ip)
         self.access.kick_client(target_ip)
         self.moderation_log.record("kick", target_ip=clean, target_name=target_name)
+
+    def panic_clear_overlay(self) -> int:
+        """Fail-safe host panic clear: wipe all strokes, turn off laser, and broadcast immediately."""
+        removed = self.annotations.clear_all()
+        self.annotations.set_laser(active=False)
+        snap = self.annotations.snapshot()
+        if self.overlay is not None and self.overlay.can_render:
+            self.overlay.push_snapshot(snap)
+        self.event_bus.publish("annotation", snap)
+        self.moderation_log.record("panic_clear_overlay", target_name="all", detail=f"removed={removed}")
+        logger.warning(
+            "Host panic-cleared screen overlay and all slide annotations (removed=%d)", removed
+        )
+        return removed
 
     def clear_client_annotations(self, target_ip: str = "", *, clear_all: bool = False) -> int:
         if clear_all:

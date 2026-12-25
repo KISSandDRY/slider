@@ -7,6 +7,7 @@ laser pointer and slide annotation layer over Wayland (via ``gtk-layer-shell``) 
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import contextlib
 import importlib
 import json
@@ -100,12 +101,19 @@ def find_linux_overlay_python() -> tuple[str, str] | None:
 class LinuxOverlayProcess:
     """Controller for the isolated Linux GTK3/Cairo screen overlay subprocess."""
 
-    def __init__(self, *, python_bin: str, script_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        python_bin: str,
+        script_path: Path | None = None,
+        on_panic_clear: Callable[[], Any] | None = None,
+    ) -> None:
         resolved = script_path or resolve_overlay_script_path()
         if resolved is None:
             raise RuntimeError("Linux overlay script is unavailable")
         self._python_bin = python_bin
         self._script_path = resolved
+        self._on_panic_clear = on_panic_clear
         self._proc: subprocess.Popen[str] | None = None
         self._write_lock = threading.Lock()
         self._stopped = False
@@ -152,14 +160,29 @@ class LinuxOverlayProcess:
             raise RuntimeError(err or "Linux overlay process failed to start")
 
         self.backend_mode = ready_line.split(":", 1)[1] or "gtk3"
-        for label, pipe in (("stdout", proc.stdout), ("stderr", proc.stderr)):
-            if pipe is not None:
-                threading.Thread(
-                    target=self._drain_pipe,
-                    args=(pipe,),
-                    name=f"slider-overlay-linux-{label}",
-                    daemon=True,
-                ).start()
+        if proc.stdout is not None:
+            threading.Thread(
+                target=self._watch_stdout,
+                args=(proc.stdout,),
+                name="slider-overlay-linux-stdout",
+                daemon=True,
+            ).start()
+        if proc.stderr is not None:
+            threading.Thread(
+                target=self._drain_pipe,
+                args=(proc.stderr,),
+                name="slider-overlay-linux-stderr",
+                daemon=True,
+            ).start()
+
+    def _watch_stdout(self, pipe: Any) -> None:
+        try:
+            for line in pipe:
+                if line.strip() == "panic_clear" and self._on_panic_clear is not None:
+                    with contextlib.suppress(Exception):
+                        self._on_panic_clear()
+        except (OSError, ValueError):
+            pass
 
     @staticmethod
     def _drain_pipe(pipe: Any) -> None:
@@ -451,6 +474,22 @@ def _run_overlay_process(argv: list[str]) -> int:  # pragma: no cover - runs und
             state["laser"] = {"active": False}
             drawing.queue_draw()
         return True
+
+    def on_panic_sigusr2(*_args: Any) -> None:
+        def _do_clear() -> bool:
+            state["strokes"] = []
+            state["laser"] = {"active": False}
+            drawing.queue_draw()
+            with contextlib.suppress(OSError, ValueError):
+                sys.stdout.write("panic_clear\n")
+                sys.stdout.flush()
+            return False
+
+        glib.idle_add(_do_clear)
+
+    if hasattr(signal, "SIGUSR2"):
+        with contextlib.suppress(OSError, ValueError):
+            signal.signal(signal.SIGUSR2, on_panic_sigusr2)
 
     glib.io_add_watch(sys.stdin.fileno(), glib.IO_IN | glib.IO_HUP, on_stdin)
     glib.timeout_add(250, on_tick)

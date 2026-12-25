@@ -72,6 +72,19 @@ def generate_display_name(seq: int) -> str:
     return f"Guest-{seq:02d}"[:MAX_DISPLAY_NAME_LEN]
 
 
+def classify_mac_unavailable_reason(ip: str, *, platform: str | None = None) -> str:
+    """Return a concise explanation of why a client's hardware MAC address cannot be observed."""
+    clean = (ip or "").strip().lower()
+    if clean in ("127.0.0.1", "::1", "localhost"):
+        return "loopback interface (no hardware MAC)"
+    if ":" in clean:
+        return "IPv6 neighbor table unavailable"
+    plat = platform if platform is not None else sys.platform
+    if plat.startswith("linux") and not Path("/proc/net/arp").is_file():
+        return "OS ARP table unavailable"
+    return "routed subnet or OS ARP restriction (LAN segment only)"
+
+
 @dataclass
 class ClientIdentity:
     """Cached metadata for a connected client IP."""
@@ -127,6 +140,7 @@ class ClientIdentity:
             "display_name": self.display_name or self.ip[:MAX_DISPLAY_NAME_LEN],
             "hostname": self.hostname,
             "mac": self.mac,
+            "mac_unavailable_reason": "" if self.mac else classify_mac_unavailable_reason(self.ip),
             "vendor": lookup_mac_vendor(self.mac),
             "device": self.device_hint,
             "requests": self.request_count,

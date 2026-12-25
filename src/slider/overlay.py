@@ -71,14 +71,48 @@ def detect_overlay_capability() -> OverlayCapability:
     )
 
 
-def _create_default_backend() -> tuple[OverlayBackend | None, str]:
+_ORIG_DETECT_CAPABILITY = detect_overlay_capability
+_CAP_CACHE_LOCK = threading.Lock()
+_CAP_CACHE_KEY: tuple[str, str, str] | None = None
+_CAP_CACHE_VAL: OverlayCapability | None = None
+_CAP_CACHE_TS: float = 0.0
+_CAP_CACHE_TTL_S = 60.0
+
+
+def _detect_overlay_capability_cached() -> OverlayCapability:
+    """Cached capability check for hot status paths; bypassed automatically when patched in tests."""
+    if detect_overlay_capability is not _ORIG_DETECT_CAPABILITY:
+        return detect_overlay_capability()
+    key = (sys.platform, os.environ.get("WAYLAND_DISPLAY", ""), os.environ.get("DISPLAY", ""))
+    now = time.monotonic()
+    with _CAP_CACHE_LOCK:
+        if (
+            _CAP_CACHE_VAL is not None
+            and key == _CAP_CACHE_KEY
+            and (now - _CAP_CACHE_TS) < _CAP_CACHE_TTL_S
+        ):
+            return _CAP_CACHE_VAL
+    cap = detect_overlay_capability()
+    with _CAP_CACHE_LOCK:
+        globals()["_CAP_CACHE_KEY"] = key
+        globals()["_CAP_CACHE_VAL"] = cap
+        globals()["_CAP_CACHE_TS"] = now
+    return cap
+
+
+def _create_default_backend(
+    on_panic_clear: Callable[[], Any] | None = None,
+) -> tuple[OverlayBackend | None, str]:
     if sys.platform == "win32":
-        return (Win32OverlayWindow(), "win32_layered")
+        return (Win32OverlayWindow(on_panic_clear=on_panic_clear), "win32_layered")
     if sys.platform.startswith("linux"):
         found = find_linux_overlay_python()
         if found is not None:
             py_bin, mode = found
-            return (LinuxOverlayProcess(python_bin=py_bin), f"linux_{mode}")
+            return (
+                LinuxOverlayProcess(python_bin=py_bin, on_panic_clear=on_panic_clear),
+                f"linux_{mode}",
+            )
     return (None, "none")
 
 
@@ -91,9 +125,14 @@ class ScreenOverlayController:
         enabled: bool = True,
         backend_factory: Callable[[], tuple[OverlayBackend | None, str]] | None = None,
         on_status_change: Callable[[], None] | None = None,
+        on_panic_clear: Callable[[], Any] | None = None,
     ) -> None:
         self._enabled = bool(enabled)
-        self._backend_factory = backend_factory or _create_default_backend
+        self._on_panic_clear = on_panic_clear
+        self._uses_default_factory = backend_factory is None
+        self._backend_factory = backend_factory or (
+            lambda: _create_default_backend(on_panic_clear=self._on_panic_clear)
+        )
         self._on_status_change = on_status_change
         self._lock = threading.Lock()
         self._wakeup = threading.Event()
@@ -101,6 +140,9 @@ class ScreenOverlayController:
         self._backend: OverlayBackend | None = None
         self._backend_name = "disabled" if not self._enabled else "idle"
         self._failed = False
+        self._available = bool(self._enabled)
+        self._fallback_reason = ""
+        self._cap_checked = not (self._enabled and self._uses_default_factory)
         self._started = False
         self._last_pushed_strokes_ver: int = -1
         self._last_snapshot_strokes: list[dict[str, Any]] = []
@@ -108,22 +150,54 @@ class ScreenOverlayController:
         self._pending_laser: tuple[dict[str, Any], int] | None = None
         self._worker: threading.Thread | None = None
 
+    def _ensure_cap_checked(self) -> None:
+        with self._lock:
+            if self._cap_checked or not self._enabled or not self._uses_default_factory:
+                return
+        cap = _detect_overlay_capability_cached()
+        with self._lock:
+            if self._cap_checked:
+                return
+            self._cap_checked = True
+            self._available = cap.ready
+            if not cap.ready:
+                self._backend_name = cap.backend
+                self._fallback_reason = cap.detail
+
     @property
     def enabled(self) -> bool:
         return self._enabled
 
     @property
     def can_render(self) -> bool:
+        self._ensure_cap_checked()
         with self._lock:
-            return self._enabled and not self._failed and not self._stop_event.is_set()
+            return (
+                self._enabled and self._available and not self._failed and not self._stop_event.is_set()
+            )
+
+    def trigger_panic_clear(self) -> None:
+        """Immediately clear the active overlay window and invoke any registered panic callback."""
+        self.push_snapshot({"strokes": [], "strokes_version": -1, "laser": {"active": False}})
+        if self._on_panic_clear is not None:
+            self._on_panic_clear()
 
     def status_dict(self) -> dict[str, Any]:
+        self._ensure_cap_checked()
         with self._lock:
+            panic_hint = (
+                "Ctrl+Shift+Alt+X (Host) / Ctrl+Shift+X (Web)"
+                if sys.platform == "win32"
+                else "Ctrl+Shift+X (Web) / Tray / TUI :clear-ink"
+            )
             return {
                 "enabled": self._enabled,
                 "active": self._backend is not None,
+                "available": self._available and not self._failed,
                 "backend": self._backend_name,
                 "failed": self._failed,
+                "fallback_reason": self._fallback_reason,
+                "panic_hotkey": panic_hint,
             }
 
     @staticmethod
@@ -186,6 +260,11 @@ class ScreenOverlayController:
                 with self._lock:
                     self._backend_name = name
                     self._failed = True
+                    self._available = False
+                    if not self._fallback_reason:
+                        self._fallback_reason = (
+                            f"Native desktop overlay unavailable ({name}); browser-only ink active"
+                        )
                 logger.info(
                     "Native desktop overlay unavailable (%s); continuing with browser canvas.", name
                 )
@@ -197,6 +276,10 @@ class ScreenOverlayController:
             with self._lock:
                 self._backend_name = "unavailable"
                 self._failed = True
+                self._available = False
+                self._fallback_reason = (
+                    f"Desktop compositing overlay failed ({exc}); browser-only ink active"
+                )
             logger.warning("Could not start desktop annotation overlay: %s", exc)
             if self._on_status_change is not None:
                 self._on_status_change()
@@ -269,6 +352,10 @@ class ScreenOverlayController:
                     )
                     with self._lock:
                         self._failed = True
+                        self._available = False
+                        self._fallback_reason = (
+                            f"Desktop overlay disconnected ({exc}); browser-only ink active"
+                        )
                     if self._on_status_change is not None:
                         self._on_status_change()
                     break

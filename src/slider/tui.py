@@ -235,6 +235,12 @@ class SliderTUI:
         return None
 
     def _dispatch_security_command(self, cmd: str, args: list[str]) -> str | None:
+        if cmd in ("clear-ink", "panic-clear", "panic"):
+            clearer = getattr(self.source, "panic_clear_overlay", None)
+            if not callable(clearer):
+                return "Overlay panic-clear unavailable in detached mode."
+            removed = int(clearer())
+            return f"Panic-cleared overlay & all slide paints ({removed} removed)."
         if cmd == "pin":
             toggler = getattr(self.source, "toggle_join_pin", None)
             if not callable(toggler):

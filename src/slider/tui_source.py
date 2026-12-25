@@ -168,6 +168,9 @@ class DirectStateSource:
             grace_seconds=0.0 if kick_guests else 60.0, kick_guests=kick_guests
         )
 
+    def panic_clear_overlay(self) -> int:
+        return self._server.state.panic_clear_overlay()
+
     def request_shutdown(self) -> None:
         if self._on_quit is not None:
             self._server.state.stop_event.set()

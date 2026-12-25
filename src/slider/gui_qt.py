@@ -503,6 +503,22 @@ def _build_updates_card(
     return card, _poll_update_label
 
 
+def _resolve_qt_active_qr(
+    snap: dict[str, Any],
+    *,
+    base_url: str,
+    selected_qr_kind: str,
+    override_qr_url: str,
+) -> tuple[str, str]:
+    raw_links = snap.get("role_links")
+    role_links: dict[str, Any] = raw_links if isinstance(raw_links, dict) else {}
+    if selected_qr_kind == "one_use" and override_qr_url:
+        return override_qr_url, "1-Use QR Invite (valid 2 min)"
+    if selected_qr_kind in ("presenter", "moderator", "viewer") and role_links.get(selected_qr_kind):
+        return str(role_links[selected_qr_kind]), f"Scan for {selected_qr_kind.capitalize()} invite"
+    return override_qr_url or base_url, "Scan with phone camera to connect"
+
+
 def _build_session_tab(
     qt_core: Any,
     qt_gui: Any,
@@ -586,10 +602,12 @@ def _build_session_tab(
     rotate_btn = qt_widgets.QPushButton("Rotate Token (60s)")
     rotate_btn.setObjectName("warnBtn")
     kick_rotate_cb = qt_widgets.QCheckBox("Kick guests on rotate")
+    panic_clear_btn = qt_widgets.QPushButton("Panic Clear Overlay")
     purge_btn = qt_widgets.QPushButton("Purge Session Data")
     purge_btn.setObjectName("dangerBtn")
     btn_row.addWidget(pin_btn)
     btn_row.addWidget(rotate_btn)
+    btn_row.addWidget(panic_clear_btn)
     btn_row.addWidget(purge_btn)
     sec_layout.addLayout(btn_row)
     sec_layout.addWidget(kick_rotate_cb)
@@ -647,27 +665,24 @@ def _build_session_tab(
     def _purge_session() -> None:
         server.state.retention.purge_now(reason="gui_manual")
 
+    def _panic_clear_overlay() -> None:
+        server.state.panic_clear_overlay()
+
     pin_btn.clicked.connect(lambda: _run_guarded("Join PIN Error", _toggle_pin))
     rotate_btn.clicked.connect(lambda: _run_guarded("Token Rotation Error", _rotate_token))
     invite_btn.clicked.connect(lambda: _run_guarded("Invite Error", _mint_invite))
+    panic_clear_btn.clicked.connect(lambda: _run_guarded("Overlay Clear Error", _panic_clear_overlay))
     purge_btn.clicked.connect(lambda: _run_guarded("Purge Error", _purge_session))
 
     def _refresh(snap: dict[str, Any]) -> None:
         base_url = server.state.invite_url or f"{get_origin()}/{server.state.config.token}/"
-        raw_links = snap.get("role_links")
-        role_links: dict[str, Any] = raw_links if isinstance(raw_links, dict) else {}
-        selected_qr_kind = str(qr_role_combo.currentData() or "session")
-        if selected_qr_kind == "one_use" and override_qr_url[0]:
-            active_url = override_qr_url[0]
-            qr_caption.setText("1-Use QR Invite (valid 2 min)")
-        elif selected_qr_kind in ("presenter", "moderator", "viewer") and role_links.get(
-            selected_qr_kind
-        ):
-            active_url = str(role_links[selected_qr_kind])
-            qr_caption.setText(f"Scan for {selected_qr_kind.capitalize()} invite")
-        else:
-            active_url = override_qr_url[0] or base_url
-            qr_caption.setText("Scan with phone camera to connect")
+        active_url, caption = _resolve_qt_active_qr(
+            snap,
+            base_url=base_url,
+            selected_qr_kind=str(qr_role_combo.currentData() or "session"),
+            override_qr_url=override_qr_url[0],
+        )
+        qr_caption.setText(caption)
         if url_edit.text() != active_url:
             url_edit.setText(active_url)
         if active_url != last_qr_url[0]:

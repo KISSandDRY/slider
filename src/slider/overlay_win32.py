@@ -7,6 +7,7 @@ are required. The rendering helper and API binding helper are cross-platform tes
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import contextlib
 import ctypes
 import logging
@@ -35,7 +36,14 @@ SM_CYSCREEN = 1
 
 WM_DESTROY = 0x0002
 WM_CLOSE = 0x0010
+WM_HOTKEY = 0x0312
 WM_APP_RENDER = 0x8001
+
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_SHIFT = 0x0004
+VK_X = 0x58
+PANIC_HOTKEY_ID = 0x534C  # 'SL' -> Ctrl+Shift+Alt+X global panic clear
 
 SMOOTHING_MODE_ANTIALIAS = 4
 LINE_CAP_ROUND = 2
@@ -188,6 +196,17 @@ def bind_win32_overlay_apis(
     if hasattr(user32, "DispatchMessageW"):
         user32.DispatchMessageW.argtypes = (ctypes.POINTER(_MSG),)
         user32.DispatchMessageW.restype = ctypes.c_ssize_t
+    if hasattr(user32, "RegisterHotKey"):
+        user32.RegisterHotKey.argtypes = (
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+        )
+        user32.RegisterHotKey.restype = ctypes.c_int
+    if hasattr(user32, "UnregisterHotKey"):
+        user32.UnregisterHotKey.argtypes = (ctypes.c_void_p, ctypes.c_int)
+        user32.UnregisterHotKey.restype = ctypes.c_int
     user32.UpdateLayeredWindow.argtypes = (
         ctypes.c_void_p,
         ctypes.c_void_p,
@@ -356,8 +375,9 @@ def render_overlay_to_graphics(
 class Win32OverlayWindow:  # pragma: no cover - Win32 runtime
     """Full-screen click-through Win32 layered window running on a dedicated GUI thread."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, on_panic_clear: Callable[[], Any] | None = None) -> None:
         self._lock = threading.Lock()
+        self._on_panic_clear = on_panic_clear
         self._latest_snapshot: dict[str, Any] = {"strokes": [], "laser": {"active": False}}
         self._hwnd: int = 0
         self._thread: threading.Thread | None = None
@@ -550,6 +570,11 @@ class Win32OverlayWindow:  # pragma: no cover - Win32 runtime
             if msg == WM_APP_RENDER:
                 self._present_frame(int(hwnd), width, height)
                 return 0
+            if msg == WM_HOTKEY and int(wparam) == PANIC_HOTKEY_ID:
+                if self._on_panic_clear is not None:
+                    with contextlib.suppress(Exception):
+                        self._on_panic_clear()
+                return 0
             if msg == WM_CLOSE:
                 user32.DestroyWindow(hwnd)
                 return 0
@@ -610,6 +635,16 @@ class Win32OverlayWindow:  # pragma: no cover - Win32 runtime
 
             with self._lock:
                 self._hwnd = int(hwnd)
+            hotkey_registered = False
+            if hasattr(user32, "RegisterHotKey"):
+                hotkey_registered = bool(
+                    user32.RegisterHotKey(
+                        hwnd,
+                        PANIC_HOTKEY_ID,
+                        MOD_CONTROL | MOD_SHIFT | MOD_ALT,
+                        VK_X,
+                    )
+                )
             self._present_frame(int(hwnd), width, height)
             self._ready.set()
 
@@ -618,6 +653,9 @@ class Win32OverlayWindow:  # pragma: no cover - Win32 runtime
                 user32.TranslateMessage(ctypes.byref(msg))
                 user32.DispatchMessageW(ctypes.byref(msg))
         finally:
+            if hotkey_registered and hwnd and hasattr(user32, "UnregisterHotKey"):
+                with contextlib.suppress(Exception):
+                    user32.UnregisterHotKey(hwnd, PANIC_HOTKEY_ID)
             with self._lock:
                 self._hwnd = 0
             self._release_frame_buffer()
