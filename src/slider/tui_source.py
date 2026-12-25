@@ -60,6 +60,23 @@ class TuiDataSource(Protocol):
     def request_shutdown(self) -> None: ...
 
 
+_FEATURE_NAMES: tuple[str, ...] = (
+    "rehearsal",
+    "handoff",
+    "qa",
+    "qa_mod",
+    "reactions",
+    "paint",
+    "audio",
+    "clipboard",
+    "mdns",
+    "mod_delegate",
+    "privacy_audio",
+    "privacy_dnd",
+    "mute_all",
+)
+
+
 class DirectStateSource:
     """In-process ``TuiDataSource`` wrapping a running ``SliderHTTPServer``."""
 
@@ -172,6 +189,70 @@ class DirectStateSource:
 
     def panic_clear_overlay(self) -> int:
         return self._server.state.panic_clear_overlay()
+
+    def set_feature(self, feature: str, enabled: bool) -> dict[str, Any]:
+        key = feature.strip().lower()
+        st = self._server.state
+        if key == "rehearsal":
+            return st.control_rehearsal("enable" if enabled else "disable")
+        if key == "handoff":
+            return st.set_stage_handoff_enabled(enabled)
+        if key == "qa":
+            return st.set_qa_enabled(enabled)
+        if key == "qa_mod":
+            return st.set_qa_moderation(enabled)
+        if key == "reactions":
+            return st.set_reactions_enabled(enabled)
+        if key == "paint":
+            return {"enabled": st.set_client_paint_enabled(enabled)}
+        if key == "audio":
+            return st.set_remote_audio_enabled(enabled)
+        if key == "clipboard":
+            return {"enabled": st.set_clipboard_enabled(enabled)}
+        if key == "mdns":
+            return st.toggle_mdns(enabled)
+        if key == "mod_delegate":
+            return {"delegated": st.set_moderator_delegation(enabled)}
+        if key == "privacy_audio":
+            return st.set_privacy_guardrails(mute_audio=enabled)
+        if key == "privacy_dnd":
+            return st.set_privacy_guardrails(dnd=enabled)
+        if key == "mute_all":
+            st.set_all_clients_muted(enabled)
+            return {"muted": enabled}
+        raise ValueError(f"Unknown feature {feature!r}.")
+
+    def set_monitor(self, monitor_id: str) -> str:
+        return self._server.state.set_target_monitor(monitor_id)
+
+    def set_client_role(self, ip: str, role: str) -> str:
+        clean_role = role.strip().lower()
+        self._server.state.set_client_role(ip.strip(), clean_role)
+        return f"{ip.strip()} role set to {clean_role}"
+
+    def set_trusted_mac(self, mac: str, trusted: bool, label: str = "") -> str:
+        clean_mac = mac.strip()
+        self._server.state.trust_client(mac=clean_mac, trusted=trusted, label=label)
+        return f"{'Trusted' if trusted else 'Removed trusted'} MAC {clean_mac}"
+
+    def purge_session_now(self) -> dict[str, Any]:
+        return self._server.state.retention.purge_now(reason="tui_manual")
+
+    def export_debug_bundle(self, output_path: str = "") -> Path:
+        from .cli_doctor import create_debug_bundle_bytes
+
+        raw = create_debug_bundle_bytes(
+            live_state=self._server.state,
+            host=self._server.state.config.host,
+            port=self._server.server_address[1],
+        )
+        if output_path.strip():
+            dest = Path(output_path.strip()).expanduser()
+        else:
+            stamp = datetime.now().strftime("%Y-%m-%d-%H%M")
+            dest = Path.cwd() / f"slider-diagnostics-{stamp}.zip"
+        dest.write_bytes(raw)
+        return dest
 
     def export_report(
         self,

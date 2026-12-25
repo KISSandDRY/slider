@@ -54,9 +54,221 @@ _TABS: tuple[_TabSpec, ...] = (
     _TabSpec("info", "1 Info/QR", ("1", "i", "I")),
     _TabSpec("logs", "2 Logs", ("2",)),
     _TabSpec("clients", "3 Clients", ("3", "c", "C")),
+    _TabSpec("controls", "4 Controls", ("4", "s", "S")),
 )
 _TAB_ORDER: tuple[str, ...] = tuple(t.tab_id for t in _TABS)
 _TAB_HOTKEYS: dict[str, str] = {k: spec.tab_id for spec in _TABS for k in spec.keys}
+
+
+@dataclass(frozen=True, slots=True)
+class ControlRowSpec:
+    """Interactive control item rendered in the TUI Controls tab."""
+
+    item_id: str
+    section: str
+    label: str
+    value: str
+    active: bool = False
+    danger: bool = False
+    hint: str = ""
+
+
+def build_control_rows(snap: dict[str, Any]) -> list[ControlRowSpec]:
+    """Build the full Admin-equivalent interactive control list from *snap*."""
+    mode = str(snap.get("mode") or "presentation")
+    policy = str(snap.get("join_policy") or "allow")
+    monitor = str(snap.get("selected_monitor") or "auto")
+    raw_sec = snap.get("security")
+    sec: dict[str, Any] = raw_sec if isinstance(raw_sec, dict) else {}
+    raw_pin = sec.get("pin")
+    pin_info: dict[str, Any] = raw_pin if isinstance(raw_pin, dict) else {}
+    pin_on = bool(pin_info.get("enabled"))
+    pin_val = f"ON ({pin_info.get('pin', '')})" if pin_on else "OFF"
+    rehearsal_on = bool((snap.get("rehearsal") or {}).get("enabled"))
+    handoff_on = bool(snap.get("stage_handoff_enabled"))
+    raw_qa = snap.get("qa")
+    qa_info: dict[str, Any] = raw_qa if isinstance(raw_qa, dict) else {}
+    qa_on = bool(qa_info.get("enabled"))
+    qa_mod = bool(qa_info.get("moderation_required"))
+    reactions_on = bool(snap.get("reactions_enabled") or (snap.get("reactions") or {}).get("enabled"))
+    paint_on = bool(snap.get("client_paint_enabled"))
+    raw_audio = snap.get("remote_audio")
+    audio_info: dict[str, Any] = raw_audio if isinstance(raw_audio, dict) else {}
+    audio_on = bool(audio_info.get("enabled"))
+    audio_avail = bool(audio_info.get("available"))
+    clipboard_on = bool(snap.get("clipboard_enabled"))
+    raw_mdns = snap.get("mdns")
+    mdns_info: dict[str, Any] = raw_mdns if isinstance(raw_mdns, dict) else {}
+    mdns_on = bool(mdns_info.get("active") or snap.get("mdns_active"))
+    mod_del = bool(snap.get("moderator_can_moderate_clients", True))
+    raw_priv = snap.get("privacy_guard")
+    priv: dict[str, Any] = raw_priv if isinstance(raw_priv, dict) else {}
+    priv_audio = bool(priv.get("audio_muted") or priv.get("desktop_audio_muted"))
+    priv_dnd = bool(priv.get("dnd_active") or priv.get("do_not_disturb"))
+    all_muted = bool(snap.get("clients_muted"))
+    locked_ip = str(snap.get("authorized_ip") or "")
+
+    return [
+        ControlRowSpec(
+            "mode", "Session", "Control Mode", mode.upper(), active=True, hint="Enter: cycle"
+        ),
+        ControlRowSpec(
+            "policy",
+            "Session",
+            "New Joiners Policy",
+            policy.upper(),
+            active=(policy != "reject"),
+            hint="Enter: cycle",
+        ),
+        ControlRowSpec(
+            "monitor",
+            "Session",
+            "Display Monitor",
+            monitor,
+            active=(monitor != "auto"),
+            hint="Enter: cycle",
+        ),
+        ControlRowSpec("pin", "Security", "Join PIN Gate", pin_val, active=pin_on, hint="Enter: toggle"),
+        ControlRowSpec(
+            "rotate", "Security", "Rotate Session Token (60s grace)", "RUN", hint="Enter: rotate"
+        ),
+        ControlRowSpec(
+            "rotate_kick",
+            "Security",
+            "Rotate Token & Kick Guests",
+            "RUN",
+            danger=True,
+            hint="Enter: confirm",
+        ),
+        ControlRowSpec("one_use", "Security", "Generate 1-Use QR Invite", "RUN", hint="Enter: create"),
+        ControlRowSpec(
+            "mute_all",
+            "Security",
+            "Mute All Non-Admin Clients",
+            "ON" if all_muted else "OFF",
+            active=all_muted,
+        ),
+        ControlRowSpec(
+            "unlock", "Security", "Release IP Lock", locked_ip or "None", active=bool(locked_ip)
+        ),
+        ControlRowSpec(
+            "qa", "Presentation", "Audience Live Q&A", "ON" if qa_on else "OFF", active=qa_on
+        ),
+        ControlRowSpec(
+            "qa_mod", "Presentation", "Q&A Moderation Queue", "ON" if qa_mod else "OFF", active=qa_mod
+        ),
+        ControlRowSpec(
+            "reactions",
+            "Presentation",
+            "Audience Quick Reactions",
+            "ON" if reactions_on else "OFF",
+            active=reactions_on,
+        ),
+        ControlRowSpec(
+            "paint", "Presentation", "Client Slide Paint", "ON" if paint_on else "OFF", active=paint_on
+        ),
+        ControlRowSpec(
+            "handoff",
+            "Presentation",
+            "Stage Handoff Queue",
+            "ON" if handoff_on else "OFF",
+            active=handoff_on,
+        ),
+        ControlRowSpec(
+            "rehearsal",
+            "Presentation",
+            "Rehearsal Pacing Timer",
+            "ON" if rehearsal_on else "OFF",
+            active=rehearsal_on,
+        ),
+        ControlRowSpec("clear_ink", "Presentation", "Clear All Paints & Overlay", "RUN", danger=True),
+        ControlRowSpec(
+            "audio",
+            "Remote & Host",
+            "Remote Host Audio Stream",
+            ("ON" if audio_on else "OFF") if audio_avail else "UNAVAILABLE",
+            active=audio_on,
+        ),
+        ControlRowSpec(
+            "clipboard",
+            "Remote & Host",
+            "Admin Clipboard Sync",
+            "ON" if clipboard_on else "OFF",
+            active=clipboard_on,
+        ),
+        ControlRowSpec(
+            "mdns", "Remote & Host", "mDNS (slider.local)", "ON" if mdns_on else "OFF", active=mdns_on
+        ),
+        ControlRowSpec(
+            "mod_delegate",
+            "Remote & Host",
+            "Moderator Client Actions",
+            "ON" if mod_del else "OFF",
+            active=mod_del,
+        ),
+        ControlRowSpec(
+            "privacy_audio",
+            "Remote & Host",
+            "Privacy: Mute Host Audio",
+            "ON" if priv_audio else "OFF",
+            active=priv_audio,
+        ),
+        ControlRowSpec(
+            "privacy_dnd",
+            "Remote & Host",
+            "Privacy: Do Not Disturb",
+            "ON" if priv_dnd else "OFF",
+            active=priv_dnd,
+        ),
+        ControlRowSpec("export_md", "Reports & Maintenance", "Export Session Report (Markdown)", "RUN"),
+        ControlRowSpec(
+            "debug_bundle", "Reports & Maintenance", "Export Sanitized Debug Bundle (ZIP)", "RUN"
+        ),
+        ControlRowSpec("purge", "Reports & Maintenance", "Purge Session Data Now", "RUN", danger=True),
+    ]
+
+
+def render_controls_view(
+    *,
+    width: int,
+    body_height: int,
+    snap: dict[str, Any],
+    selected_idx: int,
+    unicode_box: bool,
+) -> tuple[list[str], int]:
+    """Render the interactive 4 Controls (Host Admin) tab."""
+    rows = build_control_rows(snap)
+    clamped = max(0, min(selected_idx, len(rows) - 1))
+    header = _clip_line(
+        f"{_BOLD}Host Controls (Admin Parity){_RESET}  "
+        f"{_DIM}| j/k/Up/Down Select | Enter/Space Toggle/Run | :help Commands{_RESET}",
+        width,
+    )
+    h_line = "─" if unicode_box else "-"
+    sep = _DIM + (h_line * min(width, 96)) + _RESET
+    list_rows = max(1, body_height - 2)
+    start_idx = max(0, clamped - list_rows + 1)
+    end_idx = min(len(rows), start_idx + list_rows)
+    out = [header, sep]
+    for idx in range(start_idx, end_idx):
+        item = rows[idx]
+        is_sel = idx == clamped
+        prefix = ">" if is_sel else " "
+        sec_tag = f"[{item.section[:12]:12s}]"
+        if item.danger:
+            val_col = f"{_RED}{item.value}{_RESET}"
+        elif item.active:
+            val_col = f"{_GREEN}{item.value}{_RESET}"
+        else:
+            val_col = f"{_DIM}{item.value}{_RESET}"
+        hint_txt = f"  {_DIM}{item.hint}{_RESET}" if item.hint else ""
+        if is_sel:
+            line = f"{_BG_ROW_SEL}{_BOLD}{prefix} {sec_tag} {item.label:34s} {item.value:14s}{_RESET}{hint_txt}"
+        else:
+            line = f"{prefix} {_CYAN}{sec_tag}{_RESET} {item.label:34s} {val_col}{hint_txt}"
+        out.append(_clip_line(line, width))
+    return out, clamped
+
 
 _LEVEL_COLORS: dict[str, str] = {
     "DEBUG": _DIM,
@@ -75,14 +287,17 @@ def overlay_help_dialog(
 ) -> list[str]:
     """Render a structured multi-line command & shortcut help box over *body_lines*."""
     help_rows = [
-        f"{_BOLD}Navigation:{_RESET}  [1..3] Tabs   [h/l <-/->] Switch Tab   [j/k ↑/↓] Scroll   [g/G] Top/Live",
+        f"{_BOLD}Navigation:{_RESET}  [1..4] Tabs   [h/l <-/->] Switch Tab   [j/k ↑/↓] Scroll/Select   [g/G] Top/End",
         f"{_BOLD}Logs Tab:{_RESET}    [w] Toggle Wrap (keeps position)   [/] Search   [f] Level   [[] / []] Pan   [x] Clear",
+        f"{_BOLD}Clients Tab:{_RESET} [m] Mute/Unmute   [x] Ban/Unban   [r] Cycle Role   [t] Trust/Untrust MAC",
+        f"{_BOLD}Controls:{_RESET}    [4 / s] Full Host Admin Panel — [Enter/Space] Toggle or Run any setting",
         f"{_BOLD}Info / QR:{_RESET}   [r] Cycle QR Role   [p] Toggle PIN   [o] Remote   [a] Admin   [u] Copy URL",
         f"{_BOLD}Commands:{_RESET}    :qr [session|presenter|moderator|viewer|once]   :pin   :rotate [kick]",
         "             :mode <presentation|remote|media|navigation|simple>   :policy <allow|viewer|muted|reject>",
-        "             :mute/unmute <ip|all>   :ban/unban <ip>   :unlock   :clear-ink",
-        "             :export [md|json|csv] [combined|qa|rehearsal|moderation] [path] [--raw]",
-        "             :wrap | :nowrap   :filter <text>   :clear   :quit",
+        "             :qa|:qa-mod|:reactions|:paint|:handoff|:rehearsal|:audio|:clipboard|:mdns [on|off]",
+        "             :privacy <audio|dnd> [on|off]   :monitor <id>   :role <ip> <role>   :trust/:untrust <mac>",
+        "             :mute/unmute <ip|all>   :ban/unban <ip>   :unlock   :clear-ink   :purge   :debug-bundle",
+        "             :export [md|json|csv] [combined|qa|rehearsal|moderation] [path] [--raw]   :quit",
         "",
         f"{_BG_TAB} Press [Esc], [Enter], [q], or [?] to close help {_RESET}",
     ]
@@ -265,10 +480,10 @@ def render_info_view(
         quit_key = "d/q" if source.supports_detach else "q"
         quit_lbl = "Detach" if source.supports_detach else "Quit"
         action_rows = [
-            f"{_BOLD}[<-/-> h/l]{_RESET} Switch Tabs  {_BOLD}[1..3]{_RESET} Jump Tab",
-            f"{_BOLD}[r]{_RESET} Switch QR Role     {_BOLD}[p]{_RESET} Toggle PIN",
-            f"{_BOLD}[o]{_RESET} Open Remote        {_BOLD}[a]{_RESET} Open Admin",
-            f"{_BOLD}[u]{_RESET} Copy URL           {_BOLD}[{quit_key}]{_RESET} {quit_lbl}",
+            f"{_BOLD}[<-/-> h/l]{_RESET} Switch Tabs  {_BOLD}[1..4]{_RESET} Jump Tab",
+            f"{_BOLD}[4/s]{_RESET} Host Controls    {_BOLD}[r]{_RESET} Switch QR Role",
+            f"{_BOLD}[p]{_RESET} Toggle PIN         {_BOLD}[o]{_RESET} Open Remote",
+            f"{_BOLD}[a]{_RESET} Open Admin         {_BOLD}[u]{_RESET} Copy URL  {_BOLD}[{quit_key}]{_RESET} {quit_lbl}",
         ]
         if len(right_card) >= len(left_card) + len(action_rows) + 3:
             left_card.append("")
@@ -417,7 +632,7 @@ def render_clients_view(
     header = _clip_line(
         f"{_BOLD}Clients ({len(clients)}){_RESET}  "
         f"{_YELLOW}muted:{muted_n}{_RESET}  {_RED}banned:{banned_n}{_RESET}  "
-        f"{_DIM}| j/k/Up/Down Select | m Mute | x Ban{_RESET}",
+        f"{_DIM}| j/k Select | m Mute | x Ban | r Role | t Trust{_RESET}",
         width,
     )
     if not clients:
@@ -505,12 +720,17 @@ def render_footer_prompt(
         )
     elif view == "clients":
         hints = (
-            f"[h/l <-/->] Tabs | [j/k] Select | [g/G] Top/End | [m] Mute | [x] Ban | "
+            f"[h/l <-/->] Tabs | [j/k] Select | [m] Mute | [x] Ban | [r] Role | [t] Trust | "
+            f"[:] Cmd{detach_hint}"
+        )
+    elif view == "controls":
+        hints = (
+            f"[h/l <-/->] Tabs | [j/k] Select | [Enter/Space] Toggle/Run | [?] Help | "
             f"[:] Cmd{detach_hint}"
         )
     else:
         hints = (
-            f"[h/l <-/->] Tabs | [1-3] Jump | [o] Open | [a] Admin | [u] Copy URL | "
-            f"[:] Cmd | [/] Logs{detach_hint}"
+            f"[h/l <-/->] Tabs | [1-4] Jump | [o] Open | [a] Admin | [u] Copy URL | "
+            f"[:] Cmd | [?] Help{detach_hint}"
         )
     return _clip_line(f"{_DIM}{hints}{_RESET}", draw_w)

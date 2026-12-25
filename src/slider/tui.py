@@ -37,11 +37,13 @@ from .tui_views import (
     _TAB_ORDER,
     _TABS,
     _ConfirmPrompt,
+    build_control_rows,
     build_logs_header,
     format_log_entry,
     overlay_confirm_dialog,
     overlay_help_dialog,
     render_clients_view,
+    render_controls_view,
     render_footer_prompt,
     render_info_view,
 )
@@ -93,6 +95,8 @@ class SliderTUI:
         self._pending_wrap_anchor_seq: int = 0
         self.show_help_overlay: bool = False
         self.selected_client_idx = 0
+        self.selected_control_idx = 0
+        self._last_snapshot: dict[str, Any] = {}
         self.command_active = False
         self.search_active = False
         self.pending_confirm: _ConfirmPrompt | None = None
@@ -228,6 +232,9 @@ class SliderTUI:
         if cmd in ("clients", "devices"):
             self.view = "clients"
             return "Showing Clients view."
+        if cmd in ("controls", "control", "settings"):
+            self.view = "controls"
+            return "Showing Host Controls view."
         if cmd in ("wrap", "nowrap"):
             next_wrap = cmd == "wrap"
             if next_wrap != self.log_wrap:
@@ -280,12 +287,90 @@ class SliderTUI:
                 if kick
                 else f"Token rotated ({res.get('grace_seconds', 60)}s grace)."
             )
+        if cmd in ("debug-bundle", "bundle"):
+            bundler = getattr(self.source, "export_debug_bundle", None)
+            if not callable(bundler):
+                return "Debug bundle export unavailable."
+            dest = bundler(output_path=args[0] if args else "")
+            return f"Exported debug bundle to {dest}"
+        if cmd == "purge":
+            purger = getattr(self.source, "purge_session_now", None)
+            if not callable(purger):
+                return "Session purge unavailable."
+            purger()
+            return "Purged session Q&A, annotations, and logs."
+        return None
+
+    def _parse_bool_toggle(self, feature: str, args: list[str]) -> bool:
+        if args:
+            tok = args[0].strip().lower()
+            if tok in ("on", "true", "1", "yes", "enable"):
+                return True
+            if tok in ("off", "false", "0", "no", "disable"):
+                return False
+        snap = self.source.get_snapshot()
+        rows = {r.item_id: r.active for r in build_control_rows(snap)}
+        return not bool(rows.get(feature, False))
+
+    def _dispatch_feature_command(self, cmd: str, args: list[str]) -> str | None:
+        alias_map = {
+            "qa": "qa",
+            "qa-mod": "qa_mod",
+            "qa_mod": "qa_mod",
+            "reactions": "reactions",
+            "paint": "paint",
+            "handoff": "handoff",
+            "rehearsal": "rehearsal",
+            "audio": "audio",
+            "clipboard": "clipboard",
+            "mdns": "mdns",
+            "mod-delegate": "mod_delegate",
+        }
+        if cmd == "privacy":
+            if not args or args[0].lower() not in ("audio", "dnd"):
+                return "Usage: privacy <audio|dnd> [on|off]"
+            feat = "privacy_audio" if args[0].lower() == "audio" else "privacy_dnd"
+            setter = getattr(self.source, "set_feature", None)
+            if not callable(setter):
+                return "Privacy controls unavailable."
+            val = self._parse_bool_toggle(feat, args[1:])
+            setter(feat, val)
+            return f"Privacy {args[0].lower()}: {'ON' if val else 'OFF'}."
+        if cmd in alias_map:
+            feat = alias_map[cmd]
+            setter = getattr(self.source, "set_feature", None)
+            if not callable(setter):
+                return f"Feature toggle '{feat}' unavailable."
+            val = self._parse_bool_toggle(feat, args)
+            setter(feat, val)
+            return f"{cmd}: {'ON' if val else 'OFF'}."
+        if cmd == "monitor":
+            mon_fn = getattr(self.source, "set_monitor", None)
+            if not callable(mon_fn):
+                return "Monitor selection unavailable."
+            if not args:
+                return "Usage: monitor <auto|monitor_id>"
+            return f"Display monitor set to {mon_fn(args[0])}."
+        if cmd == "role":
+            role_fn = getattr(self.source, "set_client_role", None)
+            if not callable(role_fn) or len(args) < 2:
+                return "Usage: role <ip> <presenter|moderator|viewer>"
+            return str(role_fn(args[0], args[1]))
+        if cmd in ("trust", "untrust"):
+            trust_fn = getattr(self.source, "set_trusted_mac", None)
+            if not callable(trust_fn) or not args:
+                return f"Usage: {cmd} <mac> [label]"
+            label = " ".join(args[1:]) if len(args) > 1 else ""
+            return str(trust_fn(args[0], cmd == "trust", label))
         return None
 
     def _dispatch_control_command(self, cmd: str, args: list[str]) -> str | None:
         sec_res = self._dispatch_security_command(cmd, args)
         if sec_res is not None:
             return sec_res
+        feat_res = self._dispatch_feature_command(cmd, args)
+        if feat_res is not None:
+            return feat_res
         if cmd == "status":
             snap = self.source.get_snapshot()
             clients = [c for c in snap.get("clients", []) if c.get("online") and c.get("role") != "host"]
@@ -452,6 +537,13 @@ class SliderTUI:
                 confirm_label="Release lock",
                 action=lambda: self.execute_command("unlock"),
             )
+        if cmd == "purge":
+            return self._ask_confirm(
+                title="Confirm Purge Session Data",
+                message="Immediately wipe Q&A, annotations, and server logs from this session?",
+                confirm_label="Purge now",
+                action=lambda: self.execute_command("purge"),
+            )
         return False
 
     def _handle_confirm_key(self, key: str) -> bool:
@@ -597,6 +689,111 @@ class SliderTUI:
                 )
             self.set_toast(self.execute_command(f"unban {shlex.quote(ip)}"))
             return True
+        if key in ("r", "R") and selected_client.get("role") not in ("admin", "host"):
+            roles = ("presenter", "moderator", "viewer")
+            cur_role = str(selected_client.get("role") or "presenter").lower()
+            next_role = (
+                roles[(roles.index(cur_role) + 1) % len(roles)] if cur_role in roles else "presenter"
+            )
+            self.set_toast(self.execute_command(f"role {shlex.quote(ip)} {next_role}"))
+            return True
+        if key in ("t", "T") and selected_client.get("mac"):
+            mac = str(selected_client["mac"])
+            cmd_name = "untrust" if selected_client.get("trusted") else "trust"
+            self.set_toast(self.execute_command(f"{cmd_name} {shlex.quote(mac)}"))
+            return True
+        return False
+
+    def _activate_control_item(self, item_id: str, snap: dict[str, Any]) -> bool:
+        if item_id == "mode":
+            modes = list(
+                snap.get("available_modes")
+                or ["presentation", "remote", "media", "navigation", "simple"]
+            )
+            cur = str(snap.get("mode") or "presentation")
+            nxt = modes[(modes.index(cur) + 1) % len(modes)] if cur in modes else modes[0]
+            self.set_toast(self.execute_command(f"mode {nxt}"))
+            return True
+        if item_id == "policy":
+            policies = ("allow", "viewer", "muted", "reject")
+            cur = str(snap.get("join_policy") or "allow")
+            nxt = policies[(policies.index(cur) + 1) % len(policies)] if cur in policies else "allow"
+            self.set_toast(self.execute_command(f"policy {nxt}"))
+            return True
+        if item_id == "monitor":
+            mons = [
+                str(m.get("id"))
+                for m in (snap.get("monitors") or [])
+                if isinstance(m, dict) and m.get("id")
+            ]
+            if not mons:
+                mons = ["auto"]
+            cur = str(snap.get("selected_monitor") or "auto")
+            nxt = mons[(mons.index(cur) + 1) % len(mons)] if cur in mons else mons[0]
+            self.set_toast(self.execute_command(f"monitor {shlex.quote(nxt)}"))
+            return True
+        if item_id == "pin":
+            self.set_toast(self.execute_command("pin"))
+            return True
+        if item_id == "rotate":
+            self.set_toast(self.execute_command("rotate"))
+            return True
+        if item_id == "rotate_kick":
+            return self._ask_confirm(
+                title="Confirm Rotate & Kick",
+                message="Rotate the session token immediately and disconnect existing guests?",
+                confirm_label="Rotate & Kick",
+                action=lambda: self.execute_command("rotate kick"),
+            )
+        if item_id == "one_use":
+            self.set_toast(self.execute_command("qr once"))
+            return True
+        if item_id == "unlock":
+            return self._queue_destructive_confirm("unlock", [])
+        if item_id == "clear_ink":
+            return self._ask_confirm(
+                title="Confirm Clear Paints",
+                message="Clear all slide drawings and native screen overlay ink?",
+                confirm_label="Clear all",
+                action=lambda: self.execute_command("clear-ink"),
+            )
+        if item_id == "export_md":
+            self.set_toast(self.execute_command("export md combined"))
+            return True
+        if item_id == "debug_bundle":
+            self.set_toast(self.execute_command("debug-bundle"))
+            return True
+        if item_id == "purge":
+            return self._queue_destructive_confirm("purge", [])
+        setter = getattr(self.source, "set_feature", None)
+        if callable(setter):
+            rows = {r.item_id: r.active for r in build_control_rows(snap)}
+            next_val = not bool(rows.get(item_id, False))
+            setter(item_id, next_val)
+            self.set_toast(f"{item_id.replace('_', ' ').title()}: {'ON' if next_val else 'OFF'}")
+            return True
+        return False
+
+    def _handle_controls_key(self, key: str) -> bool:
+        snap = self._last_snapshot or self.source.get_snapshot()
+        rows = build_control_rows(snap)
+        if not rows:
+            return False
+        if key in ("UP", "k"):
+            self.selected_control_idx = max(0, self.selected_control_idx - 1)
+            return True
+        if key in ("DOWN", "j"):
+            self.selected_control_idx = min(len(rows) - 1, self.selected_control_idx + 1)
+            return True
+        if key in ("HOME", "g"):
+            self.selected_control_idx = 0
+            return True
+        if key in ("END", "G"):
+            self.selected_control_idx = len(rows) - 1
+            return True
+        if key in ("ENTER", " "):
+            clamped = max(0, min(self.selected_control_idx, len(rows) - 1))
+            return self._activate_control_item(rows[clamped].item_id, snap)
         return False
 
     def _handle_info_key(self, key: str) -> bool:
@@ -686,6 +883,8 @@ class SliderTUI:
             return self._handle_clients_key(
                 key, clients_count=clients_count, selected_client=selected_client
             )
+        if self.view == "controls":
+            return self._handle_controls_key(key)
         return False
 
     def count_entry_rows(self, entries: list[dict[str, Any]]) -> int:
@@ -804,13 +1003,19 @@ class SliderTUI:
         )
 
         remote_clients = [c for c in clients if c.get("role") != "host"]
+        self._last_snapshot = snap
         log_count = snap.get("log_count", len(logs))
         tab_labels = {
-            "info": "1 Info/QR",
-            "logs": f"2 Logs ({log_count})" if not self.log_query else f"2 Logs ({log_count}|/)",
-            "clients": f"3 Clients ({len(remote_clients)})",
+            "info": "1 Info" if draw_w < 84 else "1 Info/QR",
+            "logs": f"2 Logs({log_count})"
+            if draw_w < 84
+            else (f"2 Logs ({log_count})" if not self.log_query else f"2 Logs ({log_count}|/)"),
+            "clients": f"3 Clients({len(remote_clients)})"
+            if draw_w < 84
+            else f"3 Clients ({len(remote_clients)})",
+            "controls": "4 Ctrl" if draw_w < 84 else "4 Controls",
         }
-        tabs_left = "  ".join(
+        tabs_left = " ".join(
             (
                 f"{_BG_ACCENT}{_BOLD} {tab_labels[spec.tab_id]} {_RESET}"
                 if self.view == spec.tab_id
@@ -843,6 +1048,14 @@ class SliderTUI:
             )
         elif self.view == "logs":
             body_lines = self._render_logs_view(draw_w, body_height, logs)
+        elif self.view == "controls":
+            body_lines, self.selected_control_idx = render_controls_view(
+                width=draw_w,
+                body_height=body_height,
+                snap=snap,
+                selected_idx=self.selected_control_idx,
+                unicode_box=self._unicode,
+            )
         else:
             body_lines, self.selected_client_idx = render_clients_view(
                 width=draw_w,

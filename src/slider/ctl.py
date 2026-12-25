@@ -210,10 +210,141 @@ class LoopbackControlClient:
         self._request_json("POST", "api/admin/clients/ban", body={"ip": cleaned, "banned": banned})
         return f"{cleaned} {'banned' if banned else 'unbanned'}"
 
+    def _request_bytes(self, method: str, subpath: str) -> bytes:
+        path = f"/{self.session.token}/{subpath.lstrip('/')}"
+        headers = {"X-Slider-Ctl": self.session.ctl_secret}
+        conn = self._open_connection()
+        try:
+            conn.request(method, path, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+        except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
+            raise ControlError(f"Could not reach running Slider server: {exc}") from exc
+        finally:
+            with contextlib.suppress(Exception):
+                conn.close()
+        if resp.status >= 400:
+            raise ControlError(f"HTTP {resp.status}")
+        return raw
+
     def release_ip_lock(self) -> str | None:
         data = self._request_json("POST", "api/admin/ip-lock/release", body={})
         rel = data.get("released")
         return str(rel) if rel else None
+
+    def create_one_use_invite(self, *, role: str = "presenter") -> str:
+        data = self._request_json(
+            "POST",
+            "api/admin/invites",
+            body={
+                "ttl_seconds": 120.0,
+                "max_uses": 1,
+                "role": role,
+                "view": "qa" if role == "viewer" else "presenter",
+            },
+        )
+        return str(data.get("url") or "")
+
+    def toggle_join_pin(self) -> dict[str, Any]:
+        snap = self.get_state()
+        raw_sec = snap.get("security")
+        sec: dict[str, Any] = raw_sec if isinstance(raw_sec, dict) else {}
+        raw_pin = sec.get("pin")
+        pin_info: dict[str, Any] = raw_pin if isinstance(raw_pin, dict) else {}
+        currently = bool(pin_info.get("enabled"))
+        data = self._request_json("POST", "api/admin/security/pin", body={"enabled": not currently})
+        pin_out = data.get("pin")
+        return pin_out if isinstance(pin_out, dict) else {"enabled": not currently}
+
+    def rotate_token(self, *, kick_guests: bool = False) -> dict[str, Any]:
+        data = self._request_json(
+            "POST",
+            "api/admin/security/rotate-token",
+            body={"grace_seconds": 0.0 if kick_guests else 60.0, "kick_guests": kick_guests},
+        )
+        new_tok = str(data.get("new_token") or data.get("token") or "")
+        if new_tok:
+            self.session.token = new_tok
+            if data.get("invite_url"):
+                self.session.invite_url = str(data["invite_url"])
+        return data
+
+    def panic_clear_overlay(self) -> int:
+        data = self._request_json("POST", "api/admin/annotations/clear-all", body={})
+        return int(data.get("cleared", 0))
+
+    def set_feature(self, feature: str, enabled: bool) -> dict[str, Any]:
+        routes: dict[str, tuple[str, dict[str, Any]]] = {
+            "rehearsal": ("api/admin/rehearsal", {"action": "enable" if enabled else "disable"}),
+            "handoff": ("api/admin/handoff/toggle", {"enabled": enabled}),
+            "qa": ("api/admin/qa/toggle", {"enabled": enabled}),
+            "qa_mod": ("api/admin/qa/moderation", {"enabled": enabled}),
+            "reactions": ("api/admin/reactions/toggle", {"enabled": enabled}),
+            "paint": ("api/admin/paint/toggle", {"enabled": enabled}),
+            "audio": ("api/admin/audio/toggle", {"enabled": enabled}),
+            "clipboard": ("api/admin/clipboard/toggle", {"enabled": enabled}),
+            "mdns": ("api/admin/mdns/toggle", {"enabled": enabled}),
+            "mod_delegate": ("api/admin/clients/moderator-delegation", {"enabled": enabled}),
+            "privacy_audio": ("api/admin/privacy", {"mute_audio": enabled}),
+            "privacy_dnd": ("api/admin/privacy", {"dnd": enabled}),
+            "mute_all": ("api/admin/clients/mute-all", {"muted": enabled}),
+        }
+        spec = routes.get(feature.strip().lower())
+        if spec is None:
+            raise ValueError(f"Unknown feature {feature!r}.")
+        return self._request_json("POST", spec[0], body=spec[1])
+
+    def set_monitor(self, monitor_id: str) -> str:
+        data = self._request_json("POST", "api/monitor", body={"monitor": monitor_id})
+        return str(data.get("monitor", monitor_id))
+
+    def set_client_role(self, ip: str, role: str) -> str:
+        clean_role = role.strip().lower()
+        self._request_json("POST", "api/admin/clients/role", body={"ip": ip.strip(), "role": clean_role})
+        return f"{ip.strip()} role set to {clean_role}"
+
+    def set_trusted_mac(self, mac: str, trusted: bool, label: str = "") -> str:
+        clean_mac = mac.strip()
+        self._request_json(
+            "POST",
+            "api/admin/trust",
+            body={"mac": clean_mac, "trusted": trusted, "label": label},
+        )
+        return f"{'Trusted' if trusted else 'Removed trusted'} MAC {clean_mac}"
+
+    def purge_session_now(self) -> dict[str, Any]:
+        data = self._request_json("POST", "api/admin/retention/purge", body={})
+        res = data.get("purge_result")
+        return res if isinstance(res, dict) else data
+
+    def export_report(
+        self,
+        *,
+        fmt: str = "md",
+        scope: str = "combined",
+        redact_pii: bool = True,
+        output_path: str = "",
+    ) -> Path:
+        params = urlencode({"format": fmt, "scope": scope, "redact": "1" if redact_pii else "0"})
+        raw = self._request_bytes("GET", f"api/admin/reports/export?{params}")
+        if output_path.strip():
+            dest = Path(output_path.strip()).expanduser()
+        else:
+            stamp = time.strftime("%Y-%m-%d-%H%M")
+            suffix = f"-{scope}" if scope != "combined" else ""
+            dest = Path.cwd() / f"slider-report{suffix}-{stamp}.{fmt}"
+        dest.write_bytes(raw)
+        return dest
+
+    def export_debug_bundle(self, output_path: str = "") -> Path:
+        raw = self._request_bytes("GET", "api/admin/debug-bundle")
+        if output_path.strip():
+            dest = Path(output_path.strip()).expanduser()
+        else:
+            stamp = time.strftime("%Y-%m-%d-%H%M")
+            dest = Path.cwd() / f"slider-diagnostics-{stamp}.zip"
+        dest.write_bytes(raw)
+        return dest
 
     def shutdown(self) -> None:
         self._request_json("POST", "api/admin/shutdown", body={})
@@ -294,6 +425,48 @@ class HttpDaemonSource:
 
     def release_ip_lock(self) -> str | None:
         return self.client.release_ip_lock()
+
+    def create_one_use_invite(self, *, role: str = "presenter") -> str:
+        return self.client.create_one_use_invite(role=role)
+
+    def toggle_join_pin(self) -> dict[str, Any]:
+        return self.client.toggle_join_pin()
+
+    def rotate_token(self, *, kick_guests: bool = False) -> dict[str, Any]:
+        return self.client.rotate_token(kick_guests=kick_guests)
+
+    def panic_clear_overlay(self) -> int:
+        return self.client.panic_clear_overlay()
+
+    def set_feature(self, feature: str, enabled: bool) -> dict[str, Any]:
+        return self.client.set_feature(feature, enabled)
+
+    def set_monitor(self, monitor_id: str) -> str:
+        return self.client.set_monitor(monitor_id)
+
+    def set_client_role(self, ip: str, role: str) -> str:
+        return self.client.set_client_role(ip, role)
+
+    def set_trusted_mac(self, mac: str, trusted: bool, label: str = "") -> str:
+        return self.client.set_trusted_mac(mac, trusted, label=label)
+
+    def purge_session_now(self) -> dict[str, Any]:
+        return self.client.purge_session_now()
+
+    def export_report(
+        self,
+        *,
+        fmt: str = "md",
+        scope: str = "combined",
+        redact_pii: bool = True,
+        output_path: str = "",
+    ) -> Path:
+        return self.client.export_report(
+            fmt=fmt, scope=scope, redact_pii=redact_pii, output_path=output_path
+        )
+
+    def export_debug_bundle(self, output_path: str = "") -> Path:
+        return self.client.export_debug_bundle(output_path=output_path)
 
     def request_shutdown(self) -> None:
         self.client.shutdown()
