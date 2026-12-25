@@ -63,9 +63,11 @@ STATIC_MIME_TYPES: dict[str, str] = {
     "admin.css": "text/css; charset=utf-8",
     "app.js": "application/javascript; charset=utf-8",
     "dom_utils.js": "application/javascript; charset=utf-8",
+    "search_utils.js": "application/javascript; charset=utf-8",
     "i18n.js": "application/javascript; charset=utf-8",
     "stage_ui.js": "application/javascript; charset=utf-8",
     "fullscreen.js": "application/javascript; charset=utf-8",
+    "minimap.js": "application/javascript; charset=utf-8",
     "remote_pad.js": "application/javascript; charset=utf-8",
     "presenter.js": "application/javascript; charset=utf-8",
     "presenter_stage.js": "application/javascript; charset=utf-8",
@@ -242,6 +244,11 @@ class SliderHTTPServer(ThreadingHTTPServer):
             return
         logger.debug("Unhandled socket error from %s", client_address, exc_info=True)
 
+    def close_socket_only(self) -> None:
+        """Close the listening socket and active client connections without closing shared ServerState."""
+        self.close_active_connections()
+        super().server_close()
+
     def server_close(self) -> None:
         if getattr(self, "_bound", True):
             self.state.close()
@@ -327,7 +334,20 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 mask_token_in_text(raw_path, self.server.state.config.token)
             )
             logger.warning("Rejected unauthorized %s %s from %s", self.command, safe_path, client_ip)
-            self._send_forbidden(send_body=send_body)
+            if len(segments) >= 2 and segments[1] == "api":
+                code, msg = self.server.state.diagnose_rejection_reason(
+                    segments[0],
+                    client_ip,
+                    cookie_header=cookie_hdr,
+                    role_invite_code=role_invite_code,
+                )
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"ok": False, "error_code": code, "error": msg},
+                    send_body=send_body,
+                )
+            else:
+                self._send_forbidden(send_body=send_body)
             return None
         if tok_status == "grace" and grace_rem > 0:
             self._token_grace_remaining = grace_rem
@@ -677,6 +697,20 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_misc_api_get(self, subpath: list[str], query: str, *, send_body: bool) -> bool:
         if subpath == ["api", "ping"]:
+            client_ip = self.client_address[0]
+            allowed, retry_after = self.server.state.allow_ping_probe(client_ip)
+            if not allowed:
+                self._send_json(
+                    HTTPStatus.TOO_MANY_REQUESTS,
+                    {
+                        "ok": False,
+                        "error": f"Connection test rate limited. Try again in {retry_after}s.",
+                        "retry_after_s": retry_after,
+                    },
+                    send_body=send_body,
+                    extra_headers={"Retry-After": str(retry_after)},
+                )
+                return True
             qs = parse_qs(query)
             pad_bytes = 0
             raw_pad = qs.get("bytes", ["0"])[0]
@@ -800,10 +834,19 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         payload["client_muted"] = self.server.state.is_client_muted(client_ip, cookie_hdr)
         payload["can_paint"] = self.server.state.can_client_paint(client_ip, cookie_hdr)
         payload["client_paint_enabled"] = self.server.state.client_paint_enabled
+        payload["client_paint_blocked"] = self.server.state.access.is_client_paint_blocked(
+            self.client_address[0], self.headers.get("Cookie", "")
+        )
+        payload["lock_ip"] = bool(self.server.state.config.lock_ip)
+        payload["single_client_mode"] = bool(self.server.state.config.lock_ip)
         payload["clipboard_enabled"] = self.server.state.clipboard_enabled
         payload["reactions_enabled"] = self.server.state.reactions.enabled
         payload["stage_handoff_enabled"] = self.server.state.stage_handoff.enabled
         payload["remote_audio"] = self.server.state.audio_streamer.status_dict()
+        payload["keyboard_shortcuts"] = [
+            {"label": item["label"], "keys": list(item["keys"])}
+            for item in self.server.state.config.keyboard_shortcuts
+        ]
         self._send_json(HTTPStatus.OK, payload, send_body=send_body)
 
     def _handle_preview_get(self, query: str, *, send_body: bool) -> None:
@@ -1035,7 +1078,9 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             if invited_role is None:
                 self._send_forbidden(send_body=send_body)
                 return
-            dest_suffix = "qa" if invited_role == "viewer" else ""
+            dest_suffix = (
+                "admin" if invited_role == "admin" else ("qa" if invited_role == "viewer" else "")
+            )
             pin_ok = self.server.state.is_pin_verified(
                 self.client_address[0],
                 self.headers.get("Cookie", ""),
@@ -1107,6 +1152,38 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self.server.state.scroll_mouse(dy, dx, client_ip=client_ip, user_agent=user_agent)
         self._send_json(HTTPStatus.OK, {"ok": True})
 
+    def _handle_mouse_abs_post(
+        self, endpoint: str, body: dict[str, Any], client_ip: str, user_agent: str
+    ) -> None:
+        rx, ry = body.get("x"), body.get("y")
+        if (
+            isinstance(rx, bool)
+            or isinstance(ry, bool)
+            or not isinstance(rx, int | float)
+            or not isinstance(ry, int | float)
+            or not math.isfinite(float(rx))
+            or not math.isfinite(float(ry))
+        ):
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "error": "'x' and 'y' must be finite numbers in [0, 1]"},
+            )
+            return
+        if endpoint == "move_abs":
+            self.server.state.move_mouse_abs(
+                float(rx), float(ry), client_ip=client_ip, user_agent=user_agent
+            )
+            if body.get("fast") is True:
+                self._send_no_content()
+                return
+            self._send_json(HTTPStatus.OK, {"ok": True})
+            return
+        button = str(body.get("button", "left"))
+        self.server.state.tap_click_mouse(
+            float(rx), float(ry), button, client_ip=client_ip, user_agent=user_agent
+        )
+        self._send_json(HTTPStatus.OK, {"ok": True, "button": button})
+
     def _handle_mouse_post(self, endpoint: str, client_ip: str, user_agent: str) -> None:
         body = self._read_json_body()
         if body is None:
@@ -1133,6 +1210,10 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 else:
                     self.server.state.move_mouse(dx, dy, client_ip=client_ip, user_agent=user_agent)
                 self._send_json(HTTPStatus.OK, {"ok": True})
+                return
+
+            if endpoint in ("move_abs", "tap_click"):
+                self._handle_mouse_abs_post(endpoint, body, client_ip, user_agent)
                 return
 
             if endpoint in ("click", "down", "up"):

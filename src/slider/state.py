@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import contextlib
 from dataclasses import dataclass, field
 import gzip
 import hashlib
@@ -97,9 +98,11 @@ WEB_ASSET_FILES: tuple[str, ...] = (
     "admin.css",
     "app.js",
     "dom_utils.js",
+    "search_utils.js",
     "i18n.js",
     "stage_ui.js",
     "fullscreen.js",
+    "minimap.js",
     "remote_pad.js",
     "presenter.js",
     "presenter_stage.js",
@@ -187,6 +190,7 @@ class ServerState:
     tls_sha256: str = ""
     ctl_secret: str = ""
     on_shutdown_requested: Callable[[], None] | None = None
+    on_hot_reload_requested: Callable[[dict[str, Any]], dict[str, Any]] | None = None
     _initial_authorized_ip: str | None = field(default=None, repr=False)
     started_at: float = field(default_factory=time.time)
     boot_epoch: int = field(default_factory=lambda: int(time.time() * 1000))
@@ -205,6 +209,15 @@ class ServerState:
     client_paint_enabled: bool = field(default=False, init=False)
     clipboard_enabled: bool = field(default=False, init=False)
     selected_monitor: str = field(default="auto", init=False)
+    preview_quality_mode: str = field(default="auto", init=False)
+    preview_quality: int = field(default=78, init=False)
+    _ping_lock: threading.Lock = field(default_factory=threading.Lock, init=False)
+    _ping_hits: dict[str, list[float]] = field(default_factory=dict, init=False)
+    _last_append_broadcast_at: float = field(default=0.0, init=False)
+    _health_lock: threading.Lock = field(default_factory=threading.Lock, init=False)
+    _health_cached: dict[str, Any] = field(default_factory=dict, init=False)
+    _health_cached_at: float = field(default=0.0, init=False)
+    _prev_cpu_totals: tuple[int, int] | None = field(default=None, init=False)
     _assets: dict[str, bytes] = field(init=False)
     _assets_gz: dict[str, bytes] = field(init=False)
     _asset_etags: dict[str, str] = field(init=False)
@@ -236,6 +249,8 @@ class ServerState:
             )
         if self.selected_monitor and self.selected_monitor != "auto":
             self.overlay.set_target_monitor(self.selected_monitor)
+        self._monitors_cache: list[dict[str, str]] | None = None
+        self._monitors_cache_at: float = 0.0
         self.rehearsal = RehearsalTracker(
             enabled=bool(self.config.rehearsal_mode),
             target_minutes=self.config.target_minutes,
@@ -313,6 +328,7 @@ class ServerState:
             get_pending_transfer=self.get_pending_transfer_public,
             on_slide_observed=self._on_slide_observed,
             telemetry=self.telemetry,
+            get_preview_params=self.effective_preview_params,
         )
         self.presentation.on_change = self.watcher.on_presentation_async_update
         self.presentation.on_deck_reloaded = self._on_deck_reloaded
@@ -531,8 +547,14 @@ class ServerState:
     def _handle_client_went_offline(self, client_ip: str) -> None:
         if self._stop_event.is_set():
             return
+        self.access.note_client_offline(client_ip)
         self.admin_policy.cancel_on_client_offline(client_ip)
         self.notify_state_changed(invalidate_preview=False)
+
+    def request_ws_keyframe(self, sock: socket.socket) -> None:
+        """Mark *sock* as needing a fresh PSF2 keyframe and wake the remote stream immediately."""
+        if self.presence.request_keyframe_for_ws(sock):
+            self.watcher.request_keyframe_pulse()
 
     def ensure_mouse_worker(self) -> None:
         self.pointer.ensure_worker()
@@ -559,7 +581,14 @@ class ServerState:
             logger.info("Client %s verified Join PIN", client_ip)
         return ok, val, rem
 
-    def set_join_pin(self, *, enabled: bool, pin: str | None = None) -> dict[str, Any]:
+    def set_join_pin(
+        self,
+        *,
+        enabled: bool,
+        pin: str | None = None,
+        caller_ip: str = "",
+    ) -> dict[str, Any]:
+        admin_pin_cookie = ""
         if not enabled:
             self.join_security.set_pin(None)
             self.config.join_pin = None
@@ -567,14 +596,45 @@ class ServerState:
             self.moderation_log.record("pin_disabled", detail="Join PIN disabled")
         else:
             target_pin = pin.strip() if (isinstance(pin, str) and pin.strip()) else generate_join_pin()
-            applied = self.join_security.set_pin(target_pin)
+            exempt: set[str] = set()
+            adm_ip = self.admin_policy.get_admin_ip()
+            if adm_ip:
+                exempt.add(adm_ip)
+            if caller_ip:
+                exempt.add(caller_ip)
+            applied = self.join_security.set_pin(target_pin, exempt_ips=exempt)
             self.config.join_pin = applied
+            if caller_ip and not is_local_host_ip(caller_ip):
+                admin_pin_cookie = self.join_security.grant_pin_for_ip(caller_ip)
+            elif adm_ip and not is_local_host_ip(adm_ip):
+                self.join_security.grant_pin_for_ip(adm_ip)
             logger.info("Join PIN gating enabled by admin (length=%d)", len(applied or ""))
             self.moderation_log.record(
                 "pin_enabled", detail=f"Join PIN enabled ({len(applied or '')} chars)"
             )
         self.notify_state_changed(invalidate_preview=False)
-        return self.join_security.pin_status()
+        status = self.join_security.pin_status()
+        if admin_pin_cookie:
+            status["admin_pin_cookie"] = admin_pin_cookie
+        return status
+
+    def reset_admin_claim(self) -> str | None:
+        return self.access.reset_admin_claim()
+
+    def diagnose_rejection_reason(
+        self,
+        token_segment: str,
+        client_ip: str,
+        *,
+        cookie_header: str = "",
+        role_invite_code: str = "",
+    ) -> tuple[str, str]:
+        return self.access.diagnose_rejection_reason(
+            token_segment,
+            client_ip,
+            cookie_header=cookie_header,
+            role_invite_code=role_invite_code,
+        )
 
     def rotate_session_token(
         self,
@@ -582,6 +642,7 @@ class ServerState:
         grace_seconds: float = 60.0,
         kick_guests: bool = False,
         caller_ip: str = "",
+        new_token: str | None = None,
     ) -> dict[str, Any]:
         """Rotate the active URL token with a grace window and update log redaction & URLs.
 
@@ -590,6 +651,7 @@ class ServerState:
         """
         old_tok, new_tok, grace = self.join_security.rotate_token(
             grace_seconds=0.0 if kick_guests else grace_seconds,
+            new_token=new_token,
             clear_grace=kick_guests,
         )
         self.config.token = new_tok
@@ -818,10 +880,200 @@ class ServerState:
             return False
         return bool(self.client_paint_enabled)
 
+    def allow_ping_probe(self, client_ip: str) -> tuple[bool, int]:
+        """Per-IP sliding-window rate limiter for ``/api/ping`` (max 10 probes / 5s)."""
+        ip = (client_ip or "unknown").strip()
+        now = time.monotonic()
+        window_s = 5.0
+        limit = 10
+        with self._ping_lock:
+            hits = [ts for ts in self._ping_hits.get(ip, ()) if (now - ts) < window_s]
+            if len(hits) >= limit:
+                retry_s = max(1, int(window_s - (now - hits[0])) + 1)
+                self._ping_hits[ip] = hits
+                self.telemetry.record_rate_limit("ping")
+                return False, retry_s
+            hits.append(now)
+            self._ping_hits[ip] = hits
+            if len(self._ping_hits) > 128:
+                self._ping_hits = {
+                    k: v for k, v in self._ping_hits.items() if v and (now - v[-1]) < window_s
+                }
+        return True, 0
+
+    def _sample_host_health(self) -> dict[str, Any]:
+        """Return lightweight zero-dep host CPU % and RAM usage cached for 2s."""
+        now = time.monotonic()
+        with self._health_lock:
+            if self._health_cached and (now - self._health_cached_at) < 2.0:
+                return dict(self._health_cached)
+
+        cpu_pct: float | None = None
+        ram_pct: float | None = None
+        ram_used_gb: float | None = None
+        ram_total_gb: float | None = None
+
+        if sys.platform.startswith("linux"):
+            with contextlib.suppress(OSError, ValueError):
+                stat_line = Path("/proc/stat").read_text(encoding="utf-8").splitlines()[0]
+                parts = [int(x) for x in stat_line.split()[1:9]]
+                if len(parts) >= 4:
+                    idle = parts[3] + (parts[4] if len(parts) > 4 else 0)
+                    total = sum(parts)
+                    with self._health_lock:
+                        prev = self._prev_cpu_totals
+                        self._prev_cpu_totals = (idle, total)
+                    if prev is not None and total > prev[1]:
+                        d_tot = total - prev[1]
+                        d_idle = max(0, idle - prev[0])
+                        cpu_pct = round(max(0.0, min(100.0, (1.0 - d_idle / d_tot) * 100.0)), 1)
+            with contextlib.suppress(OSError, ValueError):
+                mem: dict[str, int] = {}
+                for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+                    if ":" in line:
+                        k, rest = line.split(":", 1)
+                        tok = rest.strip().split()
+                        if tok and tok[0].isdigit():
+                            mem[k] = int(tok[0])
+                tot_kb = mem.get("MemTotal", 0)
+                avail_kb = mem.get("MemAvailable", mem.get("MemFree", 0))
+                if tot_kb > 0:
+                    used_kb = max(0, tot_kb - avail_kb)
+                    ram_total_gb = round(tot_kb / (1024 * 1024), 1)
+                    ram_used_gb = round(used_kb / (1024 * 1024), 1)
+                    ram_pct = round((used_kb / tot_kb) * 100.0, 1)
+        elif sys.platform == "win32":
+            with contextlib.suppress(Exception):
+                import ctypes
+
+                class _MEMSTAT(ctypes.Structure):
+                    _fields_ = [
+                        ("dwLength", ctypes.c_ulong),
+                        ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong),
+                        ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong),
+                        ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong),
+                        ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                    ]
+
+                ms = _MEMSTAT()
+                ms.dwLength = ctypes.sizeof(_MEMSTAT)
+                if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):  # type: ignore[attr-defined]
+                    tot_b = int(ms.ullTotalPhys)
+                    avail_b = int(ms.ullAvailPhys)
+                    if tot_b > 0:
+                        ram_total_gb = round(tot_b / (1024**3), 1)
+                        ram_used_gb = round(max(0, tot_b - avail_b) / (1024**3), 1)
+                        ram_pct = round(float(ms.dwMemoryLoad), 1)
+
+        out = {
+            "cpu_pct": cpu_pct,
+            "ram_pct": ram_pct,
+            "ram_used_gb": ram_used_gb,
+            "ram_total_gb": ram_total_gb,
+        }
+        with self._health_lock:
+            self._health_cached = dict(out)
+            self._health_cached_at = now
+        return out
+
+    def set_preview_quality(
+        self, *, mode: str | None = None, quality: int | None = None
+    ) -> dict[str, Any]:
+        """Configure smart-auto or manual remote preview quality (40-95)."""
+        if mode is not None:
+            norm = mode.strip().lower()
+            if norm not in ("auto", "manual"):
+                raise ValueError("Preview quality mode must be 'auto' or 'manual'.")
+            self.preview_quality_mode = norm
+        if quality is not None:
+            self.preview_quality = max(40, min(95, int(quality)))
+        self.watcher.request_keyframe_pulse()
+        self.notify_state_changed(invalidate_preview=False)
+        return self.get_preview_quality_state()
+
+    def effective_preview_params(
+        self, *, congested: bool = False, motion: bool = False
+    ) -> tuple[int, float]:
+        """Compute ``(jpeg_quality, scale)`` adapting to client device classes in smart auto mode."""
+        if self.preview_quality_mode == "manual":
+            base_q = max(40, min(95, int(self.preview_quality)))
+            q = max(40, base_q - (14 if congested else (6 if motion else 0)))
+            scale = 0.55 if base_q <= 55 else (0.68 if base_q <= 75 else 0.82)
+            return q, scale
+
+        # Auto (Smart): inspect online non-host devices (desktop/laptop vs tablet vs phone)
+        now = time.monotonic()
+        _, _, live_ips, _ = self.presence.snapshot(now)
+        has_desktop = False
+        has_tablet = False
+        for c in self.client_resolver.snapshot_all():
+            ip = str(c.get("ip") or "")
+            if ip not in live_ips or is_local_host_ip(ip):
+                continue
+            dev = str(c.get("device") or "").lower()
+            if any(tok in dev for tok in ("ipad", "tablet")):
+                has_tablet = True
+            elif (
+                any(tok in dev for tok in ("windows", "mac", "linux", "desktop", "chromeos"))
+                and "android" not in dev
+            ):
+                has_desktop = True
+        if has_desktop:
+            base_q, scale = 84, 0.78
+        elif has_tablet:
+            base_q, scale = 78, 0.70
+        else:
+            base_q, scale = 72, 0.62
+        if congested:
+            return max(45, base_q - 22), scale
+        if motion:
+            return max(52, base_q - 10), scale
+        return base_q, scale
+
+    def get_preview_quality_state(self) -> dict[str, Any]:
+        eff_q, eff_scale = self.effective_preview_params(congested=False, motion=False)
+        return {
+            "auto": self.preview_quality_mode == "auto",
+            "mode": self.preview_quality_mode,
+            "quality": self.preview_quality,
+            "effective_quality": eff_q,
+            "effective_scale": eff_scale,
+        }
+
+    def set_client_paint_blocked(self, target_ip: str, blocked: bool) -> bool:
+        res = self.access.set_client_paint_blocked(target_ip, blocked)
+        self.moderation_log.record(
+            "paint_block" if res else "paint_unblock",
+            target_ip=target_ip,
+            detail="Drawing blocked by admin" if res else "Drawing restored by admin",
+        )
+        return res
+
+    def delete_annotation_stroke(self, stroke_id: str, *, slide_key: str | None = None) -> bool:
+        deleted = self.annotations.delete_stroke(stroke_id, slide_key=slide_key)
+        if deleted:
+            snap = self.annotations.snapshot(slide_key)
+            if self.overlay is not None and self.overlay.can_render:
+                self.overlay.push_snapshot(self.annotations.snapshot())
+            self.event_bus.publish("annotation", snap)
+            self.notify_state_changed(invalidate_preview=False)
+        return deleted
+
     def set_client_paint_enabled(self, enabled: bool) -> bool:
         self.client_paint_enabled = bool(enabled)
         self.config.client_paint_enabled = self.client_paint_enabled
         logger.info("Client painting %s by admin", "enabled" if enabled else "disabled")
+        self.event_bus.publish(
+            "config",
+            {
+                "mode": self._mode_snapshot.mode,
+                "client_paint_enabled": self.client_paint_enabled,
+            },
+        )
         self.notify_state_changed(invalidate_preview=False)
         return self.client_paint_enabled
 
@@ -867,12 +1119,22 @@ class ServerState:
             client_ip, action_id="clipboard:paste" if paste else "clipboard:write"
         )
 
-    def list_monitors(self) -> list[dict[str, str]]:
-        return list_available_monitors()
+    def list_monitors(self, *, force_refresh: bool = False) -> list[dict[str, str]]:
+        now = time.monotonic()
+        cached = getattr(self, "_monitors_cache", None)
+        cached_at = float(getattr(self, "_monitors_cache_at", 0.0))
+        if not force_refresh and cached is not None and (now - cached_at) < 5.0:
+            return list(cached)
+        monitors = list_available_monitors()
+        self._monitors_cache = list(monitors)
+        self._monitors_cache_at = now
+        return monitors
 
     def set_target_monitor(self, monitor_id: str) -> str:
         clean = (monitor_id or "auto").strip()[:64] or "auto"
         self.selected_monitor = clean
+        self._monitors_cache = None
+        self._monitors_cache_at = 0.0
         if self.preview_cache is not None:
             self.preview_cache.set_target_monitor(clean)
         if self.overlay is not None:
@@ -1221,6 +1483,139 @@ class ServerState:
     def release_ip_lock(self) -> str | None:
         return self.access.release_ip_lock()
 
+    def swap_backend(self, new_backend: InputBackend) -> str:
+        """Hot-swap the active OS input backend under ``_input_lock`` without restarting."""
+        with contextlib.suppress(Exception):
+            self.pointer.release_held_buttons(None)
+        with self._input_lock:
+            old_backend = self.backend
+            if old_backend is new_backend:
+                return new_backend.name
+            self.backend = new_backend
+            self.pointer._backend = new_backend
+            self.config.backend = new_backend.name
+            with contextlib.suppress(Exception):
+                old_backend.stop()
+        logger.info("Hot-swapped input backend live to %s", new_backend.name)
+        self.notify_state_changed(invalidate_preview=False)
+        return new_backend.name
+
+    def _apply_live_session_fields(self, opts: dict[str, Any], applied: list[str]) -> None:
+        if opts.get("mode"):
+            self.set_mode(str(opts["mode"]))
+            applied.append("mode")
+        if opts.get("title"):
+            new_title = str(opts["title"]).strip()
+            if new_title:
+                self.config.title = new_title
+                applied.append("title")
+        if opts.get("join_policy"):
+            self.set_join_policy(str(opts["join_policy"]))
+            applied.append("join_policy")
+        if opts.get("monitor"):
+            self.set_target_monitor(str(opts["monitor"]))
+            applied.append("monitor")
+        if "no_ip_lock" in opts:
+            self.set_lock_ip(not bool(opts["no_ip_lock"]))
+            applied.append("lock_ip")
+        if opts.get("jump_mode"):
+            self.config.jump_mode = str(opts["jump_mode"])
+            if self.presentation is not None:
+                self.presentation.set_jump_mode(self.config.jump_mode)
+            applied.append("jump_mode")
+        if opts.get("scroll_mode"):
+            self.config.scroll_mode = str(opts["scroll_mode"])
+            applied.append("scroll_mode")
+        if "no_preview" in opts:
+            want_prev = not bool(opts["no_preview"])
+            self.config.enable_preview = want_prev
+            if self.preview_cache is not None:
+                self.preview_cache.enabled = want_prev
+            applied.append("preview")
+        if "no_overlay" in opts:
+            want_ov = not bool(opts["no_overlay"])
+            self.config.enable_overlay = want_ov
+            if not want_ov:
+                self.panic_clear_overlay()
+            applied.append("overlay")
+
+    def _apply_live_security_fields(self, opts: dict[str, Any], applied: list[str]) -> None:
+        if "qa" in opts:
+            self.set_qa_enabled(bool(opts["qa"]))
+            applied.append("qa")
+        if "no_mdns" in opts:
+            self.toggle_mdns(not bool(opts["no_mdns"]))
+            applied.append("mdns")
+        if "retention_minutes" in opts or "purge_on_exit" in opts:
+            self.update_retention_policy(
+                retention_minutes=float(opts["retention_minutes"])
+                if opts.get("retention_minutes") is not None
+                else None,
+                purge_on_exit=bool(opts["purge_on_exit"]) if "purge_on_exit" in opts else None,
+            )
+            applied.append("retention")
+        if "join_pin" in opts:
+            pin_txt = str(opts["join_pin"] or "").strip() or None
+            self.set_join_pin(enabled=bool(pin_txt), pin=pin_txt)
+            applied.append("join_pin")
+        if opts.get("admin_mode") in ("first", "password"):
+            self.config.admin_mode = str(opts["admin_mode"])
+            applied.append("admin_mode")
+        if opts.get("admin_password"):
+            self.config.admin_password = str(opts["admin_password"]).strip() or None
+            applied.append("admin_password")
+        if opts.get("transfer_password"):
+            self.config.transfer_password = str(opts["transfer_password"]).strip() or None
+            applied.append("transfer_password")
+        if opts.get("transfer_timeout") is not None:
+            self.config.transfer_timeout = max(5, min(300, int(opts["transfer_timeout"])))
+            applied.append("transfer_timeout")
+        if opts.get("trusted_proxies") is not None:
+            raw_proxies = opts["trusted_proxies"]
+            self.config.trusted_proxies = (
+                tuple(str(p).strip() for p in raw_proxies if str(p).strip())
+                if isinstance(raw_proxies, (list, tuple))
+                else ()
+            )
+            applied.append("trusted_proxies")
+
+    def apply_live_runtime_options(self, opts: dict[str, Any]) -> dict[str, Any]:
+        """Apply hot-reloadable configuration options in-place on the live ServerState."""
+        applied: list[str] = []
+        self._apply_live_session_fields(opts, applied)
+        self._apply_live_security_fields(opts, applied)
+        if opts.get("rehearsal"):
+            target_m = opts.get("target_minutes")
+            self.control_rehearsal(
+                "start",
+                target_minutes=float(target_m) if target_m is not None else None,
+                has_target=target_m is not None,
+            )
+            applied.append("rehearsal")
+        if opts.get("token"):
+            custom_tok = str(opts["token"]).strip()
+            if custom_tok and custom_tok != self.config.token:
+                self.rotate_session_token(
+                    grace_seconds=60.0,
+                    kick_guests=False,
+                    caller_ip="127.0.0.1",
+                    new_token=custom_tok,
+                )
+                applied.append("token")
+        if opts.get("trace_events") is not None:
+            logging.getLogger("slider.trace").setLevel(
+                logging.INFO if bool(opts["trace_events"]) else logging.WARNING
+            )
+            applied.append("trace_events")
+        if opts.get("log_level"):
+            lvl = getattr(logging, str(opts["log_level"]).upper(), None)
+            if isinstance(lvl, int):
+                for h in logging.getLogger().handlers:
+                    h.setLevel(lvl)
+                applied.append("log_level")
+        self.notify_state_changed(invalidate_preview=True)
+        return {"ok": True, "applied": applied}
+
     def transfer_admin(self, target_ip: str) -> None:
         self.access.transfer_admin(target_ip)
 
@@ -1259,9 +1654,68 @@ class ServerState:
             return
         self.pointer.queue_scroll(dy, dx, client_ip=client_ip)
 
+    def _selected_monitor_bounds(self) -> tuple[int, int, int, int] | None:
+        monitors = self.list_monitors()
+        sel = self.selected_monitor
+        picked = None
+        for m in monitors:
+            if not isinstance(m, dict):
+                continue
+            mid = str(m.get("id") or "")
+            if sel and sel != "auto" and mid == sel:
+                picked = m
+                break
+            if picked is None and m.get("primary"):
+                picked = m
+        if picked is None and monitors and isinstance(monitors[0], dict):
+            picked = monitors[0]
+        if not picked:
+            return None
+        try:
+            bx = int(picked.get("x", 0))
+            by = int(picked.get("y", 0))
+            bw = int(picked.get("width", 0))
+            bh = int(picked.get("height", 0))
+            return (bx, by, bw, bh) if bw > 0 and bh > 0 else None
+        except (TypeError, ValueError):
+            return None
+
     def move_mouse(self, dx: int, dy: int, *, client_ip: str = "unknown", user_agent: str = "") -> None:
         self._ensure_not_stopping()
         self.pointer.move(dx, dy, client_ip=client_ip)
+
+    def move_mouse_abs(
+        self,
+        norm_x: float,
+        norm_y: float,
+        *,
+        client_ip: str = "unknown",
+        user_agent: str = "",
+    ) -> None:
+        self._ensure_not_stopping()
+        _ = user_agent
+        self.pointer.move_abs(
+            norm_x, norm_y, bounds=self._selected_monitor_bounds(), client_ip=client_ip
+        )
+
+    def tap_click_mouse(
+        self,
+        norm_x: float,
+        norm_y: float,
+        button: str = "left",
+        *,
+        client_ip: str = "unknown",
+        user_agent: str = "",
+    ) -> None:
+        self._ensure_not_stopping()
+        self.pointer.tap_click(
+            norm_x,
+            norm_y,
+            button=button,
+            bounds=self._selected_monitor_bounds(),
+            client_ip=client_ip,
+            user_agent=user_agent,
+        )
 
     def click_mouse(self, button: str, *, client_ip: str = "unknown", user_agent: str = "") -> None:
         self._ensure_not_stopping()
@@ -1390,9 +1844,12 @@ class ServerState:
                 client_ip=client_ip,
             )
             return self.annotations.snapshot(key_str) if need_snapshot else {}
-        if not is_admin and not self.client_paint_enabled:
+        if not is_admin and (
+            not self.client_paint_enabled
+            or self.access.is_client_paint_blocked(client_ip, cookie_header)
+        ):
             self.telemetry.record_dropped_stroke("disabled")
-            raise PermissionError("Client drawing is currently disabled by the admin.")
+            raise PermissionError("Drawing is currently disabled for your device by the admin.")
         client_name = self.get_client_display_name(client_ip)
         if op == "begin":
             self.annotations.begin_stroke(
@@ -1412,7 +1869,12 @@ class ServerState:
                 points=payload.get("points") or (),
                 slide_key=key_str,
             )
-            should_broadcast = False
+            now_ap = time.monotonic()
+            if (now_ap - self._last_append_broadcast_at) >= 0.12:
+                self._last_append_broadcast_at = now_ap
+                should_broadcast = True
+            else:
+                should_broadcast = False
         elif op == "end":
             pass
         elif op == "undo":
@@ -1860,6 +2322,11 @@ class ServerState:
         payload["stage_handoff"] = sh_snap
         payload["remote_audio"] = self.audio_streamer.status_dict()
         payload["client_paint_enabled"] = self.client_paint_enabled
+        payload["lock_ip"] = bool(self.config.lock_ip)
+        payload["single_client_mode"] = bool(self.config.lock_ip)
+        if client_ip:
+            payload["client_name"] = self.get_client_display_name(client_ip)
+            payload["client_role"] = self.get_client_role(client_ip)
         payload["pending_transfer"] = self.get_pending_transfer_public(client_ip=client_ip)
         return payload
 
@@ -1884,6 +2351,7 @@ class ServerState:
             mod_delegated,
         ) = self.access.snapshot_role_and_timers()
         stroke_counts = self.annotations.stroke_counts_by_client()
+        paint_blocked_snapshot = self.access.snapshot_paint_blocked()
         ws_count, ws_ips, live_ips, left_snapshot = self.presence.snapshot(now)
         current_admin_ip, admin_sessions, recent_outcome = self.admin_policy.snapshot_stats()
         pending_transfer = self.get_pending_transfer_public()
@@ -1896,6 +2364,7 @@ class ServerState:
             entry["left"] = (c_ip in left_snapshot) and (c_ip not in live_ips)
             entry["trusted"] = self.is_mac_trusted(entry.get("mac"))
             entry["paint_strokes"] = stroke_counts.get(c_ip, 0)
+            entry["paint_blocked"] = c_ip in paint_blocked_snapshot
             entry["mute_remaining_s"] = mute_rem_map.get(c_ip, 0)
             entry["ban_remaining_s"] = ban_rem_map.get(c_ip, 0)
             if is_local_host_ip(c_ip):
@@ -1934,6 +2403,9 @@ class ServerState:
         role_codes = self.get_role_invite_codes()
         role_links = (
             {
+                "admin": f"{base_invite}/join/{role_codes['admin']}"
+                if "admin" in role_codes
+                else f"{base_invite}/admin",
                 "presenter": f"{base_invite}/join/{role_codes['presenter']}",
                 "moderator": f"{base_invite}/join/{role_codes['moderator']}",
                 "viewer": f"{base_invite}/join/{role_codes['viewer']}",
@@ -1956,8 +2428,11 @@ class ServerState:
             "backend": self.backend.name,
             "admin_mode": self.config.admin_mode,
             "admin_ip": current_admin_ip,
+            "admin_claimed": bool(current_admin_ip),
+            "admin_offline_s": self.access.admin_offline_seconds(),
             "admin_sessions": admin_sessions,
             "lock_ip": lock_ip_enabled,
+            "single_client_mode": lock_ip_enabled,
             "authorized_ip": locked_ip,
             "clients_muted": all_muted,
             "join_policy": policy,
@@ -1965,6 +2440,8 @@ class ServerState:
             "max_clients": max_clients,
             "moderator_can_moderate_clients": mod_delegated,
             "client_paint_enabled": self.client_paint_enabled,
+            "preview_quality": self.get_preview_quality_state(),
+            "host_health": self._sample_host_health(),
             "clipboard_enabled": self.clipboard_enabled,
             "reactions_enabled": self.reactions.enabled,
             "stage_handoff_enabled": self.stage_handoff.enabled,

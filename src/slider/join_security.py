@@ -223,9 +223,19 @@ class JoinSecurityManager:
         with self._lock:
             return self._pin
 
-    def set_pin(self, pin: str | None) -> str | None:
-        """Enable/change join PIN (validated) or disable with ``None``/empty string."""
+    def set_pin(
+        self,
+        pin: str | None,
+        *,
+        exempt_ips: tuple[str, ...] | list[str] | set[str] = (),
+    ) -> str | None:
+        """Enable/change join PIN (validated) or disable with ``None``/empty string.
+
+        Any IP in *exempt_ips* (such as the Admin who configured the PIN) remains verified
+        so setting or rotating a PIN never kicks the active Admin.
+        """
         next_pin = validate_join_pin(pin) if (pin and pin.strip()) else None
+        exempt_clean = {ip.strip() for ip in exempt_ips if ip and ip.strip()}
         with self._lock:
             changed = next_pin != self._pin
             self._pin = next_pin
@@ -233,7 +243,18 @@ class JoinSecurityManager:
                 self._verified_ips.clear()
                 self._pin_cookies.clear()
                 self._pin_failures.clear()
+            if next_pin is not None:
+                for ip in exempt_clean:
+                    self._verified_ips[ip] = None
+                    self._verified_ips.move_to_end(ip)
         return next_pin
+
+    def grant_pin_for_ip(self, client_ip: str) -> str:
+        """Mark *client_ip* as PIN-verified and return a fresh ``slider_pin`` cookie token."""
+        ip = client_ip.strip() or "unknown"
+        with self._lock:
+            self._pin_failures.pop(ip, None)
+            return self._issue_pin_cookie_locked(ip)
 
     def _issue_pin_cookie_locked(self, client_ip: str) -> str:
         tok = secrets.token_urlsafe(24)

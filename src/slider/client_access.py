@@ -23,10 +23,15 @@ logger = logging.getLogger(__name__)
 MAX_ADMITTED_IPS = 512
 VALID_ASSIGNABLE_ROLES = frozenset({"moderator", "presenter", "viewer"})
 MAX_TIMED_DURATION_S = 86_400.0 * 7.0  # 7 days max for timed mute/ban
+ADMIN_OFFLINE_RECLAIM_S = 300.0  # Auto-release claimed admin only after 5 min offline
 
 
-def role_capabilities(role: str, *, moderator_can_moderate_clients: bool = True) -> dict[str, bool]:
-    """Return the capability matrix for *role* (host/admin, moderator, presenter, viewer)."""
+def role_capabilities(role: str, *, moderator_can_moderate_clients: bool = False) -> dict[str, bool]:
+    """Return the capability matrix for *role* (host/admin, moderator, presenter, viewer).
+
+    Moderators are strictly scoped to Q&A triage only.
+    """
+    _ = moderator_can_moderate_clients
     norm = role.strip().lower()
     is_admin = norm in ("host", "admin")
     is_mod = norm == "moderator"
@@ -34,8 +39,8 @@ def role_capabilities(role: str, *, moderator_can_moderate_clients: bool = True)
     return {
         "can_manage_server": is_admin,
         "can_moderate_qa": is_admin or is_mod,
-        "can_wipe_paint": is_admin or is_mod,
-        "can_moderate_clients": is_admin or (is_mod and moderator_can_moderate_clients),
+        "can_wipe_paint": is_admin,
+        "can_moderate_clients": is_admin,
         "can_control_stage": is_admin or is_pres,
         "can_view_notes": is_admin or is_pres,
         "can_use_qa": True,
@@ -81,7 +86,7 @@ class ClientAccessManager:
             config.auto_viewer_on_connect or config.join_policy == "viewer"
         )
         self.max_clients: int = int(config.max_clients)
-        self.moderator_can_moderate_clients: bool = True
+        self.moderator_can_moderate_clients: bool = False
         self.clients_muted: bool = False
         self._admitted_ips: OrderedDict[str, None] = OrderedDict()
         self._client_cookies: OrderedDict[str, str] = OrderedDict()
@@ -91,14 +96,17 @@ class ClientAccessManager:
         self._authorized_mac: str = ""
         self._admin_client_cookie: str | None = None
         self._admin_mac: str = ""
+        self._admin_offline_since: float | None = None
         self._banned_ips: set[str] = set()
         self._muted_ips: set[str] = set()
         self._unmuted_ips: set[str] = set()
         self._viewer_ips: set[str] = set()
         self._moderator_ips: set[str] = set()
+        self._paint_blocked_ips: set[str] = set()
         self._mute_until: dict[str, float] = {}
         self._ban_until: dict[str, float] = {}
         self._role_invite_codes: dict[str, str] = {
+            "admin": secrets.token_urlsafe(12),
             "presenter": secrets.token_urlsafe(12),
             "moderator": secrets.token_urlsafe(12),
             "viewer": secrets.token_urlsafe(12),
@@ -140,6 +148,121 @@ class ClientAccessManager:
 
     def get_role_invite_codes(self) -> dict[str, str]:
         return dict(self._role_invite_codes)
+
+    def note_client_offline(self, client_ip: str) -> None:
+        """Record when the active Admin disconnects so stale admin claims expire after 5 min."""
+        if not client_ip or self._is_local_host(client_ip):
+            return
+        with self._ip_lock, self._admin_policy._admin_lock:
+            if (
+                self._config.admin_mode == "first"
+                and self._admin_policy.admin_ip == client_ip
+                and self._admin_offline_since is None
+            ):
+                self._admin_offline_since = self._clock()
+
+    def _maybe_release_stale_admin_locked(self) -> bool:
+        """Release first-join Admin claim only if Admin has been continuously offline >= 5 min."""
+        if self._config.admin_mode != "first" or self._admin_policy.admin_ip is None:
+            self._admin_offline_since = None
+            return False
+        adm_ip = self._admin_policy.admin_ip
+        if self._presence.is_online(adm_ip):
+            self._admin_offline_since = None
+            return False
+        now = self._clock()
+        if self._admin_offline_since is None:
+            self._admin_offline_since = now
+            return False
+        if (now - self._admin_offline_since) < ADMIN_OFFLINE_RECLAIM_S:
+            return False
+        logger.warning(
+            "Admin %s offline for >= %ds; releasing admin claim so a new admin can join.",
+            adm_ip,
+            int(ADMIN_OFFLINE_RECLAIM_S),
+        )
+        self._admin_policy.admin_ip = None
+        self._admin_client_cookie = None
+        self._admin_mac = ""
+        self._admin_offline_since = None
+        if self.authorized_ip == adm_ip:
+            self.authorized_ip = None
+            self._authorized_client_cookie = None
+            self._authorized_mac = ""
+        self._role_invite_codes["admin"] = secrets.token_urlsafe(9)
+        return True
+
+    def reset_admin_claim(self) -> str | None:
+        """Host-triggered reset releasing the current Admin and rotating the 1-use Admin QR."""
+        with self._ip_lock, self._admin_policy._admin_lock:
+            prev = self._admin_policy.admin_ip
+            self._admin_policy.admin_ip = None
+            self._admin_client_cookie = None
+            self._admin_mac = ""
+            self._admin_offline_since = None
+            if prev and self.authorized_ip == prev:
+                self.authorized_ip = None
+                self._authorized_client_cookie = None
+                self._authorized_mac = ""
+            self._role_invite_codes["admin"] = secrets.token_urlsafe(9)
+        logger.info("Admin role claim reset by host (previous admin=%s)", prev or "none")
+        self._on_notify()
+        return prev
+
+    def admin_offline_seconds(self) -> int:
+        with self._ip_lock, self._admin_policy._admin_lock:
+            if self._admin_offline_since is None or self._admin_policy.admin_ip is None:
+                return 0
+            return max(0, int(self._clock() - self._admin_offline_since))
+
+    def diagnose_rejection_reason(
+        self,
+        token_segment: str,
+        client_ip: str,
+        *,
+        cookie_header: str = "",
+        role_invite_code: str = "",
+    ) -> tuple[str, str]:
+        """Return a machine-readable ``(error_code, message)`` explaining why *client_ip* was rejected."""
+        if not self._token_segment_valid(token_segment):
+            return (
+                "token_expired",
+                "Session link expired or invalid. Scan the current QR code on the host.",
+            )
+        incoming_cookie = extract_cookie_value(cookie_header, "slider_client")
+        invited_role = self.resolve_role_invite_code(role_invite_code) if role_invite_code else None
+        with self._ip_lock, self._admin_policy._admin_lock:
+            self._prune_expired_locked()
+            self._maybe_release_stale_admin_locked()
+            if client_ip in self._banned_ips or (
+                incoming_cookie and self._is_cookie_banned_locked(incoming_cookie)
+            ):
+                return ("client_banned", "You have been removed from this session by the host.")
+            if (
+                invited_role == "admin"
+                and self._admin_policy.admin_ip is not None
+                and self._admin_policy.admin_ip != client_ip
+            ):
+                return (
+                    "admin_already_claimed",
+                    "Admin QR has already been claimed by another device. Ask the host to reset Admin.",
+                )
+            if (
+                self._config.lock_ip
+                and not self._is_local_host(client_ip)
+                and self.authorized_ip is not None
+                and client_ip != self.authorized_ip
+            ):
+                return (
+                    "single_client_locked",
+                    "Room is in Single-Client Mode (locked to another device). Ask the host to switch to Multi-Client Mode.",
+                )
+            if self.join_policy == "reject" and client_ip not in self._admitted_ips:
+                return (
+                    "join_rejected",
+                    "The host is currently rejecting new joiners. Ask the host to allow new clients.",
+                )
+        return ("forbidden", "Access denied by host policy.")
 
     @property
     def trust_store(self) -> TrustStore | None:
@@ -349,10 +472,23 @@ class ClientAccessManager:
         invited_role: str | None = None,
     ) -> tuple[bool, bool, bool, bool, bool, str | None, str, bool, bool]:
         self._prune_expired_locked()
+        self._maybe_release_stale_admin_locked()
         if client_ip in self._banned_ips or (
             incoming_cookie and self._is_cookie_banned_locked(incoming_cookie)
         ):
             return False, False, False, False, False, None, "", False, False
+
+        # Single-use Admin QR: reject 2nd device once Admin is already claimed
+        if (
+            invited_role == "admin"
+            and not is_host_client
+            and self._admin_policy.admin_ip is not None
+            and self._admin_policy.admin_ip != client_ip
+        ):
+            return False, False, False, False, False, None, "", False, False
+
+        if self._admin_policy.admin_ip == client_ip:
+            self._admin_offline_since = None
 
         matched_cookie = self._find_cookie_locked(incoming_cookie) if incoming_cookie else None
         already_admitted = client_ip in self._admitted_ips
@@ -403,8 +539,9 @@ class ClientAccessManager:
             self._admitted_ips.popitem(last=False)
 
         assigned_admin = False
-        if can_claim_first_admin and invited_role is None:
+        if can_claim_first_admin and invited_role in (None, "admin"):
             self._admin_policy.admin_ip = client_ip
+            self._admin_offline_since = None
             self._muted_ips.discard(client_ip)
             self._viewer_ips.discard(client_ip)
             self._moderator_ips.discard(client_ip)
@@ -663,13 +800,8 @@ class ClientAccessManager:
     def can_moderate_clients_request(
         self, client_ip: str, cookie_header: str = "", ctl_header: str = ""
     ) -> bool:
-        """Return True for Admin/Host, or Moderator when client moderation is delegated."""
-        if self.is_admin_request(client_ip, cookie_header, ctl_header):
-            return True
-        with self._ip_lock:
-            if client_ip in self._banned_ips:
-                return False
-            return client_ip in self._moderator_ips and self.moderator_can_moderate_clients
+        """Return True strictly for Admin/Host (Moderators are scoped to Q&A triage only)."""
+        return self.is_admin_request(client_ip, cookie_header, ctl_header)
 
     def is_client_viewer(self, client_ip: str, cookie_header: str = "") -> bool:
         """Return True when *client_ip* is assigned the read-only Viewer role."""
@@ -713,6 +845,33 @@ class ClientAccessManager:
             return False
         return not self.is_admin_request(client_ip, cookie_header)
 
+    def is_client_paint_blocked(self, client_ip: str, cookie_header: str = "") -> bool:
+        if self._is_local_host(client_ip) or self.is_admin_request(client_ip, cookie_header):
+            return False
+        with self._ip_lock:
+            return client_ip in self._paint_blocked_ips
+
+    def set_client_paint_blocked(self, target_ip: str, blocked: bool) -> bool:
+        ip = (
+            self._validate_target_client(target_ip, verb="block drawing for")
+            if blocked
+            else target_ip.strip()
+        )
+        if not ip:
+            raise ValueError("Target client IP is required.")
+        with self._ip_lock:
+            if blocked:
+                self._paint_blocked_ips.add(ip)
+            else:
+                self._paint_blocked_ips.discard(ip)
+        logger.info("Client %s drawing %s by admin", ip, "blocked" if blocked else "allowed")
+        self._on_notify()
+        return bool(blocked)
+
+    def snapshot_paint_blocked(self) -> set[str]:
+        with self._ip_lock:
+            return set(self._paint_blocked_ips)
+
     def set_client_role(self, target_ip: str, role: str) -> str:
         """Assign ``'moderator'``, ``'presenter'``, or ``'viewer'`` role to *target_ip*."""
         norm = role.strip().lower()
@@ -728,15 +887,11 @@ class ClientAccessManager:
         return norm
 
     def set_moderator_delegation(self, enabled: bool) -> bool:
-        """Toggle whether Moderators can mute/kick/ban non-admin clients."""
+        """Moderators are strictly Q&A-only; client moderation remains Admin-only."""
         with self._ip_lock:
-            self.moderator_can_moderate_clients = bool(enabled)
-        logger.info(
-            "Moderator client-moderation delegation %s by admin",
-            "enabled" if enabled else "disabled",
-        )
+            self.moderator_can_moderate_clients = False
         self._on_notify()
-        return bool(enabled)
+        return False
 
     def set_client_viewer(self, target_ip: str, is_viewer: bool) -> None:
         """Toggle the read-only Viewer role for *target_ip*."""
@@ -956,14 +1111,21 @@ class ClientAccessManager:
         self._on_notify()
         return bool(locked)
 
-    def release_ip_lock(self) -> str | None:
+    def release_ip_lock(self, *, disable_lock: bool = True) -> str | None:
         with self._ip_lock:
             prev = self.authorized_ip
+            was_locked = bool(self._config.lock_ip)
             self.authorized_ip = None
             self._authorized_client_cookie = None
             self._authorized_mac = ""
-        if prev:
-            logger.info("Released IP lock (was %s)", prev)
+            if disable_lock:
+                self._config.lock_ip = False
+        if prev or (disable_lock and was_locked):
+            logger.info(
+                "Released IP lock (was %s; multi-device %s)",
+                prev or "unlocked",
+                "enabled" if disable_lock else "unchanged",
+            )
             self._on_notify()
         return prev
 

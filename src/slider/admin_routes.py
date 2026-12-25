@@ -105,12 +105,14 @@ def _get_admin_logs(handler: RemoteRequestHandler, query: str, *, send_body: boo
             return default
 
     from_start = qs.get("from_start", ["0"])[0].strip().lower() in ("1", "true", "yes")
+    fuzzy = qs.get("search_mode", ["regular"])[0].strip().lower() == "fuzzy"
     page = handler.server.state.log_buffer.snapshot_page(
         since=_qs_int("since", 0),
         before=_qs_int("before", 0),
         from_start=from_start,
         min_level=qs.get("level", ["ALL"])[0],
         query=qs.get("q", [""])[0],
+        fuzzy=fuzzy,
         limit=_qs_int("limit", 250),
     )
     handler._send_json(HTTPStatus.OK, {"ok": True, **page}, send_body=send_body)
@@ -121,11 +123,12 @@ def _get_admin_logs_export(handler: RemoteRequestHandler, query: str, *, send_bo
     qs = parse_qs(query)
     level = qs.get("level", ["ALL"])[0]
     query_text = qs.get("q", [""])[0]
+    fuzzy = qs.get("search_mode", ["regular"])[0].strip().lower() == "fuzzy"
     stamp = datetime.now().strftime("%Y-%m-%d-%H%M")
 
     def _stream_log_chunks() -> Iterator[bytes]:
         batch: list[str] = []
-        for entry in state.log_buffer.iter_entries(min_level=level, query=query_text):
+        for entry in state.log_buffer.iter_entries(min_level=level, query=query_text, fuzzy=fuzzy):
             mod = entry.get("logger")
             batch.append(
                 f"{entry.get('ts', '')} [{entry.get('level', 'INFO')}] "
@@ -575,6 +578,24 @@ _PUBLIC_ADMIN_POST: dict[tuple[str, ...], Callable[[RemoteRequestHandler, str], 
 }
 
 
+def _post_client_paint_block(handler: RemoteRequestHandler, *, is_admin: bool) -> None:
+    if not is_admin:
+        handler._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Admin access required."})
+        return
+    body = _parse_json_fields(
+        handler,
+        {"ip": str, "blocked": bool},
+        error_hint='Expected JSON {"ip": str, "blocked": bool}',
+    )
+    if body is not None:
+        target_ip = str(body["ip"])
+        blocked_val = bool(body["blocked"])
+        _send_admin_mutation(
+            handler,
+            lambda: {"blocked": handler.server.state.set_client_paint_blocked(target_ip, blocked_val)},
+        )
+
+
 def _post_clients_admin(
     handler: RemoteRequestHandler, sub_action: str, *, is_admin: bool = True
 ) -> None:
@@ -635,6 +656,9 @@ def _post_clients_admin(
             is_viewer = bool(body["viewer"])
             _send_admin_mutation(handler, lambda: state.set_client_viewer(target_ip, is_viewer))
         return
+    if sub_action == "paint-block":
+        _post_client_paint_block(handler, is_admin=is_admin)
+        return
     if sub_action == "kick":
         body = _parse_json_fields(handler, {"ip": str}, error_hint='Expected JSON {"ip": str}')
         if body is not None:
@@ -673,10 +697,119 @@ def _post_annotations_clear_client(
     handler._send_json(HTTPStatus.OK, payload)
 
 
+def _post_live_config_route(handler: RemoteRequestHandler) -> None:
+    body = handler._read_json_body()
+    if not isinstance(body, dict):
+        handler._send_json(HTTPStatus.BAD_REQUEST, {"error": "Expected JSON object."})
+        return
+    state = handler.server.state
+    try:
+        reload_hook = getattr(state, "on_hot_reload_requested", None)
+        result = reload_hook(body) if callable(reload_hook) else state.apply_live_runtime_options(body)
+    except Exception as exc:
+        handler._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+        return
+    handler._send_json(
+        HTTPStatus.OK,
+        {"ok": True, "result": result, "state": state.get_admin_snapshot()},
+    )
+
+
 def _post_simple_admin_route(
     handler: RemoteRequestHandler, key: tuple[str, ...], client_ip: str
 ) -> bool:
     state = handler.server.state
+    simple_settings: dict[tuple[str, ...], tuple[str, type[bool] | type[str], str, Any, str]] = {
+        ("ip-lock",): (
+            "lock_ip",
+            bool,
+            'Expected JSON {"lock_ip": bool}',
+            lambda v: state.set_lock_ip(bool(v)),
+            "lock_ip",
+        ),
+        ("policy",): (
+            "policy",
+            str,
+            'Expected JSON {"policy": "allow|viewer|muted|reject"}',
+            lambda v: state.set_join_policy(str(v)),
+            "join_policy",
+        ),
+        ("auto-viewer",): (
+            "enabled",
+            bool,
+            'Expected JSON {"enabled": bool}',
+            lambda v: state.set_auto_viewer(bool(v)),
+            "auto_viewer_on_connect",
+        ),
+        ("paint", "toggle"): (
+            "enabled",
+            bool,
+            'Expected JSON {"enabled": bool}',
+            lambda v: state.set_client_paint_enabled(bool(v)),
+            "client_paint_enabled",
+        ),
+        ("clipboard", "toggle"): (
+            "enabled",
+            bool,
+            'Expected JSON {"enabled": bool}',
+            lambda v: state.set_clipboard_enabled(bool(v)),
+            "clipboard_enabled",
+        ),
+        ("monitor",): (
+            "monitor",
+            str,
+            'Expected JSON {"monitor": str}',
+            lambda v: state.set_target_monitor(str(v)),
+            "selected_monitor",
+        ),
+        ("reactions", "toggle"): (
+            "enabled",
+            bool,
+            'Expected JSON {"enabled": bool}',
+            lambda v: state.set_reactions_enabled(bool(v)),
+            "reactions",
+        ),
+        ("handoff", "toggle"): (
+            "enabled",
+            bool,
+            'Expected JSON {"enabled": bool}',
+            lambda v: state.set_stage_handoff_enabled(bool(v)),
+            "stage_handoff",
+        ),
+        ("audio", "toggle"): (
+            "enabled",
+            bool,
+            'Expected JSON {"enabled": bool}',
+            lambda v: state.set_remote_audio_enabled(bool(v)),
+            "remote_audio",
+        ),
+        ("mdns", "toggle"): (
+            "enabled",
+            bool,
+            'Expected JSON {"enabled": bool}',
+            lambda v: state.toggle_mdns(bool(v)),
+            "mdns",
+        ),
+        ("mode",): (
+            "mode",
+            str,
+            'Expected JSON {"mode": str}',
+            lambda v: state.set_mode(str(v)),
+            "mode",
+        ),
+    }
+    spec = simple_settings.get(key)
+    if spec is not None:
+        field, field_type, error_hint, apply_fn, result_key = spec
+        _post_bool_or_str_setting(
+            handler,
+            field=field,
+            field_type=field_type,
+            error_hint=error_hint,
+            apply_fn=apply_fn,
+            result_key=result_key,
+        )
+        return True
     if key == ("logs", "clear"):
         handler._send_json(HTTPStatus.OK, {"ok": True, "cleared": state.log_buffer.clear()})
     elif key == ("shutdown",):
@@ -687,95 +820,34 @@ def _post_simple_admin_route(
         handler._send_json(
             HTTPStatus.OK, {"ok": True, "released": prev, "state": state.get_admin_snapshot()}
         )
-    elif key == ("ip-lock",):
-        _post_bool_or_str_setting(
-            handler,
-            field="lock_ip",
-            field_type=bool,
-            error_hint='Expected JSON {"lock_ip": bool}',
-            apply_fn=lambda v: state.set_lock_ip(bool(v)),
-            result_key="lock_ip",
+    elif key == ("reset-admin",):
+        prev_adm = state.reset_admin_claim()
+        handler._send_json(
+            HTTPStatus.OK,
+            {"ok": True, "previous_admin": prev_adm, "state": state.get_admin_snapshot()},
         )
-    elif key == ("policy",):
-        _post_bool_or_str_setting(
+    elif key == ("config", "live"):
+        _post_live_config_route(handler)
+    elif key == ("preview-quality",):
+        body = handler._read_json_body()
+        if body is None:
+            handler._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON payload"})
+            return True
+        mode_val = body.get("mode") if isinstance(body.get("mode"), str) else None
+        if mode_val is None and isinstance(body.get("auto"), bool):
+            mode_val = "auto" if body["auto"] else "manual"
+        raw_q = body.get("quality")
+        q_val: int | None = None
+        if raw_q is not None:
+            if isinstance(raw_q, bool) or not isinstance(raw_q, int | float):
+                handler._send_json(
+                    HTTPStatus.BAD_REQUEST, {"ok": False, "error": "'quality' must be numeric"}
+                )
+                return True
+            q_val = round(float(raw_q))
+        _send_admin_mutation(
             handler,
-            field="policy",
-            field_type=str,
-            error_hint='Expected JSON {"policy": "allow|viewer|muted|reject"}',
-            apply_fn=lambda v: state.set_join_policy(str(v)),
-            result_key="join_policy",
-        )
-    elif key == ("auto-viewer",):
-        _post_bool_or_str_setting(
-            handler,
-            field="enabled",
-            field_type=bool,
-            error_hint='Expected JSON {"enabled": bool}',
-            apply_fn=lambda v: state.set_auto_viewer(bool(v)),
-            result_key="auto_viewer_on_connect",
-        )
-    elif key == ("paint", "toggle"):
-        _post_bool_or_str_setting(
-            handler,
-            field="enabled",
-            field_type=bool,
-            error_hint='Expected JSON {"enabled": bool}',
-            apply_fn=lambda v: state.set_client_paint_enabled(bool(v)),
-            result_key="client_paint_enabled",
-        )
-    elif key == ("clipboard", "toggle"):
-        _post_bool_or_str_setting(
-            handler,
-            field="enabled",
-            field_type=bool,
-            error_hint='Expected JSON {"enabled": bool}',
-            apply_fn=lambda v: state.set_clipboard_enabled(bool(v)),
-            result_key="clipboard_enabled",
-        )
-    elif key == ("monitor",):
-        _post_bool_or_str_setting(
-            handler,
-            field="monitor",
-            field_type=str,
-            error_hint='Expected JSON {"monitor": str}',
-            apply_fn=lambda v: state.set_target_monitor(str(v)),
-            result_key="selected_monitor",
-        )
-    elif key == ("reactions", "toggle"):
-        _post_bool_or_str_setting(
-            handler,
-            field="enabled",
-            field_type=bool,
-            error_hint='Expected JSON {"enabled": bool}',
-            apply_fn=lambda v: state.set_reactions_enabled(bool(v)),
-            result_key="reactions",
-        )
-    elif key == ("handoff", "toggle"):
-        _post_bool_or_str_setting(
-            handler,
-            field="enabled",
-            field_type=bool,
-            error_hint='Expected JSON {"enabled": bool}',
-            apply_fn=lambda v: state.set_stage_handoff_enabled(bool(v)),
-            result_key="stage_handoff",
-        )
-    elif key == ("audio", "toggle"):
-        _post_bool_or_str_setting(
-            handler,
-            field="enabled",
-            field_type=bool,
-            error_hint='Expected JSON {"enabled": bool}',
-            apply_fn=lambda v: state.set_remote_audio_enabled(bool(v)),
-            result_key="remote_audio",
-        )
-    elif key == ("mdns", "toggle"):
-        _post_bool_or_str_setting(
-            handler,
-            field="enabled",
-            field_type=bool,
-            error_hint='Expected JSON {"enabled": bool}',
-            apply_fn=lambda v: state.toggle_mdns(bool(v)),
-            result_key="mdns",
+            lambda: {"preview_quality": state.set_preview_quality(mode=mode_val, quality=q_val)},
         )
     elif key == ("privacy",):
         body = handler._read_json_body()
@@ -787,15 +859,6 @@ def _post_simple_admin_route(
         _send_admin_mutation(
             handler,
             lambda: {"privacy_guard": state.set_privacy_guardrails(mute_audio=mute_audio, dnd=dnd)},
-        )
-    elif key == ("mode",):
-        _post_bool_or_str_setting(
-            handler,
-            field="mode",
-            field_type=str,
-            error_hint='Expected JSON {"mode": str}',
-            apply_fn=lambda v: state.set_mode(str(v)),
-            result_key="mode",
         )
     else:
         return False
@@ -812,11 +875,7 @@ def _try_moderator_admin_post(
     is_admin = state.is_admin_request(client_ip, cookie_hdr, ctl_hdr)
     if is_admin:
         return False
-    if key == ("annotations", "clear-client") and state.is_moderator_or_admin_request(
-        client_ip, cookie_hdr, ctl_hdr
-    ):
-        _post_annotations_clear_client(handler, client_ip, is_admin=False)
-        return True
+    # Moderators are strictly scoped to Q&A moderation only (no paint-wipe or client mute/ban/kick).
     if (
         len(key) == 2
         and key[0] == "qa"
@@ -825,37 +884,41 @@ def _try_moderator_admin_post(
     ):
         _post_qa_admin(handler, key[1], is_admin=False, client_ip=client_ip)
         return True
-    if (
-        len(key) == 2
-        and key[0] == "clients"
-        and key[1] in ("mute", "ban", "kick")
-        and state.can_moderate_clients_request(client_ip, cookie_hdr, ctl_hdr)
-    ):
-        _post_clients_admin(handler, key[1], is_admin=False)
-        return True
     return False
+
+
+def _post_security_pin(handler: RemoteRequestHandler) -> None:
+    state = handler.server.state
+    body = _parse_json_fields(
+        handler,
+        {"enabled": bool},
+        optional={"pin": str},
+        error_hint='Expected JSON {"enabled": bool, "pin"?: str}',
+    )
+    if body is None:
+        return
+    enabled = bool(body["enabled"])
+    raw_pin = body.get("pin")
+    caller_ip = handler.client_address[0]
+
+    def _apply_pin() -> dict[str, Any]:
+        pin_res = state.set_join_pin(
+            enabled=enabled,
+            pin=str(raw_pin) if raw_pin is not None else None,
+            caller_ip=caller_ip,
+        )
+        adm_cookie = str(pin_res.pop("admin_pin_cookie", "") or "")
+        if adm_cookie:
+            handler._pending_pin_cookie = adm_cookie
+        return {"pin": pin_res}
+
+    _send_admin_mutation(handler, _apply_pin)
 
 
 def _post_security_or_invites_admin(handler: RemoteRequestHandler, key: tuple[str, ...]) -> bool:
     state = handler.server.state
     if key == ("security", "pin"):
-        body = _parse_json_fields(
-            handler,
-            {"enabled": bool},
-            optional={"pin": str},
-            error_hint='Expected JSON {"enabled": bool, "pin"?: str}',
-        )
-        if body is not None:
-            enabled = bool(body["enabled"])
-            raw_pin = body.get("pin")
-            _send_admin_mutation(
-                handler,
-                lambda: {
-                    "pin": state.set_join_pin(
-                        enabled=enabled, pin=str(raw_pin) if raw_pin is not None else None
-                    )
-                },
-            )
+        _post_security_pin(handler)
         return True
 
     if key == ("security", "rotate-token"):
@@ -940,14 +1003,14 @@ def _post_security_or_invites_admin(handler: RemoteRequestHandler, key: tuple[st
         return True
 
     if key == ("retention",):
-        body = handler._read_json_body()
-        if body is None:
+        ret_body = handler._read_json_body()
+        if ret_body is None:
             handler._send_json(
                 HTTPStatus.BAD_REQUEST,
                 {"ok": False, "error": "Expected JSON retention policy object"},
             )
             return True
-        raw_mins = body.get("retention_minutes")
+        raw_mins = ret_body.get("retention_minutes")
         mins: float | None = None
         if raw_mins is not None:
             if isinstance(raw_mins, bool) or not isinstance(raw_mins, int | float):
@@ -957,7 +1020,7 @@ def _post_security_or_invites_admin(handler: RemoteRequestHandler, key: tuple[st
                 )
                 return True
             mins = float(raw_mins)
-        raw_exit = body.get("purge_on_exit")
+        raw_exit = ret_body.get("purge_on_exit")
         purge_exit: bool | None = None
         if raw_exit is not None:
             if not isinstance(raw_exit, bool):
@@ -1008,6 +1071,20 @@ def handle_admin_post(handler: RemoteRequestHandler, tail: list[str], client_ip:
     state = handler.server.state
     if key == ("annotations", "clear-client"):
         _post_annotations_clear_client(handler, client_ip, is_admin=True)
+    elif key == ("annotations", "delete-stroke"):
+        body = _parse_json_fields(
+            handler,
+            {"stroke_id": str},
+            optional={"slide_key": str},
+            error_hint='Expected JSON {"stroke_id": str, "slide_key"?: str}',
+        )
+        if body is not None:
+            sid = str(body["stroke_id"])
+            skey = str(body["slide_key"]) if body.get("slide_key") else None
+            _send_admin_mutation(
+                handler,
+                lambda: {"deleted": state.delete_annotation_stroke(sid, slide_key=skey)},
+            )
     elif key == ("trust",):
         _post_trust(handler, client_ip)
     elif key == ("transfer", "request"):

@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-POINTER_BOOST_WINDOW_S = 2.0
+POINTER_BOOST_WINDOW_S = 2.5
 POINTER_STREAM_INTERVAL_S = 0.05  # ~20 FPS active remote streaming
 POINTER_IDLE_STREAM_INTERVAL_S = 0.25  # 4 Hz lightweight background diff while WS client watches
 POINTER_REFINE_DELAY_S = 0.35  # High-clarity JPEG refinement after touch motion settles
@@ -51,6 +51,7 @@ class DesktopWatcher:
         get_pending_transfer: Callable[[], dict[str, Any] | None],
         on_slide_observed: Callable[[int, int, str, bool], None] | None = None,
         telemetry: TelemetryTracker | None = None,
+        get_preview_params: Callable[..., tuple[int, float]] | None = None,
     ) -> None:
         self._get_mode_snapshot = get_mode_snapshot
         self._is_preview_enabled = is_preview_enabled
@@ -66,6 +67,7 @@ class DesktopWatcher:
         self._get_pending_transfer = get_pending_transfer
         self._on_slide_observed = on_slide_observed
         self._telemetry = telemetry
+        self._get_preview_params = get_preview_params
 
         self._timer_lock = threading.Lock()
         self._watcher_lock = threading.Lock()
@@ -193,7 +195,15 @@ class DesktopWatcher:
             and self._preview_cache
             and self._preview_cache.enabled
         ):
-            self.notify_state_changed(invalidate_preview=True, delay_preview_s=0.20)
+            self._last_pointer_activity = time.monotonic()
+            self._pointer_activity_event.set()
+            if not self._presence.has_ws_clients():
+                self.notify_state_changed(invalidate_preview=True, delay_preview_s=0.16)
+
+    def request_keyframe_pulse(self) -> None:
+        """Wake the remote preview stream immediately after a client requests a keyframe."""
+        self._last_pointer_activity = time.monotonic()
+        self._pointer_activity_event.set()
 
     def reset_preview_stream(self) -> None:
         """Reset delta encoder and cached preview grids when switching remote/presentation modes."""
@@ -293,13 +303,28 @@ class DesktopWatcher:
                 if congested and self._telemetry is not None:
                     self._telemetry.record_backpressure()
 
+                def _resolve_q_scale(
+                    *,
+                    want_motion: bool,
+                    want_refine: bool = False,
+                    is_congested: bool = congested,
+                ) -> tuple[int, float]:
+                    if self._get_preview_params is not None:
+                        q_val, sc_val = self._get_preview_params(
+                            congested=is_congested, motion=want_motion and not want_refine
+                        )
+                        return q_val, sc_val
+                    if want_refine:
+                        return 80, 0.65
+                    if want_motion:
+                        return (50 if is_congested else 66), 0.65
+                    return (62 if is_congested else 76), 0.65
+
                 if active_motion or active_video:
                     needs_refine = active_motion
                     t0 = time.monotonic()
                     win = self._window_inspector.get_active_window()
-                    q = 52 if congested else 66
-                    # Keep resolution steady across active/idle transitions to prevent canvas resize flicker.
-                    sc = 0.52 if congested else 0.65
+                    q, sc = _resolve_q_scale(want_motion=True)
                     interval = 0.08 if congested else POINTER_STREAM_INTERVAL_S
                     if self._push_remote_frame(win, quality=q, scale=sc, fast_resize=congested):
                         self._last_visual_change = time.monotonic()
@@ -311,8 +336,9 @@ class DesktopWatcher:
                 if needs_refine and since_pointer >= POINTER_REFINE_DELAY_S:
                     needs_refine = False
                     win = self._window_inspector.get_active_window()
+                    q_ref, sc_ref = _resolve_q_scale(want_motion=False, want_refine=True)
                     self._push_remote_frame(
-                        win, quality=80, scale=0.65, fast_resize=False, force_keyframe=True
+                        win, quality=q_ref, scale=sc_ref, fast_resize=False, force_keyframe=True
                     )
                     continue
 
@@ -320,10 +346,11 @@ class DesktopWatcher:
                 if self._presence.has_ws_clients():
                     t0 = time.monotonic()
                     win = self._window_inspector.get_active_window()
+                    q_idle, sc_idle = _resolve_q_scale(want_motion=False)
                     changed = self._push_remote_frame(
                         win,
-                        quality=66 if congested else 76,
-                        scale=0.52 if congested else 0.65,
+                        quality=q_idle,
+                        scale=sc_idle,
                         fast_resize=congested,
                     )
                     if changed:

@@ -159,6 +159,7 @@ class LoopbackControlClient:
         from_start: bool = False,
         level: str = "ALL",
         query: str = "",
+        fuzzy: bool = False,
         limit: int = 250,
     ) -> dict[str, Any]:
         params = urlencode(
@@ -168,6 +169,7 @@ class LoopbackControlClient:
                 "from_start": "1" if from_start else "0",
                 "level": level,
                 "q": query,
+                "search_mode": "fuzzy" if fuzzy else "regular",
                 "limit": limit,
             }
         )
@@ -392,6 +394,7 @@ class HttpDaemonSource:
         from_start: bool = False,
         min_level: str = "ALL",
         query: str = "",
+        fuzzy: bool = False,
         limit: int = 250,
     ) -> dict[str, Any]:
         return self.client.get_logs_page(
@@ -400,6 +403,7 @@ class HttpDaemonSource:
             from_start=from_start,
             level=min_level,
             query=query,
+            fuzzy=fuzzy,
             limit=limit,
         )
 

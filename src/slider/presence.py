@@ -91,6 +91,10 @@ class _WsPreviewSender:
         with self._cond:
             return self._needs_keyframe
 
+    def mark_needs_keyframe(self) -> None:
+        with self._cond:
+            self._needs_keyframe = True
+
     def stats(self) -> tuple[int, int, int]:
         with self._cond:
             return len(self._queue), self._sent, self._dropped
@@ -147,6 +151,9 @@ class _InlinePreviewTarget:
 
     def needs_keyframe(self) -> bool:
         return self._needs_keyframe
+
+    def mark_needs_keyframe(self) -> None:
+        self._needs_keyframe = True
 
     def stats(self) -> tuple[int, int, int]:
         return 0, self._sent, self._dropped
@@ -348,6 +355,21 @@ class PresenceHub:
                 max_q = q_len
             total_drop += dropped
         return max_q, total_drop
+
+    def request_keyframe_for_ws(self, sock: socket.socket) -> bool:
+        """Mark *sock* as needing a fresh keyframe on the very next broadcast."""
+        with self._ws_lock:
+            sender = self._ws_frame_senders.get(sock)
+            if sender is None:
+                return False
+            sender.mark_needs_keyframe()
+            return True
+
+    def request_keyframe_all(self) -> None:
+        """Mark every active WS client as needing a fresh keyframe."""
+        with self._ws_lock:
+            for sender in self._ws_frame_senders.values():
+                sender.mark_needs_keyframe()
 
     def unregister_ws(self, sock: socket.socket) -> None:
         now = time.monotonic()

@@ -1719,7 +1719,7 @@ class RemoteTileStreamEncoder:
         *,
         cols: int = 8,
         rows: int = 6,
-        pixel_threshold: int = 10,
+        pixel_threshold: int = 6,
         keyframe_ratio: float = 0.58,
     ) -> None:
         self._cols = max(2, cols)

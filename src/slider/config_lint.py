@@ -66,6 +66,7 @@ KNOWN_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
         "ephemeral",
         "jump_mode",
         "scroll_mode",
+        "keyboard_shortcuts",
         "swipe_left_action",
         "swipe_right_action",
         "deck_path",

@@ -174,6 +174,36 @@ MODE_ALIASES: dict[str, str] = {
 }
 
 
+DEFAULT_KEYBOARD_SHORTCUTS: tuple[dict[str, Any], ...] = (
+    {"label": "Ctrl+C", "keys": ("ctrl", "c")},
+    {"label": "Ctrl+V", "keys": ("ctrl", "v")},
+    {"label": "Alt+Tab", "keys": ("alt", "tab")},
+    {"label": "Space", "keys": ("space",)},
+    {"label": "Tab", "keys": ("tab",)},
+    {"label": "Del", "keys": ("delete",)},
+)
+
+
+def _parse_keyboard_shortcuts(raw: Any) -> tuple[dict[str, Any], ...]:
+    if raw is None:
+        return DEFAULT_KEYBOARD_SHORTCUTS
+    if not isinstance(raw, list | tuple):
+        raise ConfigError(f"Config 'keyboard_shortcuts' must be a list, got {raw!r}.")
+    parsed: list[dict[str, Any]] = []
+    for idx, entry in enumerate(raw[:24]):
+        if not isinstance(entry, dict):
+            raise ConfigError(f"keyboard_shortcuts[{idx}] must be an object with 'label' and 'keys'.")
+        label = str(entry.get("label") or "").strip()
+        raw_keys = entry.get("keys")
+        if not label or not isinstance(raw_keys, list | tuple) or not raw_keys:
+            raise ConfigError(f"keyboard_shortcuts[{idx}] requires non-empty 'label' and 'keys' list.")
+        keys = tuple(str(k).strip().lower() for k in raw_keys if str(k).strip())
+        if not keys:
+            raise ConfigError(f"keyboard_shortcuts[{idx}] has empty 'keys'.")
+        parsed.append({"label": label[:32], "keys": keys})
+    return tuple(parsed) if parsed else DEFAULT_KEYBOARD_SHORTCUTS
+
+
 @dataclass(slots=True)
 class RemoteConfig:
     """Complete runtime configuration for Slider."""
@@ -226,6 +256,7 @@ class RemoteConfig:
     retention_minutes: float = 0.0
     purge_on_exit: bool = False
     ephemeral: bool = False
+    keyboard_shortcuts: tuple[dict[str, Any], ...] = DEFAULT_KEYBOARD_SHORTCUTS
 
     def _validate_network_and_slides(self) -> None:
         if isinstance(self.port, bool) or not (0 <= self.port <= 65535):
@@ -666,4 +697,5 @@ def build_config(
             purge_on_exit if purge_on_exit is not None else bool(raw.get("purge_on_exit", False))
         ),
         ephemeral=(ephemeral if ephemeral is not None else bool(raw.get("ephemeral", False))),
+        keyboard_shortcuts=_parse_keyboard_shortcuts(raw.get("keyboard_shortcuts")),
     )

@@ -100,6 +100,36 @@ def _dispatch_ws_mouse(
         if is_strict_int(dx) and is_strict_int(dy):
             state.queue_mouse_move(dx, dy, client_ip=client_ip, user_agent=user_agent)
         return True
+    if kind == "ma":
+        rx, ry = msg.get("x"), msg.get("y")
+        if (
+            not isinstance(rx, bool)
+            and not isinstance(ry, bool)
+            and isinstance(rx, int | float)
+            and isinstance(ry, int | float)
+            and math.isfinite(float(rx))
+            and math.isfinite(float(ry))
+        ):
+            state.move_mouse_abs(float(rx), float(ry), client_ip=client_ip, user_agent=user_agent)
+        return True
+    if kind == "tc":
+        rx, ry = msg.get("x"), msg.get("y")
+        if (
+            not isinstance(rx, bool)
+            and not isinstance(ry, bool)
+            and isinstance(rx, int | float)
+            and isinstance(ry, int | float)
+            and math.isfinite(float(rx))
+            and math.isfinite(float(ry))
+        ):
+            state.tap_click_mouse(
+                float(rx),
+                float(ry),
+                str(msg.get("button", "left")),
+                client_ip=client_ip,
+                user_agent=user_agent,
+            )
+        return True
     if kind == "s":
         dy, dx = msg.get("dy", 0), msg.get("dx", 0)
         if is_strict_int(dy) and is_strict_int(dx):
@@ -231,6 +261,7 @@ def _process_ws_text_payload(
     cookie_header: str,
     last_mute_warn: float,
     send_json: Callable[[dict[str, Any]], None],
+    sock: Any = None,
 ) -> float:
     try:
         msg = json.loads(payload.decode("utf-8"))
@@ -247,8 +278,14 @@ def _process_ws_text_payload(
             sanitize_terminal_text(str(kind or "")),
             len(payload),
         )
+    if kind == "kf":
+        if sock is not None:
+            state.request_ws_keyframe(sock)
+        return last_mute_warn
     if kind in (
         "m",
+        "ma",
+        "tc",
         "s",
         "c",
         "md",
@@ -343,6 +380,7 @@ def _run_ws_frame_loop(
                 cookie_header=cookie_header,
                 last_mute_warn=last_mute_warn,
                 send_json=send_json,
+                sock=handler.connection,
             )
 
 
