@@ -456,14 +456,18 @@ class TuiWidgetAndLoopTests(unittest.TestCase):
         opened: list[str] = []
         tui = SliderTUI(src, browser_opener=opened.append, unicode_blocks=True)
 
-        # Arrow, Tab, and Vim h/l cycle cleanly across tabs
+        # Arrow, Tab, and Vim h/l cycle cleanly across all 4 tabs (info, logs, clients, controls)
         self.assertEqual(tui.view, "info")
         self.assertTrue(tui.handle_key("RIGHT"))
         self.assertEqual(tui.view, "logs")
         self.assertTrue(tui.handle_key("TAB"))
         self.assertEqual(tui.view, "clients")
         self.assertTrue(tui.handle_key("l"))
+        self.assertEqual(tui.view, "controls")
+        self.assertTrue(tui.handle_key("l"))
         self.assertEqual(tui.view, "info")
+        self.assertTrue(tui.handle_key("LEFT"))
+        self.assertEqual(tui.view, "controls")
         self.assertTrue(tui.handle_key("LEFT"))
         self.assertEqual(tui.view, "clients")
         self.assertTrue(tui.handle_key("SHIFT_TAB"))

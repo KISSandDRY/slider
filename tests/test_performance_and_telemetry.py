@@ -479,6 +479,148 @@ class AudioStreamAndTuiUxTests(unittest.TestCase):
         tui.handle_key("ESC")
         self.assertFalse(tui.show_help_overlay)
 
+    def test_tui_controls_tab_and_daemon_admin_parity(self) -> None:
+        import os
+        import tempfile
+
+        from slider.ctl import HttpDaemonSource, LoopbackControlClient
+        from slider.session_file import LocalSessionInfo
+        from slider.tui import DirectStateSource, SliderTUI
+
+        cfg = RemoteConfig(
+            host="127.0.0.1",
+            port=0,
+            token="tui-parity-tok",
+            mode="presentation",
+            lock_ip=False,
+            enable_preview=False,
+        )
+        server = create_server(
+            cfg,
+            MockBackend(),
+            client_resolver=ClientResolver(enable_dns=False),
+            preview_cache=PreviewCache(enabled=False),
+        )
+        thread = start_http_server(server)
+        try:
+            direct = DirectStateSource(
+                server, remote_url=f"http://127.0.0.1:{server.server_address[1]}/tui-parity-tok/"
+            )
+            tui = SliderTUI(direct, initial_view="controls", unicode_blocks=True)
+            snap = direct.get_snapshot()
+            frame = tui.render_frame(width=110, height=30, snap=snap, logs=[])
+            self.assertIn("Host Controls (Admin Parity)", frame)
+            self.assertIn("4 Controls", frame)
+
+            # Commands toggle host features identically to Web Admin
+            self.assertIn("ON", tui.execute_command("qa on"))
+            self.assertTrue(server.state.qa.enabled)
+            self.assertIn("ON", tui.execute_command("handoff on"))
+            self.assertTrue(server.state.stage_handoff.enabled)
+            self.assertIn("ON", tui.execute_command("clipboard on"))
+            self.assertTrue(server.state.clipboard_enabled)
+            self.assertIn("ON", tui.execute_command("reactions on"))
+            self.assertTrue(server.state.reactions.enabled)
+            self.assertIn("ON", tui.execute_command("paint on"))
+            self.assertTrue(server.state.client_paint_enabled)
+
+            # Verify HttpDaemonSource mirrors Admin controls over loopback HTTP
+            ctl_secret = server.state.ctl_secret
+            rec = LocalSessionInfo(
+                pid=os.getpid(),
+                host="127.0.0.1",
+                connect_host="127.0.0.1",
+                port=server.server_address[1],
+                is_tls=False,
+                tls_sha256="",
+                token="tui-parity-tok",
+                ctl_secret=ctl_secret,
+                invite_url=f"http://127.0.0.1:{server.server_address[1]}/tui-parity-tok/",
+                mode="presentation",
+                admin_mode="first",
+                started_at=time.time(),
+            )
+            daemon_src = HttpDaemonSource(LoopbackControlClient(rec))
+            daemon_src.set_feature("qa", False)
+            self.assertFalse(server.state.qa.enabled)
+            pin_res = daemon_src.toggle_join_pin()
+            self.assertTrue(pin_res.get("enabled"))
+            with tempfile.TemporaryDirectory() as tmp:
+                bundle_path = daemon_src.export_debug_bundle(str(Path(tmp) / "diag.zip"))
+                self.assertTrue(bundle_path.is_file())
+                self.assertGreater(bundle_path.stat().st_size, 100)
+        finally:
+            stop_http_server(server, thread)
+
+    def test_telemetry_history_audio_monitor_resolution_and_deck_metadata(self) -> None:
+        import subprocess
+        import tempfile
+        import zipfile
+
+        from slider.audio_stream import detect_audio_capture_command
+        from slider.deck_parsers import load_deck
+
+        # 1. Telemetry rolling time-series history
+        tracker = TelemetryTracker()
+        tracker.record_rtt(12.5, transport="ws", client_ip="192.168.1.9")
+        tracker.record_encode(6.2, is_keyframe=True, packet_bytes=4096)
+        snap = tracker.snapshot(queue_metrics={"frames_sent": 1, "dropped_frames": 0, "queue_depth": 1})
+        self.assertIn("history", snap)
+        self.assertGreaterEqual(len(snap["history"]), 1)
+        self.assertEqual(snap["history"][-1]["rtt_ms"], 12.5)
+        self.assertIn("kbps", snap["encode_ms"])
+
+        # 2. Linux audio capture resolves active default sink monitor via pactl
+        def _fake_which(name: str) -> str | None:
+            return f"/usr/bin/{name}" if name in ("parec", "pactl") else None
+
+        def _fake_run(*_args: object, **_kw: object) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(
+                args=["pactl", "get-default-sink"],
+                returncode=0,
+                stdout="alsa_output.headphones_sink\n",
+                stderr="",
+            )
+
+        detected = detect_audio_capture_command(platform="linux", which=_fake_which, run=_fake_run)
+        assert detected is not None
+        argv, backend = detected
+        self.assertEqual(backend, "parec")
+        self.assertIn("alsa_output.headphones_sink.monitor", argv)
+
+        # 3. PPTX metadata extraction into PresentationDeck.to_info_dict()
+        with tempfile.TemporaryDirectory() as tmp:
+            pptx = Path(tmp) / "quarterly_talk.pptx"
+            with zipfile.ZipFile(pptx, "w") as zf:
+                zf.writestr(
+                    "ppt/slides/slide1.xml",
+                    '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+                    'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                    "<p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Welcome</a:t></a:r></a:p>"
+                    "</p:txBody></p:sp></p:spTree></p:cSld></p:sld>",
+                )
+                zf.writestr(
+                    "docProps/core.xml",
+                    '<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" '
+                    'xmlns:dc="http://purl.org/dc/elements/1.1/">'
+                    "<dc:title>Q4 Architecture</dc:title><dc:creator>Ada Lovelace</dc:creator>"
+                    "</cp:coreProperties>",
+                )
+                zf.writestr(
+                    "docProps/app.xml",
+                    '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">'
+                    "<Application>Microsoft PowerPoint</Application></Properties>",
+                )
+            deck = load_deck(pptx, render_thumbnails=False, use_disk_cache=False)
+            info = deck.to_info_dict()
+            self.assertEqual(info["file_name"], "quarterly_talk.pptx")
+            self.assertEqual(info["format"], "PPTX")
+            self.assertEqual(info["total_slides"], 1)
+            self.assertEqual(info["metadata"]["title"], "Q4 Architecture")
+            self.assertEqual(info["metadata"]["author"], "Ada Lovelace")
+            self.assertEqual(info["metadata"]["application"], "Microsoft PowerPoint")
+            deck.close()
+
 
 if __name__ == "__main__":
     unittest.main()

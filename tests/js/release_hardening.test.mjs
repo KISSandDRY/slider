@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createAdminController } from "../../src/slider/web/admin.js";
+import { renderAdminHealthCharts } from "../../src/slider/web/admin_charts.js";
 import { renderFilteredClients } from "../../src/slider/web/admin_clients.js";
 import { createAdminLogPanelController } from "../../src/slider/web/admin_log_panel.js";
 import { createAdminModalsController } from "../../src/slider/web/admin_modals.js";
 import { buildStatusSections } from "../../src/slider/web/admin_status.js";
+import { attachSegmentedIndicator, syncPreviewSurfaceBar } from "../../src/slider/web/dom_utils.js";
 import { applyTranslations, MESSAGES, setLocale, SUPPORTED_LOCALES } from "../../src/slider/web/i18n.js";
 import { formatSlideDiffToast } from "../../src/slider/web/presenter.js";
 import {
@@ -646,4 +648,90 @@ test("stage_ui hides handoff group when disabled or when solo remote client", ()
   ctrl.renderHandoff({ enabled: true, peer_count: 1, queue: [] });
   assert.equal(handoffGroup.hidden, true, "Solo client must not see Request Control");
   assert.equal(handoffReqBtn.hidden, true);
+});
+
+test("admin_charts renders SVG telemetry charts, histogram, and per-client RTT chips safely", () => {
+  installDomEnv();
+  const host = new FakeNode("div");
+  renderAdminHealthCharts(host, {
+    rtt_ms: { last: 14, avg: 15.2, p50: 14, p95: 22, jitter: 2.1, samples: 8 },
+    encode_ms: {
+      last: 7.4,
+      avg: 8.1,
+      p50: 7.5,
+      p95: 14.0,
+      fps: 19.5,
+      kbps: 142.3,
+      avg_kb: 7.3,
+      keyframes: 2,
+      deltas: 40,
+      skipped_identical: 12,
+      buckets: { lt_5ms: 5, "5_15ms": 30, "15_30ms": 7, "30_60ms": 0, gt_60ms: 0 },
+    },
+    frames_sent: 42,
+    dropped_frames: 1,
+    packet_loss_pct: 2.3,
+    queue_depth: 1,
+    max_queue_depth: 3,
+    ws_connections: 2,
+    sse_connections: 2,
+    ws_fallbacks: 0,
+    per_client_rtt: {
+      "192.168.1.44": { last_ms: 14, avg_ms: 15, jitter_ms: 2, transport: "ws" },
+    },
+    history: [
+      { ts: 1000, fps: 18.0, rtt_ms: 16, jitter_ms: 1.5, encode_ms: 8.0, kbps: 120 },
+      { ts: 2000, fps: 19.5, rtt_ms: 14, jitter_ms: 2.1, encode_ms: 7.4, kbps: 142 },
+    ],
+  });
+  const svgs = host.querySelectorAll("svg");
+  assert.equal(svgs.length, 3, "Expected FPS, RTT/Jitter, and Encode Latency SVG charts");
+  const allText = host.textContent;
+  assert.match(allText, /19\.5 FPS/);
+  assert.match(allText, /14 ms/);
+  assert.match(allText, /192\.168\.1\.44/);
+});
+
+test("attachSegmentedIndicator and syncPreviewSurfaceBar manage indicator and audio/clipboard bar", () => {
+  const { doc } = installDomEnv();
+  const seg = new FakeNode("div");
+  seg.className = "segmented";
+  const b1 = new FakeNode("button");
+  b1.className = "seg-btn active";
+  b1.offsetLeft = 2;
+  b1.offsetTop = 2;
+  b1.offsetWidth = 80;
+  b1.offsetHeight = 40;
+  const b2 = new FakeNode("button");
+  b2.className = "seg-btn";
+  b2.offsetLeft = 86;
+  b2.offsetTop = 2;
+  b2.offsetWidth = 90;
+  b2.offsetHeight = 40;
+  seg.append(b1, b2);
+
+  const sync = attachSegmentedIndicator(seg);
+  assert.equal(seg.classList.contains("has-indicator"), true);
+  const pill = seg.querySelector(".seg-indicator");
+  assert.ok(pill, "Expected .seg-indicator element");
+  assert.equal(pill.style.width, "80px");
+
+  b1.classList.remove("active");
+  b2.classList.add("active");
+  sync();
+  assert.equal(pill.style.width, "90px");
+  assert.equal(pill.style.transform, "translate3d(86px, 2px, 0)");
+
+  const bar = doc.registerElement("preview-surface-bar", new FakeNode("div"));
+  bar.hidden = true;
+  const audioBtn = new FakeNode("button");
+  audioBtn.hidden = false;
+  const zoomBtn = new FakeNode("button");
+  zoomBtn.hidden = true;
+  bar.append(audioBtn, zoomBtn);
+  syncPreviewSurfaceBar();
+  assert.equal(bar.hidden, false, "Surface bar must remain visible when Audio button is shown");
+  audioBtn.hidden = true;
+  syncPreviewSurfaceBar();
+  assert.equal(bar.hidden, true);
 });
