@@ -1,6 +1,10 @@
 // Client list filtering/rendering, connected-device trust picker, and Trusted MAC store UI
 
-import { el } from "./dom_utils.js";
+import { el, enhanceSelectDropdown } from "./dom_utils.js";
+import { t } from "./i18n.js";
+import { matchesSearchQuery } from "./search_utils.js";
+
+const ROLE_FILTERS = ["admin", "moderator", "presenter", "viewer"];
 
 export const FILTER_CONFLICTS = {
   online: ["offline"],
@@ -92,11 +96,11 @@ export function renderTrustedDevices({
   }
   sectionEl.hidden = false;
   if (titleEl) {
-    titleEl.textContent = `Trusted MACs (${trustedDevices.length})`;
+    titleEl.textContent = `${t("trusted_macs", "Trusted MACs")} (${trustedDevices.length})`;
   }
   if (statusEl) {
     statusEl.className = `device-badge ${trustStoreEnabled ? "is-trusted" : "is-offline"}`;
-    statusEl.textContent = trustStoreEnabled ? "Active" : "Disabled";
+    statusEl.textContent = trustStoreEnabled ? t("active", "Active") : t("disabled", "Disabled");
   }
   if (formEl) {
     formEl.hidden = !trustStoreEnabled;
@@ -125,7 +129,7 @@ export function renderTrustedDevices({
     const untrustBtn = el("button", {
       type: "button",
       className: "mini-btn client-action-btn danger",
-      text: "Untrust",
+      text: t("untrust", "Untrust"),
     });
     untrustBtn.addEventListener("click", () => {
       postAdmin(
@@ -184,7 +188,7 @@ function buildClientBadges(client) {
     badges.appendChild(
       el("span", {
         className: `device-badge ${client.online ? "is-online" : "is-offline"}`,
-        text: client.online ? "Online" : "Left",
+        text: client.online ? t("online", "Online") : t("left", "Left"),
       })
     );
     if (client.online) {
@@ -197,15 +201,17 @@ function buildClientBadges(client) {
     }
   }
   if (client.trusted) {
-    badges.appendChild(el("span", { className: "device-badge is-trusted", text: "Trusted" }));
+    badges.appendChild(
+      el("span", { className: "device-badge is-trusted", text: t("action_trust", "Trusted") })
+    );
   }
   if (client.role && client.role !== "client") {
     const roleLabelMap = {
-      host: "Host",
-      admin: "Admin",
-      moderator: "Moderator",
-      presenter: "Presenter",
-      viewer: "Viewer",
+      host: t("role_host", "Host"),
+      admin: t("role_admin", "Admin"),
+      moderator: t("role_moderator", "Moderator"),
+      presenter: t("role_presenter", "Presenter"),
+      viewer: t("role_viewer", "Viewer"),
     };
     const roleText = roleLabelMap[client.role] || client.role;
     badges.appendChild(
@@ -217,10 +223,11 @@ function buildClientBadges(client) {
   }
   if (client.muted && client.role !== "viewer" && client.role !== "moderator") {
     const remM = Number(client.mute_remaining_s) || 0;
+    const mutedTxt = t("filter_muted", "Muted");
     badges.appendChild(
       el("span", {
         className: "device-badge is-muted",
-        text: remM > 0 ? `Muted ${remM}s` : "Muted",
+        text: remM > 0 ? `${mutedTxt} ${remM}s` : mutedTxt,
       })
     );
   }
@@ -231,10 +238,11 @@ function buildClientBadges(client) {
   }
   if (client.banned) {
     const remB = Number(client.ban_remaining_s) || 0;
+    const bannedTxt = t("filter_banned", "Banned");
     badges.appendChild(
       el("span", {
         className: "device-badge is-banned",
-        text: remB > 0 ? `Banned ${remB}s` : "Banned",
+        text: remB > 0 ? `${bannedTxt} ${remB}s` : bannedTxt,
       })
     );
   }
@@ -242,9 +250,104 @@ function buildClientBadges(client) {
   return badges;
 }
 
+let clientMenuCloserInstalled = false;
+
+function closeAllClientMenus(exceptMenu = null) {
+  if (typeof document === "undefined") {
+    return;
+  }
+  document.querySelectorAll(".client-menu-pop:not([hidden])").forEach((menu) => {
+    if (menu !== exceptMenu) {
+      menu.hidden = true;
+      const trig = menu.previousElementSibling;
+      if (trig && typeof trig.setAttribute === "function") {
+        trig.setAttribute("aria-expanded", "false");
+      }
+    }
+  });
+}
+
+function ensureClientMenuCloser() {
+  if (clientMenuCloserInstalled || typeof document === "undefined") {
+    return;
+  }
+  clientMenuCloserInstalled = true;
+  document.addEventListener("click", (e) => {
+    const inside = e.target && e.target.closest ? e.target.closest(".client-menu-wrap") : null;
+    if (!inside) {
+      closeAllClientMenus();
+    }
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      closeAllClientMenus();
+    }
+  });
+}
+
+function makeClientMenu(label, btnClass, items) {
+  ensureClientMenuCloser();
+  const wrap = el("div", { className: "client-menu-wrap" });
+  const toggleBtn = el("button", {
+    type: "button",
+    className: `mini-btn client-action-btn ${btnClass || ""}`.trim(),
+    text: label,
+  });
+  toggleBtn.setAttribute("aria-haspopup", "menu");
+  toggleBtn.setAttribute("aria-expanded", "false");
+
+  const pop = el("div", { className: "client-menu-pop", role: "menu" });
+  pop.hidden = true;
+
+  for (const item of items) {
+    const mi = el("button", {
+      type: "button",
+      className: `client-menu-item${item.tone ? ` is-${item.tone}` : ""}`,
+      role: "menuitem",
+      text: item.label,
+      disabled: Boolean(item.disabled),
+      title: item.title || undefined,
+    });
+    mi.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      closeAllClientMenus();
+      if (typeof item.onClick === "function") {
+        item.onClick(toggleBtn);
+      }
+    });
+    pop.appendChild(mi);
+  }
+
+  toggleBtn.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    const opening = pop.hidden;
+    closeAllClientMenus(pop);
+    pop.hidden = !opening;
+    toggleBtn.setAttribute("aria-expanded", String(opening));
+    if (opening && typeof toggleBtn.getBoundingClientRect === "function") {
+      pop.classList.remove("is-open-up", "is-align-left");
+      const trigRect = toggleBtn.getBoundingClientRect();
+      const popRect = pop.getBoundingClientRect();
+      const vh = typeof window !== "undefined" ? window.innerHeight || 640 : 640;
+      const spaceBelow = vh - trigRect.bottom - 10;
+      const spaceAbove = trigRect.top - 10;
+      const popH = popRect.height || 140;
+      if (spaceBelow < popH && spaceAbove > spaceBelow) {
+        pop.classList.add("is-open-up");
+      }
+      if (popRect.left < 8) {
+        pop.classList.add("is-align-left");
+      }
+    }
+  });
+
+  wrap.append(toggleBtn, pop);
+  return wrap;
+}
+
 function buildClientCard(
   client,
-  { pendingTransferState, adminMode, trustStoreEnabled, postAdmin, confirmAction }
+  { pendingTransferState, adminMode, trustStoreEnabled, postAdmin, confirmAction, isSelf = false }
 ) {
   const primaryLabel = client.display_name
     ? `${client.display_name} (${client.ip})`
@@ -252,15 +355,32 @@ function buildClientCard(
       ? `${client.hostname} (${client.ip})`
       : client.ip;
   const isManageable =
-    client.role === "client" ||
-    client.role === "presenter" ||
-    client.role === "moderator" ||
-    client.role === "viewer";
+    !isSelf &&
+    (client.role === "client" ||
+      client.role === "presenter" ||
+      client.role === "moderator" ||
+      client.role === "viewer");
   const strokeCount = Number(client.paint_strokes) || 0;
+  const badges = buildClientBadges(client);
+  if (isSelf) {
+    badges.insertBefore(
+      el("span", { className: "device-badge is-self", text: t("you_this_device", "You") }),
+      badges.firstChild
+    );
+  }
+  const normalizedRole =
+    client.role === "client" ? "presenter" : client.role || "presenter";
+  const roleCardClass =
+    normalizedRole === "admin" ||
+    normalizedRole === "moderator" ||
+    normalizedRole === "presenter" ||
+    normalizedRole === "viewer"
+      ? ` role-card-${normalizedRole}`
+      : "";
   const card = el(
     "div",
     {
-      className: `device-card${!client.online && client.role !== "host" ? " is-offline-card" : ""}`,
+      className: `device-card${isSelf ? " is-self-card" : ""}${roleCardClass}${!client.online && client.role !== "host" ? " is-offline-card" : ""}`,
       dataset: { clientIp: client.ip || "" },
     },
     el(
@@ -271,144 +391,168 @@ function buildClientCard(
         text: primaryLabel,
         title: client.hostname ? `${client.hostname} — ${client.ip}` : client.ip,
       }),
-      buildClientBadges(client)
+      badges
     ),
     el("div", { className: "device-meta", text: formatClientMeta(client) })
   );
 
-  if (client.role !== "host") {
-    const actionsRow = el("div", { className: "device-actions" });
+  if (client.role !== "host" && !isSelf) {
+    const actionsRow = el("div", { className: "device-actions device-actions-compact" });
 
     if (isManageable) {
       const curRole =
         client.role === "moderator" || client.role === "viewer" ? client.role : "presenter";
-      const roleCycle = [
-        ["presenter", "Presenter"],
-        ["moderator", "Mod"],
-        ["viewer", "Viewer"],
-      ];
-      for (const [rKey, rLabel] of roleCycle) {
-        if (rKey === curRole) continue;
-        const rBtn = el("button", {
-          type: "button",
-          className: `mini-btn client-action-btn${rKey === "moderator" ? " primary" : ""}`,
-          text: `→ ${rLabel}`,
-        });
-        rBtn.addEventListener("click", () => {
-          postAdmin(
-            "clients/role",
-            { ip: client.ip, role: rKey },
-            `${client.display_name || client.ip} set to ${rKey}`,
-            rBtn
-          );
-        });
-        actionsRow.appendChild(rBtn);
+      const roleSelect = el("select", {
+        className: "log-level-select client-role-select",
+        "aria-label": `Role for ${client.display_name || client.ip}`,
+      });
+      for (const [rKey, rLabel] of [
+        ["presenter", t("role_presenter", "Presenter")],
+        ["moderator", t("role_moderator", "Moderator")],
+        ["viewer", t("role_viewer", "Viewer")],
+      ]) {
+        const opt = el("option", { value: rKey, text: rLabel });
+        if (rKey === curRole) {
+          opt.selected = true;
+        }
+        roleSelect.appendChild(opt);
       }
+      roleSelect.value = curRole;
+      roleSelect.addEventListener("change", () => {
+        const nextRole = roleSelect.value;
+        if (!nextRole || nextRole === curRole) {
+          return;
+        }
+        postAdmin(
+          "clients/role",
+          { ip: client.ip, role: nextRole },
+          `${client.display_name || client.ip} set to ${nextRole}`,
+          roleSelect
+        );
+      });
+      actionsRow.appendChild(roleSelect);
+      enhanceSelectDropdown(roleSelect);
 
       if (curRole === "presenter") {
-        const muteBtn = el("button", {
-          type: "button",
-          className: `mini-btn client-action-btn${client.muted ? "" : " warn"}`,
-          text: client.muted ? "Unmute" : "Mute",
-        });
-        muteBtn.addEventListener("click", () => {
-          postAdmin(
-            "clients/mute",
-            { ip: client.ip, muted: !client.muted },
-            `${client.muted ? "Unmuted" : "Muted"} ${client.display_name || client.ip}`,
-            muteBtn
+        if (client.muted) {
+          const unmuteBtn = el("button", {
+            type: "button",
+            className: "mini-btn client-action-btn primary",
+            text: t("action_unmute", "Unmute"),
+          });
+          unmuteBtn.addEventListener("click", () => {
+            postAdmin(
+              "clients/mute",
+              { ip: client.ip, muted: false },
+              `Unmuted ${client.display_name || client.ip}`,
+              unmuteBtn
+            );
+          });
+          actionsRow.appendChild(unmuteBtn);
+        } else {
+          actionsRow.appendChild(
+            makeClientMenu(`${t("action_mute", "Mute")} ▾`, "warn", [
+              {
+                label: t("action_mute", "Mute (until unmuted)"),
+                tone: "warn",
+                onClick: (btn) =>
+                  postAdmin(
+                    "clients/mute",
+                    { ip: client.ip, muted: true },
+                    `Muted ${client.display_name || client.ip}`,
+                    btn
+                  ),
+              },
+              {
+                label: "Mute 2 min",
+                tone: "warn",
+                onClick: (btn) =>
+                  postAdmin(
+                    "clients/mute",
+                    { ip: client.ip, muted: true, duration_s: 120 },
+                    `Muted ${client.display_name || client.ip} for 2m`,
+                    btn
+                  ),
+              },
+              {
+                label: "Mute 5 min",
+                tone: "warn",
+                onClick: (btn) =>
+                  postAdmin(
+                    "clients/mute",
+                    { ip: client.ip, muted: true, duration_s: 300 },
+                    `Muted ${client.display_name || client.ip} for 5m`,
+                    btn
+                  ),
+              },
+            ])
           );
-        });
-        actionsRow.appendChild(muteBtn);
-
-        if (!client.muted) {
-          for (const [mins, label] of [
-            [2, "Mute 2m"],
-            [5, "Mute 5m"],
-          ]) {
-            const tmpBtn = el("button", {
-              type: "button",
-              className: "mini-btn client-action-btn warn",
-              text: label,
-            });
-            tmpBtn.addEventListener("click", () => {
-              postAdmin(
-                "clients/mute",
-                { ip: client.ip, muted: true, duration_s: mins * 60 },
-                `Muted ${client.display_name || client.ip} for ${mins}m`,
-                tmpBtn
-              );
-            });
-            actionsRow.appendChild(tmpBtn);
-          }
         }
       }
+    }
 
-      if (strokeCount > 0) {
-        const clearPaintBtn = el("button", {
-          type: "button",
-          className: "mini-btn client-action-btn warn",
-          text: `Clear Paints (${strokeCount})`,
-        });
-        clearPaintBtn.addEventListener("click", () => {
+    const overflowItems = [];
+    if (isManageable && strokeCount > 0) {
+      overflowItems.push({
+        label: `${t("action_clear_paints", "Clear Paints")} (${strokeCount})`,
+        tone: "warn",
+        onClick: (btn) =>
           postAdmin(
             "annotations/clear-client",
             { ip: client.ip },
             `Cleared paints for ${client.display_name || client.ip}`,
-            clearPaintBtn
-          );
-        });
-        actionsRow.appendChild(clearPaintBtn);
-      }
-
-      if (adminMode === "first" && !client.banned && client.role !== "viewer") {
-        const makeAdminBtn = el("button", {
-          type: "button",
-          className: "mini-btn client-action-btn",
-          disabled: !client.online || Boolean(pendingTransferState),
-          title: client.online ? undefined : "Cannot transfer: client has left",
-          text:
-            pendingTransferState && pendingTransferState.target_ip === client.ip
-              ? `Waiting (${pendingTransferState.expires_in_s}s)`
-              : "Make Admin",
-        });
-        makeAdminBtn.addEventListener("click", () => {
+            btn
+          ),
+      });
+    }
+    if (isManageable && adminMode === "first" && !client.banned && client.role !== "viewer") {
+      overflowItems.push({
+        label:
+          pendingTransferState && pendingTransferState.target_ip === client.ip
+            ? `Transferring (${pendingTransferState.expires_in_s}s)`
+            : t("action_transfer_admin", "Make Admin"),
+        disabled: !client.online || Boolean(pendingTransferState),
+        title: client.online ? "" : "Cannot transfer: client has left",
+        onClick: (btn) =>
           postAdmin(
             "transfer/request",
             { ip: client.ip },
             `Transfer confirmation sent to ${client.display_name || client.ip}`,
-            makeAdminBtn
-          );
-        });
-        actionsRow.appendChild(makeAdminBtn);
-      }
+            btn
+          ),
+      });
     }
-
     if (trustStoreEnabled && client.mac) {
-      const trustBtn = el("button", {
-        type: "button",
-        className: `mini-btn client-action-btn${client.trusted ? "" : " trust"}`,
-        text: client.trusted ? "Untrust MAC" : "Trust MAC",
+      overflowItems.push({
+        label: client.trusted ? t("untrust", "Untrust MAC") : t("trust_mac", "Trust MAC"),
+        tone: client.trusted ? "" : "trust",
+        onClick: (btn) =>
+          postAdmin(
+            "trust",
+            { mac: client.mac, ip: client.ip, trusted: !client.trusted },
+            `${client.trusted ? "Untrusted" : "Trusted"} ${client.mac}`,
+            btn
+          ),
       });
-      trustBtn.addEventListener("click", () => {
-        postAdmin(
-          "trust",
-          { mac: client.mac, ip: client.ip, trusted: !client.trusted },
-          `${client.trusted ? "Untrusted" : "Trusted"} ${client.mac}`,
-          trustBtn
-        );
-      });
-      actionsRow.appendChild(trustBtn);
     }
-
     if (isManageable) {
       if (!client.banned) {
         const kickBtn = el("button", {
           type: "button",
           className: "mini-btn client-action-btn warn",
-          text: "Kick",
+          text: t("action_kick", "Kick"),
         });
-        kickBtn.addEventListener("click", () => {
+        kickBtn.addEventListener("click", async () => {
+          if (typeof confirmAction === "function") {
+            const ok = await confirmAction({
+              title: `Kick ${client.display_name || client.ip}?`,
+              message: `Disconnect ${client.display_name || client.ip} (${client.ip}) and revoke their current session cookie. They can reconnect unless muted or banned.`,
+              confirmLabel: "Kick Client",
+              danger: false,
+              triggerEl: kickBtn,
+            });
+            if (!ok) return;
+          }
           postAdmin(
             "clients/kick",
             { ip: client.ip },
@@ -421,8 +565,8 @@ function buildClientCard(
 
       const banBtn = el("button", {
         type: "button",
-        className: `mini-btn client-action-btn${client.banned ? "" : " danger"}`,
-        text: client.banned ? "Unban" : "Ban",
+        className: `mini-btn client-action-btn ${client.banned ? "primary" : "danger"}`,
+        text: client.banned ? t("action_unban", "Unban") : t("action_ban", "Ban"),
       });
       banBtn.addEventListener("click", async () => {
         if (!client.banned && typeof confirmAction === "function") {
@@ -445,6 +589,24 @@ function buildClientCard(
         );
       });
       actionsRow.appendChild(banBtn);
+
+      overflowItems.push({
+        label: client.paint_blocked
+          ? t("action_unblock_draw", "Allow Drawing")
+          : t("action_block_draw", "Block Drawing"),
+        tone: client.paint_blocked ? "" : "warn",
+        onClick: (btn) =>
+          postAdmin(
+            "clients/paint-block",
+            { ip: client.ip, blocked: !client.paint_blocked },
+            `${client.paint_blocked ? "Allowed" : "Blocked"} drawing for ${client.display_name || client.ip}`,
+            btn
+          ),
+      });
+    }
+
+    if (overflowItems.length > 0) {
+      actionsRow.appendChild(makeClientMenu("Actions ▾", "", overflowItems));
     }
 
     if (actionsRow.children.length > 0) {
@@ -454,7 +616,7 @@ function buildClientCard(
   return card;
 }
 
-function clientCardStateSig(client, pendingTransferState, adminMode, trustStoreEnabled) {
+function clientCardStateSig(client, pendingTransferState, adminMode, trustStoreEnabled, isSelf = false) {
   const pendTarget = pendingTransferState ? pendingTransferState.target_ip : "";
   const pendSec = pendingTransferState ? pendingTransferState.expires_in_s : "";
   return [
@@ -464,6 +626,7 @@ function clientCardStateSig(client, pendingTransferState, adminMode, trustStoreE
     client.mac || "",
     client.device || "",
     client.role || "",
+    isSelf ? 1 : 0,
     client.online ? 1 : 0,
     client.ws ? 1 : 0,
     client.trusted ? 1 : 0,
@@ -471,6 +634,7 @@ function clientCardStateSig(client, pendingTransferState, adminMode, trustStoreE
     Number(client.mute_remaining_s) || 0,
     client.banned ? 1 : 0,
     Number(client.ban_remaining_s) || 0,
+    client.paint_blocked ? 1 : 0,
     Number(client.paint_strokes) || 0,
     (Number(client.action_rate) || 0) >= 30 ? 1 : 0,
     adminMode,
@@ -490,21 +654,40 @@ export function renderFilteredClients({
   trustStoreEnabled,
   postAdmin,
   confirmAction,
+  myClientIp = "",
+  fuzzy = false,
 }) {
-  const query = (searchEl ? searchEl.value : "").trim().toLowerCase();
-  const filtered = clients.filter((client) => {
-    if (activeFilters.has("online") && !client.online) return false;
-    if (activeFilters.has("offline") && client.online) return false;
-    if (activeFilters.has("viewer") && client.role !== "viewer") return false;
-    if (activeFilters.has("muted") && !client.muted) return false;
-    if (activeFilters.has("unmuted") && (client.muted || client.banned)) return false;
-    if (activeFilters.has("banned") && !client.banned) return false;
-    if (query) {
-      const hay = `${client.display_name || ""} ${client.ip || ""} ${client.hostname || ""} ${client.mac || ""} ${client.vendor || ""} ${client.device || ""} ${client.role || ""} ${client.last_action || ""}`.toLowerCase();
-      if (!hay.includes(query)) return false;
+  const query = (searchEl ? searchEl.value : "").trim();
+  const isSelfClient = (client) => {
+    if (!client) return false;
+    if (myClientIp && client.ip === myClientIp) return true;
+    return false;
+  };
+  const activeRoleFilters = ROLE_FILTERS.filter((r) => activeFilters.has(r));
+  const scored = [];
+  for (const client of clients) {
+    if (activeFilters.has("online") && !client.online) continue;
+    if (activeFilters.has("offline") && client.online) continue;
+    if (activeRoleFilters.length > 0) {
+      const cRole = client.role === "client" ? "presenter" : client.role || "";
+      if (!activeRoleFilters.includes(cRole)) continue;
     }
-    return true;
-  });
+    if (activeFilters.has("muted") && !client.muted) continue;
+    if (activeFilters.has("unmuted") && (client.muted || client.banned)) continue;
+    if (activeFilters.has("banned") && !client.banned) continue;
+    let score = 0;
+    if (query) {
+      const hay = `${client.display_name || ""} ${client.ip || ""} ${client.hostname || ""} ${client.mac || ""} ${client.vendor || ""} ${client.device || ""} ${client.role || ""} ${client.last_action || ""}`;
+      const match = matchesSearchQuery(query, hay, { fuzzy });
+      if (!match.matched) continue;
+      score = match.score;
+    }
+    scored.push({ client, score });
+  }
+  if (fuzzy && query) {
+    scored.sort((a, b) => b.score - a.score);
+  }
+  const filtered = scored.map((entry) => entry.client);
 
   const existingCards = new Map();
   let existingPendingBar = null;
@@ -554,9 +737,12 @@ export function renderFilteredClients({
     return;
   }
 
-  for (const client of filtered) {
+  const selfList = filtered.filter(isSelfClient);
+  const otherList = filtered.filter((c) => !isSelfClient(c));
+
+  const appendCard = (client, isSelf) => {
     const ip = client.ip || "";
-    const sig = clientCardStateSig(client, pendingTransferState, adminMode, trustStoreEnabled);
+    const sig = clientCardStateSig(client, pendingTransferState, adminMode, trustStoreEnabled, isSelf);
     const metaText = formatClientMeta(client);
     const prevCard = existingCards.get(ip);
     if (prevCard && prevCard.dataset.sig === sig) {
@@ -572,10 +758,18 @@ export function renderFilteredClients({
         trustStoreEnabled,
         postAdmin,
         confirmAction,
+        isSelf,
       });
       card.dataset.sig = sig;
       desiredNodes.push(card);
     }
+  };
+
+  for (const c of selfList) {
+    appendCard(c, true);
+  }
+  for (const c of otherList) {
+    appendCard(c, false);
   }
 
   const desiredSet = new Set(desiredNodes);

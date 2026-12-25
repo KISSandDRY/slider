@@ -348,9 +348,16 @@ export function createAdminModalsController({
         inviteUnlockBtn
       );
       if (res && inviteLockBanner) {
-        inviteLockBanner.hidden = Boolean(res.lock_ip);
+        const locked = res.state && typeof res.state.lock_ip === "boolean" ? res.state.lock_ip : res.lock_ip;
+        inviteLockBanner.hidden = !locked;
       }
     });
+  }
+
+  function syncLockIp(locked) {
+    if (inviteLockBanner) {
+      inviteLockBanner.hidden = !locked;
+    }
   }
 
   async function copyInputValue(inputEl, successMsg) {
@@ -443,6 +450,7 @@ export function createAdminModalsController({
 
   return {
     showCustomInvite,
+    syncLockIp,
     handleTransferPrompt,
     closeTransferPrompt,
     closeAllAdminModals,

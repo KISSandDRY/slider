@@ -1,6 +1,7 @@
 // Status cards, overview telemetry, and mode/join-policy controls for Admin Console
 
 import { el } from "./dom_utils.js";
+import { t } from "./i18n.js";
 
 function makeAdminSection(titleText, childNode, headerAction = null) {
   return el(
@@ -108,33 +109,31 @@ export function updateStatusCardsInPlace(containerEl, sections, lastLayoutKey) {
   return layoutKey;
 }
 
-export function buildStatusSections(
-  data,
-  {
-    clientsMuted,
-    currentJoinPolicy,
-    trustStoreEnabled,
-    trustedCount,
-    onToggleMuteAll,
-    onReleaseIpLock,
-    onJumpToTrusted,
-  }
-) {
-  const canReleaseIp = Boolean(data.lock_ip && data.authorized_ip);
+export function buildStatusSections(data, { clientsMuted }) {
+  const health = data.host_health || {};
   const overviewPairs = [
-    ["Mode", data.mode],
-    ["Backend", data.backend],
-    ["Platform", data.platform],
+    [t("kv_backend", "Backend"), data.backend],
+    [t("kv_platform", "Platform"), data.platform],
     ...(data.commit ? [["Commit", data.commit]] : []),
     ["Admin Mode", data.admin_mode === "password" ? "Password" : "First Join"],
-    ["Uptime", formatDurationHuman(data.uptime_s ?? 0), `${data.uptime_s ?? 0}s`],
+    [t("kv_uptime", "Uptime"), formatDurationHuman(data.uptime_s ?? 0), `${data.uptime_s ?? 0}s`],
+    ...(typeof health.cpu_pct === "number" ? [["Host CPU", `${health.cpu_pct.toFixed(1)}%`]] : []),
+    ...(typeof health.ram_pct === "number"
+      ? [
+          [
+            "Host RAM",
+            typeof health.ram_used_gb === "number" && typeof health.ram_total_gb === "number"
+              ? `${health.ram_used_gb.toFixed(1)} / ${health.ram_total_gb.toFixed(1)} GB (${health.ram_pct.toFixed(0)}%)`
+              : `${health.ram_pct.toFixed(0)}%`,
+          ],
+        ]
+      : []),
     ...(data.tls_sha256 ? [["TLS SHA-256", data.tls_sha256]] : []),
-    ["IP Lock", data.lock_ip ? data.authorized_ip || "Waiting" : "Disabled"],
-    ["Audience Input", clientsMuted ? "Muted (view-only)" : "Active"],
-    ["New Joiners Policy", currentJoinPolicy],
-    ["Trusted MACs", trustStoreEnabled ? trustedCount : "Disabled"],
-    ["WS Clients", data.ws_clients ?? 0],
-    ["SSE Clients", data.sse_subscribers ?? 0],
+    [
+      t("kv_audience_input", "Audience Input"),
+      clientsMuted ? t("filter_muted", "Muted") : t("active", "Active"),
+    ],
+    ["WS / SSE", `${data.ws_clients ?? 0} WS • ${data.sse_subscribers ?? 0} SSE`],
     ...(data.telemetry &&
     data.telemetry.rtt_ms &&
     data.telemetry.rtt_ms.p50 !== null &&
@@ -178,20 +177,11 @@ export function buildStatusSections(
           ],
         ]
       : []),
-    ...(data.security && data.security.pin
-      ? [
-          [
-            "Join PIN",
-            data.security.pin.enabled
-              ? `${data.security.pin.pin} (${data.security.pin.verified_count || 0} verified)`
-              : "Off",
-          ],
-        ]
-      : []),
     ...(data.security && data.security.token_rotation && data.security.token_rotation.grace_active
       ? [["Token Grace", `${data.security.token_rotation.grace_remaining_s}s left`]]
       : []),
-    ...(data.retention && (data.retention.ephemeral || data.retention.retention_minutes > 0 || data.retention.purge_on_exit)
+    ...(data.retention &&
+    (data.retention.ephemeral || data.retention.retention_minutes > 0 || data.retention.purge_on_exit)
       ? [
           [
             "Retention",
@@ -203,72 +193,18 @@ export function buildStatusSections(
           ],
         ]
       : []),
-    ["Muted / Banned", `${data.muted_count ?? 0} / ${data.banned_count ?? 0}`],
-    ["Log Lines", data.log_count ?? 0],
-  ];
-
-  const sections = [
-    {
-      key: "overview",
-      title: "Server Overview",
-      actionKeys: `${canReleaseIp ? "rel" : ""}|${trustStoreEnabled ? "trust" : ""}`,
-      pairs: overviewPairs,
-      buildActions() {
-        const overviewActions = document.createElement("div");
-        overviewActions.className = "admin-toolbar-actions";
-
-        const muteAllOverviewBtn = document.createElement("button");
-        muteAllOverviewBtn.type = "button";
-        muteAllOverviewBtn.dataset.ovAction = "mute";
-        muteAllOverviewBtn.className = `mini-btn client-action-btn${clientsMuted ? " primary" : " warn"}`;
-        muteAllOverviewBtn.textContent = clientsMuted ? "Unmute All" : "Mute All";
-        muteAllOverviewBtn.setAttribute("aria-pressed", String(Boolean(clientsMuted)));
-        muteAllOverviewBtn.addEventListener("click", () => onToggleMuteAll(muteAllOverviewBtn));
-        overviewActions.appendChild(muteAllOverviewBtn);
-
-        if (canReleaseIp) {
-          const releaseLockBtn = document.createElement("button");
-          releaseLockBtn.type = "button";
-          releaseLockBtn.dataset.ovAction = "release-ip";
-          releaseLockBtn.className = "mini-btn client-action-btn warn";
-          releaseLockBtn.textContent = "Release IP lock";
-          releaseLockBtn.addEventListener("click", onReleaseIpLock);
-          overviewActions.appendChild(releaseLockBtn);
-        }
-
-        if (trustStoreEnabled) {
-          const trustedJumpBtn = document.createElement("button");
-          trustedJumpBtn.type = "button";
-          trustedJumpBtn.dataset.ovAction = "trusted";
-          trustedJumpBtn.className = "mini-btn client-action-btn trust";
-          trustedJumpBtn.textContent = `Trusted (${trustedCount})`;
-          trustedJumpBtn.addEventListener("click", onJumpToTrusted);
-          overviewActions.appendChild(trustedJumpBtn);
-        }
-        return overviewActions;
-      },
-      syncActions(secEl) {
-        const muteBtn = secEl.querySelector('[data-ov-action="mute"]');
-        if (muteBtn) {
-          muteBtn.className = `mini-btn client-action-btn${clientsMuted ? " primary" : " warn"}`;
-          muteBtn.textContent = clientsMuted ? "Unmute All" : "Mute All";
-          muteBtn.setAttribute("aria-pressed", String(Boolean(clientsMuted)));
-        }
-        const trustedBtn = secEl.querySelector('[data-ov-action="trusted"]');
-        if (trustedBtn) {
-          trustedBtn.textContent = `Trusted (${trustedCount})`;
-        }
-      },
-    },
+    [t("kv_muted_banned", "Muted / Banned"), `${data.muted_count ?? 0} / ${data.banned_count ?? 0}`],
+    [t("kv_log_lines", "Log Lines"), data.log_count ?? 0],
   ];
 
   const win = data.window || {};
   const pres = data.presentation || null;
-  const winPairs = [
-    ["Window Source", data.window_source],
-    ["App", win.app_id],
-    ["Title", win.title],
-  ];
+  if (win.app_id) {
+    overviewPairs.push(["Active App", win.app_id]);
+  }
+  if (win.title) {
+    overviewPairs.push(["Title", win.title]);
+  }
   if (pres) {
     const slideText = pres.total_slides
       ? `${pres.current_slide} / ${pres.total_slides}`
@@ -279,15 +215,12 @@ export function buildStatusSections(
         : pres.presentation_phase === "deck_open"
           ? "Deck Open"
           : "Idle";
-    winPairs.push(
+    overviewPairs.push(
       ["Slide", slideText],
       ["Slideshow", phaseLabel],
       ["Jump Mode", formatJumpModeLabel(pres.jump_mode)],
       ["Deck", pres.deck || "Auto / None"]
     );
-  }
-  if (data.pointer) {
-    winPairs.push(["Scroll Mode", data.pointer.scroll_mode]);
   }
   if (data.overlay) {
     const ovText = data.overlay.failed
@@ -297,22 +230,28 @@ export function buildStatusSections(
         : data.overlay.enabled
           ? "Ready"
           : "Disabled";
-    winPairs.push(["Screen Overlay", ovText]);
+    overviewPairs.push(["Screen Overlay", ovText]);
   }
   if (data.rehearsal && data.rehearsal.enabled) {
     const elapsedRaw = data.rehearsal.elapsed_s ?? 0;
-    winPairs.push([
+    overviewPairs.push([
       "Rehearsal",
       `${formatDurationHuman(elapsedRaw)} (${data.rehearsal.pace_status || "idle"})`,
       `${elapsedRaw}s`,
     ]);
   }
   if (data.qa && data.qa.enabled) {
-    winPairs.push(["Live Q&A", `${data.qa.open_count ?? 0} open / ${data.qa.total ?? 0} total`]);
+    overviewPairs.push(["Live Q&A", `${data.qa.open_count ?? 0} open / ${data.qa.total ?? 0} total`]);
   }
-  sections.push({ key: "desktop", title: "Desktop & Mode State", pairs: winPairs });
 
-  return sections;
+  return [
+    {
+      key: "overview",
+      title: t("server_overview", "Server Overview"),
+      actionKeys: "",
+      pairs: overviewPairs,
+    },
+  ];
 }
 
 export function syncModeSwitchUi(containerEl, availableModes, currentMode) {

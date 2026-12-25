@@ -7,6 +7,8 @@ import {
   renderFilteredLogs,
 } from "./admin_logs.js";
 import { bindSearchClear, enhanceSelectDropdown } from "./dom_utils.js";
+import { t } from "./i18n.js";
+import { loadDefaultSearchMode, normalizeSearchMode, saveDefaultSearchMode } from "./search_utils.js";
 
 export function createAdminLogPanelController({
   basePath,
@@ -18,6 +20,7 @@ export function createAdminLogPanelController({
   const adminLogLevelDropdown = enhanceSelectDropdown(adminLogLevelEl);
   const adminLogSearchEl = document.getElementById("admin-log-search");
   const adminLogSearchClearBtn = document.getElementById("admin-log-search-clear");
+  const adminLogSearchModeEl = document.getElementById("admin-log-search-mode");
   const adminLogsWrapBtn = document.getElementById("admin-logs-wrap-btn");
   const adminLogsFollowBtn = document.getElementById("admin-logs-follow-btn");
   const adminLogsExportBtn = document.getElementById("admin-logs-export-btn");
@@ -44,6 +47,19 @@ export function createAdminLogPanelController({
   let cachedLogs = [];
   let wrapLines = true;
   let lockToLatest = true;
+  let searchMode = loadDefaultSearchMode();
+
+  function syncSearchModeButtons() {
+    if (!adminLogSearchModeEl) {
+      return;
+    }
+    adminLogSearchModeEl.querySelectorAll("[data-search-mode]").forEach((btn) => {
+      const active = btn.getAttribute("data-search-mode") === searchMode;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    });
+  }
+  syncSearchModeButtons();
 
   function findTopVisibleAnchor() {
     if (!adminLogsFeedEl || !adminLogsFeedEl.children || adminLogsFeedEl.children.length === 0) {
@@ -77,12 +93,14 @@ export function createAdminLogPanelController({
 
   function syncLogModeButtons() {
     if (adminLogsWrapBtn) {
-      adminLogsWrapBtn.textContent = wrapLines ? "Wrap: On" : "Wrap: Off";
+      adminLogsWrapBtn.textContent = wrapLines
+        ? t("wrap_lines", "Wrap: On")
+        : t("wrap_off", "Wrap: Off");
       adminLogsWrapBtn.classList.toggle("primary", wrapLines);
       adminLogsWrapBtn.setAttribute("aria-pressed", String(wrapLines));
     }
     if (adminLogsFollowBtn) {
-      adminLogsFollowBtn.textContent = lockToLatest ? "Lock Latest: On" : "Lock Latest: Off";
+      adminLogsFollowBtn.textContent = `${t("lock_latest", "Lock Latest")}: ${lockToLatest ? t("on", "On") : t("off", "Off")}`;
       adminLogsFollowBtn.classList.toggle("primary", lockToLatest);
       adminLogsFollowBtn.setAttribute("aria-pressed", String(lockToLatest));
     }
@@ -141,6 +159,7 @@ export function createAdminLogPanelController({
       searchEl: adminLogSearchEl,
       logs: cachedLogs,
       autoScroll: lockToLatest,
+      fuzzy: searchMode === "fuzzy",
     });
     updateLogsMetaBar();
   }
@@ -269,7 +288,8 @@ export function createAdminLogPanelController({
       const sinceParam = after > 0 ? after : reset || fromStart || before > 0 ? 0 : lastLogSeq;
       const url =
         `${basePath}/api/admin/logs?since=${sinceParam}&before=${before}` +
-        `&from_start=${useFromStart ? "1" : "0"}&level=${level}&q=${queryText}&limit=250`;
+        `&from_start=${useFromStart ? "1" : "0"}&level=${level}&q=${queryText}` +
+        `&search_mode=${encodeURIComponent(searchMode)}&limit=250`;
       const fetchOpts = controller ? { signal: controller.signal } : undefined;
       const resp = await fetch(url, fetchOpts);
       if (reqSeq !== logRequestSeq) {
@@ -369,7 +389,7 @@ export function createAdminLogPanelController({
     const level = encodeURIComponent(adminLogLevelEl.value || "ALL");
     const q = encodeURIComponent((adminLogSearchEl.value || "").trim());
     const link = document.createElement("a");
-    link.href = `${basePath}/api/admin/logs/export?level=${level}&q=${q}`;
+    link.href = `${basePath}/api/admin/logs/export?level=${level}&q=${q}&search_mode=${encodeURIComponent(searchMode)}`;
     link.download = `slider-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.log`;
     document.body.appendChild(link);
     link.click();
@@ -520,6 +540,42 @@ export function createAdminLogPanelController({
       adminLogsFeedEl.replaceChildren();
     }
     updateLogsMetaBar();
+  }
+
+  if (adminLogSearchModeEl) {
+    adminLogSearchModeEl.querySelectorAll("[data-search-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextMode = normalizeSearchMode(btn.getAttribute("data-search-mode"));
+        if (nextMode === searchMode) {
+          return;
+        }
+        searchMode = saveDefaultSearchMode(nextMode);
+        syncSearchModeButtons();
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new CustomEvent("slider:searchmodechange", { detail: { mode: searchMode } }));
+        }
+        refreshLogsView();
+        load({ reset: true });
+      });
+    });
+  }
+
+  if (typeof window !== "undefined") {
+    window.addEventListener("slider:searchmodechange", (ev) => {
+      const nextMode = normalizeSearchMode(ev && ev.detail ? ev.detail.mode : loadDefaultSearchMode());
+      if (nextMode !== searchMode) {
+        searchMode = nextMode;
+        syncSearchModeButtons();
+        refreshLogsView();
+        if (loadedOnce) {
+          load({ reset: true });
+        }
+      }
+    });
+    window.addEventListener("slider:localechange", () => {
+      syncLogModeButtons();
+      updateLogsMetaBar();
+    });
   }
 
   return {

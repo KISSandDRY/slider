@@ -1,17 +1,18 @@
 // Log feed filtering, incremental DOM windowing, bidirectional paging, and streaming export
 
 import { el } from "./dom_utils.js";
+import { matchesSearchQuery } from "./search_utils.js";
 
 export const MAX_WEB_LOG_WINDOW = 600;
 
-function filterLogs(logs, rawQuery) {
-  const q = (rawQuery || "").trim().toLowerCase();
+function filterLogs(logs, rawQuery, { fuzzy = false } = {}) {
+  const q = (rawQuery || "").trim();
   if (!q) {
     return logs;
   }
   return logs.filter((entry) => {
-    const text = `${entry.ts} ${entry.level} ${entry.logger} ${entry.message}`.toLowerCase();
-    return text.includes(q);
+    const text = `${entry.ts} ${entry.level} ${entry.logger} ${entry.message}`;
+    return matchesSearchQuery(q, text, { fuzzy }).matched;
   });
 }
 
@@ -32,9 +33,9 @@ function makeLogLineElement(entry) {
   );
 }
 
-export function renderFilteredLogs({ feedEl, searchEl, logs, autoScroll = true }) {
-  const q = (searchEl.value || "").trim().toLowerCase();
-  const filtered = filterLogs(logs, q);
+export function renderFilteredLogs({ feedEl, searchEl, logs, autoScroll = true, fuzzy = false }) {
+  const q = (searchEl.value || "").trim();
+  const filtered = filterLogs(logs, q, { fuzzy });
 
   if (filtered.length === 0) {
     feedEl.textContent = q ? "No log entries match your filter." : "No matching log entries yet.";

@@ -10,12 +10,14 @@ import {
 import { renderAdminHealthCharts } from "./admin_charts.js";
 import { createAdminLogPanelController } from "./admin_log_panel.js";
 import { createAdminModalsController } from "./admin_modals.js";
+import { loadDefaultSearchMode, normalizeSearchMode } from "./search_utils.js";
 import {
   buildStatusSections,
   syncJoinPolicyUi,
   syncModeSwitchUi,
   updateStatusCardsInPlace,
 } from "./admin_status.js";
+import { t } from "./i18n.js";
 import {
   bindSearchClear,
   bindTablistKeyboard,
@@ -57,13 +59,18 @@ export function createAdminController({
   const adminClientFiltersEl = document.getElementById("admin-client-filters");
   const adminClientSearchEl = document.getElementById("admin-client-search");
   const adminClientSearchClearBtn = document.getElementById("admin-client-search-clear");
+  const adminClientSearchModeEl = document.getElementById("admin-client-search-mode");
+  let clientSearchMode = loadDefaultSearchMode();
+  const adminClientsHeadingEl = document.getElementById("admin-clients-heading");
   const adminMuteAllBtn = document.getElementById("admin-mute-all-btn");
   const adminSummaryEl = document.getElementById("admin-status-summary");
   const adminStatusCardsEl = document.getElementById("admin-status-cards");
   const adminRawEl = document.getElementById("admin-raw");
   const adminRawWrapEl = adminRawEl ? adminRawEl.closest("details") : null;
-  const adminRefreshBtn = document.getElementById("admin-refresh-btn");
   const adminModeSwitchEl = document.getElementById("admin-mode-switch");
+  const adminQualityAutoBtn = document.getElementById("admin-quality-auto-btn");
+  const adminQualitySlider = document.getElementById("admin-quality-slider");
+  const adminQualityValEl = document.getElementById("admin-quality-val");
   const adminMonitorRowEl = document.getElementById("admin-monitor-row");
   const adminMonitorSelectEl = document.getElementById("admin-monitor-select");
   const adminMonitorDropdown = enhanceSelectDropdown(adminMonitorSelectEl);
@@ -79,11 +86,14 @@ export function createAdminController({
   const adminRemoteToolsCard = document.getElementById("admin-remote-tools-card");
   const adminClipboardToggleBtn = document.getElementById("admin-clipboard-toggle");
   const adminMdnsToggleBtn = document.getElementById("admin-mdns-toggle");
-  const adminModDelegateToggleBtn = document.getElementById("admin-mod-delegate-toggle");
   const adminPrivacyAudioBtn = document.getElementById("admin-privacy-audio-btn");
   const adminPrivacyDndBtn = document.getElementById("admin-privacy-dnd-btn");
   const adminClearAllPaintsBtn = document.getElementById("admin-clear-all-paints-btn");
+  const adminPinInput = document.getElementById("admin-pin-input");
   const adminPinToggleBtn = document.getElementById("admin-pin-toggle");
+  const adminResetAdminBtn = document.getElementById("admin-reset-admin-btn");
+  const adminRoomModeSeg = document.getElementById("admin-room-mode-seg");
+  const adminJoinPolicyRow = document.getElementById("admin-join-policy-row");
   const adminRotateTokenBtn = document.getElementById("admin-rotate-token-btn");
   const adminRotateKickToggle = document.getElementById("admin-rotate-kick-toggle");
   let rotateKickGuests = false;
@@ -97,9 +107,9 @@ export function createAdminController({
   const reportExportHintEl = document.getElementById("report-export-hint");
   const adminReportRedactBtn = document.getElementById("admin-report-redact-toggle");
   const reportDownloadBtn = document.getElementById("report-download-btn");
-  const adminExportDebugZipLink = document.getElementById("admin-export-debug-zip");
   const adminAboutVersionEl = document.getElementById("admin-about-version");
   const adminAboutDetailsEl = document.getElementById("admin-about-details");
+  const adminAboutGridEl = document.getElementById("admin-about-grid");
   const adminPurgeNowBtn = document.getElementById("admin-purge-now-btn");
   const adminQaPendingSection = document.getElementById("admin-qa-pending-section");
   const adminQaPendingTitle = document.getElementById("admin-qa-pending-title");
@@ -135,10 +145,14 @@ export function createAdminController({
   let currentAudioStreamEnabled = false;
   let currentClipboardEnabled = false;
   let currentMdnsActive = true;
-  let currentModDelegated = true;
   let currentPrivacyAudio = false;
   let currentPrivacyDnd = false;
   let currentPinEnabled = false;
+  let currentPinValue = "";
+  let currentLockIp = true;
+  let currentQualityAuto = true;
+  let currentQualityValue = 75;
+  let qualityDebounceTimer = null;
   let reportRedactPii = true;
   let reportScope = "combined";
   let reportFormat = "md";
@@ -268,6 +282,18 @@ export function createAdminController({
     confirmAction: modals.confirmAction,
   });
 
+  function syncClientSearchModeButtons() {
+    if (!adminClientSearchModeEl) {
+      return;
+    }
+    adminClientSearchModeEl.querySelectorAll("[data-search-mode]").forEach((btn) => {
+      const active = btn.getAttribute("data-search-mode") === clientSearchMode;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    });
+  }
+  syncClientSearchModeButtons();
+
   function refreshClientsView() {
     renderFilteredClients({
       listEl: adminClientsListEl,
@@ -279,6 +305,8 @@ export function createAdminController({
       trustStoreEnabled,
       postAdmin,
       confirmAction: modals.confirmAction,
+      myClientIp,
+      fuzzy: clientSearchMode === "fuzzy",
     });
   }
 
@@ -380,27 +408,69 @@ export function createAdminController({
     });
   }
 
+  function renderAboutGrid(data) {
+    if (!adminAboutGridEl) return;
+    const items = [
+      ["Version", `v${data.version_full || data.version || "?"}`],
+      ["Protocol", `v${data.protocol_version || 2}`],
+      ["Platform", data.platform || "—"],
+      ["Backend", data.backend || "—"],
+      ["Window Source", data.window_source || "auto"],
+      ["Transport", data.tls_sha256 ? "HTTPS / WSS (TLS)" : "HTTP / WS (LAN)"],
+      ["mDNS", data.mdns && data.mdns.active ? data.mdns.hostname || "slider.local" : "Off"],
+      ["License", "GPL-3.0-or-later"],
+    ];
+    const frag = document.createDocumentFragment();
+    for (const [k, v] of items) {
+      const box = document.createElement("div");
+      box.className = "admin-kv";
+      const kEl = document.createElement("div");
+      kEl.className = "admin-k";
+      kEl.textContent = k;
+      const vEl = document.createElement("div");
+      vEl.className = "admin-v";
+      vEl.textContent = String(v);
+      vEl.title = String(v);
+      box.append(kEl, vEl);
+      frag.appendChild(box);
+    }
+    adminAboutGridEl.replaceChildren(frag);
+  }
+
+  function syncPreviewQualityUi(pq) {
+    if (!pq) return;
+    currentQualityAuto = Boolean(pq.auto);
+    if (typeof pq.quality === "number") {
+      currentQualityValue = pq.quality;
+    }
+    if (adminQualityAutoBtn) {
+      adminQualityAutoBtn.classList.toggle("primary", currentQualityAuto);
+      adminQualityAutoBtn.setAttribute("aria-pressed", String(currentQualityAuto));
+      adminQualityAutoBtn.textContent = currentQualityAuto ? "Smart Auto" : "Manual";
+    }
+    if (adminQualitySlider && document.activeElement !== adminQualitySlider) {
+      adminQualitySlider.value = String(pq.effective_quality || currentQualityValue || 75);
+    }
+    if (adminQualityValEl) {
+      adminQualityValEl.textContent = currentQualityAuto
+        ? `Auto (${pq.effective_quality || 75}%)`
+        : `${currentQualityValue}%`;
+    }
+  }
+
   function renderAdminState(data) {
     lastAdminStateData = data;
-    const onlineCnt =
-      typeof data.online_client_count === "number"
-        ? data.online_client_count
-        : (Array.isArray(data.clients) ? data.clients : []).filter(
-            (c) => c && c.online && c.role !== "host"
-          ).length;
-    adminSummaryEl.textContent = `${data.mode || "?"} • ${onlineCnt} online • ${data.admin_mode || "first"}`;
+    if (adminSummaryEl) {
+      adminSummaryEl.textContent = t("admin_console", "Admin Console");
+    }
     if (adminAboutVersionEl) {
       adminAboutVersionEl.textContent = `Slider v${data.version_full || data.version || "?"}`;
     }
     if (adminAboutDetailsEl) {
-      const details = [
-        `Backend: ${data.backend || "?"}`,
-        `Platform: ${data.platform || "?"}`,
-        `Window Source: ${data.window_source || "auto"}`,
-        `Clients: ${onlineCnt} online (${data.ws_clients || 0} WS, ${data.sse_subscribers || 0} SSE)`,
-      ];
-      adminAboutDetailsEl.textContent = details.join(" • ");
+      adminAboutDetailsEl.textContent = "LAN Presentation & Desktop Remote Controller";
     }
+    renderAboutGrid(data);
+    syncPreviewQualityUi(data.preview_quality);
     if (adminRawEl && (!adminRawWrapEl || adminRawWrapEl.open)) {
       adminRawEl.textContent = JSON.stringify(data, null, 2);
     }
@@ -408,11 +478,24 @@ export function createAdminController({
     clientsMuted = Boolean(data.clients_muted);
     currentMode = data.mode || "";
     currentJoinPolicy = data.join_policy || "allow";
+    currentLockIp = Boolean(data.lock_ip);
+    modals.syncLockIp(currentLockIp);
     trustStoreEnabled = Boolean(data.trust_store_enabled);
     cachedTrustedDevices = Array.isArray(data.trusted_devices) ? data.trusted_devices : [];
     pendingTransferState = data.pending_transfer || null;
     syncModeSwitchUi(adminModeSwitchEl, data.available_modes, currentMode);
     syncJoinPolicyUi(adminJoinPolicyEl, currentJoinPolicy);
+    if (adminRoomModeSeg) {
+      const activeRoom = currentLockIp ? "single" : "multi";
+      adminRoomModeSeg.querySelectorAll("[data-room-mode]").forEach((btn) => {
+        const match = btn.getAttribute("data-room-mode") === activeRoom;
+        btn.classList.toggle("active", match);
+        btn.setAttribute("aria-pressed", String(match));
+      });
+    }
+    if (adminJoinPolicyRow) {
+      adminJoinPolicyRow.hidden = currentLockIp;
+    }
     refreshAdminMonitors(data.selected_monitor);
     currentRehearsalEnabled = Boolean(data.rehearsal && data.rehearsal.enabled);
     currentHandoffEnabled = Boolean(
@@ -434,8 +517,10 @@ export function createAdminController({
     if (adminHealthChartsEl && data.telemetry) {
       renderAdminHealthCharts(adminHealthChartsEl, data.telemetry);
     }
+    const onWord = t("on", "On");
+    const offWord = t("off", "Off");
     if (adminHandoffToggleBtn) {
-      adminHandoffToggleBtn.textContent = currentHandoffEnabled ? "Stage Handoff: On" : "Stage Handoff: Off";
+      adminHandoffToggleBtn.textContent = `${t("stage_handoff_label", "Stage Handoff")}: ${currentHandoffEnabled ? onWord : offWord}`;
       adminHandoffToggleBtn.classList.toggle("primary", currentHandoffEnabled);
       adminHandoffToggleBtn.setAttribute("aria-pressed", String(currentHandoffEnabled));
     }
@@ -443,81 +528,81 @@ export function createAdminController({
       const audioAvail = Boolean(data.remote_audio && data.remote_audio.available);
       adminAudioStreamToggleBtn.disabled = !audioAvail;
       adminAudioStreamToggleBtn.textContent = !audioAvail
-        ? "Host Audio: Unavailable"
-        : currentAudioStreamEnabled
-          ? "Host Audio Stream: On"
-          : "Host Audio Stream: Off";
+        ? `${t("host_audio_stream_label", "Host Audio Stream")}: ${t("disabled", "Unavailable")}`
+        : `${t("host_audio_stream_label", "Host Audio Stream")}: ${currentAudioStreamEnabled ? onWord : offWord}`;
       adminAudioStreamToggleBtn.classList.toggle("primary", currentAudioStreamEnabled && audioAvail);
       adminAudioStreamToggleBtn.setAttribute("aria-pressed", String(currentAudioStreamEnabled));
     }
     currentMdnsActive = Boolean(data.mdns && data.mdns.active);
-    currentModDelegated = data.moderator_can_moderate_clients !== false;
     currentPrivacyAudio = Boolean(data.privacy_guard && data.privacy_guard.audio_muted);
     currentPrivacyDnd = Boolean(data.privacy_guard && data.privacy_guard.dnd_active);
     const secPin = data.security && data.security.pin ? data.security.pin : null;
     currentPinEnabled = Boolean(secPin && secPin.enabled);
+    currentPinValue = currentPinEnabled && secPin && secPin.pin ? String(secPin.pin) : "";
     if (adminPinToggleBtn) {
       adminPinToggleBtn.textContent = currentPinEnabled
-        ? `Join PIN: ${secPin.pin || "On"}`
-        : "Join PIN: Off";
+        ? `${t("join_pin_label", "Join PIN")}: ${currentPinValue || onWord}`
+        : `${t("join_pin_label", "Join PIN")}: ${offWord}`;
       adminPinToggleBtn.classList.toggle("primary", currentPinEnabled);
       adminPinToggleBtn.setAttribute("aria-pressed", String(currentPinEnabled));
     }
     if (adminRehearsalToggleBtn) {
-      adminRehearsalToggleBtn.textContent = currentRehearsalEnabled ? "Rehearsal: On" : "Rehearsal: Off";
+      adminRehearsalToggleBtn.textContent = `${t("rehearsal_label", "Rehearsal")}: ${currentRehearsalEnabled ? onWord : offWord}`;
       adminRehearsalToggleBtn.classList.toggle("primary", currentRehearsalEnabled);
       adminRehearsalToggleBtn.setAttribute("aria-pressed", String(currentRehearsalEnabled));
     }
     if (adminQaToggleBtn) {
       const openQ = data.qa ? Number(data.qa.open_count) || 0 : 0;
       const pendQ = data.qa ? Number(data.qa.pending_count) || 0 : 0;
-      const countTxt = pendQ > 0 ? `${openQ} / ${pendQ} pending` : `${openQ}`;
+      const countTxt = pendQ > 0 ? `${openQ} / ${pendQ}` : `${openQ}`;
+      const qaLbl = t("live_qa", "Live Q&A");
       adminQaToggleBtn.textContent = currentQaEnabled
         ? openQ > 0 || pendQ > 0
-          ? `Live Q&A: On (${countTxt})`
-          : "Live Q&A: On"
-        : "Live Q&A: Off";
+          ? `${qaLbl}: ${onWord} (${countTxt})`
+          : `${qaLbl}: ${onWord}`
+        : `${qaLbl}: ${offWord}`;
       adminQaToggleBtn.classList.toggle("primary", currentQaEnabled);
       adminQaToggleBtn.setAttribute("aria-pressed", String(currentQaEnabled));
     }
     if (adminQaModToggleBtn) {
-      adminQaModToggleBtn.textContent = currentQaModEnabled ? "Q&A Approval: On" : "Q&A Approval: Off";
+      adminQaModToggleBtn.textContent = `${t("qa_approval_label", "Q&A Approval")}: ${currentQaModEnabled ? onWord : offWord}`;
       adminQaModToggleBtn.classList.toggle("primary", currentQaModEnabled);
       adminQaModToggleBtn.setAttribute("aria-pressed", String(currentQaModEnabled));
     }
     if (adminPaintToggleBtn) {
-      adminPaintToggleBtn.textContent = currentClientPaintEnabled ? "Client Paint: On" : "Client Paint: Off";
+      adminPaintToggleBtn.textContent = `${t("client_paint_label", "Client Paint")}: ${currentClientPaintEnabled ? onWord : offWord}`;
       adminPaintToggleBtn.classList.toggle("primary", currentClientPaintEnabled);
       adminPaintToggleBtn.setAttribute("aria-pressed", String(currentClientPaintEnabled));
     }
     if (adminClipboardToggleBtn) {
-      adminClipboardToggleBtn.textContent = currentClipboardEnabled ? "Clipboard Sync: On" : "Clipboard Sync: Off";
+      adminClipboardToggleBtn.textContent = `${t("clipboard_sync_label", "Clipboard Sync")}: ${currentClipboardEnabled ? onWord : offWord}`;
       adminClipboardToggleBtn.classList.toggle("primary", currentClipboardEnabled);
       adminClipboardToggleBtn.setAttribute("aria-pressed", String(currentClipboardEnabled));
     }
     if (adminReactionsToggleBtn) {
-      adminReactionsToggleBtn.textContent = currentReactionsEnabled ? "Reactions: On" : "Reactions: Off";
+      adminReactionsToggleBtn.textContent = `${t("reactions_label", "Reactions")}: ${currentReactionsEnabled ? onWord : offWord}`;
       adminReactionsToggleBtn.classList.toggle("primary", currentReactionsEnabled);
       adminReactionsToggleBtn.setAttribute("aria-pressed", String(currentReactionsEnabled));
     }
     if (adminMdnsToggleBtn) {
       const mHost = data.mdns && data.mdns.hostname ? data.mdns.hostname : "slider.local";
-      adminMdnsToggleBtn.textContent = currentMdnsActive ? `mDNS: ${mHost}` : "mDNS: Off";
+      adminMdnsToggleBtn.textContent = currentMdnsActive
+        ? `${t("mdns_label", "mDNS")}: ${mHost}`
+        : `${t("mdns_label", "mDNS")}: ${offWord}`;
       adminMdnsToggleBtn.classList.toggle("primary", currentMdnsActive);
       adminMdnsToggleBtn.setAttribute("aria-pressed", String(currentMdnsActive));
     }
-    if (adminModDelegateToggleBtn) {
-      adminModDelegateToggleBtn.textContent = currentModDelegated ? "Mod Mute/Ban: On" : "Mod Mute/Ban: Off";
-      adminModDelegateToggleBtn.classList.toggle("primary", currentModDelegated);
-      adminModDelegateToggleBtn.setAttribute("aria-pressed", String(currentModDelegated));
-    }
     if (adminPrivacyAudioBtn) {
-      adminPrivacyAudioBtn.textContent = currentPrivacyAudio ? "Host Audio: Muted" : "Mute Host Audio";
+      adminPrivacyAudioBtn.textContent = currentPrivacyAudio
+        ? t("host_audio_muted", "Host Audio: Muted")
+        : t("mute_host_audio", "Mute Host Audio");
       adminPrivacyAudioBtn.classList.toggle("primary", currentPrivacyAudio);
       adminPrivacyAudioBtn.setAttribute("aria-pressed", String(currentPrivacyAudio));
     }
     if (adminPrivacyDndBtn) {
-      adminPrivacyDndBtn.textContent = currentPrivacyDnd ? "Host DND: On" : "Host DND";
+      adminPrivacyDndBtn.textContent = currentPrivacyDnd
+        ? `${t("host_dnd", "Host DND")}: ${onWord}`
+        : t("host_dnd", "Host DND");
       adminPrivacyDndBtn.classList.toggle("primary", currentPrivacyDnd);
       adminPrivacyDndBtn.setAttribute("aria-pressed", String(currentPrivacyDnd));
     }
@@ -540,30 +625,14 @@ export function createAdminController({
 
     if (adminMuteAllBtn) {
       adminMuteAllBtn.className = `mini-btn client-action-btn${clientsMuted ? " primary" : " warn"}`;
-      adminMuteAllBtn.textContent = clientsMuted ? "Unmute All Clients" : "Mute All Clients";
+      adminMuteAllBtn.textContent = clientsMuted
+        ? t("unmute_all_clients", "Unmute All Clients")
+        : t("mute_all_clients", "Mute All Clients");
       adminMuteAllBtn.setAttribute("aria-pressed", String(clientsMuted));
     }
 
     const sections = buildStatusSections(data, {
       clientsMuted,
-      currentJoinPolicy,
-      trustStoreEnabled,
-      trustedCount: cachedTrustedDevices.length,
-      onToggleMuteAll: (btn) => toggleMuteAll(btn),
-      onReleaseIpLock: () => postAdmin("ip-lock/release", {}, "IP lock released"),
-      onJumpToTrusted: () => {
-        setAdminTab("clients");
-        if (adminTrustedSection) {
-          const reduced =
-            window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-          requestAnimationFrame(() => {
-            adminTrustedSection.scrollIntoView({
-              behavior: reduced ? "auto" : "smooth",
-              block: "start",
-            });
-          });
-        }
-      },
     });
     lastStatusLayoutKey = updateStatusCardsInPlace(
       adminStatusCardsEl,
@@ -578,7 +647,10 @@ export function createAdminController({
         : cachedClients.filter((c) => c && c.role !== "host").length;
     const clientsTabBtn = adminConsolePanel.querySelector('[data-admin-tab="clients"]');
     if (clientsTabBtn) {
-      clientsTabBtn.textContent = `Clients (${remoteClientCount})`;
+      clientsTabBtn.textContent = `${t("admin_clients", "Clients")} (${remoteClientCount})`;
+    }
+    if (adminClientsHeadingEl) {
+      adminClientsHeadingEl.textContent = `${t("admin_clients", "Clients")} (${cachedClients.length})`;
     }
     refreshClientsView();
     syncTrustDevicePicker(trustDeviceSelect, cachedClients, cachedTrustedDevices);
@@ -753,7 +825,37 @@ export function createAdminController({
     });
   }
 
-  adminRefreshBtn.addEventListener("click", () => loadAdminState({ includeLogs: true }));
+  if (adminQualityAutoBtn) {
+    adminQualityAutoBtn.addEventListener("click", () => {
+      const nextAuto = !currentQualityAuto;
+      postAdmin(
+        "preview-quality",
+        { auto: nextAuto, quality: currentQualityValue },
+        nextAuto ? "Preview quality set to Smart Auto" : `Preview quality pinned to ${currentQualityValue}%`,
+        adminQualityAutoBtn
+      );
+    });
+  }
+
+  if (adminQualitySlider) {
+    adminQualitySlider.addEventListener("input", () => {
+      const val = Number.parseInt(adminQualitySlider.value, 10) || 75;
+      currentQualityValue = val;
+      currentQualityAuto = false;
+      if (adminQualityValEl) {
+        adminQualityValEl.textContent = `${val}%`;
+      }
+      if (adminQualityAutoBtn) {
+        adminQualityAutoBtn.classList.remove("primary");
+        adminQualityAutoBtn.setAttribute("aria-pressed", "false");
+        adminQualityAutoBtn.textContent = "Manual";
+      }
+      clearTimeout(qualityDebounceTimer);
+      qualityDebounceTimer = setTimeout(() => {
+        postAdmin("preview-quality", { auto: false, quality: val }, "");
+      }, 180);
+    });
+  }
 
   const adminTabButtons = Array.from(adminConsolePanel.querySelectorAll("[data-admin-tab]"));
   adminTabButtons.forEach((btn) => {
@@ -791,6 +893,29 @@ export function createAdminController({
   if (adminClientSearchEl) {
     adminClientSearchEl.addEventListener("input", refreshClientsView);
     bindSearchClear(adminClientSearchEl, adminClientSearchClearBtn, refreshClientsView);
+  }
+  if (adminClientSearchModeEl) {
+    adminClientSearchModeEl.querySelectorAll("[data-search-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextMode = normalizeSearchMode(btn.getAttribute("data-search-mode"));
+        if (nextMode === clientSearchMode) {
+          return;
+        }
+        clientSearchMode = nextMode;
+        syncClientSearchModeButtons();
+        refreshClientsView();
+      });
+    });
+  }
+  if (typeof window !== "undefined") {
+    window.addEventListener("slider:searchmodechange", (ev) => {
+      const nextMode = normalizeSearchMode(ev && ev.detail ? ev.detail.mode : loadDefaultSearchMode());
+      if (nextMode !== clientSearchMode) {
+        clientSearchMode = nextMode;
+        syncClientSearchModeButtons();
+        refreshClientsView();
+      }
+    });
   }
 
   if (adminModeSwitchEl) {
@@ -913,15 +1038,35 @@ export function createAdminController({
     });
   }
 
-  if (adminModDelegateToggleBtn) {
-    adminModDelegateToggleBtn.addEventListener("click", () => {
-      const next = !currentModDelegated;
-      postAdmin(
-        "clients/moderator-delegation",
-        { enabled: next },
-        next ? "Moderators can mute/kick/ban" : "Moderator client moderation disabled",
-        adminModDelegateToggleBtn
-      );
+  if (adminRoomModeSeg) {
+    adminRoomModeSeg.querySelectorAll("[data-room-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mode = btn.getAttribute("data-room-mode");
+        const wantLock = mode === "single";
+        if (wantLock === currentLockIp) {
+          return;
+        }
+        postAdmin(
+          "ip-lock",
+          { lock_ip: wantLock },
+          wantLock ? "Single-Client mode enabled" : "Multi-Client mode enabled",
+          btn
+        );
+      });
+    });
+  }
+
+  if (adminResetAdminBtn) {
+    adminResetAdminBtn.addEventListener("click", async () => {
+      const ok = await modals.confirmAction({
+        title: "Reset claimed Admin?",
+        message: "Clear the current Admin claim so the next Admin QR scan can claim Admin rights.",
+        confirmLabel: "Reset Admin",
+        danger: true,
+        triggerEl: adminResetAdminBtn,
+      });
+      if (!ok) return;
+      postAdmin("reset-admin", {}, "Admin claim reset", adminResetAdminBtn);
     });
   }
 
@@ -1025,9 +1170,6 @@ export function createAdminController({
     if (reportDownloadBtn) {
       reportDownloadBtn.href = `${basePath}/api/admin/reports/export?format=${encodeURIComponent(reportFormat)}&scope=${encodeURIComponent(reportScope)}&redact=${rFlag}`;
     }
-    if (adminExportDebugZipLink) {
-      adminExportDebugZipLink.href = `${basePath}/api/admin/debug-bundle`;
-    }
   }
   syncReportExportLinks();
 
@@ -1083,13 +1225,32 @@ export function createAdminController({
 
   if (adminPinToggleBtn) {
     adminPinToggleBtn.addEventListener("click", () => {
+      const typed = adminPinInput ? adminPinInput.value.trim() : "";
+      if (typed && (typed.length < 4 || typed.length > 8)) {
+        showToast("Join PIN must be 4 to 8 characters");
+        return;
+      }
+      if (currentPinEnabled && typed && typed !== currentPinValue) {
+        postAdmin(
+          "security/pin",
+          { enabled: true, pin: typed },
+          `Join PIN updated to ${typed}`,
+          adminPinToggleBtn
+        );
+        if (adminPinInput) adminPinInput.value = "";
+        return;
+      }
       const next = !currentPinEnabled;
+      const body = next && typed ? { enabled: true, pin: typed } : { enabled: next };
       postAdmin(
         "security/pin",
-        { enabled: next },
-        next ? "Join PIN enabled" : "Join PIN disabled",
+        body,
+        next ? "Join PIN enabled (Admin stays unlocked)" : "Join PIN disabled",
         adminPinToggleBtn
       );
+      if (next && adminPinInput) {
+        adminPinInput.value = "";
+      }
     });
   }
 
@@ -1292,6 +1453,16 @@ export function createAdminController({
       adminLogoutBtn.disabled = false;
     }
   });
+
+  if (typeof window !== "undefined") {
+    window.addEventListener("slider:localechange", () => {
+      if (lastAdminStateData && isCurrentAdmin) {
+        lastStatusLayoutKey = "";
+        lastTrustedSig = "";
+        renderAdminState(lastAdminStateData);
+      }
+    });
+  }
 
   return {
     applyRemoteConfig(config) {
