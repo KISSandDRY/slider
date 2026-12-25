@@ -902,7 +902,13 @@ export function createAdminController({
         adminOneUseInviteBtn
       );
       if (res && res.url && modals.showCustomInvite) {
-        modals.showCustomInvite({ url: res.url, qrSvg: res.qr_svg, triggerEl: adminOneUseInviteBtn });
+        modals.showCustomInvite({
+          url: res.url,
+          qrSvg: res.qr_svg,
+          tlsSha256: res.tls_sha256 || "",
+          isTls: Boolean(res.is_tls),
+          triggerEl: adminOneUseInviteBtn,
+        });
       }
     });
   }

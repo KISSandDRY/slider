@@ -16,6 +16,7 @@ import time
 from typing import Any
 
 from ._security import sanitize_terminal_text
+from .mac_oui import lookup_mac_vendor
 
 _MAC_RE = re.compile(r"\b([0-9a-fA-F]{2}(?:[:-][0-9a-fA-F]{2}){5})\b")
 _ZERO_MAC = "00:00:00:00:00:00"
@@ -126,6 +127,7 @@ class ClientIdentity:
             "display_name": self.display_name or self.ip[:MAX_DISPLAY_NAME_LEN],
             "hostname": self.hostname,
             "mac": self.mac,
+            "vendor": lookup_mac_vendor(self.mac),
             "device": self.device_hint,
             "requests": self.request_count,
             "action_rate": self.actions_per_min(now),

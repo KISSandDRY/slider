@@ -62,6 +62,7 @@ from .qa import QaInbox
 from .reactions import ReactionHub
 from .rehearsal import RehearsalTracker
 from .reports import (
+    ModerationAuditLog,
     build_session_report,
     export_report_csv,
     export_report_json,
@@ -241,6 +242,7 @@ class ServerState:
         self.reactions = ReactionHub(enabled=True)
         self.stage_handoff = StageHandoffManager()
         self.telemetry = TelemetryTracker()
+        self.moderation_log = ModerationAuditLog()
         self.join_security = JoinSecurityManager(
             initial_token=self.config.token,
             initial_pin=self.config.join_pin,
@@ -551,11 +553,15 @@ class ServerState:
             self.join_security.set_pin(None)
             self.config.join_pin = None
             logger.info("Join PIN gating disabled by admin")
+            self.moderation_log.record("pin_disabled", detail="Join PIN disabled")
         else:
             target_pin = pin.strip() if (isinstance(pin, str) and pin.strip()) else generate_join_pin()
             applied = self.join_security.set_pin(target_pin)
             self.config.join_pin = applied
             logger.info("Join PIN gating enabled by admin (length=%d)", len(applied or ""))
+            self.moderation_log.record(
+                "pin_enabled", detail=f"Join PIN enabled ({len(applied or '')} chars)"
+            )
         self.notify_state_changed(invalidate_preview=False)
         return self.join_security.pin_status()
 
@@ -589,6 +595,11 @@ class ServerState:
             for ip in kicked_ips:
                 self.stage_handoff.clear_client(ip)
         kicked = len(kicked_ips)
+        self.moderation_log.record(
+            "token_rotated",
+            actor_ip=caller_ip,
+            detail=f"grace={int(grace)}s, kicked_guests={kicked}",
+        )
         logger.info("Session URL token rotated (grace=%.0fs, kicked_guests=%d)", grace, kicked)
         self.event_bus.publish(
             "token_rotated",
@@ -673,6 +684,7 @@ class ServerState:
             qa_snapshot=self.qa.snapshot(include_client_ids=True, include_pending=True, is_admin=True),
             rehearsal_snapshot=self.get_rehearsal_snapshot(),
             clients=list(admin_snap.get("clients") or []),
+            moderation_events=self.moderation_log.snapshot(),
             redact_pii=redact_pii,
             session_meta={
                 "title": self._mode_snapshot.title or "Slider Session",
@@ -771,7 +783,14 @@ class ServerState:
         return self.access.can_moderate_clients_request(client_ip, cookie_header, ctl_header)
 
     def set_client_role(self, target_ip: str, role: str) -> str:
-        return self.access.set_client_role(target_ip, role)
+        applied = self.access.set_client_role(target_ip, role)
+        self.moderation_log.record(
+            "role_changed",
+            target_ip=target_ip.strip(),
+            target_name=self.get_client_display_name(target_ip.strip()),
+            detail=f"role={applied}",
+        )
+        return applied
 
     def set_moderator_delegation(self, enabled: bool) -> bool:
         return self.access.set_moderator_delegation(enabled)
@@ -802,21 +821,23 @@ class ServerState:
         self.notify_state_changed(invalidate_preview=False)
         return self.clipboard_enabled
 
-    def read_host_clipboard(self, client_ip: str, cookie_header: str = "") -> str:
+    def read_host_clipboard(self, client_ip: str, cookie_header: str = "", ctl_header: str = "") -> str:
         if not self.clipboard_enabled:
             raise PermissionError("Clipboard sync is disabled on this server.")
-        if self.is_client_muted(client_ip, cookie_header):
-            raise PermissionError("Clipboard sync is unavailable for muted/viewer clients.")
+        if not self.is_admin_request(client_ip, cookie_header, ctl_header):
+            raise PermissionError("Clipboard sync is restricted to Admin clients only.")
         text = read_text_from_clipboard()
         if text is None:
             raise RuntimeError("Host clipboard utility unavailable.")
         return text
 
-    def write_host_clipboard(self, text: str, client_ip: str, cookie_header: str = "") -> None:
+    def write_host_clipboard(
+        self, text: str, client_ip: str, cookie_header: str = "", ctl_header: str = ""
+    ) -> None:
         if not self.clipboard_enabled:
             raise PermissionError("Clipboard sync is disabled on this server.")
-        if self.is_client_muted(client_ip, cookie_header):
-            raise PermissionError("Clipboard sync is unavailable for muted/viewer clients.")
+        if not self.is_admin_request(client_ip, cookie_header, ctl_header):
+            raise PermissionError("Clipboard sync is restricted to Admin clients only.")
         if not isinstance(text, str) or len(text) > 4096:
             raise ValueError("Clipboard text must be a string up to 4096 characters.")
         if not copy_text_to_clipboard(text):
@@ -844,8 +865,11 @@ class ServerState:
         return val
 
     def kick_client(self, target_ip: str) -> None:
+        clean = target_ip.strip()
+        target_name = self.get_client_display_name(clean) if clean else ""
         self.stage_handoff.clear_client(target_ip)
         self.access.kick_client(target_ip)
+        self.moderation_log.record("kick", target_ip=clean, target_name=target_name)
 
     def clear_client_annotations(self, target_ip: str = "", *, clear_all: bool = False) -> int:
         if clear_all:
@@ -860,6 +884,12 @@ class ServerState:
         if self.overlay is not None and self.overlay.can_render:
             self.overlay.push_snapshot(snap)
         self.event_bus.publish("annotation", snap)
+        self.moderation_log.record(
+            "clear_paints",
+            target_ip="" if clear_all else target_ip.strip(),
+            target_name="all" if clear_all else self.get_client_display_name(target_ip.strip()),
+            detail=f"removed={removed}",
+        )
         logger.info(
             "Admin cleared %s annotations (removed=%d)",
             "all" if clear_all else target_ip,
@@ -1035,25 +1065,38 @@ class ServerState:
     def set_client_banned(
         self, target_ip: str, banned: bool, *, duration_s: float | None = None
     ) -> None:
+        clean = target_ip.strip()
         if banned:
-            clean = target_ip.strip()
             self.pointer.release_held_buttons(clean)
             self.clear_laser_if_owner(clean)
             self.stage_handoff.clear_client(clean)
         self.access.set_client_banned(target_ip, banned, duration_s=duration_s)
+        self.moderation_log.record(
+            "ban" if banned else "unban",
+            target_ip=clean,
+            target_name=self.get_client_display_name(clean) if clean else "",
+            detail=f"duration={int(duration_s)}s" if (banned and duration_s) else "",
+        )
 
     def set_client_muted(self, target_ip: str, muted: bool, *, duration_s: float | None = None) -> None:
+        clean = target_ip.strip()
         if muted:
-            clean = target_ip.strip()
             self.pointer.release_held_buttons(clean)
             self.clear_laser_if_owner(clean)
         self.access.set_client_muted(target_ip, muted, duration_s=duration_s)
+        self.moderation_log.record(
+            "mute" if muted else "unmute",
+            target_ip=clean,
+            target_name=self.get_client_display_name(clean) if clean else "",
+            detail=f"duration={int(duration_s)}s" if (muted and duration_s) else "",
+        )
 
     def set_all_clients_muted(self, muted: bool) -> None:
         if muted:
             self.pointer.release_held_buttons()
             self.set_visual_laser(active=False, force_clear=True)
         self.access.set_all_clients_muted(muted)
+        self.moderation_log.record("mute_all" if muted else "unmute_all")
 
     def set_mode(self, mode_name: str) -> str:
         """Switch the active remote layout mode live across all connected clients."""
@@ -1500,6 +1543,11 @@ class ServerState:
         is_admin: bool = True,
     ) -> dict[str, Any]:
         updated = self.qa.moderate(question_id, action=action)
+        self.moderation_log.record(
+            f"qa_{action.strip().lower()}",
+            actor_ip=client_ip,
+            detail=f"question_id={question_id}",
+        )
         if (
             jump_slide
             and updated is not None
@@ -1515,6 +1563,7 @@ class ServerState:
         self, source_id: str, target_id: str, *, is_admin: bool = True
     ) -> dict[str, Any]:
         self.qa.merge(source_id, target_id)
+        self.moderation_log.record("qa_merge", detail=f"{source_id} -> {target_id}")
         snap = self.qa.snapshot(include_client_ids=is_admin, include_pending=True, is_admin=is_admin)
         self.event_bus.publish("qa", self.qa.snapshot())
         return snap
@@ -1526,6 +1575,7 @@ class ServerState:
         self.annotations.clear_all()
         logs_removed = self.log_buffer.count
         self.log_buffer.clear()
+        self.moderation_log.clear()
         if self.overlay is not None and self.overlay.can_render:
             self.overlay.push_snapshot(self.annotations.snapshot())
         if not self._stop_event.is_set():
@@ -1853,6 +1903,8 @@ class ServerState:
             payload["overlay"] = self.overlay.status_dict()
         payload["rehearsal"] = self.get_rehearsal_snapshot()
         payload["qa"] = self.get_qa_snapshot(include_client_ids=True, include_pending=True)
+        payload["moderation_count"] = len(self.moderation_log.snapshot())
+        payload["selected_monitor"] = self.selected_monitor
         if snap.pointer_mode:
             payload["pointer"] = {"scroll_mode": self.config.scroll_mode}
         return payload

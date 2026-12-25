@@ -136,7 +136,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-mdns",
         action="store_true",
         default=None,
-        help="Disable zero-dependency mDNS (slider.local) LAN discovery responder.",
+        help="Disable built-in mDNS (slider.local) LAN discovery responder.",
     )
     parser.add_argument(
         "--mdns-name",

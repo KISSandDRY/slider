@@ -663,6 +663,16 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, snap, send_body=send_body)
             return True
         if subpath == ["api", "monitors"]:
+            client_ip = self.client_address[0]
+            if not self.server.state.is_admin_request(
+                client_ip, self.headers.get("Cookie", ""), self.headers.get("X-Slider-Ctl", "")
+            ):
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"ok": False, "error": "Monitor selection is restricted to Admin."},
+                    send_body=send_body,
+                )
+                return True
             self._send_json(
                 HTTPStatus.OK,
                 {
@@ -676,8 +686,9 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         if subpath == ["api", "clipboard"]:
             client_ip = self.client_address[0]
             cookie_hdr = self.headers.get("Cookie", "")
+            ctl_hdr = self.headers.get("X-Slider-Ctl", "")
             try:
-                text = self.server.state.read_host_clipboard(client_ip, cookie_hdr)
+                text = self.server.state.read_host_clipboard(client_ip, cookie_hdr, ctl_hdr)
             except PermissionError as exc:
                 self._send_json(
                     HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)}, send_body=send_body
@@ -1478,7 +1489,15 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             return
         self._send_json(HTTPStatus.OK, {"ok": True, "action": media_action})
 
-    def _handle_monitor_post(self) -> None:
+    def _handle_monitor_post(self, client_ip: str) -> None:
+        if not self.server.state.is_admin_request(
+            client_ip, self.headers.get("Cookie", ""), self.headers.get("X-Slider-Ctl", "")
+        ):
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "error": "Monitor selection is restricted to Admin."},
+            )
+            return
         payload = self._read_json_body()
         if payload is None or not isinstance(payload.get("monitor"), str):
             self._send_json(
@@ -1497,7 +1516,10 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             return
         try:
             self.server.state.write_host_clipboard(
-                str(payload["text"]), client_ip, self.headers.get("Cookie", "")
+                str(payload["text"]),
+                client_ip,
+                self.headers.get("Cookie", ""),
+                self.headers.get("X-Slider-Ctl", ""),
             )
         except PermissionError as exc:
             self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
@@ -1648,6 +1670,23 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.OK, snap)
 
     def _dispatch_unmuted_post(self, subpath: list[str], client_ip: str, user_agent: str) -> None:
+        cookie_hdr = self.headers.get("Cookie", "")
+        ctl_hdr = self.headers.get("X-Slider-Ctl", "")
+        if subpath == ["api", "monitor"]:
+            self._handle_monitor_post(client_ip)
+            return
+        if subpath == ["api", "clipboard"]:
+            self._handle_clipboard_post(client_ip)
+            return
+        if subpath in (["api", "state"], ["api", "rehearsal"]):
+            is_admin = self.server.state.is_admin_request(client_ip, cookie_hdr, ctl_hdr)
+            caps = self.server.state.get_client_capabilities(client_ip, cookie_hdr)
+            if not is_admin and not caps.get("can_control_stage"):
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"ok": False, "error": "Presenter or Admin permission required."},
+                )
+                return
         if subpath == ["api", "state"]:
             self._handle_state_post(client_ip)
         elif len(subpath) == 3 and subpath[0] == "api" and subpath[1] == "handoff":
@@ -1664,10 +1703,6 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self._handle_rehearsal_post()
         elif subpath == ["api", "media"]:
             self._handle_media_post(client_ip, user_agent)
-        elif subpath == ["api", "monitor"]:
-            self._handle_monitor_post()
-        elif subpath == ["api", "clipboard"]:
-            self._handle_clipboard_post(client_ip)
         else:
             self._handle_trigger_post(subpath, client_ip, user_agent)
 

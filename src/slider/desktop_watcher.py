@@ -487,6 +487,7 @@ class DesktopWatcher:
                 slide_title = matched_deck.slides[cur_slide - 1].title
             self._on_slide_observed(deck_id, cur_slide, slide_title, is_presenting)
         return {
+            "protocol_version": 2,
             "mode": snap.mode,
             "seq": self._event_bus.version + 1,
             "state_version": self._event_bus.version + 1,

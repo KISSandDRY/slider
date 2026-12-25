@@ -401,10 +401,25 @@ export function createAdminModalsController({
     });
   }
 
-  function showCustomInvite({ url = "", qrSvg = "", triggerEl = null } = {}) {
+  function showCustomInvite({
+    url = "",
+    qrSvg = "",
+    tlsSha256 = "",
+    isTls = false,
+    triggerEl = null,
+  } = {}) {
     if (!inviteModal) return;
     if (inviteUrlInput) inviteUrlInput.value = url;
     if (inviteMdnsRow) inviteMdnsRow.hidden = true;
+    if (inviteTlsBox && inviteTlsInput) {
+      if (isTls && tlsSha256) {
+        inviteTlsInput.value = tlsSha256;
+        inviteTlsBox.hidden = false;
+      } else {
+        inviteTlsInput.value = "";
+        inviteTlsBox.hidden = true;
+      }
+    }
     if (inviteQrFrame) {
       inviteQrFrame.replaceChildren();
       if (qrSvg) {

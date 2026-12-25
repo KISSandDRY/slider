@@ -456,6 +456,15 @@ def load_config_file(path: str | Path) -> dict[str, Any]:
                 "Please upgrade Slider before loading this preset."
             )
     normalized = dict(data)
+    for alias_key, canonical_key in (
+        ("preview_enabled", "enable_preview"),
+        ("overlay_enabled", "enable_overlay"),
+        ("rehearsal_enabled", "rehearsal_mode"),
+        ("trust_store_enabled", "use_trust_store"),
+        ("trusted_devices_path", "trust_store_path"),
+    ):
+        if alias_key in normalized and canonical_key not in normalized:
+            normalized[canonical_key] = normalized[alias_key]
     for old_key, new_key in _DEPRECATED_CONFIG_ALIASES.items():
         if old_key in normalized:
             logger.warning(

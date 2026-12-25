@@ -2,17 +2,60 @@
 
 from __future__ import annotations
 
+from collections import deque
 import csv
 from datetime import UTC, datetime
 import io
 import json
 import re
+import threading
 from typing import Any
 
+from ._security import sanitize_terminal_text
 from .errors import SchemaVersionError
 from .rehearsal import _csv_safe_cell
 
 REPORT_SCHEMA_VERSION = 1
+MAX_MODERATION_EVENTS = 500
+
+
+class ModerationAuditLog:
+    """Thread-safe bounded ring buffer of session moderation & security actions for reports."""
+
+    def __init__(self, *, max_entries: int = MAX_MODERATION_EVENTS) -> None:
+        self._lock = threading.Lock()
+        self._events: deque[dict[str, Any]] = deque(maxlen=max(1, max_entries))
+
+    def record(
+        self,
+        action: str,
+        *,
+        actor_ip: str = "",
+        target_ip: str = "",
+        target_name: str = "",
+        detail: str = "",
+    ) -> None:
+        entry = {
+            "ts": datetime.now(UTC).isoformat(timespec="seconds"),
+            "action": sanitize_terminal_text(action)[:48],
+            "actor_ip": sanitize_terminal_text(actor_ip)[:64],
+            "target_ip": sanitize_terminal_text(target_ip)[:64],
+            "target_name": sanitize_terminal_text(target_name)[:40],
+            "detail": sanitize_terminal_text(detail)[:200],
+        }
+        with self._lock:
+            self._events.append(entry)
+
+    def snapshot(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(item) for item in self._events]
+
+    def clear(self) -> int:
+        with self._lock:
+            count = len(self._events)
+            self._events.clear()
+            return count
+
 
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _IPV6_RE = re.compile(r"\b(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}\b")
@@ -47,10 +90,11 @@ def build_session_report(
     qa_snapshot: dict[str, Any],
     rehearsal_snapshot: dict[str, Any],
     clients: list[dict[str, Any]] | None = None,
+    moderation_events: list[dict[str, Any]] | None = None,
     redact_pii: bool = True,
     session_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Assemble a structured Q&A + Rehearsal report with optional IP/MAC redaction."""
+    """Assemble a structured Q&A + Rehearsal + Moderation report with optional IP/MAC redaction."""
     meta = dict(session_meta or {})
     if redact_pii:
         meta = {
@@ -100,7 +144,32 @@ def build_session_report(
             entry["ip"] = str(client.get("ip") or "")
             entry["mac"] = str(client.get("mac") or "")
             entry["hostname"] = str(client.get("hostname") or "")
+        if client.get("vendor"):
+            entry["vendor"] = str(client["vendor"])
         sanitized_clients.append(entry)
+
+    sanitized_mod: list[dict[str, Any]] = []
+    for idx, ev in enumerate(moderation_events or [], start=1):
+        detail_txt = str(ev.get("detail") or "")
+        target_name = str(ev.get("target_name") or "")
+        actor_ip = str(ev.get("actor_ip") or "")
+        target_ip = str(ev.get("target_ip") or "")
+        if redact_pii:
+            detail_txt = redact_pii_in_text(detail_txt)
+            target_name = redact_pii_in_text(target_name)
+            actor_ip = "[redacted]" if actor_ip else ""
+            target_ip = "[redacted]" if target_ip else ""
+        sanitized_mod.append(
+            {
+                "index": idx,
+                "ts": str(ev.get("ts") or ""),
+                "action": str(ev.get("action") or ""),
+                "actor_ip": actor_ip,
+                "target_ip": target_ip,
+                "target_name": target_name,
+                "detail": detail_txt,
+            }
+        )
 
     rehearsal_slides = [
         {
@@ -139,6 +208,10 @@ def build_session_report(
             "pending_count": int(qa_snapshot.get("pending_count") or 0),
             "starred_count": int(qa_snapshot.get("starred_count") or 0),
             "items": sanitized_qa,
+        },
+        "moderation": {
+            "total": len(sanitized_mod),
+            "events": sanitized_mod,
         },
         "participants": sanitized_clients,
     }
@@ -247,6 +320,25 @@ def export_report_markdown(report: dict[str, Any]) -> str:
         )
         lines.append("")
 
+    mod_events = (report.get("moderation") or {}).get("events") or []
+    lines.extend(["## Moderation Log", ""])
+    if mod_events:
+        lines.extend(
+            [
+                "| # | Time (UTC) | Action | Target | Detail |",
+                "| ---: | :--- | :--- | :--- | :--- |",
+            ]
+        )
+        for ev in mod_events:
+            tgt = ev.get("target_name") or ev.get("target_ip") or "—"
+            lines.append(
+                f"| {ev['index']} | `{ev['ts']}` | `{_md_escape(ev['action'])}` | "
+                f"{_md_escape(str(tgt))} | {_md_escape(str(ev.get('detail') or '—'))} |"
+            )
+        lines.append("")
+    else:
+        lines.extend(["_No moderation events recorded._", ""])
+
     return "\n".join(lines)
 
 
@@ -302,6 +394,29 @@ def export_report_csv(report: dict[str, Any], *, scope: str = "combined") -> str
             writer.writerow(row)
         return buf.getvalue()
 
+    if norm_scope == "moderation":
+        headers = ["index", "ts", "action", "target_name", "detail"]
+        if not report.get("redacted"):
+            headers.extend(["actor_ip", "target_ip"])
+        writer.writerow(headers)
+        for ev in (report.get("moderation") or {}).get("events") or []:
+            row = [
+                ev["index"],
+                ev["ts"],
+                _csv_safe_cell(str(ev["action"])),
+                _csv_safe_cell(str(ev.get("target_name") or "")),
+                _csv_safe_cell(str(ev.get("detail") or "")),
+            ]
+            if not report.get("redacted"):
+                row.extend(
+                    [
+                        _csv_safe_cell(str(ev.get("actor_ip") or "")),
+                        _csv_safe_cell(str(ev.get("target_ip") or "")),
+                    ]
+                )
+            writer.writerow(row)
+        return buf.getvalue()
+
     # Combined CSV with section discriminator column
     writer.writerow(["section", "key", "label", "value_1", "value_2", "extra"])
     for s in (report.get("rehearsal") or {}).get("slides") or []:
@@ -324,6 +439,17 @@ def export_report_csv(report: dict[str, Any], *, scope: str = "combined") -> str
                 it["upvotes"],
                 it["status"],
                 _csv_safe_cell(str(it["text"])),
+            ]
+        )
+    for ev in (report.get("moderation") or {}).get("events") or []:
+        writer.writerow(
+            [
+                "moderation",
+                ev["index"],
+                _csv_safe_cell(str(ev["action"])),
+                ev["ts"],
+                _csv_safe_cell(str(ev.get("target_name") or "")),
+                _csv_safe_cell(str(ev.get("detail") or "")),
             ]
         )
     return buf.getvalue()

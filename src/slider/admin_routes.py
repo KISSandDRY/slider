@@ -900,6 +900,8 @@ def _post_security_or_invites_admin(handler: RemoteRequestHandler, key: tuple[st
                 "invite": inv.to_public_dict(now_mono=state.join_security._clock(), include_token=False),
                 "url": invite_url,
                 "qr_svg": qr_svg,
+                "tls_sha256": state.tls_sha256,
+                "is_tls": bool(handler.server.is_tls),
                 "state": state.get_admin_snapshot(),
             },
         )

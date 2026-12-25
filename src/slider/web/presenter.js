@@ -44,6 +44,7 @@ export function createPresenterController({
   onTransferChange,
   onAdminStateChanged,
   onConfigChanged,
+  onProtocolVersion,
   onAnnotationUpdate,
   onPresenterStateChange,
   onRehearsalUpdate,
@@ -304,6 +305,9 @@ export function createPresenterController({
   }
 
   function handleStateEventPayload(data) {
+    if (data && typeof data.protocol_version === "number" && onProtocolVersion) {
+      onProtocolVersion(data.protocol_version);
+    }
     if (checkAdminRoute()) {
       if (onAdminStateChanged) {
         onAdminStateChanged();

@@ -49,6 +49,30 @@ const pinVerifySubmit = document.getElementById("pin-verify-submit");
 
 const CLIENT_PROTOCOL_VERSION = 2;
 let serverBootEpoch = null;
+let protocolReloadScheduled = false;
+
+function handleProtocolVersion(serverVersion) {
+  if (typeof serverVersion !== "number" || serverVersion === CLIENT_PROTOCOL_VERSION) {
+    return;
+  }
+  if (protocolReloadScheduled) {
+    return;
+  }
+  protocolReloadScheduled = true;
+  showToast(`Server protocol v${serverVersion} detected — reloading UI…`);
+  try {
+    const key = `slider_proto_reload_${serverVersion}`;
+    if (typeof sessionStorage !== "undefined" && sessionStorage.getItem(key) === "1") {
+      return;
+    }
+    if (typeof sessionStorage !== "undefined") {
+      sessionStorage.setItem(key, "1");
+    }
+  } catch (_) {}
+  setTimeout(() => {
+    window.location.reload();
+  }, 600);
+}
 let toastTimer = null;
 let clientMuted = false;
 let isBlackScreen = false;
@@ -436,6 +460,7 @@ const presenterCtrl = createPresenterController({
   openModal,
   closeModal,
   postJson: postControlJson,
+  onProtocolVersion: handleProtocolVersion,
   setStatus,
   showToast,
   haptic,
@@ -616,9 +641,15 @@ async function refreshMonitorList() {
   if (!settingsMonitorRow || !settingsMonitorSelect) {
     return;
   }
+  const isAdmin = Boolean(lastRenderedConfig && lastRenderedConfig.is_admin);
+  if (!isAdmin) {
+    settingsMonitorRow.hidden = true;
+    return;
+  }
   try {
     const resp = await fetch(`${basePath}/api/monitors`);
     if (!resp.ok) {
+      settingsMonitorRow.hidden = true;
       return;
     }
     const data = await resp.json();
@@ -825,6 +856,9 @@ function connectControlSocket() {
     try {
       const msg = JSON.parse(evt.data);
       if (msg && msg.t === "pong" && typeof msg.ts === "number") {
+        if (typeof msg.protocol_version === "number") {
+          handleProtocolVersion(msg.protocol_version);
+        }
         const rtt = Math.max(0, Date.now() - msg.ts);
         if (typeof ws._setLastRtt === "function") {
           ws._setLastRtt(rtt);
@@ -1017,12 +1051,7 @@ function renderControls(config) {
   lastRenderedConfig = config;
   titleEl.textContent = config.title || "Remote";
   document.title = titleEl.textContent;
-  if (
-    typeof config.protocol_version === "number" &&
-    config.protocol_version !== CLIENT_PROTOCOL_VERSION
-  ) {
-    showToast("Server protocol updated — reloading UI…");
-  }
+  handleProtocolVersion(config.protocol_version);
   if (typeof config.epoch === "number") {
     if (serverBootEpoch !== null && serverBootEpoch !== config.epoch) {
       showToast("Server restarted — session synced");
@@ -1030,7 +1059,10 @@ function renderControls(config) {
     serverBootEpoch = config.epoch;
   }
   if (settingsClipboardGroup) {
-    settingsClipboardGroup.hidden = !(config.clipboard_enabled && !config.client_muted);
+    settingsClipboardGroup.hidden = !(config.clipboard_enabled && config.is_admin);
+  }
+  if (settingsMonitorRow && !config.is_admin) {
+    settingsMonitorRow.hidden = true;
   }
   swipeConfig = config.swipe || { left: null, right: null };
   if (config.client_ip) {

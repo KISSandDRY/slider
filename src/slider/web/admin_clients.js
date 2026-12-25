@@ -158,7 +158,8 @@ export function renderTrustedDevices({
 }
 
 function formatClientMeta(client) {
-  const macText = client.mac ? `MAC: ${client.mac}` : "MAC: unavailable";
+  const vendorPart = client.vendor ? ` (${client.vendor})` : "";
+  const macText = client.mac ? `MAC: ${client.mac}${vendorPart}` : "MAC: unavailable";
   const actText = client.last_action ? `Last: ${client.last_action}` : "No actions yet";
   const rateVal = Number(client.action_rate) || 0;
   const strokeVal = Number(client.paint_strokes) || 0;
@@ -495,7 +496,7 @@ export function renderFilteredClients({
     if (activeFilters.has("unmuted") && (client.muted || client.banned)) return false;
     if (activeFilters.has("banned") && !client.banned) return false;
     if (query) {
-      const hay = `${client.display_name || ""} ${client.ip || ""} ${client.hostname || ""} ${client.mac || ""} ${client.device || ""} ${client.role || ""} ${client.last_action || ""}`.toLowerCase();
+      const hay = `${client.display_name || ""} ${client.ip || ""} ${client.hostname || ""} ${client.mac || ""} ${client.vendor || ""} ${client.device || ""} ${client.role || ""} ${client.last_action || ""}`.toLowerCase();
       if (!hay.includes(query)) return false;
     }
     return true;

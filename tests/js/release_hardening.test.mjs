@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { renderFilteredClients } from "../../src/slider/web/admin_clients.js";
+import { createAdminModalsController } from "../../src/slider/web/admin_modals.js";
 import { buildStatusSections } from "../../src/slider/web/admin_status.js";
 import { formatSlideDiffToast } from "../../src/slider/web/presenter.js";
+import { createQaRehearsalController } from "../../src/slider/web/presenter_qa_rehearsal.js";
 import { decodeBinaryPreviewPacket } from "../../src/slider/web/presenter_stage.js";
+import { FakeNode, installDomEnv } from "./_dom_mock.mjs";
 
 test("decodeBinaryPreviewPacket decodes PSF2 dirty-tile delta packets cleanly", () => {
   const payload = new Uint8Array([0xff, 0xd8, 0x01, 0x02, 0xff, 0xd9]);
@@ -80,4 +84,86 @@ test("buildStatusSections displays Retention status for ephemeral and auto-purge
   assert.ok(overview);
   const retentionPair = overview.pairs.find(([k]) => k === "Retention");
   assert.deepEqual(retentionPair, ["Retention", "Zero-Trace (Ephemeral)"]);
+});
+
+test("renderFilteredClients displays decoded MAC OUI vendor alongside MAC and searches by vendor", () => {
+  installDomEnv();
+  const listEl = new FakeNode("div");
+  const searchEl = new FakeNode("input");
+  searchEl.value = "apple";
+  renderFilteredClients({
+    listEl,
+    searchEl,
+    clients: [
+      {
+        ip: "192.168.1.50",
+        display_name: "Swift-Fox",
+        mac: "3c:22:fb:01:02:03",
+        vendor: "Apple",
+        role: "presenter",
+        online: true,
+        ws: true,
+        requests: 3,
+        last_seen_ago_s: 1,
+      },
+    ],
+    activeFilters: new Set(),
+    pendingTransferState: null,
+    adminMode: "first",
+    trustStoreEnabled: false,
+    postAdmin: () => {},
+    confirmAction: async () => true,
+  });
+  const text = listEl.textContent || "";
+  assert.ok(text.includes("3c:22:fb:01:02:03 (Apple)"), `Expected vendor in: ${text}`);
+});
+
+test("showCustomInvite populates TLS SHA-256 fingerprint box for 1-use HTTPS invites", () => {
+  const { doc } = installDomEnv();
+  const inviteModal = doc.registerElement("invite-modal", new FakeNode("div"));
+  const inviteUrlInput = doc.registerElement("invite-url-input", new FakeNode("input"));
+  const inviteMdnsRow = doc.registerElement("invite-mdns-row", new FakeNode("div"));
+  const inviteTlsBox = doc.registerElement("invite-tls-box", new FakeNode("div"));
+  inviteTlsBox.hidden = true;
+  const inviteTlsInput = doc.registerElement("invite-tls-input", new FakeNode("input"));
+  const inviteQrFrame = doc.registerElement("invite-qr-frame", new FakeNode("div"));
+  void inviteModal;
+  void inviteUrlInput;
+  void inviteMdnsRow;
+  void inviteQrFrame;
+  const modals = createAdminModalsController({
+    basePath: "/tok",
+    checkIsAdmin: () => true,
+    showToast: () => {},
+    onTransferSettled: () => {},
+  });
+  modals.showCustomInvite({
+    url: "https://192.168.1.10:41458/invite/abc",
+    qrSvg: "<svg></svg>",
+    tlsSha256: "AA:BB:CC",
+    isTls: true,
+  });
+  assert.equal(inviteTlsBox.hidden, false);
+  assert.equal(inviteTlsInput.value, "AA:BB:CC");
+});
+
+test("non-admin Moderator sees Q&A moderation toolbar in presenter_qa_rehearsal", () => {
+  const { doc } = installDomEnv();
+  const qaAdminBar = doc.registerElement("qa-admin-bar", new FakeNode("div"));
+  qaAdminBar.hidden = true;
+  doc.registerElement("qa-list", new FakeNode("div"));
+
+  const ctrl = createQaRehearsalController({
+    basePath: "/tok",
+    openModal: () => {},
+    closeModal: () => {},
+    showToast: () => {},
+    haptic: () => {},
+  });
+  ctrl.applyConfig({ is_admin: false, client_role: "moderator" });
+  ctrl.applyQaState({
+    enabled: true,
+    items: [{ id: "q1", text: "Test question?", author: "Guest", status: "pending", upvotes: 0 }],
+  });
+  assert.equal(qaAdminBar.hidden, false);
 });

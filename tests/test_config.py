@@ -197,6 +197,23 @@ size = "large"
             self.assertEqual(cli_cfg.trusted_proxies, ("192.168.1.1",))
             self.assertEqual(cli_cfg.target_monitor, "HDMI-A-1")
 
+            # Config key aliases accepted by config_lint also load cleanly
+            alias_path = Path(tmp) / "aliases.toml"
+            alias_path.write_text(
+                "preview_enabled = false\n"
+                "overlay_enabled = false\n"
+                "rehearsal_enabled = true\n"
+                "trust_store_enabled = false\n"
+                'trusted_devices_path = "/tmp/custom-trust.json"\n',
+                encoding="utf-8",
+            )
+            alias_cfg = build_config(config_path=alias_path)
+            self.assertFalse(alias_cfg.enable_preview)
+            self.assertFalse(alias_cfg.enable_overlay)
+            self.assertTrue(alias_cfg.rehearsal_mode)
+            self.assertFalse(alias_cfg.use_trust_store)
+            self.assertEqual(alias_cfg.trust_store_path, "/tmp/custom-trust.json")
+
 
 if __name__ == "__main__":
     unittest.main()

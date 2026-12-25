@@ -560,6 +560,136 @@ class Phase2HttpIntegrationTests(ServerTestBase):
         finally:
             state.close()
 
+    def test_mac_oui_vendor_decoding_and_randomized_mac_detection(self) -> None:
+        from slider.mac_oui import is_randomized_mac, lookup_mac_vendor
+
+        self.assertEqual(lookup_mac_vendor("00:03:93:11:22:33"), "Apple")
+        self.assertEqual(lookup_mac_vendor("3c-22-fb-aa-bb-cc"), "Apple")
+        self.assertEqual(lookup_mac_vendor("00:1b:21:44:55:66"), "Intel")
+        self.assertEqual(lookup_mac_vendor("f0:25:b7:01:02:03"), "Samsung")
+        self.assertEqual(lookup_mac_vendor("3c:5a:b4:aa:bb:cc"), "Google")
+        self.assertEqual(lookup_mac_vendor("dc:a6:32:12:34:56"), "Raspberry Pi")
+        # Locally-administered (bit 1 of first octet set, e.g. 0x02/0x06/0x0a/0x0e/0xda)
+        self.assertTrue(is_randomized_mac("da:a1:19:11:22:33"))
+        self.assertEqual(lookup_mac_vendor("da:a1:19:11:22:33"), "Private / Randomized MAC")
+        self.assertFalse(is_randomized_mac("00:03:93:11:22:33"))
+        self.assertEqual(lookup_mac_vendor(""), "")
+        self.assertEqual(lookup_mac_vendor("not-a-mac"), "")
+
+        resolver = ClientResolver(enable_dns=False, mac_lookup=lambda _ip: "3c:22:fb:01:02:03")
+        resolver.observe("192.168.1.40", user_agent="Mozilla/5.0 (iPhone)")
+        snap = resolver.snapshot_all()
+        self.assertEqual(snap[0]["vendor"], "Apple")
+
+    def test_admin_only_clipboard_and_monitor_rbac_and_moderation_report_log(self) -> None:
+        from slider.state import ServerState
+
+        cfg = RemoteConfig(
+            host="127.0.0.1",
+            port=0,
+            token="rbac-tok-1234",
+            mode="remote",
+            lock_ip=False,
+            admin_mode="password",
+            admin_password="secret",
+            clipboard_enabled=True,
+            enable_overlay=False,
+        )
+        state = ServerState(
+            cfg,
+            MockBackend(),
+            client_resolver=ClientResolver(enable_dns=False),
+            preview_cache=PreviewCache(enabled=False),
+        )
+        try:
+            # Non-admin presenter IP cannot read or write host clipboard even when enabled
+            self.assertTrue(state.authorize("rbac-tok-1234", "198.51.100.55"))
+            with self.assertRaises(PermissionError):
+                state.read_host_clipboard("198.51.100.55")
+            with self.assertRaises(PermissionError):
+                state.write_host_clipboard("hello", "198.51.100.55")
+
+            # Admin mutations populate ModerationAuditLog and export with redaction
+            state.set_client_muted("198.51.100.55", True, duration_s=120)
+            state.set_client_role("198.51.100.55", "viewer")
+            state.kick_client("198.51.100.55")
+
+            md_redacted, _, _ = state.export_session_report(fmt="md", redact_pii=True)
+            self.assertIn(b"## Moderation Log", md_redacted)
+            self.assertIn(b"`mute`", md_redacted)
+            self.assertIn(b"`role_changed`", md_redacted)
+            self.assertIn(b"`kick`", md_redacted)
+            self.assertNotIn(b"198.51.100.55", md_redacted)
+
+            csv_mod, _, _ = state.export_session_report(fmt="csv", scope="moderation", redact_pii=False)
+            self.assertIn(b"198.51.100.55", csv_mod)
+            self.assertIn(b"role_changed", csv_mod)
+
+            # Purge clears moderation audit log too
+            state.purge_session_data(reason="test")
+            self.assertEqual(state.moderation_log.snapshot(), [])
+        finally:
+            state.close()
+
+    def test_http_monitor_and_clipboard_forbid_non_admin_clients(self) -> None:
+        cfg = RemoteConfig(
+            host="127.0.0.1",
+            port=0,
+            token="http-rbac-tok",
+            mode="remote",
+            lock_ip=False,
+            admin_mode="password",
+            admin_password="pw123",
+            clipboard_enabled=True,
+            enable_overlay=False,
+        )
+        srv = create_server(
+            cfg,
+            MockBackend(),
+            client_resolver=ClientResolver(enable_dns=False),
+            preview_cache=PreviewCache(enabled=False),
+        )
+        th = start_http_server(srv)
+        old_srv, old_port, old_tok = self.server, self.port, self.token
+        try:
+            self.server, self.port, self.token = srv, srv.server_address[1], "http-rbac-tok"
+            # Without admin cookie in password mode, even loopback is non-admin -> 403
+            st_mget, _, _ = self._request("GET", f"/{self.token}/api/monitors")
+            st_mpost, _, _ = self._request(
+                "POST",
+                f"/{self.token}/api/monitor",
+                body=json.dumps({"monitor": "DP-1"}).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            st_cget, _, _ = self._request("GET", f"/{self.token}/api/clipboard")
+            st_cpost, _, _ = self._request(
+                "POST",
+                f"/{self.token}/api/clipboard",
+                body=json.dumps({"text": "hi"}).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st_mget, 403)
+            self.assertEqual(st_mpost, 403)
+            self.assertEqual(st_cget, 403)
+            self.assertEqual(st_cpost, 403)
+
+            # Log in as admin -> monitor endpoint succeeds (200)
+            st_login, hdrs_login, _ = self._request(
+                "POST",
+                f"/{self.token}/api/admin/login",
+                body=json.dumps({"password": "pw123"}).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st_login, 200)
+            admin_cookie = hdrs_login.get("set-cookie", "").split(";", 1)[0]
+            st_mget_ok, _, _ = self._request(
+                "GET", f"/{self.token}/api/monitors", headers={"Cookie": admin_cookie}
+            )
+            self.assertEqual(st_mget_ok, 200)
+        finally:
+            self.server, self.port, self.token = old_srv, old_port, old_tok
+            stop_http_server(srv, th)
+
 
 if __name__ == "__main__":
     unittest.main()
