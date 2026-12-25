@@ -16,6 +16,7 @@ import time
 from typing import Any, BinaryIO, TypedDict
 import weakref
 
+from ._search import matches_query
 from ._security import mask_token_in_text, sanitize_terminal_text
 
 LOG_LEVEL_VALUES: dict[str, int] = {
@@ -67,7 +68,7 @@ def _cleanup_spool_resources(
             temp_dir.cleanup()
 
 
-def _entry_matches(entry: dict[str, Any], threshold: int, query_cf: str) -> bool:
+def _entry_matches(entry: dict[str, Any], threshold: int, query_cf: str, *, fuzzy: bool = False) -> bool:
     if int(entry.get("levelno", logging.NOTSET)) < threshold:
         return False
     if not query_cf:
@@ -75,8 +76,9 @@ def _entry_matches(entry: dict[str, Any], threshold: int, query_cf: str) -> bool
     haystack = (
         f"{entry.get('ts', '')} {entry.get('level', '')} "
         f"{entry.get('logger', '')} {entry.get('message', '')}"
-    ).lower()
-    return query_cf in haystack
+    )
+    matched, _score = matches_query(query_cf, haystack, fuzzy=fuzzy)
+    return matched
 
 
 def _parse_json_line(raw_line: bytes) -> dict[str, Any] | None:
@@ -337,6 +339,7 @@ class LogBufferHandler(logging.Handler):
         *,
         min_level: str = "ALL",
         query: str = "",
+        fuzzy: bool = False,
         max_seq: int | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Stream all matching hot and spooled entries oldest-first in a single O(N) pass."""
@@ -348,7 +351,7 @@ class LogBufferHandler(logging.Handler):
             for entry in self._iter_snapshot_forward(hot, segs):
                 if int(entry.get("seq", 0)) > seq_cap:
                     break
-                if _entry_matches(entry, threshold, query_cf):
+                if _entry_matches(entry, threshold, query_cf, fuzzy=fuzzy):
                     yield entry
         finally:
             self._end_read()
@@ -361,13 +364,14 @@ class LogBufferHandler(logging.Handler):
         since: int,
         threshold: int,
         query_cf: str,
+        fuzzy: bool,
         capped: int,
     ) -> tuple[list[dict[str, Any]], bool, bool]:
         need = capped + 1
         has_older = False
         collected: list[dict[str, Any]] = []
         for entry in self._iter_snapshot_forward(hot, segs):
-            if not _entry_matches(entry, threshold, query_cf):
+            if not _entry_matches(entry, threshold, query_cf, fuzzy=fuzzy):
                 continue
             if since > 0 and int(entry.get("seq", 0)) <= since:
                 has_older = True
@@ -385,6 +389,7 @@ class LogBufferHandler(logging.Handler):
         before: int,
         threshold: int,
         query_cf: str,
+        fuzzy: bool,
         capped: int,
     ) -> tuple[list[dict[str, Any]], bool, bool]:
         need = capped + 1
@@ -393,10 +398,10 @@ class LogBufferHandler(logging.Handler):
         for entry in self._iter_snapshot_reverse(hot, segs):
             seq_val = int(entry.get("seq", 0))
             if seq_val >= before:
-                if not newer_seen and _entry_matches(entry, threshold, query_cf):
+                if not newer_seen and _entry_matches(entry, threshold, query_cf, fuzzy=fuzzy):
                     newer_seen = True
                 continue
-            if _entry_matches(entry, threshold, query_cf):
+            if _entry_matches(entry, threshold, query_cf, fuzzy=fuzzy):
                 collected_rev.append(entry)
                 if len(collected_rev) >= need:
                     break
@@ -414,18 +419,20 @@ class LogBufferHandler(logging.Handler):
         spooled_count: int,
         threshold: int,
         query_cf: str,
+        fuzzy: bool,
         capped: int,
     ) -> tuple[list[dict[str, Any]], bool, bool]:
         if since > 0 and since >= min_hot_seq - 1:
             matched_hot = [
                 entry
                 for entry in hot
-                if int(entry["seq"]) > since and _entry_matches(entry, threshold, query_cf)
+                if int(entry["seq"]) > since and _entry_matches(entry, threshold, query_cf, fuzzy=fuzzy)
             ]
             if len(matched_hot) > capped:
                 return matched_hot[-capped:], True, False
             has_older = any(
-                int(e["seq"]) <= since and _entry_matches(e, threshold, query_cf) for e in hot
+                int(e["seq"]) <= since and _entry_matches(e, threshold, query_cf, fuzzy=fuzzy)
+                for e in hot
             ) or (spooled_count > 0)
             return matched_hot, has_older, False
 
@@ -435,11 +442,11 @@ class LogBufferHandler(logging.Handler):
         for entry in self._iter_snapshot_reverse(hot, segs):
             seq_val = int(entry.get("seq", 0))
             if since > 0 and seq_val <= since:
-                if _entry_matches(entry, threshold, query_cf):
+                if _entry_matches(entry, threshold, query_cf, fuzzy=fuzzy):
                     has_older = True
                     break
                 continue
-            if _entry_matches(entry, threshold, query_cf):
+            if _entry_matches(entry, threshold, query_cf, fuzzy=fuzzy):
                 collected_rev.append(entry)
                 if len(collected_rev) >= need:
                     has_older = True
@@ -456,6 +463,7 @@ class LogBufferHandler(logging.Handler):
         from_start: bool = False,
         min_level: str = "ALL",
         query: str = "",
+        fuzzy: bool = False,
         limit: int = 250,
     ) -> LogPage:
         """Return a paginated, level/query-filtered slice of recent or historical logs."""
@@ -472,11 +480,23 @@ class LogBufferHandler(logging.Handler):
         try:
             if from_start:
                 items, has_older, has_newer = self._slice_from_start(
-                    hot, segs, since=since, threshold=threshold, query_cf=query_cf, capped=capped
+                    hot,
+                    segs,
+                    since=since,
+                    threshold=threshold,
+                    query_cf=query_cf,
+                    fuzzy=fuzzy,
+                    capped=capped,
                 )
             elif before > 0:
                 items, has_older, has_newer = self._slice_before(
-                    hot, segs, before=before, threshold=threshold, query_cf=query_cf, capped=capped
+                    hot,
+                    segs,
+                    before=before,
+                    threshold=threshold,
+                    query_cf=query_cf,
+                    fuzzy=fuzzy,
+                    capped=capped,
                 )
             else:
                 items, has_older, has_newer = self._slice_tail(
@@ -487,6 +507,7 @@ class LogBufferHandler(logging.Handler):
                     spooled_count=spooled_count,
                     threshold=threshold,
                     query_cf=query_cf,
+                    fuzzy=fuzzy,
                     capped=capped,
                 )
         finally:

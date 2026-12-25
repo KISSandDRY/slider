@@ -62,7 +62,7 @@ def normalize_width(raw: Any, tool: str) -> float:
 
 
 def sanitize_points(raw_points: Any, *, limit: int = MAX_BATCH_POINTS) -> list[list[float]]:
-    """Parse and clamp a sequence of ``[x, y]`` normalized points."""
+    """Parse and clamp ``[x, y]`` or ``[x, y, pressure]`` normalized points."""
     if not isinstance(raw_points, list | tuple):
         return []
     out: list[list[float]] = []
@@ -74,7 +74,16 @@ def sanitize_points(raw_points: Any, *, limit: int = MAX_BATCH_POINTS) -> list[l
             y = clamp_coord(item[1])
         except ValueError:
             continue
-        out.append([x, y])
+        if (
+            len(item) >= 3
+            and not isinstance(item[2], bool)
+            and isinstance(item[2], int | float)
+            and math.isfinite(float(item[2]))
+        ):
+            p = round(min(2.0, max(0.15, float(item[2]))), 3)
+            out.append([x, y, p])
+        else:
+            out.append([x, y])
     return out
 
 
@@ -104,6 +113,11 @@ class AnnotationState:
             "updated_at": 0.0,
         }
         self._lasers_by_client: dict[str, dict[str, Any]] = {}
+        self._active_drawer: dict[str, Any] = {
+            "client_id": "",
+            "client_name": "",
+            "updated_at": 0.0,
+        }
         self._version = 0
         self._strokes_version = 0
         self._total_points = 0
@@ -282,6 +296,12 @@ class AnnotationState:
             }
             strokes.append(stroke)
             self._total_points += len(clean_points)
+            if clean_cid or clean_cname:
+                self._active_drawer = {
+                    "client_id": clean_cid,
+                    "client_name": clean_cname or clean_cid,
+                    "updated_at": float(self._clock()),
+                }
             self._version += 1
             self._strokes_version += 1
             return {
@@ -320,6 +340,14 @@ class AnnotationState:
                     self._enforce_point_budget_locked(len(to_add), key)
                     pts.extend(to_add)
                     self._total_points += len(to_add)
+                    if stroke.get("client_id") or stroke.get("client_name"):
+                        self._active_drawer = {
+                            "client_id": str(stroke.get("client_id") or ""),
+                            "client_name": str(
+                                stroke.get("client_name") or stroke.get("client_id") or ""
+                            ),
+                            "updated_at": float(self._clock()),
+                        }
                     self._version += 1
                     self._strokes_version += 1
                     return True
@@ -349,6 +377,32 @@ class AnnotationState:
             self._version += 1
             self._strokes_version += 1
             return True
+
+    def delete_stroke(self, stroke_id: str, slide_key: str | None = None) -> bool:
+        """Delete a specific stroke by ID from *slide_key* (or any slide if omitted)."""
+        sid = stroke_id.strip()
+        if not sid:
+            return False
+        with self._lock:
+            keys_to_check = (
+                [self._resolve_slide_key(slide_key)]
+                if isinstance(slide_key, str) and slide_key.strip()
+                else list(self._slides.keys())
+            )
+            for key in keys_to_check:
+                strokes = self._slides.get(key)
+                if not strokes:
+                    continue
+                for idx, stroke in enumerate(strokes):
+                    if stroke.get("id") == sid:
+                        removed = strokes.pop(idx)
+                        self._total_points = max(0, self._total_points - len(removed["points"]))
+                        if not strokes:
+                            self._slides.pop(key, None)
+                        self._version += 1
+                        self._strokes_version += 1
+                        return True
+            return False
 
     def clear_client(self, client_id: str) -> int:
         """Wipe all strokes authored by *client_id* across every slide; return removed count."""
@@ -540,6 +594,14 @@ class AnnotationState:
                 }
                 for s in raw_strokes
             ]
+            now = float(self._clock())
+            drawer = self._active_drawer
+            active_drawer: dict[str, str] | None = None
+            if drawer.get("client_name") and (now - float(drawer.get("updated_at", 0.0))) <= 2.5:
+                active_drawer = {
+                    "client_id": str(drawer.get("client_id", "")),
+                    "client_name": str(drawer.get("client_name", "")),
+                }
             return {
                 "slide_key": key,
                 "active_slide_key": self._active_slide_key,
@@ -548,5 +610,6 @@ class AnnotationState:
                 "strokes": strokes,
                 "laser": self._laser_public_locked(),
                 "lasers": self._all_lasers_public_locked(),
+                "active_drawer": active_drawer,
                 "annotated_slides": len(self._slides),
             }

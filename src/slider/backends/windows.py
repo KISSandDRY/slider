@@ -279,6 +279,21 @@ def build_mouse_move_event(dx: int, dy: int) -> INPUT:
     )
 
 
+def build_mouse_abs_event(abs_x: int, abs_y: int) -> INPUT:
+    """Build an absolute virtual-desktop Win32 ``INPUT_MOUSE`` move event (0..65535)."""
+    return INPUT(
+        type=INPUT_MOUSE,
+        mi=MOUSEINPUT(
+            dx=max(0, min(65535, int(abs_x))),
+            dy=max(0, min(65535, int(abs_y))),
+            mouseData=0,
+            dwFlags=MOUSEEVENTF_MOVE | 0x8000 | 0x4000,
+            time=0,
+            dwExtraInfo=0,
+        ),
+    )
+
+
 def build_mouse_button_event(button: str, *, is_down: bool) -> INPUT:
     """Build a single Win32 ``INPUT_MOUSE`` button press or release event."""
     try:
@@ -442,6 +457,31 @@ class WindowsSendInputBackend(InputBackend):
         if dx == 0 and dy == 0:
             return
         self._dispatch_inputs([build_mouse_move_event(dx, dy)])
+
+    def move_mouse_abs(
+        self,
+        norm_x: float,
+        norm_y: float,
+        *,
+        bounds: tuple[int, int, int, int] | None = None,
+    ) -> None:
+        if self._user32 is None:
+            self.start()
+        nx = min(1.0, max(0.0, float(norm_x)))
+        ny = min(1.0, max(0.0, float(norm_y)))
+        if bounds is not None and bounds[2] > 0 and bounds[3] > 0 and self._user32 is not None:
+            vx = int(self._user32.GetSystemMetrics(76))
+            vy = int(self._user32.GetSystemMetrics(77))
+            vw = max(1, int(self._user32.GetSystemMetrics(78)))
+            vh = max(1, int(self._user32.GetSystemMetrics(79)))
+            px = bounds[0] + nx * max(1, bounds[2] - 1)
+            py = bounds[1] + ny * max(1, bounds[3] - 1)
+            ax = round(((px - vx) / max(1, vw - 1)) * 65535.0)
+            ay = round(((py - vy) / max(1, vh - 1)) * 65535.0)
+        else:
+            ax = round(nx * 65535.0)
+            ay = round(ny * 65535.0)
+        self._dispatch_inputs([build_mouse_abs_event(ax, ay)])
 
     def click_mouse(self, button: str = "left") -> None:
         self._dispatch_inputs(build_mouse_click_events(button))

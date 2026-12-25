@@ -399,6 +399,16 @@ class InputBackend(ABC):
         """Move the mouse cursor by relative pixel offsets *(dx, dy)*."""
         raise BackendError(f"Backend {self.name!r} does not support relative mouse movement.")
 
+    def move_mouse_abs(
+        self,
+        norm_x: float,
+        norm_y: float,
+        *,
+        bounds: tuple[int, int, int, int] | None = None,
+    ) -> None:
+        """Move the mouse cursor to normalized coordinates *(norm_x, norm_y)* in ``[0, 1]``."""
+        raise BackendError(f"Backend {self.name!r} does not support absolute mouse positioning.")
+
     def click_mouse(self, button: str = "left") -> None:
         """Click a mouse button ('left', 'right', or 'middle')."""
         raise BackendError(f"Backend {self.name!r} does not support mouse clicks.")

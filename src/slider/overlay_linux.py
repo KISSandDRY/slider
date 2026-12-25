@@ -310,9 +310,26 @@ def _draw_overlay_cairo(
         is_hl = stroke.get("tool") == "highlighter"
         r, g, b, a = parse_hex_rgba(str(stroke.get("color", "#ef4444")), 0.36 if is_hl else 0.95)
         lw = max(2.0, float(stroke.get("width", 0.005)) * scale)
-        ctx.set_source_rgba(r, g, b, a)
         ctx.set_line_width(lw)
         x0, y0 = float(pts[0][0]) * width, float(pts[0][1]) * height
+        if is_hl:
+            # Draw highlighter onto an isolated Cairo group at alpha=1.0, then composite once
+            # at alpha=0.36 so overlapping stroke segments never compound into opaque blobs.
+            ctx.push_group()
+            ctx.set_source_rgba(r, g, b, 1.0)
+            if len(pts) == 1:
+                ctx.arc(x0, y0, lw / 2.0, 0.0, 6.283185307179586)
+                ctx.fill()
+            else:
+                ctx.new_path()
+                ctx.move_to(x0, y0)
+                for pt in pts[1:]:
+                    ctx.line_to(float(pt[0]) * width, float(pt[1]) * height)
+                ctx.stroke()
+            ctx.pop_group_to_source()
+            ctx.paint_with_alpha(a)
+            continue
+        ctx.set_source_rgba(r, g, b, a)
         if len(pts) == 1:
             ctx.arc(x0, y0, lw / 2.0, 0.0, 6.283185307179586)
             ctx.fill()

@@ -132,6 +132,51 @@ class PointerCoalescer:
         self._on_activity()
         self._client_resolver.touch_fast(client_ip, action_id="mouse:move")
 
+    def move_abs(
+        self,
+        norm_x: float,
+        norm_y: float,
+        *,
+        bounds: tuple[int, int, int, int] | None = None,
+        client_ip: str = "unknown",
+    ) -> None:
+        nx = min(1.0, max(0.0, float(norm_x)))
+        ny = min(1.0, max(0.0, float(norm_y)))
+        with self._input_lock:
+            self._flush_pending_locked()
+            self._backend.move_mouse_abs(nx, ny, bounds=bounds)
+        self._on_activity()
+        self._client_resolver.touch_fast(client_ip, action_id="mouse:move_abs")
+
+    def tap_click(
+        self,
+        norm_x: float,
+        norm_y: float,
+        button: str = "left",
+        *,
+        bounds: tuple[int, int, int, int] | None = None,
+        client_ip: str = "unknown",
+        user_agent: str = "",
+    ) -> None:
+        nx = min(1.0, max(0.0, float(norm_x)))
+        ny = min(1.0, max(0.0, float(norm_y)))
+        with self._input_lock:
+            self._flush_pending_locked()
+            self._backend.move_mouse_abs(nx, ny, bounds=bounds)
+            self._backend.click_mouse(button)
+        self._on_activity()
+        identity = self._client_resolver.observe(
+            client_ip, user_agent=user_agent, action_id=f"mouse:tap:{button}"
+        )
+        logger.info(
+            "Mouse tap-click %r at (%.3f, %.3f) triggered by %s",
+            button,
+            nx,
+            ny,
+            identity.format_log_tag(),
+        )
+        self._on_delayed_preview()
+
     def click(self, button: str, *, client_ip: str = "unknown", user_agent: str = "") -> None:
         with self._input_lock:
             self._flush_pending_locked()

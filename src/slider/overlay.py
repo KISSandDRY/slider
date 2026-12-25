@@ -141,6 +141,10 @@ class ScreenOverlayController:
         self._backend: OverlayBackend | None = None
         self._backend_name = "disabled" if not self._enabled else "idle"
         self._failed = False
+        self._retry_count = 0
+        self._max_retries = 3
+        self._last_failure_at = 0.0
+        self._retry_cooldown_s = 15.0
         self._available = bool(self._enabled)
         self._fallback_reason = ""
         self._cap_checked = not (self._enabled and self._uses_default_factory)
@@ -187,9 +191,11 @@ class ScreenOverlayController:
     def can_render(self) -> bool:
         self._ensure_cap_checked()
         with self._lock:
-            return (
-                self._enabled and self._available and not self._failed and not self._stop_event.is_set()
-            )
+            if not self._enabled or not self._available or self._stop_event.is_set():
+                return False
+            if self._failed:
+                return self._can_retry_locked()
+            return True
 
     def trigger_panic_clear(self) -> None:
         """Immediately clear the active overlay window and invoke any registered panic callback."""
@@ -221,9 +227,28 @@ class ScreenOverlayController:
         laser = snapshot.get("laser") or {}
         return bool(laser.get("active") or snapshot.get("strokes"))
 
+    def _can_retry_locked(self) -> bool:
+        if not self._available or self._stop_event.is_set():
+            return False
+        if self._retry_count < self._max_retries:
+            return True
+        if (
+            self._last_failure_at > 0
+            and (time.monotonic() - self._last_failure_at) >= self._retry_cooldown_s
+        ):
+            self._retry_count = 0
+            return True
+        return False
+
     def _start_worker_if_needed_locked(self) -> threading.Thread | None:
-        if self._started:
+        if self._started and self._worker is not None and self._worker.is_alive():
             return None
+        if self._failed:
+            if not self._can_retry_locked():
+                return None
+            self._failed = False
+            self._fallback_reason = ""
+            self._retry_count += 1
         self._started = True
         worker = threading.Thread(
             target=self._run_worker,
@@ -234,12 +259,14 @@ class ScreenOverlayController:
         return worker
 
     def push_snapshot(self, snapshot: dict[str, Any]) -> None:
-        """Schedule a coalesced render update; starts the native overlay lazily on first ink/laser."""
+        """Schedule a coalesced render update; starts or recovers the native overlay lazily."""
         if not self._enabled or self._stop_event.is_set():
             return
         worker: threading.Thread | None = None
         with self._lock:
-            if self._failed:
+            if not self._available:
+                return
+            if self._failed and not self._can_retry_locked():
                 return
             if not self._started and not self._snapshot_has_content(snapshot):
                 return
@@ -256,7 +283,9 @@ class ScreenOverlayController:
             return
         worker: threading.Thread | None = None
         with self._lock:
-            if self._failed:
+            if not self._available:
+                return
+            if self._failed and not self._can_retry_locked():
                 return
             if not self._started and not laser.get("active"):
                 return
@@ -292,7 +321,9 @@ class ScreenOverlayController:
             with self._lock:
                 self._backend_name = "unavailable"
                 self._failed = True
-                self._available = False
+                self._last_failure_at = time.monotonic()
+                if self._retry_count >= self._max_retries:
+                    self._available = False
                 self._fallback_reason = (
                     f"Desktop compositing overlay failed ({exc}); browser-only ink active"
                 )
@@ -307,6 +338,8 @@ class ScreenOverlayController:
                 return None
             self._backend = backend
             self._backend_name = getattr(backend, "backend_mode", name)
+            self._retry_count = 0
+            self._failed = False
             target_mon = self._target_monitor
             logger.info("Desktop annotation overlay active (%s)", self._backend_name)
         if target_mon and target_mon != "auto":
@@ -370,13 +403,15 @@ class ScreenOverlayController:
                         raise RuntimeError("Desktop overlay subprocess exited unexpectedly")
                 except Exception as exc:
                     logger.warning(
-                        "Desktop overlay frame push failed (%s); falling back to browser canvas.", exc
+                        "Desktop overlay frame push failed (%s); will auto-recover on next draw.",
+                        exc,
                     )
                     with self._lock:
                         self._failed = True
-                        self._available = False
+                        self._started = False
+                        self._last_failure_at = time.monotonic()
                         self._fallback_reason = (
-                            f"Desktop overlay disconnected ({exc}); browser-only ink active"
+                            f"Desktop overlay restarting after disconnect ({exc}); browser ink active"
                         )
                     if self._on_status_change is not None:
                         self._on_status_change()

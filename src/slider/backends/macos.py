@@ -303,6 +303,35 @@ class MacOSBackend(InputBackend):
         finally:
             cg.CFRelease(ev)
 
+    def move_mouse_abs(
+        self,
+        norm_x: float,
+        norm_y: float,
+        *,
+        bounds: tuple[int, int, int, int] | None = None,
+    ) -> None:
+        cg = self._require_cg()
+        nx = min(1.0, max(0.0, float(norm_x)))
+        ny = min(1.0, max(0.0, float(norm_y)))
+        if bounds is not None and bounds[2] > 0 and bounds[3] > 0:
+            tx = float(bounds[0]) + nx * float(max(1, bounds[2] - 1))
+            ty = float(bounds[1]) + ny * float(max(1, bounds[3] - 1))
+        else:
+            tx = nx * 1919.0
+            ty = ny * 1079.0
+        target = _CGPoint(tx, ty)
+        if self._pressed_button is not None and self._pressed_button in _MACOS_MOUSE_BUTTONS:
+            _, _, drag_type, btn_idx = _MACOS_MOUSE_BUTTONS[self._pressed_button]
+            ev = cg.CGEventCreateMouseEvent(None, drag_type, target, btn_idx)
+        else:
+            ev = cg.CGEventCreateMouseEvent(None, _K_CG_EVENT_MOUSE_MOVED, target, 0)
+        if not ev:
+            raise BackendError("CGEventCreateMouseEvent failed for absolute move.")
+        try:
+            cg.CGEventPost(_K_CG_HID_EVENT_TAP, ev)
+        finally:
+            cg.CFRelease(ev)
+
     def _emit_mouse_button(self, button: str, *, is_down: bool) -> None:
         try:
             down_type, up_type, _drag_type, btn_idx = _MACOS_MOUSE_BUTTONS[button]

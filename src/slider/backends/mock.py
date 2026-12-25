@@ -18,6 +18,7 @@ class MockBackend(InputBackend):
     def __init__(self) -> None:
         self.history: list[list[str]] = []
         self.mouse_moves: list[tuple[int, int]] = []
+        self.abs_moves: list[tuple[float, float]] = []
         self.mouse_clicks: list[str] = []
         self.mouse_downs: list[str] = []
         self.mouse_ups: list[str] = []
@@ -34,6 +35,18 @@ class MockBackend(InputBackend):
 
     def move_mouse(self, dx: int, dy: int) -> None:
         self.mouse_moves.append((dx, dy))
+
+    def move_mouse_abs(
+        self,
+        norm_x: float,
+        norm_y: float,
+        *,
+        bounds: tuple[int, int, int, int] | None = None,
+    ) -> None:
+        _ = bounds
+        nx = min(1.0, max(0.0, float(norm_x)))
+        ny = min(1.0, max(0.0, float(norm_y)))
+        self.abs_moves.append((round(nx, 5), round(ny, 5)))
 
     def click_mouse(self, button: str = "left") -> None:
         self.mouse_clicks.append(button)

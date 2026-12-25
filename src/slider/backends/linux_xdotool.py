@@ -97,6 +97,28 @@ class XdotoolBackend(InputBackend):
             tool_name="xdotool",
         )
 
+    def move_mouse_abs(
+        self,
+        norm_x: float,
+        norm_y: float,
+        *,
+        bounds: tuple[int, int, int, int] | None = None,
+    ) -> None:
+        xdotool_bin = self._ensure_ready()
+        nx = min(1.0, max(0.0, float(norm_x)))
+        ny = min(1.0, max(0.0, float(norm_y)))
+        if bounds is not None and bounds[2] > 0 and bounds[3] > 0:
+            bx, by, bw, bh = bounds
+            px = round(bx + nx * max(1, bw - 1))
+            py = round(by + ny * max(1, bh - 1))
+        else:
+            px = round(nx * 1919)
+            py = round(ny * 1079)
+        run_input_command(
+            [xdotool_bin, "mousemove", "--sync", str(px), str(py)],
+            tool_name="xdotool",
+        )
+
     def click_mouse(self, button: str = "left") -> None:
         xdotool_bin = self._ensure_ready()
         try:

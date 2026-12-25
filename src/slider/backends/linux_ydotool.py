@@ -504,6 +504,102 @@ class _UInputTouchpad:
             os.close(fd)
 
 
+class _UInputAbsPointer:
+    """Direct ``/dev/uinput`` absolute virtual tablet for pixel-accurate Wayland tap-to-click."""
+
+    _MAX_ABS = 32767
+    _INPUT_PROP_DIRECT = 0x01
+
+    def __init__(self, fd: int) -> None:
+        self._fd: int | None = fd
+
+    @classmethod
+    def try_open(cls) -> _UInputAbsPointer | None:
+        if not sys.platform.startswith("linux"):
+            return None
+        try:
+            import fcntl
+        except ImportError:
+            return None
+        fd: int | None = None
+        try:
+            fd = os.open("/dev/uinput", os.O_WRONLY)
+            for evbit in (_EV_SYN, _EV_KEY, _EV_ABS):
+                fcntl.ioctl(fd, _UI_SET_EVBIT, evbit)
+            for keybit in (
+                _UINPUT_MOUSE_BTNS["left"],
+                _UINPUT_MOUSE_BTNS["right"],
+                _UINPUT_MOUSE_BTNS["middle"],
+            ):
+                fcntl.ioctl(fd, _UI_SET_KEYBIT, keybit)
+            fcntl.ioctl(fd, _UI_SET_PROPBIT, cls._INPUT_PROP_DIRECT)
+            for code in (_ABS_X, _ABS_Y):
+                fcntl.ioctl(fd, _UI_SET_ABSBIT, code)
+                fcntl.ioctl(
+                    fd,
+                    _UI_ABS_SETUP,
+                    struct.pack("=HHiiiiii", code, 0, 0, 0, cls._MAX_ABS, 0, 0, 0),
+                )
+            setup = struct.pack("=HHHH80sI", 0x03, 0x1234, 0x567A, 1, b"Slider Virtual Tablet", 0)
+            fcntl.ioctl(fd, _UI_DEV_SETUP, setup)
+            fcntl.ioctl(fd, _UI_DEV_CREATE)
+            time.sleep(0.06)
+            logger.info("Using direct /dev/uinput absolute pointer for tap-to-click.")
+            return cls(fd)
+        except OSError as exc:
+            logger.debug("Direct /dev/uinput absolute pointer unavailable (%s).", exc)
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            return None
+
+    def _emit_events(self, events: tuple[tuple[int, int, int], ...]) -> None:
+        if self._fd is None:
+            raise OSError("uinput absolute pointer is closed")
+        buf = bytearray()
+        for ev_type, code, value in events:
+            buf.extend(bytes(_InputEvent(0, 0, ev_type, code, value)))
+        view = memoryview(buf)
+        written = 0
+        while written < len(view):
+            n = os.write(self._fd, view[written:])
+            if n <= 0:
+                raise OSError("short write to /dev/uinput absolute pointer")
+            written += n
+
+    def move_abs(self, norm_x: float, norm_y: float) -> None:
+        ax = max(0, min(self._MAX_ABS, round(min(1.0, max(0.0, norm_x)) * self._MAX_ABS)))
+        ay = max(0, min(self._MAX_ABS, round(min(1.0, max(0.0, norm_y)) * self._MAX_ABS)))
+        self._emit_events(((_EV_ABS, _ABS_X, ax), (_EV_ABS, _ABS_Y, ay), (_EV_SYN, _SYN_REPORT, 0)))
+
+    def click(self, button: str = "left") -> None:
+        code = _UINPUT_MOUSE_BTNS.get(button, _UINPUT_MOUSE_BTNS["left"])
+        self._emit_events(((_EV_KEY, code, 1), (_EV_SYN, _SYN_REPORT, 0)))
+        self._emit_events(((_EV_KEY, code, 0), (_EV_SYN, _SYN_REPORT, 0)))
+
+    def down(self, button: str = "left") -> None:
+        code = _UINPUT_MOUSE_BTNS.get(button, _UINPUT_MOUSE_BTNS["left"])
+        self._emit_events(((_EV_KEY, code, 1), (_EV_SYN, _SYN_REPORT, 0)))
+
+    def up(self, button: str = "left") -> None:
+        code = _UINPUT_MOUSE_BTNS.get(button, _UINPUT_MOUSE_BTNS["left"])
+        self._emit_events(((_EV_KEY, code, 0), (_EV_SYN, _SYN_REPORT, 0)))
+
+    def close(self) -> None:
+        fd = self._fd
+        self._fd = None
+        if fd is None:
+            return
+        try:
+            import fcntl
+
+            fcntl.ioctl(fd, _UI_DEV_DESTROY)
+        except OSError:
+            pass
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
 class YdotoolBackend(InputBackend):
     """Linux input backend using ``ydotool`` and auto-managing ``ydotoold`` if needed."""
 
@@ -527,6 +623,8 @@ class YdotoolBackend(InputBackend):
         self._uinput_probed = False
         self._uinput_touchpad: _UInputTouchpad | None = None
         self._uinput_touchpad_probed = False
+        self._uinput_abs: _UInputAbsPointer | None = None
+        self._uinput_abs_probed = False
         self._paste_keys: tuple[str, ...] = ("ctrl", "v")
 
     def set_terminal_focused(self, active: bool) -> None:
@@ -549,6 +647,15 @@ class YdotoolBackend(InputBackend):
                 atexit.register(self.stop)
                 self._atexit_registered = True
         return self._uinput_touchpad
+
+    def _get_uinput_abs(self) -> _UInputAbsPointer | None:
+        if not self._uinput_abs_probed:
+            self._uinput_abs_probed = True
+            self._uinput_abs = _UInputAbsPointer.try_open()
+            if self._uinput_abs is not None and not self._atexit_registered:
+                atexit.register(self.stop)
+                self._atexit_registered = True
+        return self._uinput_abs
 
     def _run_uinput(self, fn: Callable[[_UInputMouse], None]) -> bool:
         uinput = self._get_uinput_mouse()
@@ -658,6 +765,10 @@ class YdotoolBackend(InputBackend):
             self._uinput_touchpad.close()
             self._uinput_touchpad = None
         self._uinput_touchpad_probed = False
+        if self._uinput_abs is not None:
+            self._uinput_abs.close()
+            self._uinput_abs = None
+        self._uinput_abs_probed = False
         proc = self._daemon_proc
         self._daemon_proc = None
         if proc is not None and proc.poll() is None:
@@ -724,6 +835,7 @@ class YdotoolBackend(InputBackend):
     def move_mouse(self, dx: int, dy: int) -> None:
         if dx == 0 and dy == 0:
             return
+        self._last_pointer_abs = False
         if self._run_uinput(lambda dev: dev.move(dx, dy)):
             return
         ydotool_bin = self._ensure_ready()
@@ -733,9 +845,57 @@ class YdotoolBackend(InputBackend):
             env=self._ydotool_env,
         )
 
+    def move_mouse_abs(
+        self,
+        norm_x: float,
+        norm_y: float,
+        *,
+        bounds: tuple[int, int, int, int] | None = None,
+    ) -> None:
+        nx = min(1.0, max(0.0, float(norm_x)))
+        ny = min(1.0, max(0.0, float(norm_y)))
+        abs_dev = self._get_uinput_abs()
+        if abs_dev is not None:
+            try:
+                abs_dev.move_abs(nx, ny)
+                self._last_pointer_abs = True
+                return
+            except OSError:
+                abs_dev.close()
+                self._uinput_abs = None
+        self._last_pointer_abs = False
+        ydotool_bin = self._ensure_ready()
+        if bounds is not None and bounds[2] > 0 and bounds[3] > 0:
+            px = round(bounds[0] + nx * max(1, bounds[2] - 1))
+            py = round(bounds[1] + ny * max(1, bounds[3] - 1))
+        else:
+            px = round(nx * 1919)
+            py = round(ny * 1079)
+        run_input_command(
+            [ydotool_bin, "mousemove", "--absolute", "-x", str(px), "-y", str(py)],
+            tool_name="ydotool",
+            env=self._ydotool_env,
+        )
+
+    def _run_uinput_abs_btn(self, op: Callable[[_UInputAbsPointer], None]) -> bool:
+        if not getattr(self, "_last_pointer_abs", False):
+            return False
+        abs_dev = self._uinput_abs
+        if abs_dev is None:
+            return False
+        try:
+            op(abs_dev)
+            return True
+        except OSError:
+            abs_dev.close()
+            self._uinput_abs = None
+            return False
+
     def click_mouse(self, button: str = "left") -> None:
         if button not in _YDOTOOL_MOUSE_BUTTONS:
             raise BackendError(f"Unsupported mouse button {button!r}.")
+        if self._run_uinput_abs_btn(lambda dev: dev.click(button)):
+            return
         if self._run_uinput(lambda dev: dev.click(button)):
             return
         ydotool_bin = self._ensure_ready()
@@ -749,6 +909,8 @@ class YdotoolBackend(InputBackend):
     def mouse_down(self, button: str = "left") -> None:
         if button not in _YDOTOOL_MOUSE_DOWN:
             raise BackendError(f"Unsupported mouse button {button!r}.")
+        if self._run_uinput_abs_btn(lambda dev: dev.down(button)):
+            return
         if self._run_uinput(lambda dev: dev.down(button)):
             return
         ydotool_bin = self._ensure_ready()
@@ -761,6 +923,8 @@ class YdotoolBackend(InputBackend):
     def mouse_up(self, button: str = "left") -> None:
         if button not in _YDOTOOL_MOUSE_UP:
             raise BackendError(f"Unsupported mouse button {button!r}.")
+        if self._run_uinput_abs_btn(lambda dev: dev.up(button)):
+            return
         if self._run_uinput(lambda dev: dev.up(button)):
             return
         ydotool_bin = self._ensure_ready()
