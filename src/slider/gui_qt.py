@@ -519,9 +519,20 @@ def _build_session_tab(
     root_row.setContentsMargins(16, 12, 16, 16)
     root_row.setSpacing(16)
 
-    # Left column: High-contrast framed QR card + direct invite link
+    # Left column: High-contrast framed QR card + role QR switcher + direct invite link
     left_col = qt_widgets.QVBoxLayout()
-    left_col.setSpacing(12)
+    left_col.setSpacing(10)
+    qr_target_row = qt_widgets.QHBoxLayout()
+    qr_target_row.addWidget(qt_widgets.QLabel("QR Link"))
+    qr_role_combo = qt_widgets.QComboBox()
+    qr_role_combo.addItem("Session (Default)", "session")
+    qr_role_combo.addItem("Co-Presenter Role", "presenter")
+    qr_role_combo.addItem("Moderator Role", "moderator")
+    qr_role_combo.addItem("Viewer (Q&A Only)", "viewer")
+    qr_role_combo.addItem("1-Use Invite (2m)", "one_use")
+    qr_target_row.addWidget(qr_role_combo, 1)
+    left_col.addLayout(qr_target_row)
+
     qr_card, qr_layout = _make_card(qt_widgets, object_name="qrCard")
     qr_label = qt_widgets.QLabel("QR")
     qr_label.setAlignment(qt_core.Qt.AlignmentFlag.AlignCenter)
@@ -574,12 +585,14 @@ def _build_session_tab(
     pin_btn = qt_widgets.QPushButton("Toggle Join PIN")
     rotate_btn = qt_widgets.QPushButton("Rotate Token (60s)")
     rotate_btn.setObjectName("warnBtn")
+    kick_rotate_cb = qt_widgets.QCheckBox("Kick guests on rotate")
     purge_btn = qt_widgets.QPushButton("Purge Session Data")
     purge_btn.setObjectName("dangerBtn")
     btn_row.addWidget(pin_btn)
     btn_row.addWidget(rotate_btn)
     btn_row.addWidget(purge_btn)
     sec_layout.addLayout(btn_row)
+    sec_layout.addWidget(kick_rotate_cb)
     right_col.addWidget(sec_card)
 
     updates_card, poll_update_label = _build_updates_card(
@@ -611,11 +624,25 @@ def _build_session_tab(
 
     def _rotate_token() -> None:
         override_qr_url[0] = ""
-        server.state.rotate_session_token(grace_seconds=60.0)
+        kick_now = bool(kick_rotate_cb.isChecked())
+        server.state.rotate_session_token(grace_seconds=0.0 if kick_now else 60.0, kick_guests=kick_now)
 
     def _mint_invite() -> None:
         inv = server.state.create_short_lived_invite(ttl_seconds=120.0, max_uses=1)
         override_qr_url[0] = f"{get_origin()}/invite/{inv.token}"
+        with contextlib.suppress(Exception):
+            qr_role_combo.setCurrentIndex(4)
+
+    def _on_qr_role_changed(_idx: int) -> None:
+        role_key = str(qr_role_combo.currentData() or "session")
+        if role_key == "one_use" and not override_qr_url[0]:
+            _run_guarded("Invite Error", _mint_invite)
+            return
+        if role_key != "one_use":
+            override_qr_url[0] = ""
+        on_refresh()
+
+    qr_role_combo.currentIndexChanged.connect(_on_qr_role_changed)
 
     def _purge_session() -> None:
         server.state.retention.purge_now(reason="gui_manual")
@@ -626,11 +653,21 @@ def _build_session_tab(
     purge_btn.clicked.connect(lambda: _run_guarded("Purge Error", _purge_session))
 
     def _refresh(snap: dict[str, Any]) -> None:
-        active_url = (
-            override_qr_url[0]
-            or server.state.invite_url
-            or (f"{get_origin()}/{server.state.config.token}/")
-        )
+        base_url = server.state.invite_url or f"{get_origin()}/{server.state.config.token}/"
+        raw_links = snap.get("role_links")
+        role_links: dict[str, Any] = raw_links if isinstance(raw_links, dict) else {}
+        selected_qr_kind = str(qr_role_combo.currentData() or "session")
+        if selected_qr_kind == "one_use" and override_qr_url[0]:
+            active_url = override_qr_url[0]
+            qr_caption.setText("1-Use QR Invite (valid 2 min)")
+        elif selected_qr_kind in ("presenter", "moderator", "viewer") and role_links.get(
+            selected_qr_kind
+        ):
+            active_url = str(role_links[selected_qr_kind])
+            qr_caption.setText(f"Scan for {selected_qr_kind.capitalize()} invite")
+        else:
+            active_url = override_qr_url[0] or base_url
+            qr_caption.setText("Scan with phone camera to connect")
         if url_edit.text() != active_url:
             url_edit.setText(active_url)
         if active_url != last_qr_url[0]:

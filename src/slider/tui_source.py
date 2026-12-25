@@ -150,6 +150,24 @@ class DirectStateSource:
     def release_ip_lock(self) -> str | None:
         return self._server.state.release_ip_lock()
 
+    def create_one_use_invite(self, *, role: str = "presenter") -> str:
+        inv = self._server.state.create_short_lived_invite(
+            ttl_seconds=120.0, max_uses=1, role=role, view="qa" if role == "viewer" else "presenter"
+        )
+        base = self._server.state.invite_url or self._remote_url
+        tok = self._server.state.config.token
+        origin = base.split(f"/{tok}", 1)[0].rstrip("/") if f"/{tok}" in base else base.rstrip("/")
+        return f"{origin}/invite/{inv.token}"
+
+    def toggle_join_pin(self) -> dict[str, Any]:
+        currently = self._server.state.join_security.pin_required
+        return self._server.state.set_join_pin(enabled=not currently)
+
+    def rotate_token(self, *, kick_guests: bool = False) -> dict[str, Any]:
+        return self._server.state.rotate_session_token(
+            grace_seconds=0.0 if kick_guests else 60.0, kick_guests=kick_guests
+        )
+
     def request_shutdown(self) -> None:
         if self._on_quit is not None:
             self._server.state.stop_event.set()

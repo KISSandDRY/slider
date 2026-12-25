@@ -122,6 +122,12 @@ def build_session_info_lines(
     mdns_url = str(snap.get("mdns_url") or "")
     join_policy = snap.get("join_policy", "allow")
     admin_mode = snap.get("admin_mode", "first")
+    raw_sec = snap.get("security")
+    sec: dict[str, Any] = raw_sec if isinstance(raw_sec, dict) else {}
+    raw_pin = sec.get("pin")
+    pin_info: dict[str, Any] = raw_pin if isinstance(raw_pin, dict) else {}
+    raw_rot = sec.get("token_rotation")
+    rot_info: dict[str, Any] = raw_rot if isinstance(raw_rot, dict) else {}
     out: list[str] = [
         f"{_BOLD}Remote URL:{_RESET}  {_BRIGHT_CYAN}{remote_url}{_RESET}",
         *([f"{_BOLD}mDNS URL:{_RESET}    {_CYAN}{mdns_url}{_RESET}"] if mdns_url else []),
@@ -129,6 +135,13 @@ def build_session_info_lines(
         f"{_BOLD}IP Lock:{_RESET}     {lock_str}",
         f"{_BOLD}Access:{_RESET}      Join={join_policy}  |  Admin={admin_mode}",
     ]
+    if pin_info.get("enabled"):
+        pin_val = sanitize_terminal_text(str(pin_info.get("pin") or ""))
+        out.append(f"{_BOLD}Join PIN:{_RESET}    {_YELLOW}{_BOLD}{pin_val}{_RESET} (required)")
+    if rot_info.get("grace_active"):
+        out.append(
+            f"{_BOLD}Token Grace:{_RESET} {_YELLOW}{int(rot_info.get('grace_remaining_s', 0))}s remaining{_RESET}"
+        )
     if tls_fp:
         out.append(f"{_BOLD}TLS SHA-256:{_RESET} {_DIM}{tls_fp}{_RESET}")
 
@@ -153,9 +166,14 @@ def render_info_view(
     snap: dict[str, Any],
     qr_lines: list[str],
     unicode_box: bool,
+    qr_title: str = "Scan on Phone",
+    qr_url: str = "",
 ) -> list[str]:
-    remote_url = str(snap.get("invite_url") or source.remote_url)
+    remote_url = qr_url or str(snap.get("invite_url") or source.remote_url)
     info_lines = build_session_info_lines(source, snap, unicode_box=unicode_box)
+    if qr_url and qr_url != str(snap.get("invite_url") or source.remote_url):
+        info_lines.append(f"{_BOLD}QR Target:{_RESET}   {_GREEN}{qr_title}{_RESET}")
+        info_lines.append(f"{_BOLD}QR Link:{_RESET}     {_DIM}{qr_url}{_RESET}")
 
     if source.no_qr:
         return _box_card(
@@ -180,15 +198,15 @@ def render_info_view(
         left_w = width - qr_card_w - 2
         left_card = _box_card("Connection & Session", info_lines, left_w, unicode_box=unicode_box)
         right_card = _box_card(
-            "Scan on Phone", qr_lines, qr_card_w, unicode_box=unicode_box, title_color=_GREEN
+            qr_title, qr_lines, qr_card_w, unicode_box=unicode_box, title_color=_GREEN
         )
         quit_key = "d/q" if source.supports_detach else "q"
         quit_lbl = "Detach" if source.supports_detach else "Quit"
         action_rows = [
             f"{_BOLD}[<-/-> h/l]{_RESET} Switch Tabs  {_BOLD}[1..3]{_RESET} Jump Tab",
+            f"{_BOLD}[r]{_RESET} Switch QR Role     {_BOLD}[p]{_RESET} Toggle PIN",
             f"{_BOLD}[o]{_RESET} Open Remote        {_BOLD}[a]{_RESET} Open Admin",
-            f"{_BOLD}[u]{_RESET} Copy URL           {_BOLD}[/]{_RESET} Search Logs",
-            f"{_BOLD}[:]{_RESET} Run Command        {_BOLD}[{quit_key}]{_RESET} {quit_lbl}",
+            f"{_BOLD}[u]{_RESET} Copy URL           {_BOLD}[{quit_key}]{_RESET} {quit_lbl}",
         ]
         if len(right_card) >= len(left_card) + len(action_rows) + 3:
             left_card.append("")

@@ -100,6 +100,9 @@ class SliderTUI:
         self._unicode = supports_unicode_blocks() if unicode_blocks is None else unicode_blocks
         self._cached_qr_url = ""
         self._cached_qr_lines: list[str] = []
+        self._qr_modes: tuple[str, ...] = ("session", "presenter", "moderator", "viewer", "one_use")
+        self._qr_mode_idx: int = 0
+        self._one_use_qr_url: str = ""
         self._last_client_count = -1
         self._last_locked_ip = ""
         self._should_exit = False
@@ -148,15 +151,59 @@ class SliderTUI:
             self._cached_qr_lines = rendered.splitlines() if rendered else []
         return self._cached_qr_lines
 
+    def _resolve_active_qr(self, snap: dict[str, Any]) -> tuple[str, str]:
+        mode = self._qr_modes[self._qr_mode_idx % len(self._qr_modes)]
+        base_url = str(snap.get("invite_url") or self.source.remote_url)
+        raw_links = snap.get("role_links")
+        role_links: dict[str, Any] = raw_links if isinstance(raw_links, dict) else {}
+        if mode == "presenter" and role_links.get("presenter"):
+            return "QR: Co-Presenter", str(role_links["presenter"])
+        if mode == "moderator" and role_links.get("moderator"):
+            return "QR: Moderator", str(role_links["moderator"])
+        if mode == "viewer" and role_links.get("viewer"):
+            return "QR: Viewer (Q&A)", str(role_links["viewer"])
+        if mode == "one_use" and self._one_use_qr_url:
+            return "QR: 1-Use Invite", self._one_use_qr_url
+        return "Scan on Phone", base_url
+
+    def _cycle_qr_mode(self) -> str:
+        self._qr_mode_idx = (self._qr_mode_idx + 1) % len(self._qr_modes)
+        mode = self._qr_modes[self._qr_mode_idx]
+        if mode == "one_use":
+            creator = getattr(self.source, "create_one_use_invite", None)
+            if callable(creator):
+                self._one_use_qr_url = str(creator(role="presenter"))
+                return "QR switched to 1-Use Invite (valid 2m)."
+            self._qr_mode_idx = 0
+            return "QR switched to Session URL."
+        labels = {
+            "session": "Session URL",
+            "presenter": "Co-Presenter Invite",
+            "moderator": "Moderator Invite",
+            "viewer": "Viewer Invite",
+        }
+        return f"QR switched to {labels.get(mode, mode)}."
+
     def _dispatch_view_command(self, cmd: str, args: list[str]) -> str | None:
         if cmd in ("help", "h", "?"):
             return (
-                "Commands: info|qr, logs [lvl], filter <txt>, clients, mode <m>, "
-                "mute/unmute <ip|all>, ban/unban <ip>, policy <p>, unlock, wrap|nowrap, "
-                "open, admin, copy, clear, quit (append '!' to skip confirm)"
+                "Commands: info|qr [session|presenter|moderator|viewer|once], pin, rotate [kick], "
+                "logs [lvl], filter <txt>, clients, mode <m>, mute/unmute <ip|all>, ban/unban <ip>, "
+                "policy <p>, unlock, wrap|nowrap, open, admin, copy, clear, quit"
             )
         if cmd in ("info", "qr"):
             self.view = "info"
+            if args:
+                target = args[0].strip().lower()
+                alias_map = {"once": "one_use", "1use": "one_use", "co-presenter": "presenter"}
+                resolved = alias_map.get(target, target)
+                if resolved in self._qr_modes:
+                    self._qr_mode_idx = self._qr_modes.index(resolved)
+                    if resolved == "one_use":
+                        creator = getattr(self.source, "create_one_use_invite", None)
+                        if callable(creator):
+                            self._one_use_qr_url = str(creator(role="presenter"))
+                    return f"QR set to {resolved}."
             return "Switched to Info & QR view."
         if cmd in ("logs", "log"):
             self.view = "logs"
@@ -187,7 +234,31 @@ class SliderTUI:
             return f"Log line wrap: {'ON' if self.log_wrap else 'OFF'}."
         return None
 
+    def _dispatch_security_command(self, cmd: str, args: list[str]) -> str | None:
+        if cmd == "pin":
+            toggler = getattr(self.source, "toggle_join_pin", None)
+            if not callable(toggler):
+                return "PIN toggle unavailable in detached mode."
+            res = toggler()
+            return f"Join PIN enabled: {res.get('pin')}" if res.get("enabled") else "Join PIN disabled."
+        if cmd == "rotate":
+            rotator = getattr(self.source, "rotate_token", None)
+            if not callable(rotator):
+                return "Token rotation unavailable in detached mode."
+            kick = bool(args and args[0].strip().lower() in ("kick", "now", "hard"))
+            self._one_use_qr_url = ""
+            res = rotator(kick_guests=kick)
+            return (
+                f"Token rotated (kicked {res.get('kicked_guests', 0)} guest(s))."
+                if kick
+                else f"Token rotated ({res.get('grace_seconds', 60)}s grace)."
+            )
+        return None
+
     def _dispatch_control_command(self, cmd: str, args: list[str]) -> str | None:
+        sec_res = self._dispatch_security_command(cmd, args)
+        if sec_res is not None:
+            return sec_res
         if cmd == "status":
             snap = self.source.get_snapshot()
             clients = [c for c in snap.get("clients", []) if c.get("online") and c.get("role") != "host"]
@@ -202,7 +273,7 @@ class SliderTUI:
             return f"Mode switched to '{self.source.set_mode(args[0])}'."
         if cmd == "policy":
             if not args:
-                return "Usage: policy <allow|muted|reject>"
+                return "Usage: policy <allow|viewer|muted|reject>"
             return f"Join policy set to '{self.source.set_join_policy(args[0])}'."
         if cmd in ("mute", "unmute"):
             return (
@@ -500,6 +571,15 @@ class SliderTUI:
             return True
         return False
 
+    def _handle_info_key(self, key: str) -> bool:
+        if key in ("r", "R"):
+            self.set_toast(self._cycle_qr_mode())
+            return True
+        if key in ("p", "P"):
+            self.set_toast(self.execute_command("pin"))
+            return True
+        return False
+
     def handle_key(
         self, key: str, *, clients_count: int = 0, selected_client: dict[str, Any] | None = None
     ) -> bool:
@@ -556,6 +636,8 @@ class SliderTUI:
             self._should_exit = True
             return True
 
+        if self.view == "info":
+            return self._handle_info_key(key)
         if self.view == "logs":
             return self._handle_logs_key(key)
         if self.view == "clients":
@@ -669,11 +751,12 @@ class SliderTUI:
             f"{_CYAN}{_BOLD}[{mode_name}]{_RESET} {_DIM}|{_RESET} {backend_name}  {conn_badge}"
         )
 
+        remote_clients = [c for c in clients if c.get("role") != "host"]
         log_count = snap.get("log_count", len(logs))
         tab_labels = {
             "info": "1 Info/QR",
             "logs": f"2 Logs ({log_count})" if not self.log_query else f"2 Logs ({log_count}|/)",
-            "clients": f"3 Clients ({len(clients)})",
+            "clients": f"3 Clients ({len(remote_clients)})",
         }
         tabs_left = "  ".join(
             (
@@ -695,14 +778,16 @@ class SliderTUI:
         body_height = max(4, height - len(lines) - (3 if active_toast else 2))
 
         if self.view == "info":
-            remote_url = str(snap.get("invite_url") or self.source.remote_url)
+            qr_title, active_qr_url = self._resolve_active_qr(snap)
             body_lines = render_info_view(
                 self.source,
                 width=draw_w,
                 body_height=body_height,
                 snap=snap,
-                qr_lines=self._get_qr_lines(remote_url),
+                qr_lines=self._get_qr_lines(active_qr_url),
                 unicode_box=self._unicode,
+                qr_title=qr_title,
+                qr_url=active_qr_url,
             )
         elif self.view == "logs":
             body_lines = self._render_logs_view(draw_w, body_height, logs)
