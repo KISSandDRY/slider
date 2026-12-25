@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { createAdminController } from "../../src/slider/web/admin.js";
 import { renderFilteredClients } from "../../src/slider/web/admin_clients.js";
+import { createAdminLogPanelController } from "../../src/slider/web/admin_log_panel.js";
 import { createAdminModalsController } from "../../src/slider/web/admin_modals.js";
 import { buildStatusSections } from "../../src/slider/web/admin_status.js";
+import { applyTranslations, MESSAGES, setLocale, SUPPORTED_LOCALES } from "../../src/slider/web/i18n.js";
 import { formatSlideDiffToast } from "../../src/slider/web/presenter.js";
 import {
   clampAnnotatePan,
@@ -409,4 +412,144 @@ test("remote_pad supports desktop client mouse/wheel and unified combined previe
   previewCard.dispatchEvent("mousedown", { button: 0, clientX: 50, clientY: 50, preventDefault() {} });
   previewCard.dispatchEvent("mouseup", { button: 0, clientX: 50, clientY: 50 });
   assert.ok(sent.some((m) => m.t === "c" && m.button === "left"));
+});
+
+test("i18n bundles define every English key across all 7 locales and toggle RTL cleanly (N73)", () => {
+  const enKeys = Object.keys(MESSAGES.en);
+  assert.ok(enKeys.length >= 60, "Expected comprehensive English i18n dictionary");
+  for (const { code } of SUPPORTED_LOCALES) {
+    const dict = MESSAGES[code];
+    assert.ok(dict, `Missing MESSAGES bundle for locale ${code}`);
+    for (const key of enKeys) {
+      assert.ok(
+        typeof dict[key] === "string" && dict[key].trim().length > 0,
+        `Missing or empty translation for ${code}.${key}`
+      );
+    }
+  }
+
+  const { doc } = installDomEnv();
+  doc.documentElement = { lang: "en", dir: "ltr" };
+  const el = new FakeNode("span");
+  el.setAttribute("data-i18n", "admin_about");
+  el.textContent = "About";
+  doc.querySelectorAll = (sel) => (sel === "[data-i18n]" ? [el] : []);
+
+  setLocale("ar");
+  assert.equal(doc.documentElement.dir, "rtl");
+  assert.equal(doc.documentElement.lang, "ar");
+  applyTranslations(doc);
+  assert.equal(el.textContent, MESSAGES.ar.admin_about);
+
+  setLocale("en");
+  assert.equal(doc.documentElement.dir, "ltr");
+});
+
+test("admin_log_panel toggles line wrap (.is-nowrap) and lock-to-latest cleanly (N49)", () => {
+  const { doc } = installDomEnv();
+  const feedEl = doc.registerElement("admin-logs-feed", new FakeNode("div"));
+  const wrapBtn = doc.registerElement("admin-logs-wrap-btn", new FakeNode("button"));
+  const followBtn = doc.registerElement("admin-logs-follow-btn", new FakeNode("button"));
+
+  createAdminLogPanelController({
+    basePath: "/tok",
+    showToast: () => {},
+    onAuthRevoked: () => {},
+    confirmAction: async () => true,
+  });
+
+  // Toggle Wrap Off -> adds .is-nowrap
+  wrapBtn.click();
+  assert.equal(feedEl.classList.contains("is-nowrap"), true);
+  assert.equal(wrapBtn.getAttribute("aria-pressed"), "false");
+
+  // Toggle Wrap On -> removes .is-nowrap
+  wrapBtn.click();
+  assert.equal(feedEl.classList.contains("is-nowrap"), false);
+  assert.equal(wrapBtn.getAttribute("aria-pressed"), "true");
+
+  // Toggle Lock Latest Off -> updates aria-pressed
+  followBtn.click();
+  assert.equal(followBtn.getAttribute("aria-pressed"), "false");
+  followBtn.click();
+  assert.equal(followBtn.getAttribute("aria-pressed"), "true");
+});
+
+test("admin report export modal builds scoped URLs and hides card when session data is empty (N45, N47)", async () => {
+  const { doc } = installDomEnv();
+  const adminPanel = doc.registerElement("admin-console-panel", new FakeNode("div"));
+  const tabStatus = doc.registerElement("admin-tab-status", new FakeNode("div"));
+  const tabClients = doc.registerElement("admin-tab-clients", new FakeNode("div"));
+  const tabLogs = doc.registerElement("admin-tab-logs", new FakeNode("div"));
+  const tabAbout = doc.registerElement("admin-tab-about", new FakeNode("div"));
+  tabAbout.hidden = true;
+  const reportsCard = doc.registerElement("admin-reports-card", new FakeNode("div"));
+  reportsCard.hidden = true;
+  const reportsSummary = doc.registerElement("admin-reports-summary", new FakeNode("div"));
+  const reportDownloadBtn = doc.registerElement("report-download-btn", new FakeNode("a"));
+  const reportRedactBtn = doc.registerElement("admin-report-redact-toggle", new FakeNode("button"));
+  const reportScopeSeg = doc.registerElement("report-scope-seg", new FakeNode("div"));
+  const scopeModBtn = new FakeNode("button");
+  scopeModBtn.setAttribute("data-report-scope", "moderation");
+  reportScopeSeg.appendChild(scopeModBtn);
+  const reportFormatSeg = doc.registerElement("report-format-seg", new FakeNode("div"));
+  const fmtJsonBtn = new FakeNode("button");
+  fmtJsonBtn.setAttribute("data-report-format", "json");
+  reportFormatSeg.appendChild(fmtJsonBtn);
+  doc.registerElement("admin-status-summary", new FakeNode("div"));
+  doc.registerElement("admin-status-cards", new FakeNode("div"));
+  doc.registerElement("admin-about-version", new FakeNode("div"));
+  doc.registerElement("admin-about-details", new FakeNode("div"));
+  void adminPanel;
+  void tabStatus;
+  void tabClients;
+  void tabLogs;
+  void reportsSummary;
+
+  let mockState = {
+    mode: "presentation",
+    backend: "mock",
+    platform: "linux",
+    admin_mode: "first",
+    version_full: "1.3.1",
+    qa: { total: 0, items: [] },
+    rehearsal: { visited_slides: 0, slides: [] },
+    moderation_count: 0,
+    clients: [],
+  };
+  globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => mockState });
+
+  const ctrl = createAdminController({
+    basePath: "/tok",
+    isAdminRoute: () => true,
+    openModal: () => {},
+    closeModal: () => {},
+    showToast: () => {},
+    titleEl: new FakeNode("h1"),
+    controlsEl: new FakeNode("main"),
+    hideRemoteUi: () => {},
+  });
+
+  ctrl.renderAdminRoute({ is_admin: true, admin_mode: "first" });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(reportsCard.hidden, true, "Report card must stay hidden when no report data exists");
+
+  mockState = {
+    ...mockState,
+    moderation_count: 2,
+    qa: { total: 1, open_count: 1, pending_count: 0, items: [] },
+  };
+  ctrl.refreshIfOpen();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(reportsCard.hidden, false, "Report card must appear once report data exists");
+
+  // Select Moderation scope + JSON format + Redact Off -> URL reflects exact params
+  reportScopeSeg.dispatchEvent("click", { target: scopeModBtn });
+  reportFormatSeg.dispatchEvent("click", { target: fmtJsonBtn });
+  reportRedactBtn.click();
+  assert.equal(
+    reportDownloadBtn.href,
+    "/tok/api/admin/reports/export?format=json&scope=moderation&redact=0"
+  );
+  ctrl.stopPolling();
 });
