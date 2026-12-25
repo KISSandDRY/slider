@@ -1127,7 +1127,7 @@ body.is-combined-remote .preview-canvas {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  color: #fca5a5;
+  color: var(--btn-laser-text);
   font-weight: 600;
 }
 
@@ -1280,10 +1280,17 @@ body.is-combined-remote .preview-canvas {
 }
 
 body.is-notes-oled .speaker-notes-body,
-body.is-notes-oled .stage-notes-card {
-  background: #000000 !important;
-  color: #ffffff !important;
-  border-color: rgba(255, 255, 255, 0.28) !important;
+body.is-notes-oled .stage-notes-card,
+.speaker-notes-body.is-oled {
+  background: var(--notes-oled-bg) !important;
+  color: var(--notes-oled-text) !important;
+  border-color: var(--notes-oled-border) !important;
+}
+
+body.is-notes-oled .speaker-notes-body.is-empty,
+body.is-notes-oled .stage-notes-card .stage-pane-header,
+.speaker-notes-body.is-oled.is-empty {
+  color: var(--notes-oled-muted) !important;
 }
 
 .speaker-notes-body {
@@ -1292,18 +1299,20 @@ body.is-notes-oled .stage-notes-card {
 
 .deck-open-hint {
   font-size: 0.78rem;
-  color: #fde68a;
-  background: rgba(245, 158, 11, 0.12);
-  border: 1px solid rgba(251, 191, 36, 0.35);
+  font-weight: 600;
+  color: var(--warn-text);
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
   border-radius: 10px;
   padding: 6px 10px;
 }
 
 .overlay-warn-banner {
   font-size: 0.76rem;
-  color: #fde68a;
-  background: rgba(245, 158, 11, 0.14);
-  border: 1px solid rgba(251, 191, 36, 0.4);
+  font-weight: 600;
+  color: var(--warn-text);
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
   border-radius: 10px;
   padding: 6px 10px;
   text-align: center;
