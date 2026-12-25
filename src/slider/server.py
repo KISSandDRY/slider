@@ -1579,6 +1579,13 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             response_payload["current_slide"] = self.server.state.presentation.current_slide
             response_payload["total_slides"] = self.server.state.presentation.total_slides
             response_payload["is_blacked"] = self.server.state.presentation.is_blacked
+            if action_id == "blank" and self.server.state.presentation.should_suppress_blank_action(
+                self.server.state.window_inspector.get_active_window()
+            ):
+                response_payload["suppressed"] = True
+                response_payload["reason"] = (
+                    "Black screen (B) only works in fullscreen slideshow mode (press F5 first)"
+                )
         self._send_json(HTTPStatus.OK, response_payload)
 
     def _handle_reactions_post(self, client_ip: str) -> None:

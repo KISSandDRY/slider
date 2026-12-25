@@ -372,6 +372,8 @@ class DesktopWatcher:
             now_presenting = self._presentation.is_active_presentation(win)
             if now_presenting:
                 self._presentation.sync_from_window(win)
+            else:
+                self._presentation.check_deck_reload_if_needed()
         wants_visual_poll = bool(
             self._preview_cache is not None
             and self._preview_cache.enabled

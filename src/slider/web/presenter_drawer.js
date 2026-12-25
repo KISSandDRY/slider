@@ -290,7 +290,7 @@ export function createPresenterDrawerController({
         card.appendChild(diffPill);
       }
 
-      if (slide.has_thumbnail || thumbsLoading || (deckId > 0 && !state.thumbs_ready)) {
+      if (slide.has_thumbnail || thumbsLoading) {
         const wrap = document.createElement("div");
         wrap.className = "slide-thumb-wrap is-loading";
         if (slide.has_thumbnail) {

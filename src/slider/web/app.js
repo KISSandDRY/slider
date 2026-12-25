@@ -41,6 +41,16 @@ const settingsClipboardPull = document.getElementById("settings-clipboard-pull")
 const adminBtnEl = document.getElementById("admin-btn");
 const adminBackLinkEl = document.getElementById("admin-back-link");
 const adminDeniedBackEl = document.getElementById("admin-denied-back");
+const hostStudioPanelEl = document.getElementById("host-studio-panel");
+const hostStudioFullEl = document.getElementById("host-studio-full");
+const hostStudioDebugBarEl = document.getElementById("host-studio-debug-bar");
+const hostStudioAdminBtn = document.getElementById("host-studio-admin-btn");
+const hostStudioClearInkBtn = document.getElementById("host-studio-clear-ink-btn");
+const hostStudioDebugBtn = document.getElementById("host-studio-debug-btn");
+const hostStudioExitDebugBtn = document.getElementById("host-studio-exit-debug-btn");
+const hostStudioDeckNameEl = document.getElementById("host-studio-deck-name");
+const hostStudioSlideBadgeEl = document.getElementById("host-studio-slide-badge");
+const hostStudioNotesBodyEl = document.getElementById("host-studio-notes-body");
 const pinModalEl = document.getElementById("pin-modal");
 const pinVerifyForm = document.getElementById("pin-verify-form");
 const pinVerifyInput = document.getElementById("pin-verify-input");
@@ -76,8 +86,22 @@ function handleProtocolVersion(serverVersion) {
 let toastTimer = null;
 let clientMuted = false;
 let isBlackScreen = false;
+let currentPresentationPhase = "";
 let blankBtnEl = null;
 let blankBaseColor = "#424242";
+let hostDebugRemote = false;
+
+function syncBlankAvailability() {
+  if (!blankBtnEl) {
+    return;
+  }
+  const unavailable = currentPresentationPhase === "deck_open";
+  blankBtnEl.classList.toggle("is-unavailable", unavailable);
+  blankBtnEl.setAttribute("aria-disabled", String(unavailable));
+  blankBtnEl.title = unavailable
+    ? "Black screen (B) only works in fullscreen slideshow mode (press F5 first)"
+    : "Toggle black screen (B) during fullscreen slideshow";
+}
 
 function setBlackScreenState(active) {
   isBlackScreen = Boolean(active);
@@ -95,6 +119,36 @@ function setBlackScreenState(active) {
     if (iconEl) iconEl.textContent = "■";
     if (labelEl) labelEl.textContent = "Black";
     blankBtnEl.style.backgroundColor = blankBaseColor;
+  }
+  syncBlankAvailability();
+}
+
+function syncHostStudioState(state) {
+  if (!state || !hostStudioPanelEl) {
+    return;
+  }
+  const isPres = Boolean(state.is_presenting);
+  const deckTitle = state.deck_name || (state.window && state.window.title) || "No active deck detected";
+  if (hostStudioDeckNameEl) {
+    hostStudioDeckNameEl.textContent = deckTitle;
+  }
+  if (hostStudioSlideBadgeEl) {
+    const cur = state.current_slide || 1;
+    const total = state.total_slides || 0;
+    const phase = state.presentation_phase || "";
+    if (!isPres) {
+      hostStudioSlideBadgeEl.textContent = "Standby";
+    } else if (phase === "deck_open") {
+      hostStudioSlideBadgeEl.textContent = total > 0 ? `Editor · ${cur}/${total}` : "Editor";
+    } else {
+      hostStudioSlideBadgeEl.textContent = total > 0 ? `Slide ${cur}/${total}` : `Slide ${cur}`;
+    }
+  }
+  if (hostStudioNotesBodyEl) {
+    const notes = typeof state.current_notes === "string" ? state.current_notes.trim() : "";
+    hostStudioNotesBodyEl.textContent =
+      notes || "Speaker notes for the active slide will appear here automatically.";
+    hostStudioNotesBodyEl.classList.toggle("is-empty", !notes);
   }
 }
 
@@ -457,6 +511,7 @@ function closeModal(modalEl, { fromDrag = false, fromPopstate = false, suppressF
 const presenterCtrl = createPresenterController({
   basePath,
   isAdminRoute: getIsAdminRoute,
+  isUiSuppressed: () => isHostStudioActive(),
   openModal,
   closeModal,
   postJson: postControlJson,
@@ -503,6 +558,9 @@ const presenterCtrl = createPresenterController({
     if (state && state.client_ip) {
       lastKnownClientIp = state.client_ip;
     }
+    currentPresentationPhase = (state && state.presentation_phase) || "";
+    syncBlankAvailability();
+    syncHostStudioState(state);
     if (annotateCtrl) {
       annotateCtrl.syncFromPresenterState(state);
     }
@@ -543,7 +601,20 @@ let annotateCtrl = null;
 let qaRehearsalCtrl = null;
 let stageUiCtrl = null;
 
+function isHostStudioActive(config = lastRenderedConfig) {
+  return Boolean(
+    !currentRouteIsAdmin &&
+      config &&
+      config.is_host_client &&
+      !hostDebugRemote &&
+      (!stageUiCtrl || stageUiCtrl.getActiveView() === "presenter")
+  );
+}
+
 function wantsControlSocket() {
+  if (isHostStudioActive()) {
+    return false;
+  }
   return Boolean(
     (pointerCtrl && pointerCtrl.isEnabled()) || (annotateCtrl && annotateCtrl.isOpen())
   );
@@ -778,6 +849,9 @@ adminCtrl = createAdminController({
   titleEl,
   controlsEl,
   hideRemoteUi() {
+    if (hostStudioPanelEl) {
+      hostStudioPanelEl.hidden = true;
+    }
     presenterCtrl.hideAll();
     pointerCtrl.hideAll();
     if (annotateCtrl) {
@@ -905,6 +979,10 @@ function connectControlSocket() {
 }
 
 async function triggerAction(actionId, buttonEl) {
+  if (actionId === "blank" && currentPresentationPhase === "deck_open") {
+    showToast("Black screen (B) only works in fullscreen slideshow mode (press F5 first)");
+    return false;
+  }
   haptic();
   if (buttonEl) {
     buttonEl.classList.add("active-press");
@@ -912,6 +990,10 @@ async function triggerAction(actionId, buttonEl) {
   }
   const data = await postControlJson(`/api/trigger/${encodeURIComponent(actionId)}`);
   if (!data) {
+    return false;
+  }
+  if (data.suppressed) {
+    showToast(data.reason || "Black screen only works in fullscreen slideshow mode");
     return false;
   }
   if (typeof data.is_blacked === "boolean") {
@@ -995,6 +1077,7 @@ function makeButton(action) {
     blankBaseColor = action.color || "#424242";
     blankBtnEl = btn;
     btn.setAttribute("aria-pressed", "false");
+    syncBlankAvailability();
   }
 
   if (action.icon) {
@@ -1070,10 +1153,14 @@ function renderControls(config) {
   }
   const clientRole = config.client_role || "";
   const isViewer = clientRole === "viewer";
+  const isHost = Boolean(config.is_host_client);
   setMutedState(Boolean(config.client_muted), clientRole);
 
-  presenterCtrl.applyConfig(config);
-  pointerCtrl.applyConfig(config);
+  // Prevent OBS-like mirror recursion on host loopback even in remote test mode.
+  const effectiveConfig = isHost ? { ...config, preview_enabled: false } : config;
+
+  presenterCtrl.applyConfig(effectiveConfig);
+  pointerCtrl.applyConfig(effectiveConfig);
   adminCtrl.applyRemoteConfig(config);
   if (qaRehearsalCtrl) {
     qaRehearsalCtrl.applyConfig(config);
@@ -1081,6 +1168,35 @@ function renderControls(config) {
   if (stageUiCtrl) {
     stageUiCtrl.applyConfig(config);
   }
+
+  const showHostStudio = isHostStudioActive(config);
+  if (hostStudioPanelEl) {
+    const showDebugBar = Boolean(!currentRouteIsAdmin && isHost && hostDebugRemote);
+    hostStudioPanelEl.hidden = !(showHostStudio || showDebugBar);
+    if (hostStudioFullEl) {
+      hostStudioFullEl.hidden = !showHostStudio;
+    }
+    if (hostStudioDebugBarEl) {
+      hostStudioDebugBarEl.hidden = !showDebugBar;
+    }
+    if (hostStudioDebugBtn) {
+      hostStudioDebugBtn.setAttribute("aria-pressed", String(hostDebugRemote));
+    }
+  }
+  if (showHostStudio) {
+    presenterCtrl.hideAll();
+    pointerCtrl.hideAll();
+    if (annotateCtrl) {
+      annotateCtrl.close();
+    }
+    controlsEl.replaceChildren();
+    controlsEl.hidden = true;
+    blankBtnEl = null;
+    isBlackScreen = false;
+    return;
+  }
+  controlsEl.hidden = false;
+
   if (annotateCtrl && (!config.presentation_hud || config.pointer_mode || isViewer || config.can_paint === false)) {
     annotateCtrl.close();
   }
@@ -1459,8 +1575,45 @@ function bindSpaRouteLink(linkEl, toAdmin) {
 }
 
 bindSpaRouteLink(adminBtnEl, true);
+bindSpaRouteLink(hostStudioAdminBtn, true);
 bindSpaRouteLink(adminBackLinkEl, false);
 bindSpaRouteLink(adminDeniedBackEl, false);
+
+if (hostStudioClearInkBtn) {
+  hostStudioClearInkBtn.addEventListener("click", async () => {
+    haptic();
+    if (annotateCtrl) {
+      annotateCtrl.clearAll();
+      showToast("Cleared all slide paints");
+    } else {
+      const res = await postControlJson("/api/annotate", { t: "clear_all" });
+      if (res) showToast("Cleared all slide paints");
+    }
+  });
+}
+
+if (hostStudioDebugBtn) {
+  hostStudioDebugBtn.addEventListener("click", () => {
+    haptic();
+    hostDebugRemote = true;
+    if (lastRenderedConfig) {
+      renderControls(lastRenderedConfig);
+      syncPointerSocket();
+      presenterCtrl.fetchState();
+    }
+  });
+}
+
+if (hostStudioExitDebugBtn) {
+  hostStudioExitDebugBtn.addEventListener("click", () => {
+    haptic();
+    hostDebugRemote = false;
+    if (lastRenderedConfig) {
+      renderControls(lastRenderedConfig);
+      syncPointerSocket();
+    }
+  });
+}
 
 window.addEventListener("popstate", () => {
   if (pendingHistoryBack > 0) {

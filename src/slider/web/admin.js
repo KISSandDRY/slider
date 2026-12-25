@@ -447,9 +447,13 @@ export function createAdminController({
     );
 
     cachedClients = Array.isArray(data.clients) ? data.clients : [];
+    const remoteClientCount =
+      typeof data.remote_client_count === "number"
+        ? data.remote_client_count
+        : cachedClients.filter((c) => c && c.role !== "host").length;
     const clientsTabBtn = adminConsolePanel.querySelector('[data-admin-tab="clients"]');
     if (clientsTabBtn) {
-      clientsTabBtn.textContent = `Clients (${cachedClients.length})`;
+      clientsTabBtn.textContent = `Clients (${remoteClientCount})`;
     }
     refreshClientsView();
     syncTrustDevicePicker(trustDeviceSelect, cachedClients, cachedTrustedDevices);

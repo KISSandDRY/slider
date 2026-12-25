@@ -160,7 +160,7 @@ export function buildStatusSections(
       ? [
           [
             "Stage",
-            `${data.stage_handoff.active_name || "Host"}${data.stage_handoff.next_name ? ` → Next: ${data.stage_handoff.next_name}` : ""}`,
+            `${data.stage_handoff.active_name || "Any presenter"}${data.stage_handoff.next_name ? ` → Next: ${data.stage_handoff.next_name}` : ""}`,
           ],
         ]
       : []),

@@ -31,6 +31,7 @@ export function formatSlideDiffToast(diff) {
 export function createPresenterController({
   basePath,
   isAdminRoute = () => false,
+  isUiSuppressed = () => false,
   openModal,
   closeModal,
   postJson,
@@ -54,6 +55,8 @@ export function createPresenterController({
 }) {
   const checkAdminRoute =
     typeof isAdminRoute === "function" ? isAdminRoute : () => Boolean(isAdminRoute);
+  const checkUiSuppressed =
+    typeof isUiSuppressed === "function" ? isUiSuppressed : () => Boolean(isUiSuppressed);
   const presenterBar = document.getElementById("presenter-bar");
   const windowTitleEl = document.getElementById("window-title");
   const windowAppEl = document.getElementById("window-app");
@@ -200,6 +203,16 @@ export function createPresenterController({
     if (onBlackChange && presentationHud && state.is_blacked !== undefined) {
       onBlackChange(isBlacked);
     }
+    if (checkUiSuppressed()) {
+      presenterBar.hidden = true;
+      slidesOpenBtn.hidden = true;
+      stage.hideAll();
+      if (onPresenterStateChange) {
+        onPresenterStateChange(state);
+      }
+      return;
+    }
+
     if (!presentationHud) {
       syncSlideDiffUi(null);
       if (pointerMode) {
@@ -346,6 +359,14 @@ export function createPresenterController({
       if (onBlackChange) {
         onBlackChange(isBlacked);
       }
+    }
+    if (checkUiSuppressed()) {
+      mergeCompactStateUpdate(data);
+      if (onPresenterStateChange) {
+        onPresenterStateChange(latestState || data);
+      }
+      fetchState();
+      return;
     }
     if (!pointerMode && presentationHud && data.is_presenting === false) {
       isPresenting = false;

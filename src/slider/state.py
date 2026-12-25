@@ -410,18 +410,20 @@ class ServerState:
         return self._asset_etags.get(filename, "")
 
     def _on_deck_reloaded(self, old_deck_id: int, new_deck_id: int, max_slides: int) -> None:
-        """Preserve valid-slide ink strokes when a presentation file hot-reloads on disk."""
-        migrated = self.annotations.migrate_deck_strokes(old_deck_id, new_deck_id, max_slides)
-        if migrated > 0:
-            snap = self.annotations.snapshot()
-            if self.overlay is not None and self.overlay.can_render:
-                self.overlay.push_snapshot(snap)
-            self.event_bus.publish("annotation", snap)
+        """Recover valid ink strokes, monitor selection, and black-screen state on hot-reload."""
+        self.annotations.migrate_deck_strokes(old_deck_id, new_deck_id, max_slides)
+        if self.preview_cache is not None and self.selected_monitor:
+            self.preview_cache.set_target_monitor(self.selected_monitor)
+        snap = self.annotations.snapshot()
+        if self.overlay is not None and self.overlay.can_render:
+            self.overlay.push_snapshot(snap)
+        self.event_bus.publish("annotation", snap)
 
     def get_public_config(self, *, client_ip: str = "", is_admin: bool | None = None) -> dict[str, Any]:
         """Serialize UI-facing configuration atomically from the active ``_ModeSnapshot``."""
         snap = self._mode_snapshot
         payload = self.config.to_public_dict(client_ip=client_ip, is_admin=is_admin)
+        payload["is_host_client"] = is_local_host_ip(client_ip) if client_ip else False
         payload["title"] = snap.title
         payload["mode"] = snap.mode
         payload["presentation_hud"] = snap.presentation_hud
@@ -919,11 +921,14 @@ class ServerState:
         if snap.presentation_hud and self.presentation is not None:
             win = self.window_inspector.get_active_window()
             suppressed = self.presentation.should_suppress_boundary_key(action.id, win)
+            if action.id == "blank" and self.presentation.should_suppress_blank_action(win):
+                suppressed = True
+                logger.info("Suppressed 'blank' outside slideshow mode (editor focused)")
         if not suppressed:
             with self._input_lock:
                 self.backend.press_keys(action.keys)
-        elapsed_ms = (time.perf_counter() - start) * 1000.0
 
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
         identity = self.client_resolver.observe(client_ip, user_agent=user_agent, action_id=action.id)
         slide_tag = ""
         if snap.presentation_hud and self.presentation is not None:
@@ -931,11 +936,14 @@ class ServerState:
                 win = self.window_inspector.get_active_window()
             is_presenting = self.presentation.is_active_presentation(win)
             if is_presenting and self.presentation.should_track_action(win):
-                cur = self.presentation.apply_action(action.id)
+                if not (suppressed and action.id == "blank"):
+                    cur = self.presentation.apply_action(action.id)
+                else:
+                    cur = self.presentation.current_slide
                 tot = self.presentation.total_slides
                 slide_tag = f" [slide={cur}/{tot}]" if tot else f" [slide={cur}]"
             else:
-                if action.id in ("blank", "exit") and is_presenting:
+                if action.id in ("blank", "exit") and is_presenting and not suppressed:
                     self.presentation.apply_action(action.id)
                 slide_tag = " [outside presentation]"
             if suppressed:
@@ -1635,6 +1643,10 @@ class ServerState:
         return snap
 
     def request_stage_control(self, client_ip: str, *, note: str = "") -> dict[str, Any]:
+        if is_local_host_ip(client_ip):
+            raise ValueError(
+                "Host machine cannot join the stage handoff queue; handoff is between remote clients."
+            )
         name = self.get_client_display_name(client_ip)
         snap = self.stage_handoff.request_control(client_ip, name, note=note)
         self.notify_state_changed(invalidate_preview=False)
@@ -1648,6 +1660,10 @@ class ServerState:
     def pass_stage_control(
         self, from_ip: str, target_ip: str, *, is_admin: bool = False
     ) -> dict[str, Any]:
+        if is_local_host_ip(target_ip):
+            raise ValueError(
+                "Cannot pass stage control to the host machine; select a remote client instead."
+            )
         target_name = self.get_client_display_name(target_ip)
         snap = self.stage_handoff.pass_control(
             from_ip, target_ip, target_name=target_name, is_admin=is_admin
@@ -1657,6 +1673,8 @@ class ServerState:
         return snap
 
     def set_next_speaker(self, target_ip: str, *, target_name: str = "") -> dict[str, Any]:
+        if target_ip and is_local_host_ip(target_ip):
+            raise ValueError("Host machine cannot be queued as Next Speaker.")
         resolved_name = target_name or (self.get_client_display_name(target_ip) if target_ip else "")
         snap = self.stage_handoff.set_next_speaker(target_ip, target_name=resolved_name)
         self.notify_state_changed(invalidate_preview=False)
@@ -1841,8 +1859,21 @@ class ServerState:
                 return (1, 0, raw_ip)
 
         clients.sort(key=_ip_sort_key)
-        muted_count = sum(1 for entry in clients if entry["muted"])
+        muted_count = sum(1 for entry in clients if entry["muted"] and entry["role"] != "host")
+        remote_client_count = sum(1 for entry in clients if entry["role"] != "host")
+        online_client_count = sum(1 for entry in clients if entry["online"] and entry["role"] != "host")
         trusted_devices = self.trust_store.list_devices() if self.trust_store is not None else []
+        base_invite = self.invite_url.rstrip("/") if self.invite_url else ""
+        role_codes = self.get_role_invite_codes()
+        role_links = (
+            {
+                "presenter": f"{base_invite}/join/{role_codes['presenter']}",
+                "moderator": f"{base_invite}/join/{role_codes['moderator']}",
+                "viewer": f"{base_invite}/join/{role_codes['viewer']}",
+            }
+            if base_invite
+            else {}
+        )
         snap = self._mode_snapshot
         payload: dict[str, Any] = {
             "version": __version__,
@@ -1850,6 +1881,7 @@ class ServerState:
             "version_full": format_version(),
             "platform": sys.platform,
             "invite_url": self.invite_url,
+            "role_links": role_links,
             "mdns_url": self.mdns_url,
             "tls_sha256": self.tls_sha256,
             "mode": snap.mode,
@@ -1885,6 +1917,8 @@ class ServerState:
             "uptime_s": round(max(0.0, time.monotonic() - self._started_monotonic), 1),
             "sse_subscribers": self.event_bus.subscriber_count,
             "ws_clients": ws_count,
+            "remote_client_count": remote_client_count,
+            "online_client_count": online_client_count,
             "banned_count": len(banned_snapshot),
             "muted_count": muted_count,
             "pending_transfer": pending_transfer,

@@ -270,6 +270,9 @@ def _sanitize_debug_state(snapshot: dict[str, Any], token: str) -> dict[str, Any
         if isinstance(clean.get(key), str):
             val = mask_token_in_text(clean[key], token) if token else clean[key]
             clean[key] = _URL_TOKEN_RE.sub(r"\1<token>\2", val)
+    raw_role_links = clean.get("role_links")
+    if isinstance(raw_role_links, dict):
+        clean["role_links"] = {str(role): "<redacted>" for role in raw_role_links}
     clean.pop("ctl_secret", None)
     raw_sec = clean.get("security")
     if isinstance(raw_sec, dict):
@@ -280,6 +283,16 @@ def _sanitize_debug_state(snapshot: dict[str, Any], token: str) -> dict[str, Any
             if pin_copy.get("pin"):
                 pin_copy["pin"] = "<redacted>"
             sec_copy["pin"] = pin_copy
+        if isinstance(sec_copy.get("invites"), list):
+            sec_copy["invites"] = [
+                {
+                    **{k: v for k, v in inv.items() if k not in ("code", "url")},
+                    "code": "<redacted>",
+                }
+                if isinstance(inv, dict)
+                else inv
+                for inv in sec_copy["invites"]
+            ]
         clean["security"] = sec_copy
     raw_qa = clean.get("qa")
     if isinstance(raw_qa, dict):

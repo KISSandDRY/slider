@@ -1134,11 +1134,19 @@ def _convert_deck_to_pdf_via_soffice(
     thumb_root = deck.get_thumb_dir_path()
     if not soffice or thumb_root is None:
         return None
+    # Use an isolated UserInstallation profile so headless conversion still succeeds
+    # when LibreOffice Impress is already open with the presentation on the host.
+    lo_profile = thumb_root / "_lo_profile"
+    lo_profile.mkdir(parents=True, exist_ok=True)
+    profile_uri = lo_profile.resolve().as_uri()
     try:
         res = run(
             [
                 soffice,
+                f"-env:UserInstallation={profile_uri}",
                 "--headless",
+                "--norestore",
+                "--nolockcheck",
                 "--convert-to",
                 "pdf",
                 "--outdir",
@@ -1155,6 +1163,8 @@ def _convert_deck_to_pdf_via_soffice(
         )
     except (OSError, subprocess.SubprocessError):
         return None
+    finally:
+        shutil.rmtree(lo_profile, ignore_errors=True)
     if res.returncode != 0 or deck.is_closed():
         return None
     converted = thumb_root / f"{deck_path.stem}.pdf"

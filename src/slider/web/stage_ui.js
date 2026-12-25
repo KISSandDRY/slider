@@ -103,6 +103,7 @@ export function createStageUiController({
   let lastTransport = "ws";
   let reactionsEnabled = true;
   let reactionsAllowedInMode = false;
+  let isHostClient = false;
   let latestHandoff = null;
   let latestState = null;
   let captionsFontPx = 22;
@@ -275,7 +276,7 @@ export function createStageUiController({
     const queue = Array.isArray(handoff.queue) ? handoff.queue : [];
     const inQueue = Boolean(myIp && queue.some((q) => q.ip === myIp));
     const isActive = Boolean(myIp && handoff.active_ip === myIp);
-    const activeLabel = handoff.active_name || "Host";
+    const activeLabel = handoff.active_name || "Any presenter";
     const nextLabel = handoff.next_name || "";
 
     if (handoffPill) {
@@ -314,7 +315,7 @@ export function createStageUiController({
         ? `On stage: ${activeLabel} • Next: ${nextLabel}`
         : `On stage: ${activeLabel}`;
     }
-    if (handoffReqBtn) handoffReqBtn.hidden = inQueue || isActive;
+    if (handoffReqBtn) handoffReqBtn.hidden = isHostClient || inQueue || isActive;
     if (handoffCancelBtn) handoffCancelBtn.hidden = !inQueue;
     if (handoffQueueEl) {
       const frag = document.createDocumentFragment();
@@ -480,9 +481,13 @@ export function createStageUiController({
       if (config && config.reactions_enabled !== undefined) {
         reactionsEnabled = Boolean(config.reactions_enabled);
       }
+      isHostClient = Boolean(config && config.is_host_client);
       reactionsAllowedInMode = Boolean(config && config.presentation_hud && !config.pointer_mode);
       applyViewMode(activeView);
       renderReactions(null);
+      if (latestHandoff) {
+        renderHandoff(latestHandoff);
+      }
       updateNetworkIndicator();
     },
     syncFromState(state) {

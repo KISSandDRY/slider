@@ -102,8 +102,25 @@ def infer_icon_key(app_id: str, title: str = "") -> str:
             "edge",
         )
     )
-    if any(k in haystack for k in ("google slides", "slides -", "reveal.js")) or (
-        is_browser_app and any(k in title_l for k in ("canva", "pitch", "presentation"))
+    is_slider_web_tab = is_browser_app and any(
+        k in title_l
+        for k in (
+            "presentation remote",
+            "desktop remote",
+            "media remote",
+            "navigation remote",
+            "slider admin",
+            "admin console",
+        )
+    )
+    if is_slider_web_tab:
+        return "browser"
+    if any(k in haystack for k in ("google slides", "slides -", "reveal.js", "speaker deck")) or (
+        is_browser_app
+        and any(
+            k in title_l
+            for k in ("canva presentation", "pitch presentation", "powerpoint online", "slides.com")
+        )
     ):
         return "slides"
     if (

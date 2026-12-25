@@ -107,6 +107,34 @@
     <div id="captions-notes-body" class="speaker-notes-body captions-body rtl-auto is-empty">No speaker notes on this slide.</div>
   </section>
 
+  <section id="host-studio-panel" class="host-studio-panel" hidden>
+    <div id="host-studio-full" class="host-studio-card">
+      <div class="host-studio-header">
+        <div>
+          <span class="device-badge role-host">Host Local Studio</span>
+          <h2 class="host-studio-title">Connected on Host Computer</h2>
+          <p class="host-studio-desc">Live screen preview and self-touchpad are paused on the host to avoid infinite mirror recursion. Use a phone/tablet for remote control, or manage the session here.</p>
+        </div>
+        <div class="host-studio-actions">
+          <a id="host-studio-admin-btn" class="mini-btn primary" href="admin">Open Admin Console</a>
+          <button id="host-studio-clear-ink-btn" class="mini-btn" type="button">Clear All Paints</button>
+          <button id="host-studio-debug-btn" class="mini-btn" type="button" aria-pressed="false">Test Remote Controls</button>
+        </div>
+      </div>
+      <div class="host-studio-stage">
+        <div class="stage-pane-header">
+          <span id="host-studio-deck-name">No active deck detected</span>
+          <span id="host-studio-slide-badge" class="notes-slide-badge">Standby</span>
+        </div>
+        <div id="host-studio-notes-body" class="speaker-notes-body rtl-auto is-empty">Speaker notes for the active slide will appear here automatically.</div>
+      </div>
+    </div>
+    <div id="host-studio-debug-bar" class="host-studio-debug-bar" hidden>
+      <span>Host Remote Test Mode active (preview paused on loopback to prevent mirror recursion)</span>
+      <button id="host-studio-exit-debug-btn" class="mini-btn primary" type="button">Return to Host Studio</button>
+    </div>
+  </section>
+
   <section id="presenter-bar" class="presenter-bar" hidden>
     <div class="window-meta">
       <span id="window-icon" class="window-icon" aria-hidden="true"></span>
@@ -634,7 +662,7 @@
         </div>
         <div id="settings-handoff-group" class="settings-group">
           <div class="settings-group-title">Stage Handoff &amp; Queue</div>
-          <div id="settings-handoff-status" class="device-meta">Active presenter: Host</div>
+          <div id="settings-handoff-status" class="device-meta">Active presenter: Any presenter</div>
           <div class="settings-row">
             <button id="settings-handoff-req-btn" class="mini-btn primary" type="button" data-i18n="request_control">Request Control</button>
             <button id="settings-handoff-cancel-btn" class="mini-btn" type="button" hidden data-i18n="cancel_request">Cancel Request</button>

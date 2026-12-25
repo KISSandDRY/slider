@@ -185,6 +185,22 @@ class PresentationState:
         with self._lock:
             return ts < self._media_active_until
 
+    def should_suppress_blank_action(self, window: WindowInfo | None) -> bool:
+        """Return True when pressing Black (B) would type into an editor instead of blanking."""
+        if window is None or window.source == "unavailable":
+            return False
+        phase = self.presentation_phase(window)
+        return phase == "deck_open"
+
+    def check_deck_reload_if_needed(self) -> bool:
+        """Schedule a debounced reload if the active deck file changed on disk."""
+        with self._lock:
+            reload_req = self._maybe_schedule_deck_reload_locked()
+        if reload_req is not None:
+            self._schedule_debounced_reload(reload_req[0], reload_req[1])
+            return True
+        return False
+
     def should_suppress_boundary_key(
         self,
         action_id: str,
@@ -333,8 +349,7 @@ class PresentationState:
             )
             if is_presenting:
                 if window.parsed_slide is not None:
-                    self.current_slide = window.parsed_slide
-                    self._needs_visual_sync = False
+                    self._reconcile_observed_slide_locked(window.parsed_slide)
                 if window.parsed_total is not None and not self._locked_total:
                     self.total_slides = window.parsed_total
                     self.current_slide = min(self.current_slide, self.total_slides)
@@ -632,6 +647,15 @@ class PresentationState:
                         evicted.close()
                 if not installed and not swapped_from_cache:
                     new_deck.close()
+                elif (
+                    installed
+                    and not self._closed
+                    and old_deck is not None
+                    and old_deck is not new_deck
+                    and self.on_deck_reloaded is not None
+                    and old_deck.deck_id > 0
+                ):
+                    self.on_deck_reloaded(old_deck.deck_id, new_deck.deck_id, new_deck.total_slides)
 
         with self._lock:
             cur_deck_id = self.deck.deck_id if self.deck is not None else 0
@@ -759,18 +783,30 @@ class PresentationState:
         """Return True only when a genuine presentation app or deck tab is in focus."""
         if window is None:
             return False
+        title = window.title or ""
+        title_lower = title.lower()
+        if window.icon_key == "browser" and any(
+            k in title_lower
+            for k in (
+                "presentation remote",
+                "desktop remote",
+                "media remote",
+                "navigation remote",
+                "slider admin",
+                "admin console",
+            )
+        ):
+            return False
         if window.icon_key in _PRESENTATION_APP_ICONS:
             return True
         if window.icon_key in ("browser", "window"):
-            if window.parsed_slide is not None:
-                return True
-            title = window.title or ""
             if _DECK_FILENAME_RE.search(title) or _BROWSER_PRESENTATION_RE.search(title):
+                return True
+            if window.icon_key == "window" and window.parsed_slide is not None:
                 return True
             with self._lock:
                 deck = self.deck
             if deck is not None:
-                title_lower = title.lower()
                 tab_lower = _strip_browser_suffix(title).lower()
                 if (
                     deck.deck_title
