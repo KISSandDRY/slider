@@ -68,7 +68,6 @@ class LocalSessionInfo:
     mode: str
     admin_mode: str
     started_at: float
-    hotspot: dict[str, Any] | None = None
     schema_version: int = SESSION_SCHEMA_VERSION
 
     def to_dict(self) -> dict[str, Any]:
@@ -105,7 +104,6 @@ class LocalSessionInfo:
             mode=str(data.get("mode", "presentation")),
             admin_mode=str(data.get("admin_mode", "first")),
             started_at=float(data.get("started_at", 0.0)),
-            hotspot=data.get("hotspot") if isinstance(data.get("hotspot"), dict) else None,
             schema_version=schema_ver,
         )
 

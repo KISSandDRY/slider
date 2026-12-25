@@ -90,7 +90,6 @@ def _get_admin_invite(handler: RemoteRequestHandler, query: str, *, send_body: b
             "is_tls": bool(handler.server.is_tls),
             "qr_svg": qr_svg,
             "lock_ip": state.config.lock_ip,
-            "hotspot": state.hotspot_info,
         },
         send_body=send_body,
     )

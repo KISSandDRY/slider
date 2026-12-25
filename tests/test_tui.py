@@ -57,7 +57,6 @@ class _FakeSource:
             "admin_mode": "first",
             "tls_sha256": "AA:BB:CC",
             "invite_url": "https://192.168.1.5:41458/tok",
-            "hotspot": {"ssid": "SliderAP", "ap_ip": "10.42.0.1"},
             "presentation": {"current_slide": 2, "total_slides": 10, "deck": "demo.pptx"},
             "window": {"title": "Demo Presentation"},
             "clients": [
@@ -104,14 +103,6 @@ class _FakeSource:
     @property
     def no_qr(self) -> bool:
         return self._no_qr
-
-    @property
-    def hotspot_ssid(self) -> str:
-        return "SliderAP"
-
-    @property
-    def hotspot_password(self) -> str:
-        return "secret123"
 
     def get_snapshot(self) -> dict[str, object]:
         if self.fail_snapshot:
@@ -248,14 +239,10 @@ class DirectStateSourceTests(unittest.TestCase):
                 server,
                 remote_url=f"http://127.0.0.1:{server.server_address[1]}/secret123456",
                 tls_fingerprint="DE:AD:BE:EF",
-                hotspot_ssid="TestAP",
-                hotspot_password="pw",
                 on_quit=_on_quit,
             )
             self.assertFalse(source.supports_detach)
             self.assertTrue(source.admin_url.endswith("/admin"))
-            self.assertEqual(source.hotspot_ssid, "TestAP")
-            self.assertEqual(source.hotspot_password, "pw")
 
             snap = source.get_snapshot()
             self.assertEqual(snap["tls_sha256"], "DE:AD:BE:EF")
@@ -386,7 +373,6 @@ class TuiWidgetAndLoopTests(unittest.TestCase):
         frame = _strip_ansi(tui.render_frame(width=130, height=45, snap=src.snap, logs=src.logs))
         self.assertIn("https://192.168.1.5:41458/tok", frame)
         self.assertIn("TLS SHA-256: AA:BB:CC", frame)
-        self.assertIn("Hotspot:     SSID=SliderAP", frame)
         self.assertIn("Slide 2/10 — Demo Presentation", frame)
         self.assertIn("Scan on Phone", frame)
         self.assertIn("█", frame)

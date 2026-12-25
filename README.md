@@ -134,8 +134,8 @@ python main.py --rehearsal --target-minutes 15 --qa --no-ip-lock --join-policy m
 python main.py --mdns-name lecture-hall
 python main.py --no-mdns --no-overlay
 
-# Bypass campus/institute Wi-Fi isolation with a temporary hotspot + internet passthrough
-python main.py --hotspot
+# Optional custom LAN port or randomized port
+python main.py --random-port
 
 # Desktop Remote (touchpad + pop-out phone keyboard + volume/media controls; alias: touchpad)
 python main.py --mode remote --scroll-mode regular
@@ -171,11 +171,11 @@ python main.py stop                       # Gracefully stop the background serve
 
 | Category | Flags |
 | --- | --- |
-| **Network & TLS** | `--host`, `--port`, `--random-port`, `--token`, `--tls`, `--tls-cert`, `--tls-key`, `--no-mdns`, `--mdns-name`, `--no-firewall-check` |
-| **Mode & Presentation** | `-m`/`--mode`, `-c`/`--config`, `--title`, `--deck`, `--slides`, `--slide`, `--jump-mode`, `--scroll-mode`, `--no-preview`, `--no-overlay`, `--rehearsal`, `--target-minutes`, `--qa` |
+| **Network & TLS** | `--host`, `--port`, `--random-port`, `--token`, `--tls`, `--tls-cert`, `--tls-key`, `--trust-proxy`, `--no-mdns`, `--mdns-name`, `--no-firewall-check` |
+| **Mode & Presentation** | `-m`/`--mode`, `-c`/`--config`, `--title`, `--deck`, `--slide`, `--monitor`, `--jump-mode`, `--scroll-mode`, `--no-preview`, `--no-overlay`, `--rehearsal`, `--target-minutes`, `--qa` |
 | **Access & Admin** | `--no-ip-lock`, `--admin-mode first\|password`, `--admin-password`, `--join-pin`, `--require-pin`, `--join-policy allow\|viewer\|muted\|reject`, `--transfer-password`, `--transfer-timeout`, `--trust-store`, `--no-trust-store`, `--retention-minutes`, `--purge-on-exit`, `--ephemeral`/`--zero-trace` |
 | **Interface & Daemon** | `--gui` (PySide6 Qt 6 Desktop GUI + Qt tray; auto-starts when launched outside a terminal), `--no-gui`, `--tui`, `--plain`/`--no-tui`, `--view info\|logs\|clients`, `--tray`, `-d`/`--background`, `--no-qr`, `--version` |
-| **Hotspot & Backend** | `--hotspot`, `--hotspot-ssid`, `--hotspot-password`, `--hotspot-ifname`, `--backend`, `--no-ydotoold`, `--doctor`, `--json` |
+| **Backend & Diagnostics** | `--backend`, `--no-ydotoold`, `--doctor`, `--json` |
 | **Logging & Debug** | `-v`/`--verbose`, `--log-level`, `--log-file`, `--trace-events`, `debug-bundle` |
 
 ## Custom Config Example (`remote.toml`)
@@ -211,17 +211,9 @@ color = "#37474f"
 size = "compact"
 ```
 
-## Institutional / Isolated Wi-Fi (`--hotspot`)
+## Institutional / Isolated Wi-Fi
 
-Campus, corporate, and conference Wi-Fi networks often enable **AP/Client Isolation**, blocking direct connections between your phone and laptop on the same Wi-Fi.
-
-1. **Best-effort Laptop Hotspot (`--hotspot`):**
-   - **Linux:** Uses NetworkManager (`nmcli`). If you have Ethernet/USB tethering + Wi-Fi, it creates a shared Wi-Fi hotspot with NAT internet passthrough. If you are on single-radio Wi-Fi and your card supports `AP + managed` concurrency (checked by `--doctor`), it creates a temporary virtual AP interface (`slider-ap0`) on the active Wi-Fi channel and cleans it up on exit.
-   - **Windows 10/11:** Uses Windows Mobile Hotspot via PowerShell WinRT (`NetworkOperatorTetheringManager`) when supported by your Wi-Fi driver and system policy.
-   - Prints a scannable **Wi-Fi QR code** (`WIFI:...`) before the remote URL QR code.
-2. **Hardware/Policy Caveat & 100% Reliable Fallback:**
-   - Single-radio `AP + managed` concurrency is hardware- and channel-dependent (some adapters and 5 GHz DFS channels reject concurrent AP mode).
-   - If `--hotspot` is unsupported on your adapter/network, the simplest universal fallback (zero admin rights, works on every OS) is to turn on your **phone's Wi-Fi hotspot** (or USB tethering) and connect your laptop to it.
+Campus, corporate, and conference Wi-Fi networks often enable **AP/Client Isolation**, blocking direct connections between your phone and laptop on the same Wi-Fi. The simplest 100% reliable workaround (zero admin rights, works on every OS) is to enable your **phone's Wi-Fi hotspot** (or USB tethering) and connect your laptop to it. *(The experimental laptop hotspot module is archived on the `feature/hotspot` git branch.)*
 
 ## Platform Notes
 
@@ -309,7 +301,6 @@ slider/
 │   ├── desktop_watcher.py      # Zero-idle desktop watcher, adaptive pointer stream & slide sync
 │   ├── events.py               # Thread-safe EventBus pub/sub with idle wakeup signaling
 │   ├── firewall.py             # Cross-distro Linux, Windows & macOS firewall advisor
-│   ├── hotspot.py              # Temporary Wi-Fi hotspot (stdin PSK) & AP+STA capability checks
 │   ├── log_buffer.py           # Rotating disk-spooled paged log buffer with token redaction
 │   ├── mdns.py                 # Zero-dep dual-stack IPv4/IPv6 + Avahi mDNS (slider.local) responder
 │   ├── network.py              # Offline-safe LAN IP & QR helpers

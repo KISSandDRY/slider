@@ -1,4 +1,4 @@
-"""Shared privilege-elevation helpers for firewall and hotspot operations."""
+"""Shared privilege-elevation helpers for temporary firewall operations."""
 
 from __future__ import annotations
 

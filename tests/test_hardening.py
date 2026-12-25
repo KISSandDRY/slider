@@ -42,7 +42,6 @@ from slider.ctl import (
 from slider.deck_parsers import DeckError, load_deck
 from slider.events import EventBus
 from slider.firewall import detect_firewall_advice
-from slider.hotspot import HotspotSession
 from slider.log_buffer import LogBufferHandler
 from slider.network import is_local_host_ip
 from slider.presentation import PresentationState
@@ -388,8 +387,8 @@ class CrossPlatformAndCtlHardeningTests(unittest.TestCase):
                 "--admin-password",
                 "s3cr3t",
                 "--token=myTok",
-                "--hotspot-password",
-                "wifi1234",
+                "--transfer-password",
+                "xfer1234",
             ]
         )
         self.assertEqual(safe_args, ["--mode", "remote"])
@@ -398,7 +397,7 @@ class CrossPlatformAndCtlHardeningTests(unittest.TestCase):
             {
                 "SLIDER_ADMIN_PASSWORD": "s3cr3t",
                 "SLIDER_TOKEN": "myTok",
-                "SLIDER_HOTSPOT_PASSWORD": "wifi1234",
+                "SLIDER_TRANSFER_PASSWORD": "xfer1234",
             },
         )
 
@@ -437,28 +436,6 @@ class CrossPlatformAndCtlHardeningTests(unittest.TestCase):
         k2, r2 = _ConsoleIO.parse_posix_keys_buffered(r1 + b"\xac")
         self.assertEqual(k2, ["€"])
         self.assertEqual(r2, b"")
-
-    def test_windows_hotspot_preserves_preexisting_tethering_on_stop(self) -> None:
-        calls: list[list[str]] = []
-
-        def fake_run(cmd: list[str], **_kwargs: object) -> Any:
-            calls.append(cmd)
-            return MagicMock(
-                returncode=0,
-                stdout="SSID=UserNet\nPASS=pass1234\nIP=192.168.137.1\nWAS_ON=1\n",
-                stderr="",
-            )
-
-        hs = HotspotSession(
-            platform="win32",
-            which=lambda n: "powershell.exe" if "powershell" in n else None,
-            run=fake_run,
-        )
-        res = hs.start()
-        self.assertTrue(res.started)
-        self.assertTrue(hs.stop())
-        # Should NOT invoke stop PowerShell because WAS_ON=1
-        self.assertEqual(len(calls), 1)
 
     def test_window_icon_and_ufw_matching_tightened(self) -> None:
         self.assertEqual(infer_icon_key("Alacritty", "vim presentation.md"), "terminal")

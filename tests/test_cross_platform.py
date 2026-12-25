@@ -29,7 +29,6 @@ from slider.backends.windows import (
 from slider.client_info import lookup_mac_address
 from slider.config import MODES
 from slider.firewall import detect_firewall_advice
-from slider.hotspot import HotspotSession
 from slider.presentation import _find_soffice, probe_windows_powerpoint
 from slider.preview import _capture_windows_foreground_bmp, decode_grayscale_grid
 from slider.server import SliderHTTPServer, create_server
@@ -270,7 +269,7 @@ class CrossPlatformTests(unittest.TestCase):
                 found = _find_soffice(lambda _n: None, platform="win32")
             self.assertEqual(found, str(lo_bin))
 
-    def test_windows_arp_hotspot_trust_store_and_connection_aborted(self) -> None:
+    def test_windows_arp_trust_store_and_connection_aborted(self) -> None:
         mac = lookup_mac_address(
             "192.168.137.42",
             platform="win32",
@@ -312,7 +311,7 @@ class CrossPlatformTests(unittest.TestCase):
         finally:
             srv.server_close()
 
-        # Hotspot PowerShell invocation sets UTF-8 encoding and pwsh/powershell advice resolves cleanly.
+        # PowerShell firewall advice resolves cleanly with pwsh.
         adv = detect_firewall_advice(
             "0.0.0.0",
             41458,
@@ -321,24 +320,6 @@ class CrossPlatformTests(unittest.TestCase):
         )
         assert adv is not None
         self.assertIn("pwsh.exe", adv.open_cmd[0])
-
-        hs_kwargs: list[dict[str, object]] = []
-
-        def fake_hs_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
-            hs_kwargs.append(kwargs)
-            return SimpleNamespace(
-                returncode=0, stdout="SSID=CaféHotspot\nPASS=secret123\nIP=192.168.137.1\n", stderr=""
-            )
-
-        hs = HotspotSession(
-            platform="win32",
-            which=lambda n: "powershell.exe" if "powershell" in n else None,
-            run=fake_hs_run,
-        )
-        res = hs.start()
-        self.assertTrue(res.started)
-        self.assertEqual(res.ssid, "CaféHotspot")
-        self.assertEqual(hs_kwargs[0]["encoding"], "utf-8")
 
     def test_legacy_cp1252_console_does_not_crash_doctor_with_unicode_titles(self) -> None:
         buf = io.BytesIO()

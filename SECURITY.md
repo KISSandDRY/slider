@@ -4,7 +4,7 @@
 
 **Slider** exposes an HTTP/WebSocket remote control server on a local network (`0.0.0.0:41458` by default) that translates browser actions into desktop mouse, keyboard, and media events on the host machine.
 
-- **Intended environment:** Trusted local Wi-Fi networks, peer-to-peer phone hotspots, or the built-in temporary `--hotspot` network.
+- **Intended environment:** Trusted local Wi-Fi networks or peer-to-peer phone hotspots.
 - **Not designed for direct public-internet exposure:** Do not port-forward Slider to the public internet without a reverse proxy/VPN and `--tls-cert`/`--tls-key`.
 
 ## Built-in Security Controls
@@ -13,8 +13,8 @@
    - Every server session generates a cryptographically random URL token unless explicitly overridden via `--token` (validated to safe URL/cookie characters `[A-Za-z0-9._~-]{1,128}`), and `--random-port` optionally binds a randomized unused high TCP port instead of default `41458`.
    - Path verification uses UTF-8-safe constant-time comparison (`const_eq`), and raw tokens are masked as `/<token>` in logs, CLI banners/buffers, debug bundles, and omitted from unauthenticated endpoints and mDNS TXT/SRV/PTR records.
    - Repeated invalid token attempts from an IP are temporarily rate-limited with `HTTP 429`.
-   - Detached background launches pass `--token`, `--admin-password`, `--transfer-password`, and `--hotspot-password` via child environment variables rather than `argv` so secrets do not appear in process tables.
-   - Linux `nmcli` hotspot creation pipes the Wi-Fi passphrase over `stdin` (`nmcli connection edit`) rather than passing `password <psk>` in process `argv`, and both the Linux AppIndicator tray helper (`tray_appindicator.py`) and the Linux GTK3 screen overlay (`overlay_linux.py`) run as standalone modules under isolated mode (`python -I`).
+   - Detached background launches pass `--token`, `--admin-password`, and `--transfer-password` via child environment variables rather than `argv` so secrets do not appear in process tables.
+   - Both the Linux AppIndicator tray helper (`tray_appindicator.py`) and the Linux GTK3 screen overlay (`overlay_linux.py`) run as standalone modules under isolated mode (`python -I`).
 
 2. **First-device IP Lock, Roaming & Default Join Policy:**
    - By default (`lock_ip = true`), the server automatically locks to the **first non-loopback device** that opens the valid URL, rejecting other LAN devices unless `--no-ip-lock` is enabled or unlocked by the Admin Console. Re-enabling IP lock pins the active remote admin (when unset) and immediately disconnects non-authorized remote WebSocket/SSE streams.

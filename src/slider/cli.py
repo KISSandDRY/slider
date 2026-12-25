@@ -25,7 +25,6 @@ from .ctl import CONTROL_SUBCOMMANDS, ctl_main, launch_background_server
 from .errors import SliderError, report_unexpected_error
 from .firewall import TemporaryFirewallPort, configure_server_firewall
 from .gui_qt import detect_qt_capability, run_server_with_qt_gui
-from .hotspot import HotspotSession, format_wifi_qr_payload, start_hotspot_with_logging
 from .join_security import generate_join_pin
 from .launch_mode import detect_launch_mode, hide_own_win32_console_window
 from .log_buffer import LogBufferHandler
@@ -109,47 +108,10 @@ def _hydrate_daemon_child_secrets(args: argparse.Namespace) -> None:
         ("SLIDER_TOKEN", "token"),
         ("SLIDER_ADMIN_PASSWORD", "admin_password"),
         ("SLIDER_TRANSFER_PASSWORD", "transfer_password"),
-        ("SLIDER_HOTSPOT_PASSWORD", "hotspot_password"),
     ):
         env_val = os.environ.pop(env_key, None)
         if getattr(args, attr, None) is None and env_val is not None:
             setattr(args, attr, env_val)
-
-
-def _setup_optional_hotspot(
-    args: argparse.Namespace,
-    server: SliderHTTPServer,
-    *,
-    use_tui: bool,
-    display_ip: str,
-) -> tuple[HotspotSession | None, str, str, str, str | None]:
-    """Start temporary hotspot if requested; return ``(session, ssid, password, display_ip, fw_iface)``."""
-    if not args.hotspot:
-        return None, "", "", display_ip, None
-    candidate = HotspotSession(
-        ssid=args.hotspot_ssid,
-        password=args.hotspot_password,
-        ifname=args.hotspot_ifname,
-    )
-    hs_res = start_hotspot_with_logging(candidate)
-    if not hs_res.started:
-        return None, "", "", display_ip, None
-    server.state.hotspot_info = {
-        "ssid": hs_res.ssid,
-        "ap_iface": hs_res.ap_iface,
-        "ap_ip": hs_res.ap_ip,
-        "passthrough": hs_res.passthrough,
-    }
-    next_ip = hs_res.ap_ip or display_ip
-    fw_iface = hs_res.ap_iface or None
-    if not use_tui and not getattr(args, "daemon_child", False):
-        print(f"Hotspot active SSID: {hs_res.ssid!r} | Password: {hs_res.password!r} | AP IP: {next_ip}")
-        if not args.no_qr and hs_res.ssid:
-            wifi_qr = render_terminal_qr(format_wifi_qr_payload(hs_res.ssid, hs_res.password))
-            if wifi_qr:
-                print("\n1) Scan to join Wi-Fi hotspot:")
-                print(wifi_qr)
-    return candidate, hs_res.ssid, hs_res.password, next_ip, fw_iface
 
 
 def _run_foreground_interface(
@@ -161,9 +123,6 @@ def _run_foreground_interface(
     url: str,
     display_ip: str,
     tls_session: TlsConfig | None,
-    hotspot_active: bool,
-    hs_ssid: str,
-    hs_password: str,
     launch_mode: str,
     shutdown_async: Any,
 ) -> None:
@@ -184,8 +143,6 @@ def _run_foreground_interface(
             remote_url=url,
             tls_fingerprint=server.state.tls_sha256,
             no_qr=bool(args.no_qr),
-            hotspot_ssid=hs_ssid,
-            hotspot_password=hs_password,
             on_quit=shutdown_async,
         )
         if args.tray:
@@ -217,7 +174,6 @@ def _run_foreground_interface(
             mdns_url=server.state.mdns_url,
             display_ip=display_ip,
             tls_session=tls_session,
-            hotspot_active=hotspot_active,
             no_qr=bool(args.no_qr),
         )
     if args.tray:
@@ -360,7 +316,6 @@ def _build_runtime_config(args: argparse.Namespace) -> RemoteConfig:
         mode=args.mode,
         backend=args.backend,
         auto_ydotoold=False if args.no_ydotoold else None,
-        total_slides=args.slides,
         initial_slide=args.slide,
         jump_mode=args.jump_mode,
         scroll_mode=args.scroll_mode,
@@ -386,6 +341,8 @@ def _build_runtime_config(args: argparse.Namespace) -> RemoteConfig:
         retention_minutes=args.retention_minutes,
         purge_on_exit=True if args.purge_on_exit else None,
         ephemeral=True if args.ephemeral else None,
+        trusted_proxies=args.trust_proxy,
+        target_monitor=args.monitor,
     )
 
 
@@ -614,7 +571,6 @@ def _main_with_parsed_args(
     actual_port = server.server_address[1]
     display_ip = detect_local_ip() if config.host in ("0.0.0.0", "::", "") else config.host
     fw_session: TemporaryFirewallPort | None = None
-    hotspot_session: HotspotSession | None = None
     tls_session: TlsConfig | None = None
     mdns_session: MdnsResponder | None = None
     pid = os.getpid()
@@ -648,17 +604,12 @@ def _main_with_parsed_args(
             backend=backend,
             tls_session=tls_session,
             fw_session=fw_session,
-            hotspot_session=hotspot_session,
             mdns_session=mdns_session,
             actual_port=actual_port,
         )
 
     previous_sigterm, previous_sighup, win32_ctrl_handle = _install_stop_signals(_cleanup_once)
     try:
-        hotspot_session, hs_ssid, hs_password, display_ip, fw_iface = _setup_optional_hotspot(
-            args, server, use_tui=use_tui, display_ip=display_ip
-        )
-
         try:
             tls_session = _configure_optional_tls(config, server, display_ip)
         except TlsError as exc:
@@ -680,9 +631,7 @@ def _main_with_parsed_args(
             )
 
         candidate_fw = (
-            None
-            if args.no_firewall_check
-            else TemporaryFirewallPort(config.host, actual_port, default_iface=fw_iface)
+            None if args.no_firewall_check else TemporaryFirewallPort(config.host, actual_port)
         )
         if configure_server_firewall(candidate_fw, actual_port, skip=bool(args.no_firewall_check)):
             fw_session = candidate_fw
@@ -703,9 +652,6 @@ def _main_with_parsed_args(
             url=url,
             display_ip=display_ip,
             tls_session=tls_session,
-            hotspot_active=hotspot_session is not None,
-            hs_ssid=hs_ssid,
-            hs_password=hs_password,
             launch_mode=launch_mode,
             shutdown_async=_shutdown_server_async,
         )
@@ -724,7 +670,6 @@ def _cleanup_server_resources(
     backend: Any,
     tls_session: TlsConfig | None,
     fw_session: TemporaryFirewallPort | None,
-    hotspot_session: HotspotSession | None,
     mdns_session: MdnsResponder | None = None,
     actual_port: int,
 ) -> None:
@@ -747,8 +692,6 @@ def _cleanup_server_resources(
             f"Note: could not auto-remove temporary firewall port {actual_port}; "
             "it will clear on firewall reload/reboot."
         )
-    if hotspot_session is not None and not hotspot_session.stop():
-        print("Note: could not automatically tear down the temporary hotspot.")
 
 
 def _persist_runtime_session(
@@ -764,7 +707,6 @@ def _persist_runtime_session(
     ctl_secret = getattr(state, "ctl_secret", None)
     if not isinstance(ctl_secret, str):
         return
-    hs_info = getattr(state, "hotspot_info", None)
     with contextlib.suppress(OSError):
         write_session_file(
             LocalSessionInfo(
@@ -780,7 +722,6 @@ def _persist_runtime_session(
                 mode=getattr(config, "mode", "presentation"),
                 admin_mode=getattr(config, "admin_mode", "first"),
                 started_at=float(getattr(state, "started_at", 0.0)),
-                hotspot=hs_info if isinstance(hs_info, dict) else None,
             )
         )
 
@@ -793,7 +734,6 @@ def _print_plain_banner(
     mdns_url: str = "",
     display_ip: str,
     tls_session: TlsConfig | None,
-    hotspot_active: bool,
     no_qr: bool,
 ) -> None:
     """Print startup banner, security summary, and QR code for plain console runs."""
@@ -805,7 +745,7 @@ def _print_plain_banner(
     if mdns_url:
         print(f"  mDNS: {mdns_url}")
     if display_ip == "127.0.0.1" and getattr(config, "host", "") in ("0.0.0.0", "::", ""):
-        print("Note: Only loopback IP detected; connect to Wi-Fi/hotspot for phone access.")
+        print("Note: Only loopback IP detected; connect to Wi-Fi or your phone's hotspot for access.")
     if getattr(config, "lock_ip", True):
         print("Security: URL token + automatic lock to first connected IP.")
     else:
@@ -827,8 +767,7 @@ def _print_plain_banner(
     if not no_qr:
         qr = render_terminal_qr(url)
         if qr:
-            step_label = "2) Scan to open remote:" if hotspot_active else "Scan QR code:"
-            print(f"\n{step_label}")
+            print("\nScan QR code:")
             print(qr)
 
     print("\nWaiting for connection... Press Ctrl+C to stop.", flush=True)

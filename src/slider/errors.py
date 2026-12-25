@@ -46,7 +46,7 @@ RECOVERY_STEPS: tuple[dict[str, str], ...] = (
     {
         "title": "Phone cannot connect or page times out",
         "detail": (
-            "Confirm both devices are on the same Wi-Fi (or start Slider with `--hotspot`). "
+            "Confirm both devices are on the same Wi-Fi (or connect your laptop to your phone's hotspot). "
             "Check your firewall or run `slider --doctor` to see the exact temporary port command."
         ),
     },

@@ -245,15 +245,6 @@ class HttpDaemonSource:
     def no_qr(self) -> bool:
         return self._no_qr
 
-    @property
-    def hotspot_ssid(self) -> str:
-        hs = self.client.session.hotspot or {}
-        return str(hs.get("ssid", ""))
-
-    @property
-    def hotspot_password(self) -> str:
-        return ""
-
     def get_snapshot(self) -> dict[str, Any]:
         snap = self.client.get_state()
         if not snap.get("invite_url"):
@@ -322,24 +313,24 @@ _VALUE_TAKING_FLAGS = frozenset(
         "--token",
         "--title",
         "--deck",
-        "--slides",
         "--slide",
+        "--monitor",
         "--jump-mode",
         "--scroll-mode",
         "--target-minutes",
         "--mdns-name",
         "--admin-mode",
         "--admin-password",
+        "--join-pin",
         "--transfer-password",
         "--transfer-timeout",
         "--join-policy",
+        "--trust-proxy",
         "--trust-store",
         "--tls-cert",
         "--tls-key",
+        "--retention-minutes",
         "--view",
-        "--hotspot-ssid",
-        "--hotspot-password",
-        "--hotspot-ifname",
         "--log-file",
         "--log-level",
     }
@@ -348,7 +339,6 @@ _DAEMON_SECRET_FLAG_ENV: dict[str, str] = {
     "--token": "SLIDER_TOKEN",
     "--admin-password": "SLIDER_ADMIN_PASSWORD",
     "--transfer-password": "SLIDER_TRANSFER_PASSWORD",
-    "--hotspot-password": "SLIDER_HOTSPOT_PASSWORD",
 }
 
 

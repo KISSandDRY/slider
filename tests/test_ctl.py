@@ -57,7 +57,6 @@ def _make_sample_session(
         mode="presentation",
         admin_mode="password",
         started_at=1700000000.0,
-        hotspot={"ssid": "SliderHotspot", "ap_ip": "10.42.0.1"},
     )
 
 

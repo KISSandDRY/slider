@@ -26,12 +26,6 @@ class TuiDataSource(Protocol):
     @property
     def no_qr(self) -> bool: ...
 
-    @property
-    def hotspot_ssid(self) -> str: ...
-
-    @property
-    def hotspot_password(self) -> str: ...
-
     def get_snapshot(self) -> dict[str, Any]: ...
 
     def get_logs(
@@ -74,16 +68,12 @@ class DirectStateSource:
         remote_url: str,
         tls_fingerprint: str = "",
         no_qr: bool = False,
-        hotspot_ssid: str = "",
-        hotspot_password: str = "",
         on_quit: Callable[[], None] | None = None,
     ) -> None:
         self._server = server
         self._remote_url = remote_url
         self._tls_fingerprint = tls_fingerprint
         self._no_qr = no_qr
-        self._hotspot_ssid = hotspot_ssid
-        self._hotspot_password = hotspot_password
         self._on_quit = on_quit
 
     @property
@@ -101,14 +91,6 @@ class DirectStateSource:
     @property
     def no_qr(self) -> bool:
         return self._no_qr
-
-    @property
-    def hotspot_ssid(self) -> str:
-        return self._hotspot_ssid
-
-    @property
-    def hotspot_password(self) -> str:
-        return self._hotspot_password
 
     def get_snapshot(self) -> dict[str, Any]:
         snap = self._server.state.get_admin_snapshot()

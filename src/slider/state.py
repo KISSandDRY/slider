@@ -183,7 +183,6 @@ class ServerState:
     tls_sha256: str = ""
     ctl_secret: str = ""
     on_shutdown_requested: Callable[[], None] | None = None
-    hotspot_info: dict[str, Any] | None = None
     _initial_authorized_ip: str | None = field(default=None, repr=False)
     started_at: float = field(default_factory=time.time)
     boot_epoch: int = field(default_factory=lambda: int(time.time() * 1000))
@@ -257,6 +256,9 @@ class ServerState:
         )
         self.client_paint_enabled = bool(self.config.client_paint_enabled)
         self.clipboard_enabled = bool(self.config.clipboard_enabled)
+        self.selected_monitor = (self.config.target_monitor or "auto").strip() or "auto"
+        if self.preview_cache is not None and self.selected_monitor != "auto":
+            self.preview_cache.set_target_monitor(self.selected_monitor)
         self._assets = {name: _load_web_asset(name) for name in WEB_ASSET_FILES}
         self._assets_gz = {
             name: gzip.compress(raw, compresslevel=6) for name, raw in self._assets.items()
@@ -1853,6 +1855,4 @@ class ServerState:
         payload["qa"] = self.get_qa_snapshot(include_client_ids=True, include_pending=True)
         if snap.pointer_mode:
             payload["pointer"] = {"scroll_mode": self.config.scroll_mode}
-        if self.hotspot_info:
-            payload["hotspot"] = self.hotspot_info
         return payload

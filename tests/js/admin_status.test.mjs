@@ -13,7 +13,7 @@ describe("admin_status.js", () => {
     installDomEnv();
   });
 
-  it("builds overview, desktop, and hotspot sections and updates values in-place", () => {
+  it("builds overview and desktop sections and updates values in-place", () => {
     const container = new FakeNode("div");
     const baseData = {
       mode: "presentation",
@@ -32,7 +32,6 @@ describe("admin_status.js", () => {
       window_source: "sway",
       window: { app_id: "impress", title: "Talk.odp" },
       presentation: { current_slide: 2, total_slides: 10, jump_mode: "digits_enter", deck: "Talk.odp" },
-      hotspot: { ssid: "SliderAP", ap_iface: "slider-ap0", ap_ip: "10.42.0.1", passthrough: true },
     };
 
     const opts = {
@@ -48,10 +47,10 @@ describe("admin_status.js", () => {
     const sections1 = buildStatusSections(baseData, opts);
     assert.deepEqual(
       sections1.map((s) => s.key),
-      ["overview", "desktop", "hotspot"]
+      ["overview", "desktop"]
     );
     const key1 = updateStatusCardsInPlace(container, sections1, "");
-    assert.equal(container.children.length, 3);
+    assert.equal(container.children.length, 2);
     const overviewEl = container.children[0];
 
     // Second render with changed uptime updates text in-place without recreating section DOM

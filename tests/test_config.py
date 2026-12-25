@@ -173,6 +173,30 @@ size = "large"
         with self.assertRaises(ConfigError):
             RemoteConfig(random_port="yes")  # type: ignore[arg-type]
 
+    def test_trust_proxy_monitor_and_legacy_total_slides_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "adv.toml"
+            cfg_path.write_text(
+                'trusted_proxies = ["127.0.0.1", "10.0.0.2"]\n'
+                'target_monitor = "DP-1"\n'
+                "total_slides = 14\n"
+                "clipboard_enabled = true\n",
+                encoding="utf-8",
+            )
+            with self.assertLogs("slider.config", level="WARNING") as cm:
+                cfg = build_config(config_path=cfg_path)
+            self.assertTrue(any("total_slides" in m for m in cm.output))
+            self.assertEqual(cfg.trusted_proxies, ("127.0.0.1", "10.0.0.2"))
+            self.assertEqual(cfg.target_monitor, "DP-1")
+            self.assertTrue(cfg.clipboard_enabled)
+
+            # CLI overrides take precedence
+            cli_cfg = build_config(
+                config_path=cfg_path, trusted_proxies=["192.168.1.1"], target_monitor="HDMI-A-1"
+            )
+            self.assertEqual(cli_cfg.trusted_proxies, ("192.168.1.1",))
+            self.assertEqual(cli_cfg.target_monitor, "HDMI-A-1")
+
 
 if __name__ == "__main__":
     unittest.main()

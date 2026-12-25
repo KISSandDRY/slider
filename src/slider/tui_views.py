@@ -131,15 +131,6 @@ def build_session_info_lines(
     ]
     if tls_fp:
         out.append(f"{_BOLD}TLS SHA-256:{_RESET} {_DIM}{tls_fp}{_RESET}")
-    hs = snap.get("hotspot") or (
-        {"ssid": source.hotspot_ssid, "password": source.hotspot_password}
-        if source.hotspot_ssid
-        else None
-    )
-    if isinstance(hs, dict) and hs.get("ssid"):
-        hs_ssid = sanitize_terminal_text(str(hs.get("ssid", "")))
-        hs_ap = sanitize_terminal_text(str(hs.get("ap_ip", "")))
-        out.append(f"{_BOLD}Hotspot:{_RESET}     SSID={hs_ssid}  |  AP={hs_ap}")
 
     pres = snap.get("presentation")
     win = snap.get("window") or {}

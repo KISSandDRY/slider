@@ -39,7 +39,6 @@ src/slider/
 ├── events.py                   # Thread-safe EventBus pub/sub with idle subscriber signaling & trace hook
 ├── firewall.py                 # Cross-distro Linux, Windows & macOS firewall advisor
 ├── gui_qt.py                   # Optional PySide6 (Qt 6) Desktop Control GUI, Qt tray & opt-in update check
-├── hotspot.py                  # Temporary Wi-Fi hotspot (stdin PSK) w/ internet passthrough & checks
 ├── join_security.py            # Join PIN + per-IP backoff, token rotation grace window & 1-use QR invites
 ├── launch_mode.py              # Smart terminal vs desktop-launcher detection for CLI vs Qt GUI startup
 ├── log_buffer.py               # Rotating disk-spooled (or memory-only ephemeral) paged log buffer

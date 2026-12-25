@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 import json
 import logging
@@ -212,6 +213,7 @@ class RemoteConfig:
     max_clients: int = 0
     clipboard_enabled: bool = False
     trusted_proxies: tuple[str, ...] = ()
+    target_monitor: str = "auto"
     enable_mdns: bool = True
     mdns_name: str = DEFAULT_MDNS_NAME
     join_policy: str = "allow"
@@ -465,6 +467,11 @@ def load_config_file(path: str | Path) -> dict[str, Any]:
             )
             if new_key not in normalized:
                 normalized[new_key] = normalized[old_key]
+    if "total_slides" in normalized and normalized["total_slides"] is not None:
+        logger.warning(
+            "Config %s sets deprecated key 'total_slides'; slide counts are auto-detected from decks/windows.",
+            file_path,
+        )
     return normalized
 
 
@@ -506,6 +513,8 @@ def build_config(
     retention_minutes: float | None = None,
     purge_on_exit: bool | None = None,
     ephemeral: bool | None = None,
+    trusted_proxies: Sequence[str] | None = None,
+    target_monitor: str | None = None,
 ) -> RemoteConfig:
     """Build a validated RemoteConfig from defaults, optional file, and CLI overrides."""
     raw: dict[str, Any] = {}
@@ -557,6 +566,20 @@ def build_config(
     else:
         resolved_timeout = transfer_timeout
 
+    raw_proxies = trusted_proxies if trusted_proxies is not None else raw.get("trusted_proxies", ())
+    if isinstance(raw_proxies, str):
+        resolved_proxies = tuple(p.strip() for p in raw_proxies.split(",") if p.strip())
+    elif isinstance(raw_proxies, list | tuple):
+        resolved_proxies = tuple(str(p).strip() for p in raw_proxies if str(p).strip())
+    else:
+        raise ConfigError(f"Config 'trusted_proxies' must be a list of IP strings, got {raw_proxies!r}.")
+
+    resolved_monitor = (
+        target_monitor.strip()
+        if isinstance(target_monitor, str) and target_monitor.strip()
+        else str(raw.get("target_monitor", "auto")).strip() or "auto"
+    )
+
     return RemoteConfig(
         host=host if host is not None else str(raw.get("host", DEFAULT_HOST)),
         port=resolved_port,
@@ -605,6 +628,13 @@ def build_config(
         ),
         target_minutes=(target_minutes if target_minutes is not None else raw.get("target_minutes")),
         qa_enabled=(qa_enabled if qa_enabled is not None else bool(raw.get("qa_enabled", False))),
+        qa_moderation=bool(raw.get("qa_moderation", False)),
+        client_paint_enabled=bool(raw.get("client_paint_enabled", False)),
+        auto_viewer_on_connect=bool(raw.get("auto_viewer_on_connect", False)),
+        max_clients=int(raw.get("max_clients", 0)),
+        clipboard_enabled=bool(raw.get("clipboard_enabled", False)),
+        trusted_proxies=resolved_proxies,
+        target_monitor=resolved_monitor,
         enable_mdns=(enable_mdns if enable_mdns is not None else bool(raw.get("enable_mdns", True))),
         mdns_name=(mdns_name if mdns_name is not None else str(raw.get("mdns_name", DEFAULT_MDNS_NAME))),
         join_policy=(join_policy if join_policy is not None else str(raw.get("join_policy", "allow"))),

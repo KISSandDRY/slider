@@ -28,7 +28,6 @@ from .ctl import ControlError, LoopbackControlClient, read_active_session
 from .errors import format_recovery_guide_text
 from .firewall import detect_firewall_advice
 from .gui_qt import detect_qt_capability
-from .hotspot import detect_hotspot_capability
 from .mdns import DEFAULT_MDNS_NAME, is_mdns_eligible_ip
 from .network import detect_local_ip
 from .overlay import detect_overlay_capability
@@ -68,7 +67,6 @@ def collect_doctor_report(*, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT)
     overlay_cap = detect_overlay_capability()
     effective_port = port if port > 0 else DEFAULT_PORT
     advice = detect_firewall_advice(host, effective_port)
-    hs_cap = detect_hotspot_capability()
     inspector = WindowInspector()
     win_source = inspector.detect_source_name()
     win = inspector.get_active_window(force_refresh=True)
@@ -123,7 +121,6 @@ def collect_doctor_report(*, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT)
             if advice is None
             else {"manager": advice.manager, "state": advice.state, "message": advice.message}
         ),
-        "hotspot": {"mode": hs_cap.mode, "supported": hs_cap.supported, "summary": hs_cap.summary},
         "window_tracker": {
             "source": win_source,
             "app_id": win.app_id,
@@ -211,9 +208,6 @@ def run_doctor(
     else:
         print(f"Firewall:        {fw['manager']} ({fw['state']})", file=stream)
         print(fw["message"], file=stream)
-
-    hs = report["hotspot"]
-    print(f"Hotspot:         {hs['mode']} ({hs['summary']})", file=stream)
 
     wt = report["window_tracker"]
     win_desc = (

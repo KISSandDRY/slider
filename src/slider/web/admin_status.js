@@ -298,19 +298,6 @@ export function buildStatusSections(
   }
   sections.push({ key: "desktop", title: "Desktop & Mode State", pairs: winPairs });
 
-  if (data.hotspot) {
-    sections.push({
-      key: "hotspot",
-      title: "Hotspot",
-      pairs: [
-        ["SSID", data.hotspot.ssid],
-        ["Interface", data.hotspot.ap_iface],
-        ["AP IP", data.hotspot.ap_ip],
-        ["Passthrough", data.hotspot.passthrough ? "Yes" : "No"],
-      ],
-    });
-  }
-
   return sections;
 }
 

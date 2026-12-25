@@ -80,16 +80,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional .pptx, .odp, or .pdf slide deck for slide count, titles, and overview thumbnails.",
     )
     parser.add_argument(
-        "--slides",
-        type=int,
-        default=None,
-        help="Optional known total slide count when no --deck is provided.",
-    )
-    parser.add_argument(
         "--slide",
         type=int,
         default=None,
         help="Initial current slide number (default: 1).",
+    )
+    parser.add_argument(
+        "--monitor",
+        default=None,
+        help="Target display monitor for live previews and screen overlays (auto, primary, or monitor name/index).",
     )
     parser.add_argument(
         "--jump-mode",
@@ -154,7 +153,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--join-policy",
         choices=sorted(VALID_JOIN_POLICIES),
         default=None,
-        help="Default policy for new LAN clients: allow (default), muted, or reject.",
+        help="Default policy for new LAN clients: allow (default), viewer, muted, or reject.",
+    )
+    parser.add_argument(
+        "--trust-proxy",
+        action="append",
+        default=None,
+        help="Trusted reverse-proxy IP allowed to supply X-Forwarded-Proto/Host headers (repeatable).",
     )
     parser.add_argument(
         "--trust-store",
@@ -319,26 +324,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-firewall-check",
         action="store_true",
         help="Skip automatic firewall port opening and firewall checks on startup.",
-    )
-    parser.add_argument(
-        "--hotspot",
-        action="store_true",
-        help="Start a temporary Wi-Fi hotspot with internet passthrough (bypasses campus/AP isolation) and stop it on exit.",
-    )
-    parser.add_argument(
-        "--hotspot-ssid",
-        default=None,
-        help="Custom Wi-Fi SSID when using --hotspot on Linux (default: Slider-XXXX).",
-    )
-    parser.add_argument(
-        "--hotspot-password",
-        default=None,
-        help="Custom WPA2 passphrase (>=8 chars) when using --hotspot on Linux (default: random).",
-    )
-    parser.add_argument(
-        "--hotspot-ifname",
-        default=None,
-        help="Wi-Fi interface name (e.g. wlan0) for --hotspot on Linux.",
     )
     parser.add_argument(
         "--log-level",
