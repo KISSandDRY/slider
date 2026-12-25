@@ -21,6 +21,10 @@
   --preview-btn-bg: rgba(15, 17, 21, 0.82);
   --toast-bg: rgba(24, 28, 35, 0.96);
   --toast-text: #f8fafc;
+  --toast-border: rgba(255, 255, 255, 0.16);
+  --toast-shadow: 0 12px 28px rgba(0, 0, 0, 0.48);
+  --toast-close-bg: rgba(255, 255, 255, 0.14);
+  --toast-close-hover-bg: rgba(255, 255, 255, 0.24);
   --ok: #22c55e;
   --err: #ef4444;
   --warn: #f59e0b;
@@ -79,8 +83,12 @@
   --focus-ring: #2563eb;
   --overlay-scrim: rgba(15, 23, 42, 0.45);
   --preview-btn-bg: rgba(255, 255, 255, 0.9);
-  --toast-bg: rgba(15, 23, 42, 0.95);
-  --toast-text: #f8fafc;
+  --toast-bg: rgba(255, 255, 255, 0.97);
+  --toast-text: #0f172a;
+  --toast-border: rgba(15, 23, 42, 0.15);
+  --toast-shadow: 0 12px 28px rgba(15, 23, 42, 0.16);
+  --toast-close-bg: rgba(15, 23, 42, 0.08);
+  --toast-close-hover-bg: rgba(15, 23, 42, 0.16);
   --ok: #15803d;
   --err: #dc2626;
   --warn: #b45309;

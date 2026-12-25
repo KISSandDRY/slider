@@ -206,7 +206,6 @@ class PresentationDeck:
         return {
             "deck_id": self.deck_id,
             "file_name": self.source_path.name,
-            "file_path": str(self.source_path),
             "format": self.deck_type.upper(),
             "size_bytes": size_bytes,
             "modified_ts": modified_ts,

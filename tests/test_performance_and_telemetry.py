@@ -614,6 +614,7 @@ class AudioStreamAndTuiUxTests(unittest.TestCase):
             deck = load_deck(pptx, render_thumbnails=False, use_disk_cache=False)
             info = deck.to_info_dict()
             self.assertEqual(info["file_name"], "quarterly_talk.pptx")
+            self.assertNotIn("file_path", info)
             self.assertEqual(info["format"], "PPTX")
             self.assertEqual(info["total_slides"], 1)
             self.assertEqual(info["metadata"]["title"], "Q4 Architecture")

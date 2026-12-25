@@ -626,7 +626,6 @@ export function createPresenterController({
         "Thumbnails",
         info.thumbs_ready ? "Rendered & ready" : info.thumbs_loading ? "Rendering…" : "Unavailable",
       ]);
-      if (info.file_path) rows.push(["File Path", info.file_path]);
     } else if (win.title) {
       rows.push(["Window Title", win.title]);
       rows.push(["Note", "No local .pptx/.odp/.pdf file matched — showing live window metadata."]);

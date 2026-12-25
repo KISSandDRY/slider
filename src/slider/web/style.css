@@ -653,13 +653,13 @@
   transform: translate3d(-50%, 0, 0);
   background: var(--toast-bg);
   color: var(--toast-text);
-  border: 1px solid rgba(255, 255, 255, 0.16);
+  border: 1px solid var(--toast-border);
   padding: 10px 16px;
   border-radius: 14px;
   font-size: 0.9rem;
   font-weight: 500;
   line-height: 1.45;
-  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.48);
+  box-shadow: var(--toast-shadow);
   z-index: 95;
   pointer-events: auto;
   touch-action: none;
@@ -703,7 +703,7 @@
 
 .toast-close-btn {
   border: none;
-  background: rgba(255, 255, 255, 0.14);
+  background: var(--toast-close-bg);
   color: var(--toast-text);
   width: 26px;
   height: 26px;
@@ -717,7 +717,7 @@
 }
 
 .toast-close-btn:hover {
-  background: rgba(255, 255, 255, 0.24);
+  background: var(--toast-close-hover-bg);
 }
 
 .clipboard-modal-body {

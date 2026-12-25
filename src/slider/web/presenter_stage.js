@@ -110,7 +110,7 @@ export function createPresenterStageController({ basePath, getFlags }) {
   let nextThumbLoadSeq = 0;
   let psf2DecodeQueue = Promise.resolve();
   let debugHudEnabled =
-    safeStorageGet(typeof localStorage !== "undefined" ? localStorage : null, DEBUG_HUD_PREF_KEY, "1") !== "0";
+    safeStorageGet(typeof localStorage !== "undefined" ? localStorage : null, DEBUG_HUD_PREF_KEY, "0") === "1";
   const renderedFrameEvents = [];
   let debugRttMs = null;
   let debugJitterMs = null;
