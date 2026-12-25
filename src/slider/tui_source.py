@@ -42,6 +42,7 @@ class TuiDataSource(Protocol):
         from_start: bool = False,
         min_level: str = "ALL",
         query: str = "",
+        fuzzy: bool = False,
         limit: int = 250,
     ) -> dict[str, Any]: ...
 
@@ -125,6 +126,7 @@ class DirectStateSource:
         from_start: bool = False,
         min_level: str = "ALL",
         query: str = "",
+        fuzzy: bool = False,
         limit: int = 250,
     ) -> dict[str, Any]:
         return dict(
@@ -134,6 +136,7 @@ class DirectStateSource:
                 from_start=from_start,
                 min_level=min_level,
                 query=query,
+                fuzzy=fuzzy,
                 limit=limit,
             )
         )

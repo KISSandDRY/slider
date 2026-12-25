@@ -10,6 +10,7 @@ from typing import Any
 import webbrowser
 
 from . import format_version
+from ._search import matches_query, normalize_search_mode
 from ._security import sanitize_terminal_text
 from .log_buffer import LOG_LEVELS
 from .network import render_terminal_qr, supports_unicode_blocks
@@ -79,6 +80,8 @@ class SliderTUI:
         self.view = initial_view if initial_view in _TAB_ORDER else "info"
         self.log_level = "ALL"
         self.log_query = ""
+        self.client_query = ""
+        self.search_mode = "regular"
         self.log_wrap = True
         self.log_x_offset = 0
         self.log_scroll_offset = 0
@@ -108,7 +111,14 @@ class SliderTUI:
         self._unicode = supports_unicode_blocks() if unicode_blocks is None else unicode_blocks
         self._cached_qr_url = ""
         self._cached_qr_lines: list[str] = []
-        self._qr_modes: tuple[str, ...] = ("session", "presenter", "moderator", "viewer", "one_use")
+        self._qr_modes: tuple[str, ...] = (
+            "session",
+            "admin",
+            "presenter",
+            "moderator",
+            "viewer",
+            "one_use",
+        )
         self._qr_mode_idx: int = 0
         self._one_use_qr_url: str = ""
         self._last_client_count = -1
@@ -137,18 +147,45 @@ class SliderTUI:
         return True
 
     def _filter_logs(self, logs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        query = self.log_query.strip().lower()
+        query = self.log_query.strip()
         if not query:
             return logs
+        fuzzy = self.search_mode == "fuzzy"
         return [
             entry
             for entry in logs
-            if query
-            in (
+            if matches_query(
+                query,
                 f"{entry.get('ts', '')} {entry.get('level', '')} "
-                f"{entry.get('logger', '')} {entry.get('message', '')}"
-            ).lower()
+                f"{entry.get('logger', '')} {entry.get('message', '')}",
+                fuzzy=fuzzy,
+            )[0]
         ]
+
+    def _filter_clients(self, clients: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        query = self.client_query.strip()
+        if not query:
+            return clients
+        fuzzy = self.search_mode == "fuzzy"
+        scored: list[tuple[int, dict[str, Any]]] = []
+        for client in clients:
+            hay = " ".join(
+                str(client.get(k) or "")
+                for k in ("display_name", "ip", "hostname", "mac", "mac_vendor", "role", "last_action")
+            )
+            matched, score = matches_query(query, hay, fuzzy=fuzzy)
+            if matched:
+                scored.append((score, client))
+        if fuzzy:
+            scored.sort(key=lambda item: item[0], reverse=True)
+        return [c for _score, c in scored]
+
+    def _toggle_search_mode(self) -> str:
+        self.search_mode = "fuzzy" if self.search_mode == "regular" else "regular"
+        if self.view == "logs":
+            self.log_scroll_offset = 0
+            self._log_nav_request = "live"
+        return f"Search mode: {self.search_mode.upper()}"
 
     def _get_qr_lines(self, url: str) -> list[str]:
         if not url or self.source.no_qr:
@@ -164,6 +201,8 @@ class SliderTUI:
         base_url = str(snap.get("invite_url") or self.source.remote_url)
         raw_links = snap.get("role_links")
         role_links: dict[str, Any] = raw_links if isinstance(raw_links, dict) else {}
+        if mode == "admin":
+            return "QR: Admin", str(role_links.get("admin") or f"{base_url.rstrip('/')}/admin")
         if mode == "presenter" and role_links.get("presenter"):
             return "QR: Co-Presenter", str(role_links["presenter"])
         if mode == "moderator" and role_links.get("moderator"):
@@ -186,13 +225,45 @@ class SliderTUI:
             return "QR switched to Session URL."
         labels = {
             "session": "Session URL",
+            "admin": "Admin Invite",
             "presenter": "Co-Presenter Invite",
             "moderator": "Moderator Invite",
             "viewer": "Viewer Invite",
         }
         return f"QR switched to {labels.get(mode, mode)}."
 
+    def _dispatch_search_command(self, cmd: str, args: list[str]) -> str | None:
+        if cmd in ("filter", "search"):
+            q = " ".join(args).strip()
+            if self.view == "clients":
+                self.client_query = q
+                self.selected_client_idx = 0
+                return (
+                    f"Filtering clients for {self.client_query!r} ({self.search_mode})."
+                    if self.client_query
+                    else "Cleared client search filter."
+                )
+            self.log_query = q
+            self.view = "logs"
+            self.log_scroll_offset = 0
+            return (
+                f"Filtering logs for {self.log_query!r} ({self.search_mode})."
+                if self.log_query
+                else "Cleared log search filter."
+            )
+        if cmd in ("search-mode", "search_mode", "fuzzy"):
+            if cmd == "fuzzy" and not args:
+                return self._toggle_search_mode()
+            self.search_mode = normalize_search_mode(args[0] if args else None)
+            self.log_scroll_offset = 0
+            self._log_nav_request = "live"
+            return f"Search mode set to {self.search_mode.upper()}."
+        return None
+
     def _dispatch_view_command(self, cmd: str, args: list[str]) -> str | None:
+        search_res = self._dispatch_search_command(cmd, args)
+        if search_res is not None:
+            return search_res
         if cmd in ("help", "h", "?"):
             self.show_help_overlay = True
             return "Help & Commands: press Esc, Enter, or q to close."
@@ -220,15 +291,6 @@ class SliderTUI:
                     return f"Unknown log level {args[0]!r}."
                 self.log_level = lvl
             return f"Showing Logs view ({self.log_level})."
-        if cmd in ("filter", "search"):
-            self.log_query = " ".join(args).strip()
-            self.view = "logs"
-            self.log_scroll_offset = 0
-            return (
-                f"Filtering logs for {self.log_query!r}."
-                if self.log_query
-                else "Cleared log search filter."
-            )
         if cmd in ("clients", "devices"):
             self.view = "clients"
             return "Showing Clients view."
@@ -578,12 +640,23 @@ class SliderTUI:
             self.search_active = False
             self.command_buf = ""
             if was_search:
+                if self.view == "clients":
+                    self.client_query = raw.strip()
+                    self.selected_client_idx = 0
+                    self.set_toast(
+                        f"Client filter ({self.search_mode}): {self.client_query!r}"
+                        if self.client_query
+                        else "Cleared client search filter."
+                    )
+                    return True
                 self.log_query = raw.strip()
                 self.view = "logs"
                 self.log_scroll_offset = 0
                 self._log_nav_request = "live"
                 self.set_toast(
-                    f"Log filter: {self.log_query!r}" if self.log_query else "Cleared log search filter."
+                    f"Log filter ({self.search_mode}): {self.log_query!r}"
+                    if self.log_query
+                    else "Cleared log search filter."
                 )
                 return True
             msg = self._submit_command_bar(raw)
@@ -599,6 +672,9 @@ class SliderTUI:
         return False
 
     def _handle_logs_key(self, key: str) -> bool:
+        if key in ("z", "Z"):
+            self.set_toast(self._toggle_search_mode())
+            return True
         if key in ("f", "F"):
             idx = LOG_LEVELS.index(self.log_level) if self.log_level in LOG_LEVELS else 0
             self.log_level = LOG_LEVELS[(idx + 1) % len(LOG_LEVELS)]
@@ -658,6 +734,9 @@ class SliderTUI:
     def _handle_clients_key(
         self, key: str, *, clients_count: int, selected_client: dict[str, Any] | None
     ) -> bool:
+        if key in ("z", "Z"):
+            self.set_toast(self._toggle_search_mode())
+            return True
         if clients_count > 0:
             if key in ("UP", "k"):
                 self.selected_client_idx = max(0, self.selected_client_idx - 1)
@@ -827,7 +906,7 @@ class SliderTUI:
         if key == "/":
             self.search_active = True
             self.command_active = False
-            self.command_buf = self.log_query
+            self.command_buf = self.client_query if self.view == "clients" else self.log_query
             return True
         return None
 
@@ -843,6 +922,11 @@ class SliderTUI:
             self.log_scroll_offset = 0
             self._log_nav_request = "live"
             self.set_toast("Cleared log search filter.")
+            return True
+        if key == "ESC" and self.view == "clients" and self.client_query:
+            self.client_query = ""
+            self.selected_client_idx = 0
+            self.set_toast("Cleared client search filter.")
             return True
 
         if key in ("LEFT", "SHIFT_TAB", "h", "H"):
@@ -915,6 +999,7 @@ class SliderTUI:
             log_has_newer=self.log_has_newer,
             log_wrap=self.log_wrap,
             log_x_offset=self.log_x_offset,
+            search_mode=self.search_mode,
         )
         list_rows = max(1, body_height - 1)
         self._last_log_width = width
@@ -1036,6 +1121,7 @@ class SliderTUI:
 
         if self.view == "info":
             qr_title, active_qr_url = self._resolve_active_qr(snap)
+            active_qr_mode = self._qr_modes[self._qr_mode_idx % len(self._qr_modes)]
             body_lines = render_info_view(
                 self.source,
                 width=draw_w,
@@ -1045,6 +1131,7 @@ class SliderTUI:
                 unicode_box=self._unicode,
                 qr_title=qr_title,
                 qr_url=active_qr_url,
+                qr_mode=active_qr_mode,
             )
         elif self.view == "logs":
             body_lines = self._render_logs_view(draw_w, body_height, logs)
@@ -1057,12 +1144,15 @@ class SliderTUI:
                 unicode_box=self._unicode,
             )
         else:
+            filtered_clients = self._filter_clients(clients)
             body_lines, self.selected_client_idx = render_clients_view(
                 width=draw_w,
                 body_height=body_height,
-                clients=clients,
+                clients=filtered_clients,
                 selected_idx=self.selected_client_idx,
                 unicode_box=self._unicode,
+                client_query=self.client_query,
+                search_mode=self.search_mode,
             )
 
         while len(body_lines) < body_height:
@@ -1091,6 +1181,7 @@ class SliderTUI:
                 log_wrap=self.log_wrap,
                 log_x_offset=self.log_x_offset,
                 log_level=self.log_level,
+                search_mode=self.search_mode,
             )
         )
         return "\x1b[H" + "\n".join(f"{line}\x1b[K" for line in lines[:height]) + "\x1b[J"
@@ -1146,7 +1237,8 @@ def run_tui_loop(
 
             key = term.read_key(timeout=0.08)
             while key is not None and not tui._should_exit:
-                clients = [c for c in cached_snap.get("clients", []) if isinstance(c, dict)]
+                raw_clients = [c for c in cached_snap.get("clients", []) if isinstance(c, dict)]
+                clients = tui._filter_clients(raw_clients) if tui.view == "clients" else raw_clients
                 sel = (
                     clients[tui.selected_client_idx]
                     if clients and 0 <= tui.selected_client_idx < len(clients)

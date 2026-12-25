@@ -32,8 +32,11 @@ class _PagedLogWindow:
         self.generation = -1
         self._level = ""
         self._query = ""
+        self._fuzzy = False
 
-    def _apply_reset_page(self, page: dict[str, Any], *, level: str, query: str) -> None:
+    def _apply_reset_page(
+        self, page: dict[str, Any], *, level: str, query: str, fuzzy: bool = False
+    ) -> None:
         self.entries = list(page.get("entries") or [])[-self.window_size :]
         self.has_older = bool(page.get("has_older", False))
         self.has_newer = bool(page.get("has_newer", False))
@@ -42,6 +45,7 @@ class _PagedLogWindow:
         self.generation = int(page.get("generation", 0))
         self._level = level
         self._query = query
+        self._fuzzy = fuzzy
 
     def _page_older(
         self,
@@ -50,9 +54,12 @@ class _PagedLogWindow:
         *,
         level: str,
         query: str,
+        fuzzy: bool,
     ) -> None:
         oldest_seq = int(self.entries[0].get("seq", 0))
-        page = page_fn(before=oldest_seq, min_level=level, query=query, limit=self.page_size)
+        page = page_fn(
+            before=oldest_seq, min_level=level, query=query, fuzzy=fuzzy, limit=self.page_size
+        )
         older = list(page.get("entries") or [])
         self.has_older = bool(page.get("has_older", False))
         self.total_count = int(page.get("total_count", self.total_count))
@@ -73,6 +80,7 @@ class _PagedLogWindow:
         *,
         level: str,
         query: str,
+        fuzzy: bool,
     ) -> None:
         newest_seq = int(self.entries[-1].get("seq", 0))
         page = page_fn(
@@ -80,6 +88,7 @@ class _PagedLogWindow:
             from_start=True,
             min_level=level,
             query=query,
+            fuzzy=fuzzy,
             limit=self.page_size,
         )
         newer = list(page.get("entries") or [])
@@ -102,12 +111,17 @@ class _PagedLogWindow:
         *,
         level: str,
         query: str,
+        fuzzy: bool,
     ) -> None:
-        page = page_fn(since=self.latest_seq, min_level=level, query=query, limit=self.page_size)
+        page = page_fn(
+            since=self.latest_seq, min_level=level, query=query, fuzzy=fuzzy, limit=self.page_size
+        )
         gen = int(page.get("generation", self.generation))
         if gen != self.generation:
-            reset_page = page_fn(since=0, min_level=level, query=query, limit=self.page_size)
-            self._apply_reset_page(reset_page, level=level, query=query)
+            reset_page = page_fn(
+                since=0, min_level=level, query=query, fuzzy=fuzzy, limit=self.page_size
+            )
+            self._apply_reset_page(reset_page, level=level, query=query, fuzzy=fuzzy)
             tui.log_scroll_offset = 0
             return
         last_seq = int(self.entries[-1].get("seq", 0)) if self.entries else 0
@@ -136,6 +150,7 @@ class _PagedLogWindow:
 
         level = tui.log_level
         query = tui.log_query
+        fuzzy = getattr(tui, "search_mode", "regular") == "fuzzy"
         nav = tui._log_nav_request
         tui._log_nav_request = None
 
@@ -146,18 +161,26 @@ class _PagedLogWindow:
             and (tui._last_log_total_rows - tui.log_scroll_offset - tui._last_log_list_rows) <= 15
         )
         if nav == "top":
-            page = page_fn(from_start=True, min_level=level, query=query, limit=self.page_size)
-            self._apply_reset_page(page, level=level, query=query)
+            page = page_fn(
+                from_start=True, min_level=level, query=query, fuzzy=fuzzy, limit=self.page_size
+            )
+            self._apply_reset_page(page, level=level, query=query, fuzzy=fuzzy)
             tui.log_scroll_offset = 10**9
-        elif nav == "live" or level != self._level or query != self._query or self.generation < 0:
-            page = page_fn(since=0, min_level=level, query=query, limit=self.page_size)
-            self._apply_reset_page(page, level=level, query=query)
+        elif (
+            nav == "live"
+            or level != self._level
+            or query != self._query
+            or fuzzy != self._fuzzy
+            or self.generation < 0
+        ):
+            page = page_fn(since=0, min_level=level, query=query, fuzzy=fuzzy, limit=self.page_size)
+            self._apply_reset_page(page, level=level, query=query, fuzzy=fuzzy)
         elif near_top:
-            self._page_older(page_fn, tui, level=level, query=query)
+            self._page_older(page_fn, tui, level=level, query=query, fuzzy=fuzzy)
         elif self.has_newer and self.entries and tui.log_scroll_offset <= 15:
-            self._page_newer(page_fn, tui, level=level, query=query)
+            self._page_newer(page_fn, tui, level=level, query=query, fuzzy=fuzzy)
         elif not self.has_newer:
-            self._poll_live_tail(page_fn, tui, level=level, query=query)
+            self._poll_live_tail(page_fn, tui, level=level, query=query, fuzzy=fuzzy)
 
         tui.log_has_older = self.has_older
         tui.log_has_newer = self.has_newer

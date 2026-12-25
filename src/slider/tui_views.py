@@ -292,7 +292,7 @@ def overlay_help_dialog(
         f"{_BOLD}Clients Tab:{_RESET} [m] Mute/Unmute   [x] Ban/Unban   [r] Cycle Role   [t] Trust/Untrust MAC",
         f"{_BOLD}Controls:{_RESET}    [4 / s] Full Host Admin Panel — [Enter/Space] Toggle or Run any setting",
         f"{_BOLD}Info / QR:{_RESET}   [r] Cycle QR Role   [p] Toggle PIN   [o] Remote   [a] Admin   [u] Copy URL",
-        f"{_BOLD}Commands:{_RESET}    :qr [session|presenter|moderator|viewer|once]   :pin   :rotate [kick]",
+        f"{_BOLD}Commands:{_RESET}    :qr [session|admin|presenter|moderator|viewer|once]   :pin   :rotate [kick]",
         "             :mode <presentation|remote|media|navigation|simple>   :policy <allow|viewer|muted|reject>",
         "             :qa|:qa-mod|:reactions|:paint|:handoff|:rehearsal|:audio|:clipboard|:mdns [on|off]",
         "             :privacy <audio|dnd> [on|off]   :monitor <id>   :role <ip> <role>   :trust/:untrust <mac>",
@@ -435,6 +435,25 @@ def build_session_info_lines(
     return out
 
 
+_QR_ROLE_TABS: tuple[tuple[str, str], ...] = (
+    ("session", "Session"),
+    ("admin", "Admin"),
+    ("presenter", "Co-Pres"),
+    ("moderator", "Mod"),
+    ("viewer", "Viewer"),
+    ("one_use", "1-Use"),
+)
+
+
+def _format_qr_role_bar(qr_mode: str, max_width: int) -> str:
+    pills = [
+        (f"{_BG_ACCENT}{_BOLD} {label} {_RESET}" if key == qr_mode else f"{_DIM}[{label}]{_RESET}")
+        for key, label in _QR_ROLE_TABS
+    ]
+    bar = " ".join(pills) + f"  {_DIM}[r] Cycle{_RESET}"
+    return _clip_line(bar, max_width)
+
+
 def render_info_view(
     source: TuiDataSource,
     *,
@@ -445,9 +464,11 @@ def render_info_view(
     unicode_box: bool,
     qr_title: str = "Scan on Phone",
     qr_url: str = "",
+    qr_mode: str = "session",
 ) -> list[str]:
     remote_url = qr_url or str(snap.get("invite_url") or source.remote_url)
     info_lines = build_session_info_lines(source, snap, unicode_box=unicode_box)
+    info_lines.append(f"{_BOLD}QR Roles:{_RESET}    {_format_qr_role_bar(qr_mode, max(24, width - 18))}")
     if qr_url and qr_url != str(snap.get("invite_url") or source.remote_url):
         info_lines.append(f"{_BOLD}QR Target:{_RESET}   {_GREEN}{qr_title}{_RESET}")
         info_lines.append(f"{_BOLD}QR Link:{_RESET}     {_DIM}{qr_url}{_RESET}")
@@ -515,7 +536,7 @@ def render_info_view(
 
     out = _box_card("Connection & Session", info_lines, width, unicode_box=unicode_box)
     qr_box = _box_card(
-        "Scan QR Code",
+        qr_title,
         qr_lines,
         min(width, qr_card_w),
         unicode_box=unicode_box,
@@ -583,6 +604,7 @@ def build_logs_header(
     log_has_newer: bool,
     log_wrap: bool,
     log_x_offset: int,
+    search_mode: str = "regular",
 ) -> str:
     pills = [
         (
@@ -593,6 +615,7 @@ def build_logs_header(
         for lvl in LOG_LEVELS
     ]
     lvl_bar = " ".join(pills)
+    search_tag = f"{_CYAN}[FUZZY]{_RESET}" if search_mode == "fuzzy" else f"{_DIM}[EXACT]{_RESET}"
     query_chip = f"  {_BG_BADGE_YELLOW} /{log_query} {_RESET}" if log_query else ""
     if log_scroll_offset == 0 and not log_has_newer:
         tail_badge = f"{_BRIGHT_GREEN}[LIVE]{_RESET}"
@@ -611,7 +634,8 @@ def build_logs_header(
         f"{filtered_count}/{total_count}" if total_count > filtered_count else f"{filtered_count}"
     )
     left_hdr = (
-        f"{_BOLD}Server Logs{_RESET}  {lvl_bar}{query_chip}  {_DIM}({total_hint}){_RESET}  {mode_badge}"
+        f"{_BOLD}Server Logs{_RESET}  {lvl_bar}  {search_tag}{query_chip}  "
+        f"{_DIM}({total_hint}){_RESET}  {mode_badge}"
     )
     hdr_gap = width - _ansi_len(left_hdr) - _ansi_len(tail_badge)
     if hdr_gap >= 2:
@@ -626,17 +650,26 @@ def render_clients_view(
     clients: list[dict[str, Any]],
     selected_idx: int,
     unicode_box: bool,
+    client_query: str = "",
+    search_mode: str = "regular",
 ) -> tuple[list[str], int]:
     muted_n = sum(1 for c in clients if c.get("muted"))
     banned_n = sum(1 for c in clients if c.get("banned"))
+    search_tag = f"{_CYAN}[FUZZY]{_RESET}" if search_mode == "fuzzy" else f"{_DIM}[EXACT]{_RESET}"
+    query_chip = f"  {_BG_BADGE_YELLOW} /{client_query} {_RESET}" if client_query else ""
     header = _clip_line(
-        f"{_BOLD}Clients ({len(clients)}){_RESET}  "
+        f"{_BOLD}Clients ({len(clients)}){_RESET}  {search_tag}{query_chip}  "
         f"{_YELLOW}muted:{muted_n}{_RESET}  {_RED}banned:{banned_n}{_RESET}  "
-        f"{_DIM}| j/k Select | m Mute | x Ban | r Role | t Trust{_RESET}",
+        f"{_DIM}| / Search | z Fuzzy | j/k Select | m Mute | x Ban | r Role | t Trust{_RESET}",
         width,
     )
     if not clients:
-        return [header, f"{_DIM}No connected or observed clients yet.{_RESET}"], 0
+        empty_msg = (
+            f"No clients matching /{client_query} ({search_mode}). Press [Esc] to clear search."
+            if client_query
+            else "No connected or observed clients yet."
+        )
+        return [header, f"{_DIM}{empty_msg}{_RESET}"], 0
 
     h_line = "─" if unicode_box else "-"
     col_hdr = _clip_line(
@@ -693,6 +726,7 @@ def render_footer_prompt(
     log_wrap: bool,
     log_x_offset: int,
     log_level: str,
+    search_mode: str = "regular",
 ) -> str:
     cursor = "\x1b[7m \x1b[0m"
     if pending_confirm is not None:
@@ -706,22 +740,25 @@ def render_footer_prompt(
         p_gap = draw_w - _ansi_len(left_p) - _ansi_len(right_p)
         return left_p + (" " * p_gap) + right_p if p_gap >= 2 else _clip_line(left_p, draw_w)
     if search_active:
+        target_lbl = "Clients" if view == "clients" else "Logs"
+        mode_lbl = "FUZZY" if search_mode == "fuzzy" else "EXACT"
         left_p = f"{_BOLD}{_YELLOW}/{_RESET} {command_buf}{cursor}"
-        right_p = f"{_DIM}Enter Filter Logs | Esc Cancel{_RESET}"
+        right_p = f"{_DIM}Enter Filter {target_lbl} [{mode_lbl}] | Esc Cancel{_RESET}"
         p_gap = draw_w - _ansi_len(left_p) - _ansi_len(right_p)
         return left_p + (" " * p_gap) + right_p if p_gap >= 2 else _clip_line(left_p, draw_w)
 
     detach_hint = " | [d/q] Detach" if supports_detach else " | [q] Quit"
+    mode_hint = "Fuzzy" if search_mode == "fuzzy" else "Exact"
     if view == "logs":
         wrap_lbl = "Wrap:ON" if log_wrap else f"Pan:+{log_x_offset}"
         hints = (
             f"[h/l <-/->] Tabs | [j/k] Scroll | [g/G] Top/Live | [w] {wrap_lbl} | [[/]] Pan | "
-            f"[f] Lvl:{log_level} | [/] Search | [x] Clear{detach_hint}"
+            f"[f] Lvl:{log_level} | [/] Search | [z] {mode_hint} | [x] Clear{detach_hint}"
         )
     elif view == "clients":
         hints = (
-            f"[h/l <-/->] Tabs | [j/k] Select | [m] Mute | [x] Ban | [r] Role | [t] Trust | "
-            f"[:] Cmd{detach_hint}"
+            f"[h/l <-/->] Tabs | [/] Search | [z] {mode_hint} | [j/k] Select | "
+            f"[m] Mute | [x] Ban | [r] Role | [t] Trust | [:] Cmd{detach_hint}"
         )
     elif view == "controls":
         hints = (
@@ -730,7 +767,7 @@ def render_footer_prompt(
         )
     else:
         hints = (
-            f"[h/l <-/->] Tabs | [1-4] Jump | [o] Open | [a] Admin | [u] Copy URL | "
-            f"[:] Cmd | [?] Help{detach_hint}"
+            f"[h/l <-/->] Tabs | [1-4] Jump | [r] QR Role | [o] Open | [a] Admin | "
+            f"[u] Copy URL | [:] Cmd | [?] Help{detach_hint}"
         )
     return _clip_line(f"{_DIM}{hints}{_RESET}", draw_w)
