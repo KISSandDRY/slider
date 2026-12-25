@@ -191,6 +191,22 @@ class ServerPresentationTests(ServerTestBase):
             stop_http_server(srv, thread)
 
     def test_black_screen_state_syncs_across_clients_and_resets_on_exit(self) -> None:
+        # In editor mode (is_fullscreen=False), blank is suppressed so 'b' is not typed into slides.
+        status, _, raw = self._request("POST", f"/{self.token}/api/trigger/blank")
+        self.assertEqual(status, 200)
+        payload = json.loads(raw)
+        self.assertFalse(payload["is_blacked"])
+        self.assertTrue(payload.get("suppressed"))
+        self.assertEqual(self.backend.history, [])
+
+        # In active fullscreen slideshow mode, blank toggles and exit resets.
+        self.server.state.window_inspector.get_active_window = lambda force_refresh=False: WindowInfo(
+            title="Demo.pptx — LibreOffice Impress",
+            app_id="impress",
+            icon_key="impress",
+            source="test",
+            is_fullscreen=True,
+        )
         status, _, _ = self._request("POST", f"/{self.token}/api/trigger/blank")
         self.assertEqual(status, 200)
         status, _, raw = self._request("GET", f"/{self.token}/api/state")

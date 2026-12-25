@@ -347,17 +347,30 @@ class Milestone2HttpIntegrationTests(ServerTestBase):
         self.assertEqual(st, 200)
         self.assertEqual(json.loads(raw)["counts"]["thumbs_up"], 1)
 
+        # Host loopback cannot participate in stage handoff directly (N48),
+        # while remote co-presenters can request control and host Admin can pass control between them.
         st, _, raw = self._request(
             "POST",
             f"/{self.token}/api/handoff/request",
-            body=json.dumps({"note": "Next demo"}).encode(),
+            body=json.dumps({"note": "Host self"}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st, 400)
+        self.assertIn("Host", json.loads(raw)["error"])
+
+        self.server.state.authorize(self.token, "198.51.100.1")
+        snap_q = self.server.state.request_stage_control("198.51.100.1", note="Next demo")
+        self.assertEqual(len(snap_q["queue"]), 1)
+        st, _, raw = self._request(
+            "POST",
+            f"/{self.token}/api/handoff/pass",
+            body=json.dumps({"ip": "198.51.100.1"}).encode(),
             headers={"Content-Type": "application/json"},
         )
         self.assertEqual(st, 200)
-        self.assertEqual(len(json.loads(raw)["queue"]), 1)
+        self.assertEqual(json.loads(raw)["active_ip"], "198.51.100.1")
 
         # 6. Timed mute + role change via Admin API (first remote IP claims admin; second is manageable)
-        self.server.state.authorize(self.token, "198.51.100.1")
         self.server.state.authorize(self.token, "198.51.100.88")
         st, _, raw = self._request(
             "POST",

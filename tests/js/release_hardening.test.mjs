@@ -5,8 +5,10 @@ import { renderFilteredClients } from "../../src/slider/web/admin_clients.js";
 import { createAdminModalsController } from "../../src/slider/web/admin_modals.js";
 import { buildStatusSections } from "../../src/slider/web/admin_status.js";
 import { formatSlideDiffToast } from "../../src/slider/web/presenter.js";
+import { createPresenterDrawerController } from "../../src/slider/web/presenter_drawer.js";
 import { createQaRehearsalController } from "../../src/slider/web/presenter_qa_rehearsal.js";
 import { decodeBinaryPreviewPacket } from "../../src/slider/web/presenter_stage.js";
+import { createStageUiController } from "../../src/slider/web/stage_ui.js";
 import { FakeNode, installDomEnv } from "./_dom_mock.mjs";
 
 test("decodeBinaryPreviewPacket decodes PSF2 dirty-tile delta packets cleanly", () => {
@@ -166,4 +168,80 @@ test("non-admin Moderator sees Q&A moderation toolbar in presenter_qa_rehearsal"
     items: [{ id: "q1", text: "Test question?", author: "Guest", status: "pending", upvotes: 0 }],
   });
   assert.equal(qaAdminBar.hidden, false);
+});
+
+test("presenter_drawer stops showing shimmer skeleton when thumbs_loading is false (N43)", () => {
+  const { doc } = installDomEnv();
+  const slidesModal = doc.registerElement("slides-modal", new FakeNode("div"));
+  slidesModal.hidden = false;
+  const slidesGrid = doc.registerElement("slides-grid", new FakeNode("div"));
+  doc.registerElement("slides-modal-title", new FakeNode("h2"));
+  doc.registerElement("slide-jump-input", new FakeNode("input"));
+  doc.registerElement("slide-jump-btn", new FakeNode("button"));
+  doc.registerElement("jump-mode-select", new FakeNode("select"));
+  doc.registerElement("slides-pane", new FakeNode("div"));
+  doc.registerElement("notes-pane", new FakeNode("div"));
+  doc.registerElement("drawer-tab-slides", new FakeNode("button"));
+  doc.registerElement("drawer-tab-notes", new FakeNode("button"));
+
+  const drawer = createPresenterDrawerController({
+    basePath: "/tok",
+    openModal: () => {},
+    closeModal: () => {},
+    haptic: () => {},
+    onJumpToSlide: async () => true,
+    onUpdateSlideSettings: async () => {},
+  });
+
+  // Loading state: shows shimmer wrapper
+  drawer.syncSlideControls({
+    deck_id: 7,
+    deck_name: "Talk.pptx",
+    current_slide: 1,
+    thumbs_ready: false,
+    thumbs_loading: true,
+    slides: [{ number: 1, title: "Intro", has_thumbnail: false }],
+  });
+  assert.ok(
+    slidesGrid.children[0].children.some((c) => c.className.includes("is-loading")),
+    "Expected loading shimmer while thumbs_loading is true"
+  );
+
+  // Finished without thumbnails (e.g. LibreOffice unavailable): NO infinite shimmer
+  drawer.syncSlideControls({
+    deck_id: 7,
+    deck_name: "Talk.pptx",
+    current_slide: 1,
+    thumbs_ready: false,
+    thumbs_loading: false,
+    slides: [{ number: 1, title: "Intro", has_thumbnail: false }],
+  });
+  assert.ok(
+    !slidesGrid.children[0].children.some((c) => c.className.includes("is-loading")),
+    "Must not render infinite loading shimmer after thumbs_loading becomes false"
+  );
+});
+
+test("stage_ui excludes host from handoff request button and defaults label to Any presenter (N48)", () => {
+  const { doc } = installDomEnv();
+  const handoffStatus = doc.registerElement("settings-handoff-status", new FakeNode("div"));
+  const handoffReqBtn = doc.registerElement("settings-handoff-req-btn", new FakeNode("button"));
+  const handoffCancelBtn = doc.registerElement("settings-handoff-cancel-btn", new FakeNode("button"));
+  doc.registerElement("settings-handoff-queue", new FakeNode("div"));
+
+  const ctrl = createStageUiController({
+    basePath: "/tok",
+    showToast: () => {},
+    haptic: () => {},
+    openSettings: () => {},
+    openQaInline: () => {},
+    getMyClientIp: () => "127.0.0.1",
+    getIsAdmin: () => true,
+  });
+  ctrl.applyConfig({ is_host_client: true, presentation_hud: true, pointer_mode: false });
+  ctrl.renderHandoff({ active_ip: null, active_name: "", next_name: "", queue: [] });
+
+  assert.equal(handoffStatus.textContent, "On stage: Any presenter");
+  assert.equal(handoffReqBtn.hidden, true);
+  assert.equal(handoffCancelBtn.hidden, true);
 });
