@@ -1131,12 +1131,21 @@ def _build_tools_tab(
     room_box.addWidget(room_title)
 
     rehearsal_cb = qt_widgets.QCheckBox("Rehearsal Pacing — track time spent on each slide")
+    handoff_cb = qt_widgets.QCheckBox(
+        "Stage Handoff Queue — let one co-presenter hold slide control at a time"
+    )
     qa_cb = qt_widgets.QCheckBox("Live Audience Q&A — let attendees submit and upvote questions")
     qa_mod_cb = qt_widgets.QCheckBox("Q&A Pre-Approval — require moderator approval before display")
-    reactions_cb = qt_widgets.QCheckBox("Audience Reactions — decaying 👍 / ❓ / ⏩ / 🐢 pulses")
+    reactions_cb = qt_widgets.QCheckBox(
+        "Audience Reactions — decaying audience pulse counters (off by default)"
+    )
     paint_cb = qt_widgets.QCheckBox("Allow Client Slide Drawing — off by default to prevent sabotage")
     for cb, tip in (
         (rehearsal_cb, "Records per-slide durations and pacing warnings for post-talk reports."),
+        (
+            handoff_cb,
+            "Off by default so all co-presenters can freely present. When on, only the active speaker (or Admin) controls slides; never transfers Admin rights.",
+        ),
         (qa_cb, "Enables the live Q&A inbox on connected phones and viewers."),
         (qa_mod_cb, "Holds incoming audience questions in a pending queue until approved."),
         (reactions_cb, "Shows lightweight ephemeral reaction counters without chat clutter."),
@@ -1151,12 +1160,19 @@ def _build_tools_tab(
     host_title.setObjectName("sectionTitle")
     host_box.addWidget(host_title)
 
+    audio_stream_cb = qt_widgets.QCheckBox(
+        "Remote Host Audio Stream — stream desktop sound to Remote mode clients"
+    )
     clip_cb = qt_widgets.QCheckBox("Host Clipboard Sync (Admin only) — copy/paste text from phone")
     mdns_cb = qt_widgets.QCheckBox("mDNS (.local) Discovery — advertise slider.local on LAN")
     mod_del_cb = qt_widgets.QCheckBox("Allow Moderators to Mute / Kick / Ban clients")
     audio_cb = qt_widgets.QCheckBox("Mute Host Desktop Audio while presenting")
     dnd_cb = qt_widgets.QCheckBox("Enable Host Do-Not-Disturb notifications suppression")
     for cb, tip in (
+        (
+            audio_stream_cb,
+            "Streams low-latency 24kHz PCM desktop audio to clients in Remote mode (requires parec or ffmpeg).",
+        ),
         (clip_cb, "Off by default. Lets only the Admin read or write the host OS clipboard."),
         (mdns_cb, "Disable on enterprise/locked-down Wi-Fi where multicast is blocked."),
         (mod_del_cb, "Grants moderators client moderation actions alongside Q&A triage."),
@@ -1181,10 +1197,12 @@ def _build_tools_tab(
         cb.toggled.connect(_on_toggle)
 
     _wire(rehearsal_cb, lambda on: server.state.control_rehearsal("start" if on else "disable"))
+    _wire(handoff_cb, lambda on: server.state.set_stage_handoff_enabled(on))
     _wire(qa_cb, lambda on: server.state.set_qa_enabled(on))
     _wire(qa_mod_cb, lambda on: server.state.set_qa_moderation(on))
     _wire(reactions_cb, lambda on: server.state.set_reactions_enabled(on))
     _wire(paint_cb, lambda on: server.state.set_client_paint_enabled(on))
+    _wire(audio_stream_cb, lambda on: server.state.set_remote_audio_enabled(on))
     _wire(clip_cb, lambda on: server.state.set_clipboard_enabled(on))
     _wire(mdns_cb, lambda on: server.state.toggle_mdns(on))
     _wire(mod_del_cb, lambda on: server.state.set_moderator_delegation(on))
@@ -1195,10 +1213,14 @@ def _build_tools_tab(
         syncing[0] = True
         try:
             rehearsal_cb.setChecked(bool((snap.get("rehearsal") or {}).get("enabled")))
+            handoff_cb.setChecked(bool(snap.get("stage_handoff_enabled")))
             qa_cb.setChecked(bool((snap.get("qa") or {}).get("enabled")))
             qa_mod_cb.setChecked(bool((snap.get("qa") or {}).get("moderation_required")))
-            reactions_cb.setChecked(snap.get("reactions_enabled") is not False)
+            reactions_cb.setChecked(bool(snap.get("reactions_enabled")))
             paint_cb.setChecked(bool(snap.get("client_paint_enabled")))
+            audio_info = snap.get("remote_audio") or {}
+            audio_stream_cb.setEnabled(bool(audio_info.get("available")))
+            audio_stream_cb.setChecked(bool(audio_info.get("enabled")))
             clip_cb.setChecked(bool(snap.get("clipboard_enabled")))
             mdns_cb.setChecked(bool((snap.get("mdns") or {}).get("active")))
             mod_del_cb.setChecked(snap.get("moderator_can_moderate_clients") is not False)
@@ -1536,8 +1558,9 @@ def _build_dev_tab(
         rtt_p50 = rtt_info.get("p50")
         jitter = rtt_info.get("jitter", 0)
         enc_p50 = enc_info.get("p50")
+        fps_val = enc_info.get("fps", 0.0)
         rtt_txt = f"{rtt_p50}ms (±{jitter}ms)" if rtt_p50 is not None else "—"
-        enc_txt = f"{enc_p50}ms" if enc_p50 is not None else "—"
+        enc_txt = f"{enc_p50}ms ({fps_val:.1f} FPS)" if enc_p50 is not None else "—"
         summary_lbl.setText(
             f"Protocol v{PROTOCOL_VERSION} · Backend: {snap.get('backend', '?')} · "
             f"RTT: {rtt_txt} · Encode: {enc_txt} · Dropped: {tel.get('dropped_frames', 0)} · "

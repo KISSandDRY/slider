@@ -38,7 +38,7 @@ class ReactionHub:
     def __init__(
         self,
         *,
-        enabled: bool = True,
+        enabled: bool = False,
         ttl_s: float = DEFAULT_REACTION_TTL_S,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,

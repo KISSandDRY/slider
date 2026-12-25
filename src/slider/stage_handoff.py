@@ -25,8 +25,14 @@ class _QueueEntry:
 class StageHandoffManager:
     """Thread-safe stage control baton, Request Control queue, and Next Speaker cue."""
 
-    def __init__(self, *, wall_clock: Callable[[], float] = time.time) -> None:
+    def __init__(
+        self,
+        *,
+        enabled: bool = False,
+        wall_clock: Callable[[], float] = time.time,
+    ) -> None:
         self._lock = threading.Lock()
+        self._enabled = bool(enabled)
         self._wall_clock = wall_clock
         self._active_ip: str | None = None
         self._active_name: str = ""
@@ -34,6 +40,33 @@ class StageHandoffManager:
         self._next_name: str = ""
         self._queue: list[_QueueEntry] = []
         self._seq: int = 0
+
+    @property
+    def enabled(self) -> bool:
+        with self._lock:
+            return self._enabled
+
+    def set_enabled(self, enabled: bool) -> bool:
+        with self._lock:
+            self._enabled = bool(enabled)
+            if not self._enabled:
+                self._active_ip = None
+                self._active_name = ""
+                self._next_ip = None
+                self._next_name = ""
+                self._queue.clear()
+            self._seq += 1
+            return self._enabled
+
+    def blocking_holder_name(self, client_ip: str, *, is_admin: bool = False) -> str | None:
+        """Return active presenter's name if *client_ip* is blocked by stage lock, else None."""
+        if is_admin:
+            return None
+        ip = client_ip.strip()
+        with self._lock:
+            if not self._enabled or not self._active_ip or self._active_ip == ip:
+                return None
+            return self._active_name or self._active_ip
 
     @staticmethod
     def _clean(raw: str, max_len: int) -> str:
@@ -49,6 +82,8 @@ class StageHandoffManager:
         clean_note = self._clean(note, MAX_HANDOFF_NOTE_LEN)
         now = float(self._wall_clock())
         with self._lock:
+            if not self._enabled:
+                raise PermissionError("Stage Handoff is currently disabled by the admin.")
             if self._active_ip == ip:
                 return self._snapshot_locked()
             for entry in self._queue:
@@ -98,8 +133,12 @@ class StageHandoffManager:
             raise ValueError("Target presenter IP is required.")
         src = from_ip.strip()
         with self._lock:
+            if not self._enabled:
+                raise PermissionError("Stage Handoff is currently disabled by the admin.")
             if not is_admin and self._active_ip is not None and self._active_ip != src:
                 raise PermissionError("Only the active presenter or an Admin can pass stage control.")
+            if not is_admin and src == tgt:
+                raise ValueError("Cannot pass stage control to yourself.")
             resolved_name = self._clean(target_name, 32)
             if not resolved_name:
                 for entry in self._queue:
@@ -179,6 +218,7 @@ class StageHandoffManager:
 
     def _snapshot_locked(self) -> dict[str, Any]:
         return {
+            "enabled": self._enabled,
             "active_ip": self._active_ip,
             "active_name": self._active_name,
             "next_ip": self._next_ip,

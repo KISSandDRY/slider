@@ -27,6 +27,7 @@ from .admin_policy import (
     _record_window_failure,
 )
 from .annotations import AnnotationState, make_slide_key
+from .audio_stream import HostAudioStreamer
 from .backends.base import (
     BackendError,
     InputBackend,
@@ -174,6 +175,7 @@ class ServerState:
     qa: QaInbox = field(init=False)
     reactions: ReactionHub = field(init=False)
     stage_handoff: StageHandoffManager = field(init=False)
+    audio_streamer: HostAudioStreamer = field(init=False)
     telemetry: TelemetryTracker = field(init=False)
     join_security: JoinSecurityManager = field(init=False)
     retention: RetentionManager = field(init=False)
@@ -242,8 +244,9 @@ class ServerState:
             enabled=bool(self.config.qa_enabled),
             moderation_required=bool(self.config.qa_moderation),
         )
-        self.reactions = ReactionHub(enabled=True)
-        self.stage_handoff = StageHandoffManager()
+        self.reactions = ReactionHub(enabled=False)
+        self.stage_handoff = StageHandoffManager(enabled=False)
+        self.audio_streamer = HostAudioStreamer(enabled=False)
         self.telemetry = TelemetryTracker()
         self.moderation_log = ModerationAuditLog()
         self.join_security = JoinSecurityManager(
@@ -489,6 +492,7 @@ class ServerState:
         self.pointer.wake_all()
         if self.overlay is not None:
             self.overlay.stop()
+        self.audio_streamer.close()
         self.privacy_guard.restore()
         self.presence.close()
         self.admin_policy.close()
@@ -1139,8 +1143,11 @@ class ServerState:
             prev_def = MODES.get(prev_mode)
 
             self.watcher.reset_for_mode_switch()
+            self.watcher.reset_preview_stream()
             if self.preview_cache is not None:
                 self.preview_cache.clear()
+            if canonical != "remote" and self.audio_streamer.enabled:
+                self.audio_streamer.set_enabled(False)
             self.config.mode = canonical
             if prev_def is None or self.config.title == prev_def.title:
                 self.config.title = mode_def.title
@@ -1663,6 +1670,22 @@ class ServerState:
         self.notify_state_changed(invalidate_preview=False)
         return snap
 
+    def set_remote_audio_enabled(self, enabled: bool) -> dict[str, Any]:
+        self.audio_streamer.set_enabled(enabled)
+        status = self.audio_streamer.status_dict()
+        self.notify_state_changed(invalidate_preview=False)
+        return status
+
+    def set_stage_handoff_enabled(self, enabled: bool) -> dict[str, Any]:
+        self.stage_handoff.set_enabled(enabled)
+        snap = self.stage_handoff.snapshot()
+        self.notify_state_changed(invalidate_preview=False)
+        return snap
+
+    def stage_handoff_blocker(self, client_ip: str, cookie_header: str = "") -> str | None:
+        is_adm = self.is_admin_request(client_ip, cookie_header)
+        return self.stage_handoff.blocking_holder_name(client_ip, is_admin=is_adm)
+
     def request_stage_control(self, client_ip: str, *, note: str = "") -> dict[str, Any]:
         if is_local_host_ip(client_ip):
             raise ValueError(
@@ -1815,7 +1838,12 @@ class ServerState:
             "starred_count": qa_snap["starred_count"],
         }
         payload["reactions"] = self.reactions.snapshot()
-        payload["stage_handoff"] = self.stage_handoff.snapshot()
+        sh_snap = self.stage_handoff.snapshot()
+        _ws_c, _ws_ips, live_ips, _left = self.presence.snapshot()
+        remote_live = [ip for ip in live_ips if not is_local_host_ip(ip)]
+        sh_snap["peer_count"] = len(remote_live)
+        payload["stage_handoff"] = sh_snap
+        payload["remote_audio"] = self.audio_streamer.status_dict()
         payload["client_paint_enabled"] = self.client_paint_enabled
         payload["pending_transfer"] = self.get_pending_transfer_public(client_ip=client_ip)
         return payload
@@ -1924,6 +1952,8 @@ class ServerState:
             "client_paint_enabled": self.client_paint_enabled,
             "clipboard_enabled": self.clipboard_enabled,
             "reactions_enabled": self.reactions.enabled,
+            "stage_handoff_enabled": self.stage_handoff.enabled,
+            "remote_audio": self.audio_streamer.status_dict(),
             "mdns": self.get_mdns_status(),
             "privacy_guard": self.privacy_guard.status_dict(),
             "stage_handoff": self.stage_handoff.snapshot(),

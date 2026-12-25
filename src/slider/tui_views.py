@@ -67,6 +67,52 @@ _LEVEL_COLORS: dict[str, str] = {
 }
 
 
+def overlay_help_dialog(
+    body_lines: list[str],
+    draw_w: int,
+    *,
+    unicode_box: bool,
+) -> list[str]:
+    """Render a structured multi-line command & shortcut help box over *body_lines*."""
+    help_rows = [
+        f"{_BOLD}Navigation:{_RESET}  [1..3] Tabs   [h/l <-/->] Switch Tab   [j/k ↑/↓] Scroll   [g/G] Top/Live",
+        f"{_BOLD}Logs Tab:{_RESET}    [w] Toggle Wrap (keeps position)   [/] Search   [f] Level   [[] / []] Pan   [x] Clear",
+        f"{_BOLD}Info / QR:{_RESET}   [r] Cycle QR Role   [p] Toggle PIN   [o] Remote   [a] Admin   [u] Copy URL",
+        f"{_BOLD}Commands:{_RESET}    :qr [session|presenter|moderator|viewer|once]   :pin   :rotate [kick]",
+        "             :mode <presentation|remote|media|navigation|simple>   :policy <allow|viewer|muted|reject>",
+        "             :mute/unmute <ip|all>   :ban/unban <ip>   :unlock   :clear-ink",
+        "             :export [md|json|csv] [combined|qa|rehearsal|moderation] [path] [--raw]",
+        "             :wrap | :nowrap   :filter <text>   :clear   :quit",
+        "",
+        f"{_BG_TAB} Press [Esc], [Enter], [q], or [?] to close help {_RESET}",
+    ]
+    dialog_w = min(draw_w, max(54, min(92, draw_w - 4)))
+    inner_w = max(30, dialog_w - 4)
+    wrapped: list[str] = []
+    for row in help_rows:
+        if _ansi_len(row) <= inner_w:
+            wrapped.append(row)
+        else:
+            wrapped.append(_clip_line(row, inner_w))
+    dialog_rows = _box_card(
+        "Slider TUI Help & Commands",
+        wrapped,
+        dialog_w,
+        unicode_box=unicode_box,
+        border_color=_CYAN,
+        title_color=_BRIGHT_CYAN,
+    )
+    out = list(body_lines)
+    top_row = max(0, (len(out) - len(dialog_rows)) // 2)
+    left_col = max(0, (draw_w - dialog_w) // 2)
+    margin = " " * left_col
+    for idx, dline in enumerate(dialog_rows):
+        row_idx = top_row + idx
+        if row_idx < len(out):
+            out[row_idx] = _clip_line(margin + dline, draw_w)
+    return out
+
+
 def overlay_confirm_dialog(
     body_lines: list[str],
     draw_w: int,

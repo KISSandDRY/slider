@@ -40,6 +40,7 @@ from .tui_views import (
     build_logs_header,
     format_log_entry,
     overlay_confirm_dialog,
+    overlay_help_dialog,
     render_clients_view,
     render_footer_prompt,
     render_info_view,
@@ -88,6 +89,9 @@ class SliderTUI:
         self._last_log_total_rows = 0
         self._last_log_list_rows = 24
         self._last_entry_row_counts: dict[int, int] = {}
+        self._last_bottom_anchor_seq: int = 0
+        self._pending_wrap_anchor_seq: int = 0
+        self.show_help_overlay: bool = False
         self.selected_client_idx = 0
         self.command_active = False
         self.search_active = False
@@ -186,12 +190,9 @@ class SliderTUI:
 
     def _dispatch_view_command(self, cmd: str, args: list[str]) -> str | None:
         if cmd in ("help", "h", "?"):
-            return (
-                "Commands: info|qr [session|presenter|moderator|viewer|once], pin, rotate [kick], "
-                "export [md|json|csv] [combined|qa|rehearsal|moderation] [path], logs [lvl], "
-                "filter <txt>, clients, mode <m>, mute/unmute <ip|all>, ban/unban <ip>, "
-                "policy <p>, unlock, wrap|nowrap, open, admin, copy, clear, quit"
-            )
+            self.show_help_overlay = True
+            return "Help & Commands: press Esc, Enter, or q to close."
+        self.show_help_overlay = False
         if cmd in ("info", "qr"):
             self.view = "info"
             if args:
@@ -228,9 +229,12 @@ class SliderTUI:
             self.view = "clients"
             return "Showing Clients view."
         if cmd in ("wrap", "nowrap"):
-            self.log_wrap = cmd == "wrap"
-            self.log_x_offset = 0
-            self.log_scroll_offset = 0
+            next_wrap = cmd == "wrap"
+            if next_wrap != self.log_wrap:
+                if self.log_scroll_offset > 0 and self._last_bottom_anchor_seq > 0:
+                    self._pending_wrap_anchor_seq = self._last_bottom_anchor_seq
+                self.log_wrap = next_wrap
+                self.log_x_offset = 0
             self.view = "logs"
             return f"Log line wrap: {'ON' if self.log_wrap else 'OFF'}."
         return None
@@ -510,9 +514,10 @@ class SliderTUI:
             self.set_toast(f"Log filter: {self.log_level}")
             return True
         if key in ("w", "W"):
+            if self.log_scroll_offset > 0 and self._last_bottom_anchor_seq > 0:
+                self._pending_wrap_anchor_seq = self._last_bottom_anchor_seq
             self.log_wrap = not self.log_wrap
             self.log_x_offset = 0
-            self.log_scroll_offset = 0
             self.set_toast(f"Log wrap: {'ON' if self.log_wrap else 'OFF'}")
             return True
         if key == "[":
@@ -603,15 +608,20 @@ class SliderTUI:
             return True
         return False
 
-    def handle_key(
-        self, key: str, *, clients_count: int = 0, selected_client: dict[str, Any] | None = None
-    ) -> bool:
-        """Process a single keystroke; return True when an immediate redraw is needed."""
+    def _handle_overlay_or_prompt_key(self, key: str) -> bool | None:
+        """Handle modal overlays and command/search prompts; return None if key should fall through."""
         if self.pending_confirm is not None:
             return self._handle_confirm_key(key)
+        if self.show_help_overlay:
+            if key in ("ESC", "ENTER", "q", "Q", "?", "h", "H", " "):
+                self.show_help_overlay = False
+                return True
+            return False
         if self.command_active or self.search_active:
             return self._handle_input_key(key)
-
+        if key == "?":
+            self.show_help_overlay = True
+            return True
         if key == ":":
             self.command_active = True
             self.search_active = False
@@ -622,6 +632,15 @@ class SliderTUI:
             self.command_active = False
             self.command_buf = self.log_query
             return True
+        return None
+
+    def handle_key(
+        self, key: str, *, clients_count: int = 0, selected_client: dict[str, Any] | None = None
+    ) -> bool:
+        """Process a single keystroke; return True when an immediate redraw is needed."""
+        handled = self._handle_overlay_or_prompt_key(key)
+        if handled is not None:
+            return handled
         if key == "ESC" and self.view == "logs" and self.log_query:
             self.log_query = ""
             self.log_scroll_offset = 0
@@ -717,6 +736,7 @@ class SliderTUI:
         self._last_log_mod_w = mod_col_w
         visual_lines: list[str] = []
         row_counts: dict[int, int] = {}
+        line_seqs: list[int] = []
         for entry in filtered:
             lines_for_entry = format_log_entry(
                 entry,
@@ -729,14 +749,23 @@ class SliderTUI:
             if seq_key:
                 row_counts[seq_key] = len(lines_for_entry)
             visual_lines.extend(lines_for_entry)
+            line_seqs.extend([seq_key] * len(lines_for_entry))
 
         total = len(visual_lines)
         max_offset = max(0, total - list_rows)
+        if self._pending_wrap_anchor_seq > 0:
+            anchor = self._pending_wrap_anchor_seq
+            self._pending_wrap_anchor_seq = 0
+            for idx in range(len(line_seqs) - 1, -1, -1):
+                if line_seqs[idx] == anchor:
+                    self.log_scroll_offset = max(0, total - (idx + 1))
+                    break
         self.log_scroll_offset = min(self.log_scroll_offset, max_offset)
         self._last_log_total_rows = total
         self._last_entry_row_counts = row_counts
         end_idx = total - self.log_scroll_offset
         start_idx = max(0, end_idx - list_rows)
+        self._last_bottom_anchor_seq = line_seqs[end_idx - 1] if (0 < end_idx <= len(line_seqs)) else 0
         return [header, *visual_lines[start_idx:end_idx]]
 
     def render_frame(
@@ -830,6 +859,8 @@ class SliderTUI:
             body_lines = overlay_confirm_dialog(
                 body_lines, draw_w, self.pending_confirm, unicode_box=self._unicode
             )
+        elif self.show_help_overlay:
+            body_lines = overlay_help_dialog(body_lines, draw_w, unicode_box=self._unicode)
         lines.extend(body_lines)
         lines.append(_DIM + (h * draw_w) + _RESET)
         if active_toast:

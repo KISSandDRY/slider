@@ -574,6 +574,48 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             parts.append(f"Max-Age={max_age}")
         return "; ".join(parts)
 
+    def _handle_audio_stream_get(self, *, send_body: bool) -> None:
+        """Stream live host loopback PCM audio (24kHz mono s16le) when enabled in Remote mode."""
+        self.close_connection = True
+        streamer = self.server.state.audio_streamer
+        if not streamer.enabled or not self.server.state.mode_snapshot.pointer_mode:
+            self._send_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"ok": False, "error": "Host audio streaming is disabled."},
+                send_body=send_body,
+            )
+            return
+        sub_q = streamer.subscribe()
+        if sub_q is None:
+            self._send_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"ok": False, "error": "Host audio capture unavailable or listener limit reached."},
+                send_body=send_body,
+            )
+            return
+        try:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "audio/pcm; rate=24000; channels=1")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self._send_security_headers()
+            self.end_headers()
+            if not send_body:
+                return
+            while not self.server.state.is_stopping() and streamer.enabled:
+                try:
+                    chunk = sub_q.get(timeout=1.5)
+                except queue.Empty:
+                    continue
+                if chunk is None:
+                    break
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, ssl.SSLError, OSError):
+            logger.debug("Audio stream client disconnected (%s)", self.client_address[0])
+        finally:
+            streamer.unsubscribe(sub_q)
+
     def _handle_sse_events(self) -> None:
         self.close_connection = True
         client_ip = self.client_address[0]
@@ -658,6 +700,9 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             snap = self.server.state.reactions.snapshot()
             snap["ok"] = True
             self._send_json(HTTPStatus.OK, snap, send_body=send_body)
+            return True
+        if subpath == ["api", "audio", "stream"]:
+            self._handle_audio_stream_get(send_body=send_body)
             return True
         if subpath == ["api", "handoff"]:
             snap = self.server.state.stage_handoff.snapshot()
@@ -746,6 +791,8 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         payload["client_paint_enabled"] = self.server.state.client_paint_enabled
         payload["clipboard_enabled"] = self.server.state.clipboard_enabled
         payload["reactions_enabled"] = self.server.state.reactions.enabled
+        payload["stage_handoff_enabled"] = self.server.state.stage_handoff.enabled
+        payload["remote_audio"] = self.server.state.audio_streamer.status_dict()
         self._send_json(HTTPStatus.OK, payload, send_body=send_body)
 
     def _handle_preview_get(self, query: str, *, send_body: bool) -> None:
@@ -1873,6 +1920,15 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 {"ok": False, "error": "Input muted by admin"},
             )
             return
+
+        if not (len(subpath) >= 2 and subpath[0] == "api" and subpath[1] == "handoff"):
+            holder = self.server.state.stage_handoff_blocker(client_ip, self.headers.get("Cookie", ""))
+            if holder:
+                self._send_json(
+                    HTTPStatus.LOCKED,
+                    {"ok": False, "error": f"Stage control is currently held by {holder}"},
+                )
+                return
 
         self._dispatch_unmuted_post(subpath, client_ip, user_agent)
 

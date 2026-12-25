@@ -750,6 +750,24 @@ def _post_simple_admin_route(
             apply_fn=lambda v: state.set_reactions_enabled(bool(v)),
             result_key="reactions",
         )
+    elif key == ("handoff", "toggle"):
+        _post_bool_or_str_setting(
+            handler,
+            field="enabled",
+            field_type=bool,
+            error_hint='Expected JSON {"enabled": bool}',
+            apply_fn=lambda v: state.set_stage_handoff_enabled(bool(v)),
+            result_key="stage_handoff",
+        )
+    elif key == ("audio", "toggle"):
+        _post_bool_or_str_setting(
+            handler,
+            field="enabled",
+            field_type=bool,
+            error_hint='Expected JSON {"enabled": bool}',
+            apply_fn=lambda v: state.set_remote_audio_enabled(bool(v)),
+            result_key="remote_audio",
+        )
     elif key == ("mdns", "toggle"):
         _post_bool_or_str_setting(
             handler,
