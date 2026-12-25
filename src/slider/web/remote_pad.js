@@ -1,14 +1,20 @@
 // Pointer touchpad controller (remote mode: move/click/drag/2D-scroll/optical-pinch/keyboard)
 // and dedicated visual-only Laser Pointer pad (presentation mode)
 
-import { isModalVisible, safeStorageGet, safeStorageSet, syncPreviewSurfaceBar } from "./dom_utils.js";
+import { el, isModalVisible, safeStorageGet, safeStorageSet, syncPreviewSurfaceBar } from "./dom_utils.js";
+import { t } from "./i18n.js";
+import { createZoomMinimap } from "./minimap.js";
 
 const SCROLL_PREF_KEY = "slider_scroll_mode";
 const SPEED_PREF_KEY = "slider_pointer_speed";
 const MOUSE_BTNS_PREF_KEY = "slider_mouse_btns_visible";
 const COMBINED_PREF_KEY = "slider_remote_combined";
+const POINTER_MODE_PREF_KEY = "slider_pointer_input_mode";
 const SNAIL_PREF_KEY = "slider_pointer_snail";
 const PALM_PREF_KEY = "slider_pointer_palm";
+const DIRECT_DOUBLE_TAP_MS = 280;
+const DIRECT_HOLD_DRAG_MS = 220;
+const DIRECT_MOVE_DRAG_PX = 10;
 const MAX_HTTP_IN_FLIGHT = 3;
 const HTTP_PUMP_INTERVAL_MS = 20;
 const DOUBLE_TAP_WINDOW_MS = 280;
@@ -111,18 +117,24 @@ export function createPointerController({
   const settingsCombinedBtn = document.getElementById("settings-combined-btn");
   const settingsSnailBtn = document.getElementById("settings-snail-btn");
   const settingsPalmBtn = document.getElementById("settings-palm-btn");
+  const pointerModeTrackpadBtn = document.getElementById("pointer-mode-trackpad-btn");
+  const pointerModeDirectBtn = document.getElementById("pointer-mode-direct-btn");
+  const kbdModsEl = document.getElementById("kbd-mods");
+  const kbdShortcutsEl = document.getElementById("kbd-shortcuts");
 
   let pointerMode = false;
   let isHostClient = false;
   let scrollMode = "natural";
   let currentSpeed = 1.5;
-  let mouseBtnsVisible = true;
+  let mouseBtnsVisible = false;
   let combinedMode = true;
+  let pointerInputMode = "trackpad";
   let snailMode = false;
   let palmRejection = true;
   let inspectScale = 1.0;
   let inspectTx = 0;
   let inspectTy = 0;
+  const activeModifiers = new Set();
   let dragLocked = false;
   let tapDragging = false;
   let mouseDownSent = false;
@@ -164,11 +176,14 @@ export function createPointerController({
     if (mouseButtonsRow) {
       mouseButtonsRow.hidden = !mouseBtnsVisible;
     }
+    if (typeof document !== "undefined" && document.body) {
+      document.body.classList.toggle("is-mouse-btns-hidden", !mouseBtnsVisible);
+    }
     if (mouseBtnsToggleBtn) {
       mouseBtnsToggleBtn.classList.toggle("primary", mouseBtnsVisible);
       mouseBtnsToggleBtn.classList.toggle("active", mouseBtnsVisible);
       mouseBtnsToggleBtn.setAttribute("aria-pressed", String(mouseBtnsVisible));
-      mouseBtnsToggleBtn.textContent = mouseBtnsVisible ? "Visible" : "Hidden";
+      mouseBtnsToggleBtn.textContent = mouseBtnsVisible ? t("visible", "Visible") : t("hidden", "Hidden");
     }
     if (persist) {
       safeStorageSet(
@@ -177,6 +192,84 @@ export function createPointerController({
         mouseBtnsVisible ? "1" : "0"
       );
     }
+  }
+
+  function setPointerInputMode(mode, { persist = true } = {}) {
+    pointerInputMode = mode === "direct" ? "direct" : "trackpad";
+    if (pointerModeTrackpadBtn) {
+      const act = pointerInputMode === "trackpad";
+      pointerModeTrackpadBtn.classList.toggle("active", act);
+      pointerModeTrackpadBtn.setAttribute("aria-pressed", String(act));
+    }
+    if (pointerModeDirectBtn) {
+      const act = pointerInputMode === "direct";
+      pointerModeDirectBtn.classList.toggle("active", act);
+      pointerModeDirectBtn.setAttribute("aria-pressed", String(act));
+    }
+    if (persist) {
+      safeStorageSet(
+        typeof localStorage !== "undefined" ? localStorage : null,
+        POINTER_MODE_PREF_KEY,
+        pointerInputMode
+      );
+    }
+  }
+
+  const previewMinimap = createZoomMinimap({
+    containerEl: previewCard,
+    getSourceNodes: () =>
+      previewCard
+        ? [previewCard.querySelector("#preview-canvas"), previewCard.querySelector("#preview-img")].filter(Boolean)
+        : [],
+    originMode: "center",
+    onPanTo: (tx, ty) => {
+      inspectTx = tx;
+      inspectTy = ty;
+      applyInspectTransform();
+    },
+  });
+
+  function clientPointToPreviewNorm(clientX, clientY) {
+    if (!previewCard || typeof previewCard.getBoundingClientRect !== "function") {
+      return null;
+    }
+    const cardRect = previewCard.getBoundingClientRect();
+    if (!cardRect || cardRect.width <= 0 || cardRect.height <= 0) {
+      return null;
+    }
+    // Inverse center-origin CSS transform: translate3d(inspectTx, inspectTy, 0) scale(inspectScale)
+    const cx = cardRect.left + cardRect.width / 2;
+    const cy = cardRect.top + cardRect.height / 2;
+    const unscaledX = (clientX - cx - inspectTx) / Math.max(1, inspectScale) + cardRect.width / 2;
+    const unscaledY = (clientY - cy - inspectTy) / Math.max(1, inspectScale) + cardRect.height / 2;
+
+    // Account for object-fit: contain letterboxing on #preview-canvas or #preview-img
+    const media = [
+      previewCard.querySelector("#preview-canvas"),
+      previewCard.querySelector("#preview-img"),
+    ].find((n) => n && !n.hidden && ((n.naturalWidth || n.width || 0) > 0));
+    const mw = media ? media.naturalWidth || media.width || cardRect.width : cardRect.width;
+    const mh = media ? media.naturalHeight || media.height || cardRect.height : cardRect.height;
+    let drawW = cardRect.width;
+    let drawH = cardRect.height;
+    let offX = 0;
+    let offY = 0;
+    if (mw > 0 && mh > 0) {
+      const cardRatio = cardRect.width / cardRect.height;
+      const mediaRatio = mw / mh;
+      if (mediaRatio > cardRatio) {
+        drawW = cardRect.width;
+        drawH = cardRect.width / mediaRatio;
+        offY = (cardRect.height - drawH) / 2;
+      } else {
+        drawH = cardRect.height;
+        drawW = cardRect.height * mediaRatio;
+        offX = (cardRect.width - drawW) / 2;
+      }
+    }
+    const nx = Math.min(1, Math.max(0, (unscaledX - offX) / Math.max(1, drawW)));
+    const ny = Math.min(1, Math.max(0, (unscaledY - offY) / Math.max(1, drawH)));
+    return { x: Number(nx.toFixed(5)), y: Number(ny.toFixed(5)) };
   }
 
   function effectiveSpeed() {
@@ -219,6 +312,17 @@ export function createPointerController({
       previewZoomResetBtn.hidden = !zoomed;
       previewZoomResetBtn.textContent = `${Math.round(inspectScale * 100)}% · Reset`;
     }
+    const cardRect =
+      typeof previewCard.getBoundingClientRect === "function"
+        ? previewCard.getBoundingClientRect()
+        : { width: 360, height: 220 };
+    previewMinimap.update({
+      scale: inspectScale,
+      tx: inspectTx,
+      ty: inspectTy,
+      containerW: cardRect.width || 360,
+      containerH: cardRect.height || 220,
+    });
     syncPreviewSurfaceBar();
   }
 
@@ -237,7 +341,7 @@ export function createPointerController({
     if (settingsCombinedBtn) {
       settingsCombinedBtn.classList.toggle("primary", combinedMode);
       settingsCombinedBtn.setAttribute("aria-pressed", String(combinedMode));
-      settingsCombinedBtn.textContent = combinedMode ? "On" : "Off";
+      settingsCombinedBtn.textContent = combinedMode ? t("on", "On") : t("off", "Off");
     }
     if (persist) {
       safeStorageSet(
@@ -253,7 +357,7 @@ export function createPointerController({
     if (settingsSnailBtn) {
       settingsSnailBtn.classList.toggle("primary", snailMode);
       settingsSnailBtn.setAttribute("aria-pressed", String(snailMode));
-      settingsSnailBtn.textContent = snailMode ? "On (0.35x)" : "Off";
+      settingsSnailBtn.textContent = snailMode ? `${t("on", "On")} (0.35x)` : t("off", "Off");
     }
     if (persist) {
       safeStorageSet(
@@ -269,7 +373,7 @@ export function createPointerController({
     if (settingsPalmBtn) {
       settingsPalmBtn.classList.toggle("primary", palmRejection);
       settingsPalmBtn.setAttribute("aria-pressed", String(palmRejection));
-      settingsPalmBtn.textContent = palmRejection ? "On" : "Off";
+      settingsPalmBtn.textContent = palmRejection ? t("on", "On") : t("off", "Off");
     }
     if (persist) {
       safeStorageSet(
@@ -313,6 +417,21 @@ export function createPointerController({
       }
       if (postFastMouse) {
         await postFastMouse("pinch", { phase, scale, fast: true });
+        return;
+      }
+    }
+    if (endpoint === "move_abs") {
+      if (sendWs({ t: "ma", x: payload.x, y: payload.y })) {
+        return;
+      }
+      if (postFastMouse) {
+        await postFastMouse("move_abs", { x: payload.x, y: payload.y, fast: true });
+        return;
+      }
+    }
+    if (endpoint === "tap_click") {
+      if (sendWs({ t: "tc", x: payload.x, y: payload.y, button: payload.button || "left" })) {
+        setStatus("connected");
         return;
       }
     }
@@ -729,7 +848,7 @@ export function createPointerController({
           applyInspectTransform();
           return;
         }
-        if (twoFingerMode === "scroll" && inspectScale > 1.01) {
+        if (twoFingerMode === "scroll" && inspectScale > 1.01 && pointerInputMode !== "direct") {
           inspectTx += panDx;
           inspectTy += panDy;
           applyInspectTransform();
@@ -756,16 +875,53 @@ export function createPointerController({
         return;
       }
       let mouseActive = false;
+      let mouseDownSent = false;
       let mouseMoved = 0;
       let prevMx = 0;
       let prevMy = 0;
       let mouseDragged = false;
+      let lastDesktopHoverAt = 0;
+
+      const isVmDirectDesktop = () =>
+        Boolean(isPreviewOverlay && pointerMode && !isTouchDevice() && !isHostClient);
 
       surfaceEl.addEventListener("mousedown", (e) => {
         if (!canUseTouchPointer() || isTouchDevice()) {
           return;
         }
         if (isPreviewOverlay && (!pointerMode || (e.target && e.target.closest && e.target.closest("button")))) {
+          return;
+        }
+        if (isVmDirectDesktop()) {
+          const norm = clientPointToPreviewNorm(e.clientX, e.clientY);
+          if (e.button === 2) {
+            e.preventDefault();
+            if (norm) postMouse("tap_click", { x: norm.x, y: norm.y, button: "right" });
+            else postMouse("click", { button: "right" });
+            return;
+          }
+          if (e.button === 1) {
+            e.preventDefault();
+            if (norm) postMouse("tap_click", { x: norm.x, y: norm.y, button: "middle" });
+            else postMouse("click", { button: "middle" });
+            return;
+          }
+          if (e.button !== 0) {
+            return;
+          }
+          e.preventDefault();
+          if (onTouchEnsureWs) {
+            onTouchEnsureWs();
+          }
+          if (norm) {
+            postMouse("move_abs", norm);
+          }
+          mouseActive = true;
+          mouseDownSent = false;
+          mouseMoved = 0;
+          mouseDragged = false;
+          prevMx = e.clientX;
+          prevMy = e.clientY;
           return;
         }
         if (e.button === 2) {
@@ -786,6 +942,7 @@ export function createPointerController({
           onTouchEnsureWs();
         }
         mouseActive = true;
+        mouseDownSent = false;
         mouseMoved = 0;
         mouseDragged = false;
         prevMx = e.clientX;
@@ -793,6 +950,33 @@ export function createPointerController({
       });
 
       surfaceEl.addEventListener("mousemove", (e) => {
+        if (isVmDirectDesktop()) {
+          const norm = clientPointToPreviewNorm(e.clientX, e.clientY);
+          const now = performance.now();
+          if (mouseActive) {
+            const dx = e.clientX - prevMx;
+            const dy = e.clientY - prevMy;
+            prevMx = e.clientX;
+            prevMy = e.clientY;
+            mouseMoved += Math.hypot(dx, dy);
+            if (!mouseDownSent && mouseMoved >= 4) {
+              mouseDownSent = true;
+              mouseDragged = true;
+              postMouse("down", { button: "left" });
+            }
+            if (norm && now - lastDesktopHoverAt >= 18) {
+              lastDesktopHoverAt = now;
+              postMouse("move_abs", norm);
+            }
+            return;
+          }
+          // VM-style hover: direct cursor sync over preview without needing to hold click
+          if (norm && now - lastDesktopHoverAt >= 24) {
+            lastDesktopHoverAt = now;
+            postMouse("move_abs", norm);
+          }
+          return;
+        }
         if (!mouseActive) {
           return;
         }
@@ -810,11 +994,22 @@ export function createPointerController({
         scheduleFlush();
       });
 
-      const endDesktopMouse = () => {
+      const endDesktopMouse = (e) => {
         if (!mouseActive) {
           return;
         }
         mouseActive = false;
+        if (isVmDirectDesktop()) {
+          if (mouseDownSent) {
+            mouseDownSent = false;
+            postMouse("up", { button: "left" });
+          } else if (!mouseDragged && mouseMoved < 6) {
+            const norm = e ? clientPointToPreviewNorm(e.clientX, e.clientY) : null;
+            if (norm) postMouse("tap_click", { x: norm.x, y: norm.y, button: "left" });
+            else postMouse("click", { button: "left" });
+          }
+          return;
+        }
         flushDeltas();
         if (!mouseDragged && mouseMoved < 6) {
           postMouse("click", { button: "left" });
@@ -862,6 +1057,17 @@ export function createPointerController({
       let palmRejected = false;
       let deadzonePassed = false;
       let ignoredButtonTouch = false;
+      let directSecondTap = false;
+      let directHoldTimer = null;
+      let directStartNorm = null;
+
+      const clearDirectHoldTimer = () => {
+        if (directHoldTimer !== null) {
+          clearTimeout(directHoldTimer);
+          directHoldTimer = null;
+        }
+      };
+
       surfaceEl.addEventListener(
         "touchstart",
         (e) => {
@@ -872,7 +1078,7 @@ export function createPointerController({
             isPreviewOverlay &&
             e.target &&
             typeof e.target.closest === "function" &&
-            e.target.closest("button")
+            (e.target.closest("button") || e.target.closest(".zoom-minimap"))
           ) {
             ignoredButtonTouch = true;
             return;
@@ -892,6 +1098,9 @@ export function createPointerController({
           }
           palmRejected = false;
           deadzonePassed = false;
+          clearDirectHoldTimer();
+          directSecondTap = false;
+          directStartNorm = null;
           activeFingers = e.touches.length;
           maxFingers = Math.max(maxFingers, activeFingers);
           if (activeFingers === 1) {
@@ -901,7 +1110,32 @@ export function createPointerController({
             movedTotal = 0;
             suppressMoveAfterTwoFinger = false;
             resetTwoFingerState();
-            if (!dragLocked && isDoubleTapCandidate(lastSingleTap, t0.clientX, t0.clientY, now)) {
+            const useDirect = isPreviewOverlay && pointerInputMode === "direct";
+            if (useDirect) {
+              directStartNorm = clientPointToPreviewNorm(t0.clientX, t0.clientY);
+              if (
+                !dragLocked &&
+                lastSingleTap.at &&
+                now - lastSingleTap.at <= DIRECT_DOUBLE_TAP_MS &&
+                Math.hypot(t0.clientX - lastSingleTap.x, t0.clientY - lastSingleTap.y) <=
+                  DOUBLE_TAP_MAX_DIST_PX
+              ) {
+                directSecondTap = true;
+                lastSingleTap = { at: 0, x: 0, y: 0 };
+                directHoldTimer = setTimeout(() => {
+                  directHoldTimer = null;
+                  if (directSecondTap && !tapDragging && activeFingers === 1 && directStartNorm) {
+                    directSecondTap = false;
+                    tapDragging = true;
+                    haptic();
+                    postMouse("move_abs", directStartNorm);
+                    ensureButtonHeld();
+                    syncDragVisuals();
+                  }
+                }, DIRECT_HOLD_DRAG_MS);
+              }
+              tapDragArmed = false;
+            } else if (!dragLocked && isDoubleTapCandidate(lastSingleTap, t0.clientX, t0.clientY, now)) {
               tapDragArmed = true;
               lastSingleTap = { at: 0, x: 0, y: 0 };
             } else {
@@ -909,6 +1143,8 @@ export function createPointerController({
             }
           } else if (activeFingers >= 2) {
             tapDragArmed = false;
+            directSecondTap = false;
+            clearDirectHoldTimer();
             suppressMoveAfterTwoFinger = true;
             if (tapDragging) {
               releaseDragState({ releaseLock: false });
@@ -939,6 +1175,7 @@ export function createPointerController({
             return;
           }
           if (e.touches.length >= 2) {
+            clearDirectHoldTimer();
             handleTwoFingerMove(e.touches, { localViewportZoom: isPreviewOverlay });
             return;
           }
@@ -948,16 +1185,16 @@ export function createPointerController({
           if (suppressMoveAfterTwoFinger) {
             return;
           }
-          const t =
+          const t0 =
             Array.from(e.touches).find((item) => item.identifier === primaryTouchId) || e.touches[0];
-          if (t.identifier !== primaryTouchId) {
-            primaryTouchId = t.identifier;
-            lastX = t.clientX;
-            lastY = t.clientY;
+          if (t0.identifier !== primaryTouchId) {
+            primaryTouchId = t0.identifier;
+            lastX = t0.clientX;
+            lastY = t0.clientY;
             return;
           }
-          const curX = t.clientX;
-          const curY = t.clientY;
+          const curX = t0.clientX;
+          const curY = t0.clientY;
           const rawDx = curX - lastX;
           const rawDy = curY - lastY;
           lastX = curX;
@@ -968,6 +1205,35 @@ export function createPointerController({
               return;
             }
             deadzonePassed = true;
+          }
+
+          const useDirect = isPreviewOverlay && pointerInputMode === "direct";
+          if (useDirect) {
+            if (directSecondTap && !tapDragging && movedTotal >= DIRECT_MOVE_DRAG_PX) {
+              clearDirectHoldTimer();
+              directSecondTap = false;
+              tapDragging = true;
+              haptic();
+              if (directStartNorm) {
+                postMouse("move_abs", directStartNorm);
+              }
+              ensureButtonHeld();
+              syncDragVisuals();
+            }
+            if (tapDragging || dragLocked) {
+              const norm = clientPointToPreviewNorm(curX, curY);
+              if (norm) {
+                postMouse("move_abs", norm);
+              }
+              return;
+            }
+            if (inspectScale > 1.02) {
+              inspectTx += rawDx;
+              inspectTy += rawDy;
+              applyInspectTransform();
+              return;
+            }
+            return;
           }
 
           if (tapDragArmed && !tapDragging && movedTotal >= 5) {
@@ -1005,21 +1271,40 @@ export function createPointerController({
             return;
           }
           e.preventDefault();
+          clearDirectHoldTimer();
           flushDeltas();
           if (e.touches.length === 0) {
             const elapsed = Date.now() - startTime;
+            const useDirect = isPreviewOverlay && pointerInputMode === "direct";
             if (tapDragging) {
               releaseDragState({ releaseLock: false });
+              lastSingleTap = { at: 0, x: 0, y: 0 };
+            } else if (useDirect && directSecondTap && elapsed < DIRECT_HOLD_DRAG_MS && movedTotal < DIRECT_MOVE_DRAG_PX) {
+              // Quick double-tap in Direct Touch mode -> Right-click at tapped coordinate
+              haptic();
+              const norm = directStartNorm || clientPointToPreviewNorm(lastX, lastY);
+              if (norm) {
+                postMouse("tap_click", { x: norm.x, y: norm.y, button: "right" });
+              } else {
+                postMouse("click", { button: "right" });
+              }
               lastSingleTap = { at: 0, x: 0, y: 0 };
             } else if (elapsed < 260 && movedTotal < 12) {
               haptic();
               const isRight = maxFingers >= 2;
               if (dragLocked && !isRight) {
                 releaseDragState({ releaseLock: true });
+              } else if (useDirect) {
+                const norm = directStartNorm || clientPointToPreviewNorm(lastX, lastY);
+                if (norm) {
+                  postMouse("tap_click", { x: norm.x, y: norm.y, button: isRight ? "right" : "left" });
+                } else {
+                  postMouse("click", { button: isRight ? "right" : "left" });
+                }
               } else {
                 postMouse("click", { button: isRight ? "right" : "left" });
               }
-              if (!isRight && !tapDragArmed) {
+              if (!isRight && !tapDragArmed && !directSecondTap) {
                 lastSingleTap = { at: Date.now(), x: lastX, y: lastY };
               } else {
                 lastSingleTap = { at: 0, x: 0, y: 0 };
@@ -1028,6 +1313,8 @@ export function createPointerController({
               lastSingleTap = { at: 0, x: 0, y: 0 };
             }
             tapDragArmed = false;
+            directSecondTap = false;
+            directStartNorm = null;
             suppressMoveAfterTwoFinger = false;
             resetTwoFingerState();
             activeFingers = 0;
@@ -1136,12 +1423,24 @@ export function createPointerController({
     if (settingsCombinedBtn) {
       settingsCombinedBtn.addEventListener("click", () => setCombinedMode(!combinedMode));
     }
+    if (pointerModeTrackpadBtn) {
+      pointerModeTrackpadBtn.addEventListener("click", () => setPointerInputMode("trackpad"));
+    }
+    if (pointerModeDirectBtn) {
+      pointerModeDirectBtn.addEventListener("click", () => setPointerInputMode("direct"));
+    }
     if (settingsSnailBtn) {
       settingsSnailBtn.addEventListener("click", () => setSnailMode(!snailMode));
     }
     if (settingsPalmBtn) {
       settingsPalmBtn.addEventListener("click", () => setPalmRejection(!palmRejection));
     }
+    window.addEventListener("slider:localechange", () => {
+      setMouseButtonsVisible(mouseBtnsVisible, { persist: false });
+      setCombinedMode(combinedMode, { persist: false });
+      setSnailMode(snailMode, { persist: false });
+      setPalmRejection(palmRejection, { persist: false });
+    });
     window.addEventListener("blur", resetTouchState);
 
     if (laserModal) {
@@ -1277,9 +1576,30 @@ export function createPointerController({
         .catch(() => {});
     }
 
+    function syncModifierUi() {
+      if (!kbdModsEl) {
+        return;
+      }
+      kbdModsEl.querySelectorAll("[data-kbd-mod]").forEach((btn) => {
+        const mod = btn.getAttribute("data-kbd-mod");
+        const active = Boolean(mod && activeModifiers.has(mod));
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-pressed", String(active));
+      });
+    }
+
+    function clearModifiers() {
+      if (activeModifiers.size > 0) {
+        activeModifiers.clear();
+        syncModifierUi();
+      }
+    }
+
     function sendKeyCombo(keys) {
       haptic();
-      postKeyboard("key", { keys });
+      const merged = [...activeModifiers, ...keys.filter((k) => !activeModifiers.has(k))];
+      postKeyboard("key", { keys: merged });
+      clearModifiers();
     }
 
     function flushKbdDiff() {
@@ -1296,6 +1616,14 @@ export function createPointerController({
       }
       const deleted = prevChars.length - p;
       const added = nextChars.slice(p).join("");
+      if (activeModifiers.size > 0 && added) {
+        const keyChar = Array.from(added)[0];
+        const keyName = keyChar === " " ? "space" : keyChar.toLowerCase();
+        sendKeyCombo([keyName]);
+        kbdInput.value = prevChars.slice(0, p).join("");
+        lastKbdVal = kbdInput.value;
+        return;
+      }
       lastKbdVal = nextVal;
       for (let i = 0; i < deleted; i += 1) {
         postKeyboard("key", { keys: ["backspace"] });
@@ -1311,11 +1639,15 @@ export function createPointerController({
 
     function setKeyboardOpen(open) {
       kbdDrawer.hidden = !open;
+      if (pointerPanel && pointerPanel.classList) {
+        pointerPanel.classList.toggle("has-kbd-open", open);
+      }
       kbdToggleBtn.classList.toggle("active", open);
       kbdToggleBtn.setAttribute("aria-pressed", String(open));
       if (open) {
         kbdInput.focus();
       } else {
+        clearModifiers();
         kbdInput.blur();
       }
     }
@@ -1385,15 +1717,75 @@ export function createPointerController({
       }
     });
 
-    kbdDrawer.querySelectorAll("[data-kbd-keys]").forEach((chip) => {
-      chip.addEventListener("click", () => {
+    if (kbdModsEl) {
+      kbdModsEl.addEventListener("click", (e) => {
+        const btn = e.target && e.target.closest ? e.target.closest("[data-kbd-mod]") : null;
+        if (!btn) {
+          return;
+        }
+        const mod = btn.getAttribute("data-kbd-mod");
+        if (!mod) {
+          return;
+        }
+        haptic();
+        if (activeModifiers.has(mod)) {
+          activeModifiers.delete(mod);
+        } else {
+          activeModifiers.add(mod);
+        }
+        syncModifierUi();
+        if (kbdInput) {
+          kbdInput.focus();
+        }
+      });
+    }
+
+    if (kbdShortcutsEl) {
+      kbdShortcutsEl.addEventListener("click", (e) => {
+        const chip = e.target && e.target.closest ? e.target.closest("[data-kbd-keys]") : null;
+        if (!chip) {
+          return;
+        }
         const raw = chip.getAttribute("data-kbd-keys") || "";
         const keys = raw.split(",").filter(Boolean);
         if (keys.length > 0) {
           sendKeyCombo(keys);
         }
       });
-    });
+    } else {
+      kbdDrawer.querySelectorAll("[data-kbd-keys]").forEach((chip) => {
+        chip.addEventListener("click", () => {
+          const raw = chip.getAttribute("data-kbd-keys") || "";
+          const keys = raw.split(",").filter(Boolean);
+          if (keys.length > 0) {
+            sendKeyCombo(keys);
+          }
+        });
+      });
+    }
+  }
+
+  function renderKeyboardShortcuts(shortcuts) {
+    if (!kbdShortcutsEl || !Array.isArray(shortcuts) || shortcuts.length === 0) {
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const item of shortcuts) {
+      if (!item || !item.label || !Array.isArray(item.keys) || item.keys.length === 0) {
+        continue;
+      }
+      frag.appendChild(
+        el("button", {
+          type: "button",
+          className: "kbd-chip",
+          text: String(item.label),
+          dataset: { kbdKeys: item.keys.join(",") },
+        })
+      );
+    }
+    if (frag.childNodes.length > 0) {
+      kbdShortcutsEl.replaceChildren(frag);
+    }
   }
 
   setupPointerAndKeyboard();
@@ -1408,14 +1800,23 @@ export function createPointerController({
       const savedSpeed = safeStorageGet(store, SPEED_PREF_KEY);
       const savedBtns = safeStorageGet(store, MOUSE_BTNS_PREF_KEY);
       const savedCombined = safeStorageGet(store, COMBINED_PREF_KEY);
+      const savedPointerMode = safeStorageGet(store, POINTER_MODE_PREF_KEY);
       const savedSnail = safeStorageGet(store, SNAIL_PREF_KEY);
       const savedPalm = safeStorageGet(store, PALM_PREF_KEY);
+      const defaultDirect =
+        isTouchDevice() && typeof window !== "undefined" && (window.innerWidth || 0) >= 700;
       setScrollMode(savedScroll || config.scroll_mode || "natural", { persist: false });
       setPointerSpeed(savedSpeed || "1.5", { persist: false });
-      setMouseButtonsVisible(savedBtns !== "0", { persist: false });
+      setMouseButtonsVisible(savedBtns === "1", { persist: false });
       setCombinedMode(savedCombined !== "0", { persist: false });
+      setPointerInputMode(savedPointerMode || (defaultDirect ? "direct" : "trackpad"), {
+        persist: false,
+      });
       setSnailMode(savedSnail === "1", { persist: false });
       setPalmRejection(savedPalm !== "0", { persist: false });
+      if (Array.isArray(config.keyboard_shortcuts)) {
+        renderKeyboardShortcuts(config.keyboard_shortcuts);
+      }
       if (!canShowTouchpad) {
         resetPreviewZoom();
       } else {

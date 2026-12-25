@@ -238,6 +238,61 @@ body.is-combined-remote .preview-canvas {
   border-color: #334155;
 }
 
+.stage-ink-overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 6;
+}
+
+.stage-drawer-pill,
+.annotate-drawer-pill {
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  border-radius: 999px;
+  padding: 3px 10px;
+  white-space: nowrap;
+}
+
+.stage-drawer-pill {
+  position: absolute;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 14;
+  pointer-events: none;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.32);
+}
+
+.annotate-mod-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 12px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+}
+
+.annotate-mod-drawers,
+.annotate-mod-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.annotate-mod-selected {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--text);
+  margin-right: 4px;
+}
+
 .preview-card.is-blacked .preview-img,
 .preview-card.is-blacked .preview-canvas,
 .preview-card.is-blacked .preview-empty,
@@ -557,7 +612,7 @@ body.is-combined-remote .preview-canvas {
   max-width: 100%;
   max-height: 100%;
   aspect-ratio: 16 / 9;
-  background: #0b0e14;
+  background: var(--annotate-canvas-bg, #0b0e14);
   border-radius: 10px;
   overflow: hidden;
   border: 1px solid var(--border);

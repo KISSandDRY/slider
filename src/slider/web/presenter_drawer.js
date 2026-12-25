@@ -8,6 +8,7 @@ import {
   safeStorageSet,
   syncRovingTabindex,
 } from "./dom_utils.js";
+import { t } from "./i18n.js";
 
 const NOTES_FONT_KEY = "slider_notes_font_rem";
 const NOTES_OLED_KEY = "slider_notes_oled";
@@ -91,6 +92,7 @@ export function createPresenterDrawerController({
       document.documentElement.style.setProperty("--notes-font-size", `${notesFontRem}rem`);
     }
     if (typeof document !== "undefined" && document.body) {
+      document.body.classList.toggle("is-oled", notesOled);
       document.body.classList.toggle("is-notes-oled", notesOled);
     }
     ["notes-oled-btn", "stage-notes-oled-btn", "settings-notes-oled"].forEach((id) => {
@@ -98,6 +100,9 @@ export function createPresenterDrawerController({
       if (btn) {
         btn.classList.toggle("primary", notesOled);
         btn.setAttribute("aria-pressed", String(notesOled));
+        if (id === "settings-notes-oled") {
+          btn.textContent = notesOled ? t("on", "On") : t("off", "Off");
+        }
       }
     });
     if (persist) {
@@ -578,6 +583,12 @@ export function createPresenterDrawerController({
   if (jumpModeSelect) {
     jumpModeSelect.addEventListener("change", () => {
       onUpdateSlideSettings({ jump_mode: jumpModeSelect.value });
+    });
+  }
+
+  if (typeof window !== "undefined") {
+    window.addEventListener("slider:localechange", () => {
+      applyNotesReadability({ persist: false });
     });
   }
 

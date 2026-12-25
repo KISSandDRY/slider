@@ -131,6 +131,7 @@ export function createStageUiController({
     }
   }
   syncThemeButtons(savedTheme);
+
   if (langSelect) {
     langSelect.value = getLocale();
     langDropdown.sync();
@@ -575,25 +576,79 @@ export function createStageUiController({
     }
   }
 
+  let connTestCooldownUntil = 0;
+  let connTestCooldownTimer = null;
+
+  function startConnTestCooldown(seconds = 5) {
+    const secs = Math.max(2, Math.ceil(Number(seconds) || 5));
+    connTestCooldownUntil = Date.now() + secs * 1000;
+    if (connTestCooldownTimer) {
+      clearInterval(connTestCooldownTimer);
+    }
+    const tick = () => {
+      if (!testConnBtn) return;
+      const rem = Math.ceil((connTestCooldownUntil - Date.now()) / 1000);
+      if (rem <= 0) {
+        clearInterval(connTestCooldownTimer);
+        connTestCooldownTimer = null;
+        testConnBtn.disabled = false;
+        testConnBtn.textContent = t("test_connection", "Test Connection");
+      } else {
+        testConnBtn.disabled = true;
+        testConnBtn.textContent = `${t("test_connection", "Test Connection")} (${rem}s)`;
+      }
+    };
+    tick();
+    connTestCooldownTimer = setInterval(tick, 500);
+  }
+
   async function runConnectionTest() {
     if (!testConnBtn) return;
+    if (Date.now() < connTestCooldownUntil) {
+      return;
+    }
     testConnBtn.disabled = true;
+    testConnBtn.textContent = "Testing…";
     if (testConnResultEl) {
       testConnResultEl.hidden = false;
-      testConnResultEl.textContent = "Testing LAN latency & throughput…";
+      testConnResultEl.textContent = "Running 4× LAN latency & throughput probes…";
     }
+    let cooldownS = 5;
     try {
       const rtts = [];
-      for (let i = 0; i < 3; i += 1) {
+      let protoVer = 2;
+      let okCount = 0;
+      const totalProbes = 4;
+      for (let i = 0; i < totalProbes; i += 1) {
         const t0 = performance.now();
         const r = await fetch(`${basePath}/api/ping`, { cache: "no-store" });
+        if (r.status === 429) {
+          const errData = await r.json().catch(() => ({}));
+          cooldownS = Number(errData.retry_after_s) || 5;
+          throw new Error(errData.error || `Rate limited — retry in ${cooldownS}s`);
+        }
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        await r.json();
+        const pData = await r.json().catch(() => ({}));
+        if (pData && pData.protocol_version) {
+          protoVer = pData.protocol_version;
+        }
         rtts.push(performance.now() - t0);
+        okCount += 1;
       }
+      const minMs = Math.round(Math.min(...rtts));
+      const maxMs = Math.round(Math.max(...rtts));
       const avgMs = Math.round(rtts.reduce((a, b) => a + b, 0) / rtts.length);
+      const diffs = rtts.slice(1).map((v, idx) => Math.abs(v - rtts[idx]));
+      const jitterMs = diffs.length
+        ? Math.round(diffs.reduce((a, b) => a + b, 0) / diffs.length)
+        : 0;
       const tBw = performance.now();
-      const bwResp = await fetch(`${basePath}/api/ping?bytes=16384`, { cache: "no-store" });
+      const bwResp = await fetch(`${basePath}/api/ping?bytes=24576`, { cache: "no-store" });
+      if (bwResp.status === 429) {
+        const errData = await bwResp.json().catch(() => ({}));
+        cooldownS = Number(errData.retry_after_s) || 5;
+        throw new Error(errData.error || `Rate limited — retry in ${cooldownS}s`);
+      }
       const bwText = await bwResp.text();
       const bwSec = Math.max(0.001, (performance.now() - tBw) / 1000);
       const mbps = (((bwText.length * 8) / bwSec) / 1_000_000).toFixed(1);
@@ -607,16 +662,25 @@ export function createStageUiController({
       if (telemetryPreEl && telData.telemetry) {
         telemetryPreEl.textContent = JSON.stringify(telData.telemetry, null, 2);
       }
-      const verdict = avgMs <= 60 ? "Excellent" : avgMs <= 180 ? "Good" : "High latency";
+      const verdict =
+        avgMs <= 40 && jitterMs <= 15
+          ? "Excellent"
+          : avgMs <= 120
+            ? "Good"
+            : avgMs <= 250
+              ? "Fair"
+              : "Degraded";
       if (testConnResultEl) {
-        testConnResultEl.textContent = `${verdict} • Avg RTT: ${avgMs}ms • ~${mbps} Mbps • Transport: ${lastTransport.toUpperCase()}`;
+        testConnResultEl.textContent =
+          `${verdict} · RTT ${avgMs}ms (min ${minMs} / max ${maxMs}, ±${jitterMs}ms jitter) · ` +
+          `~${mbps} Mbps · Probes ${okCount}/${totalProbes} · ${lastTransport.toUpperCase()} (v${protoVer})`;
       }
     } catch (err) {
       if (testConnResultEl) {
         testConnResultEl.textContent = `Test failed: ${(err && err.message) || "Server unreachable"}`;
       }
     } finally {
-      testConnBtn.disabled = false;
+      startConnTestCooldown(cooldownS);
     }
   }
 

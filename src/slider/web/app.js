@@ -2,13 +2,13 @@ import { createAdminController } from "./admin.js";
 import {
   attachSheetSwipeToClose,
   copyTextWithFallback,
-  enhanceSelectDropdown,
   getFocusableElements,
   initSegmentedIndicators,
   isModalVisible,
   syncPreviewSurfaceBar,
 } from "./dom_utils.js";
 import { createFullscreenController } from "./fullscreen.js";
+import { t } from "./i18n.js";
 import { createPresenterController } from "./presenter.js";
 import { createAnnotateController } from "./presenter_annotate.js";
 import { createQaRehearsalController } from "./presenter_qa_rehearsal.js";
@@ -34,9 +34,6 @@ const toastEl = document.getElementById("toast");
 const slidesModal = document.getElementById("slides-modal");
 const settingsBtnEl = document.getElementById("settings-btn");
 const settingsModalEl = document.getElementById("settings-modal");
-const settingsMonitorRow = document.getElementById("settings-monitor-row");
-const settingsMonitorSelect = document.getElementById("settings-monitor-select");
-const settingsMonitorDropdown = enhanceSelectDropdown(settingsMonitorSelect);
 const settingsClipboardGroup = document.getElementById("settings-clipboard-group");
 const settingsClipboardInput = document.getElementById("settings-clipboard-input");
 const settingsClipboardSend = document.getElementById("settings-clipboard-send");
@@ -130,10 +127,10 @@ function setBlackScreenState(active) {
   blankBtnEl.setAttribute("aria-pressed", String(isBlackScreen));
   if (isBlackScreen) {
     if (iconEl) iconEl.textContent = "☀";
-    if (labelEl) labelEl.textContent = "Unblack";
+    if (labelEl) labelEl.textContent = t("unblack", "Unblack");
   } else {
     if (iconEl) iconEl.textContent = "■";
-    if (labelEl) labelEl.textContent = "Black";
+    if (labelEl) labelEl.textContent = t("black_screen", "Black");
     blankBtnEl.style.backgroundColor = blankBaseColor;
   }
   syncBlankAvailability();
@@ -271,7 +268,73 @@ let lastSwipeAt = 0;
 const modalTriggers = new WeakMap();
 const modalCloseTimers = new WeakMap();
 
-function setStatus(state) {
+function describeAccessError(code, fallback) {
+  switch (code) {
+    case "pin_required":
+      return "Room PIN required — enter the Join PIN to unlock.";
+    case "single_client_locked":
+      return "Room is in Single-Client mode and locked to another device.";
+    case "token_expired":
+      return "Session link expired (token rotated). Scan the new QR code on the host.";
+    case "client_banned":
+      return "This device has been banned by the session admin.";
+    case "admin_already_claimed":
+      return "Admin QR was already claimed by another device. Use a Presenter, Moderator, or Viewer link.";
+    case "join_rejected":
+      return "Host is currently rejecting new connections.";
+    default:
+      return fallback || "Server unreachable — reconnecting…";
+  }
+}
+
+let lastAccessProbeAt = 0;
+
+async function probeConnectionDiagnosis() {
+  const now = Date.now();
+  if (now - lastAccessProbeAt < 1200) {
+    return;
+  }
+  lastAccessProbeAt = now;
+  try {
+    const resp = await fetch(`${basePath}/api/config`);
+    const data = await resp.json().catch(() => ({}));
+    if (resp.ok) {
+      if (data && data.pin_required && !data.pin_verified && pinModalEl) {
+        setStatus("connected");
+        if (!isModalVisible(pinModalEl)) {
+          openModal(pinModalEl);
+          if (pinVerifyInput) pinVerifyInput.focus();
+        }
+        return;
+      }
+      setStatus("connected");
+      return;
+    }
+    if (resp.status === 401 || resp.status === 403 || resp.status === 404) {
+      const code = data && data.error_code ? data.error_code : resp.status === 404 ? "token_expired" : "";
+      if (code === "pin_required" && pinModalEl) {
+        setStatus("connected");
+        if (!isModalVisible(pinModalEl)) {
+          openModal(pinModalEl);
+          if (pinVerifyInput) pinVerifyInput.focus();
+        }
+        return;
+      }
+      setStatus("error", describeAccessError(code, data && data.error));
+      return;
+    }
+    setStatus("error", (data && data.error) || `Server error (HTTP ${resp.status})`);
+  } catch (_) {
+    setStatus(
+      "error",
+      typeof navigator !== "undefined" && navigator.onLine === false
+        ? "Device offline — waiting for Wi-Fi…"
+        : "Server is offline or unreachable — retrying…"
+    );
+  }
+}
+
+function setStatus(state, detailMsg = "") {
   statusDot.className = `status-dot ${state}`;
   if (statusTextEl) {
     statusTextEl.textContent =
@@ -284,9 +347,10 @@ function setStatus(state) {
       offlineBannerEl.hidden = false;
       if (offlineBannerTextEl) {
         offlineBannerTextEl.textContent =
-          typeof navigator !== "undefined" && navigator.onLine === false
+          detailMsg ||
+          (typeof navigator !== "undefined" && navigator.onLine === false
             ? "Device offline — waiting for Wi-Fi…"
-            : "Server unreachable — reconnecting…";
+            : "Server unreachable — reconnecting…");
       }
     }
   }
@@ -486,6 +550,21 @@ async function postControlJson(path, payload = undefined) {
       if (resp.status === 423) {
         setMutedState(true);
         setStatus("connected");
+      } else if (resp.status === 403 && data && data.error_code === "pin_required" && pinModalEl) {
+        setStatus("connected");
+        if (!isModalVisible(pinModalEl)) {
+          openModal(pinModalEl);
+          if (pinVerifyInput) pinVerifyInput.focus();
+        }
+        return null;
+      } else if (resp.status === 403 || resp.status === 401 || resp.status === 404) {
+        const msg = describeAccessError(
+          (data && data.error_code) || (resp.status === 404 ? "token_expired" : ""),
+          data && data.error
+        );
+        setStatus("error", msg);
+        showToast(msg);
+        return null;
       } else {
         setStatus("error");
       }
@@ -761,6 +840,19 @@ const presenterCtrl = createPresenterController({
     if (state && state.clipboard_enabled !== undefined) {
       syncClipboardUi(Boolean(state.clipboard_enabled), Boolean(state.is_admin), Boolean(state.pointer_mode));
     }
+    if (state && (state.client_paint_enabled !== undefined || state.client_paint_blocked !== undefined)) {
+      const role = state.client_role || (lastRenderedConfig && lastRenderedConfig.client_role) || "";
+      const paintEnabled =
+        state.client_paint_enabled !== undefined
+          ? Boolean(state.client_paint_enabled)
+          : Boolean(lastRenderedConfig && lastRenderedConfig.can_paint !== false);
+      const paintBlocked = Boolean(state.client_paint_blocked);
+      const canPaintNow = Boolean(
+        role !== "viewer" && (state.is_admin || (paintEnabled && !paintBlocked))
+      );
+      syncDrawButtonVisibility(canPaintNow);
+    }
+    syncSettingsIdentity(state);
     if (annotateCtrl) {
       annotateCtrl.syncFromPresenterState(state);
     }
@@ -793,6 +885,12 @@ const presenterCtrl = createPresenterController({
     setTimeout(() => {
       window.location.replace(`${data.new_base_path}${suffix}`);
     }, 600);
+  },
+  onRequestKeyframe() {
+    return sendWs({ t: "kf" });
+  },
+  onSseError() {
+    probeConnectionDiagnosis();
   },
 });
 
@@ -838,6 +936,9 @@ annotateCtrl = createAnnotateController({
   closeModal,
   haptic,
   onTriggerAction: triggerAction,
+  isAdmin: () =>
+    Boolean(lastRenderedConfig && (lastRenderedConfig.is_admin || lastRenderedConfig.is_host_client)),
+  showToast,
   onEnsureWs() {
     wsRetryMs = 800;
     connectControlSocket();
@@ -863,7 +964,6 @@ stageUiCtrl = createStageUiController({
   openSettings: (triggerEl) => {
     if (settingsModalEl) {
       openModal(settingsModalEl, triggerEl || settingsBtnEl);
-      refreshMonitorList();
     }
   },
   openQaInline: () => {
@@ -912,47 +1012,6 @@ const pointerCtrl = createPointerController({
 const fullscreenCtrl = createFullscreenController({
   haptic,
 });
-
-async function refreshMonitorList() {
-  if (!settingsMonitorRow || !settingsMonitorSelect) {
-    return;
-  }
-  const isAdmin = Boolean(lastRenderedConfig && lastRenderedConfig.is_admin);
-  if (!isAdmin) {
-    settingsMonitorRow.hidden = true;
-    return;
-  }
-  try {
-    const resp = await fetch(`${basePath}/api/monitors`);
-    if (!resp.ok) {
-      settingsMonitorRow.hidden = true;
-      return;
-    }
-    const data = await resp.json();
-    const list = Array.isArray(data.monitors) ? data.monitors : [];
-    settingsMonitorRow.hidden = list.length <= 1;
-    const frag = document.createDocumentFragment();
-    list.forEach((m) => {
-      const opt = document.createElement("option");
-      opt.value = m.id;
-      opt.textContent = m.label || m.id;
-      frag.appendChild(opt);
-    });
-    settingsMonitorSelect.replaceChildren(frag);
-    settingsMonitorSelect.value = data.selected || "auto";
-    settingsMonitorDropdown.sync();
-  } catch (_) {}
-}
-
-if (settingsMonitorSelect) {
-  settingsMonitorSelect.addEventListener("change", async () => {
-    const mon = settingsMonitorSelect.value || "auto";
-    const res = await postControlJson("/api/monitor", { monitor: mon });
-    if (res) {
-      showToast(`Monitor: ${mon}`);
-    }
-  });
-}
 
 const syncSegmentedIndicators = initSegmentedIndicators();
 
@@ -1092,25 +1151,11 @@ if (settingsClipboardPull) {
 if (settingsBtnEl && settingsModalEl) {
   settingsBtnEl.addEventListener("click", () => {
     haptic();
+    if (lastRenderedConfig) {
+      syncSettingsIdentity(lastRenderedConfig);
+      syncSettingsVisibility(lastRenderedConfig);
+    }
     openModal(settingsModalEl, settingsBtnEl);
-    refreshMonitorList();
-  });
-  settingsModalEl.querySelectorAll("[data-media-action]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      haptic();
-      const act = btn.getAttribute("data-media-action");
-      if (!act) {
-        return;
-      }
-      if (sendWs({ t: "med", action: act })) {
-        setStatus("connected");
-        return;
-      }
-      const res = await postControlJson("/api/media", { action: act });
-      if (!res) {
-        showToast("Media action failed");
-      }
-    });
   });
 }
 
@@ -1436,7 +1481,14 @@ function makeButton(action) {
   }
   const labelSpan = document.createElement("span");
   labelSpan.className = "btn-label";
-  labelSpan.textContent = action.label;
+  const i18nActionMap = { prev: "prev", next: "next", blank: "black_screen" };
+  const i18nKey = i18nActionMap[action.id];
+  if (i18nKey) {
+    labelSpan.setAttribute("data-i18n", i18nKey);
+    labelSpan.textContent = t(i18nKey, action.label);
+  } else {
+    labelSpan.textContent = action.label;
+  }
   btn.appendChild(labelSpan);
 
   btn.addEventListener("click", () => {
@@ -1477,6 +1529,117 @@ if (coarsePointerMq) {
   }
 }
 
+function formatClientRoleLabel(role) {
+  switch (String(role || "").toLowerCase()) {
+    case "host":
+      return t("role_host", "Host");
+    case "admin":
+      return t("role_admin", "Admin");
+    case "moderator":
+      return t("role_moderator", "Moderator");
+    case "viewer":
+      return t("role_viewer", "Viewer");
+    case "presenter":
+      return t("role_presenter", "Presenter");
+    default:
+      return role || "—";
+  }
+}
+
+function syncSettingsIdentity(src) {
+  if (!src) {
+    return;
+  }
+  const nameEl = document.getElementById("settings-client-name");
+  const roleEl = document.getElementById("settings-client-role");
+  const roomEl = document.getElementById("settings-room-mode");
+  if (nameEl && src.client_name) {
+    nameEl.textContent = src.client_name;
+  }
+  if (roleEl && (src.client_role || src.is_admin !== undefined)) {
+    const role = src.client_role || (src.is_admin ? "admin" : "presenter");
+    roleEl.textContent = formatClientRoleLabel(role);
+  }
+  if (roomEl && (src.single_client_mode !== undefined || src.lock_ip !== undefined)) {
+    const single = Boolean(
+      src.single_client_mode !== undefined ? src.single_client_mode : src.lock_ip
+    );
+    roomEl.textContent = single
+      ? t("single_client", "Single-Client")
+      : t("multi_client", "Multi-Client");
+  }
+}
+
+function syncSettingsVisibility(config) {
+  if (!config) {
+    return;
+  }
+  const isRemote = Boolean(config.pointer_mode);
+  const isPres = Boolean(config.presentation_hud && !isRemote);
+  const isViewer = (config.client_role || "") === "viewer";
+  const isAdmin = Boolean(config.is_admin);
+  const canPaint = Boolean(!isViewer && (isAdmin || config.can_paint !== false));
+  const showLaserSpeed = Boolean(isRemote || (isPres && isMobileTouchDevice() && !isViewer));
+
+  const setHidden = (id, hide) => {
+    const el = document.getElementById(id);
+    if (el) {
+      el.hidden = Boolean(hide);
+    }
+  };
+
+  // Remote & Touchpad rows — strictly scoped to current mode
+  const showPreviewToggle = Boolean(config.enable_preview && (isRemote || isPres));
+  setHidden("settings-preview-row", !showPreviewToggle);
+  setHidden("settings-debug-hud-row", !isRemote);
+  setHidden("settings-combined-row", !isRemote);
+  setHidden("settings-pointer-mode-row", !isRemote);
+  setHidden("settings-pointer-speed-row", !showLaserSpeed);
+  setHidden("settings-mouse-btns-row", !isRemote);
+  setHidden("settings-scroll-dir-row", !isRemote);
+  setHidden("settings-snail-row", !isRemote);
+  setHidden("settings-palm-row", !isRemote);
+  setHidden("settings-remote-group", !(isRemote || showPreviewToggle || showLaserSpeed));
+
+  // Presentation Notes & Stylus rows
+  const showNotesFont = Boolean(isPres && !isViewer);
+  const showStylus = Boolean(isPres && canPaint);
+  setHidden("settings-notes-font-row", !showNotesFont);
+  setHidden("settings-stylus-pressure-row", !showStylus);
+  setHidden("settings-notes-group", !(showNotesFont || showStylus));
+
+  // Stage Handoff only in Presentation mode when enabled & not viewer
+  const showHandoff = Boolean(isPres && config.stage_handoff_enabled && !isViewer);
+  setHidden("settings-handoff-group", !showHandoff);
+}
+
+function syncDrawButtonVisibility(canPaintNow) {
+  if (!lastRenderedConfig) {
+    return;
+  }
+  const prev = lastRenderedConfig.can_paint !== false;
+  lastRenderedConfig.can_paint = Boolean(canPaintNow);
+  if (!canPaintNow && annotateCtrl && annotateCtrl.isOpen()) {
+    annotateCtrl.close();
+    showToast("Slide drawing was disabled by admin");
+  }
+  const isPres = Boolean(lastRenderedConfig.presentation_hud && !lastRenderedConfig.pointer_mode);
+  const isViewer = (lastRenderedConfig.client_role || "") === "viewer";
+  const shouldShow = Boolean(isPres && !isViewer && canPaintNow);
+  const existingBtn = document.getElementById("annotate-open-btn");
+  if (existingBtn) {
+    existingBtn.hidden = !shouldShow;
+  } else if (shouldShow) {
+    const compactWrap = controlsEl.querySelector(".section-compact");
+    if (compactWrap) {
+      compactWrap.appendChild(makeAnnotateToggleButton());
+    }
+  }
+  if (prev !== Boolean(canPaintNow)) {
+    syncSettingsVisibility(lastRenderedConfig);
+  }
+}
+
 function renderControls(config) {
   lastRenderedConfig = config;
   titleEl.textContent = config.title || "Remote";
@@ -1489,9 +1652,8 @@ function renderControls(config) {
     serverBootEpoch = config.epoch;
   }
   syncClipboardUi(Boolean(config.clipboard_enabled), Boolean(config.is_admin), Boolean(config.pointer_mode));
-  if (settingsMonitorRow && !config.is_admin) {
-    settingsMonitorRow.hidden = true;
-  }
+  syncSettingsIdentity(config);
+  syncSettingsVisibility(config);
   swipeConfig = config.swipe || { left: null, right: null };
   if (config.client_ip) {
     lastKnownClientIp = config.client_ip;
@@ -2019,14 +2181,28 @@ document.addEventListener("keydown", (e) => {
 async function init() {
   try {
     const resp = await fetch(`${basePath}/api/config`);
+    const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
-      throw new Error(`Config load failed (${resp.status})`);
+      const code = (data && data.error_code) || (resp.status === 404 ? "token_expired" : "");
+      if (code === "pin_required" && pinModalEl) {
+        setStatus("connected");
+        openModal(pinModalEl);
+        if (pinVerifyInput) pinVerifyInput.focus();
+        return;
+      }
+      const msg = describeAccessError(code, (data && data.error) || `Config load failed (${resp.status})`);
+      setStatus("error", msg);
+      showToast(msg);
+      return;
     }
-    const config = await resp.json();
-    await applyRouteConfig(currentRouteIsAdmin, config);
+    await applyRouteConfig(currentRouteIsAdmin, data);
   } catch (err) {
-    setStatus("error");
-    showToast(err.message || "Failed to connect");
+    const msg =
+      typeof navigator !== "undefined" && navigator.onLine === false
+        ? "Device offline — waiting for Wi-Fi…"
+        : err.message || "Server is offline or unreachable — retrying…";
+    setStatus("error", msg);
+    showToast(msg);
   }
 }
 

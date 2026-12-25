@@ -52,6 +52,8 @@ export function createPresenterController({
   onQaUpdate,
   onReactionsUpdate,
   onTokenRotated,
+  onRequestKeyframe,
+  onSseError,
 }) {
   const checkAdminRoute =
     typeof isAdminRoute === "function" ? isAdminRoute : () => Boolean(isAdminRoute);
@@ -110,6 +112,7 @@ export function createPresenterController({
 
   const stage = createPresenterStageController({
     basePath,
+    onRequestKeyframe,
     getFlags: () => ({
       presentationHud,
       pointerMode,
@@ -436,8 +439,14 @@ export function createPresenterController({
             return;
           }
           const data = JSON.parse(evt.data);
-          if (data && data.mode && data.mode !== currentMode && onConfigChanged) {
-            onConfigChanged(data.mode);
+          if (data && onConfigChanged) {
+            if (
+              (data.mode && data.mode !== currentMode) ||
+              data.client_paint_enabled !== undefined ||
+              data.lock_ip !== undefined
+            ) {
+              onConfigChanged(data.mode || currentMode);
+            }
           }
         } catch (_) {}
       });
@@ -518,7 +527,11 @@ export function createPresenterController({
         } catch (_) {}
       });
       es.onerror = () => {
-        setStatus("error");
+        if (typeof onSseError === "function") {
+          onSseError();
+        } else {
+          setStatus("error");
+        }
         if (es.readyState === EventSource.CLOSED) {
           if (eventSource === es) {
             eventSource = null;

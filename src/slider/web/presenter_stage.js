@@ -77,7 +77,7 @@ export function decodeBinaryPreviewPacket(buffer) {
   return { format: "psf1", mime, version, payload: bytes.subarray(9) };
 }
 
-export function createPresenterStageController({ basePath, getFlags }) {
+export function createPresenterStageController({ basePath, getFlags, onRequestKeyframe }) {
   const windowIconEl = document.getElementById("window-icon");
   const previewToggleBtn = document.getElementById("preview-toggle-btn");
   const presenterStage = document.getElementById("presenter-stage");
@@ -100,6 +100,7 @@ export function createPresenterStageController({ basePath, getFlags }) {
   let previewCanvasCtx = null;
   let hasCanvasKeyframe = false;
   let lastWsPreviewAt = 0;
+  let lastKfRequestAt = 0;
   let previewVisible = true;
   let lastPreviewVersion = -1;
   let lastPreviewKey = "";
@@ -401,6 +402,18 @@ export function createPresenterStageController({ basePath, getFlags }) {
     return img;
   }
 
+  function requestKeyframeIfNeeded({ force = false } = {}) {
+    if (typeof onRequestKeyframe !== "function") {
+      return false;
+    }
+    const now = Date.now();
+    if (!force && now - lastKfRequestAt < 450) {
+      return false;
+    }
+    lastKfRequestAt = now;
+    return Boolean(onRequestKeyframe());
+  }
+
   function loadPreviewFrame(version, { force = false, deckSlide = null, deckId = 0 } = {}) {
     const f = getFlags();
     if (!canShowPreview() || !previewVisible) {
@@ -435,8 +448,14 @@ export function createPresenterStageController({ basePath, getFlags }) {
       }
       return;
     }
-    if (f.pointerMode && !force && Date.now() - lastWsPreviewAt < 1500) {
-      return;
+    if (f.pointerMode) {
+      // Never let HTTP SSE preview fallback clobber the active WebSocket PSF2 canvas.
+      if (!force && Date.now() - lastWsPreviewAt < 3500) {
+        return;
+      }
+      if (force && requestKeyframeIfNeeded({ force: true })) {
+        return;
+      }
     }
     if (
       !force &&
@@ -596,8 +615,10 @@ export function createPresenterStageController({ basePath, getFlags }) {
         }
         const sizeMismatch = canvas.width !== decoded.width || canvas.height !== decoded.height;
         if (!decoded.keyframe && (!hasCanvasKeyframe || sizeMismatch)) {
-          // Never wipe the canvas or draw partial dirty tiles before a full keyframe at this size.
+          // Never wipe the canvas or draw partial dirty tiles before a full keyframe at this size;
+          // self-heal immediately by asking the server for a fresh keyframe.
           items.forEach((it) => it.bmp && typeof it.bmp.close === "function" && it.bmp.close());
+          requestKeyframeIfNeeded();
           return;
         }
         if (sizeMismatch) {

@@ -29,6 +29,10 @@
   --notes-oled-text: #ffffff;
   --notes-oled-muted: #cbd5e1;
   --notes-oled-border: rgba(255, 255, 255, 0.28);
+  --annotate-canvas-bg: #0b0e14;
+  --btn-blank-light-bg: #424242;
+  --btn-blank-light-text: #ffffff;
+  --btn-blank-light-border: transparent;
   --ok: #22c55e;
   --err: #ef4444;
   --warn: #f59e0b;
@@ -97,6 +101,10 @@
   --notes-oled-text: #000000;
   --notes-oled-muted: #334155;
   --notes-oled-border: rgba(15, 23, 42, 0.34);
+  --annotate-canvas-bg: #ffffff;
+  --btn-blank-light-bg: #ffffff;
+  --btn-blank-light-text: #0f172a;
+  --btn-blank-light-border: rgba(15, 23, 42, 0.2);
   --ok: #15803d;
   --err: #dc2626;
   --warn: #b45309;
@@ -125,6 +133,36 @@
   --btn-black-active-border: #92400e;
   --btn-black-active-text: #ffffff;
   scrollbar-color: #cbd5e1 transparent;
+}
+
+/* Global OLED true-black override for Dark theme (applies across the entire Web UI) */
+:root[data-theme="dark"] body.is-oled,
+:root:not([data-theme]) body.is-oled {
+  --bg: #000000;
+  --surface: #000000;
+  --surface-2: #0a0b0f;
+  --surface-well: #000000;
+  --track-top: #07080b;
+  --track-bottom: #000000;
+  --border: rgba(255, 255, 255, 0.22);
+  --toast-bg: rgba(0, 0, 0, 0.96);
+  --preview-btn-bg: rgba(0, 0, 0, 0.88);
+  --annotate-canvas-bg: #000000;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="system"] body.is-oled {
+    --bg: #000000;
+    --surface: #000000;
+    --surface-2: #0a0b0f;
+    --surface-well: #000000;
+    --track-top: #07080b;
+    --track-bottom: #000000;
+    --border: rgba(255, 255, 255, 0.22);
+    --toast-bg: rgba(0, 0, 0, 0.96);
+    --preview-btn-bg: rgba(0, 0, 0, 0.88);
+    --annotate-canvas-bg: #000000;
+  }
 }
 
 @media (prefers-color-scheme: light) {
@@ -159,6 +197,10 @@
     --notes-oled-text: #000000;
     --notes-oled-muted: #334155;
     --notes-oled-border: rgba(15, 23, 42, 0.34);
+    --annotate-canvas-bg: #ffffff;
+    --btn-blank-light-bg: #ffffff;
+    --btn-blank-light-text: #0f172a;
+    --btn-blank-light-border: rgba(15, 23, 42, 0.2);
     --ok: #15803d;
     --err: #dc2626;
     --warn: #b45309;

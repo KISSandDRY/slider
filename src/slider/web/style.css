@@ -902,7 +902,16 @@
 }
 
 .settings-sheet {
-  max-width: min(100%, 440px);
+  width: 100%;
+  max-width: 100%;
+}
+
+@media (min-width: 640px) {
+  .settings-sheet {
+    width: min(50vw, 580px);
+    min-width: min(440px, 92vw);
+    max-width: 50vw;
+  }
 }
 
 .settings-scroll {
@@ -936,8 +945,151 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 12px;
+  flex-wrap: nowrap;
+}
+
+.settings-row > span:first-child {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow-wrap: break-word;
+  line-height: 1.3;
+}
+
+.settings-row > :not(:first-child) {
+  flex: 0 0 auto;
+}
+
+@media (max-width: 380px) {
+  .settings-row {
+    flex-wrap: wrap;
+  }
+}
+
+/* Light-theme Black (screen blank) button: crisp white surface with dark ink */
+:root[data-theme="light"] .btn.btn-black:not(.is-blacked) {
+  background-color: var(--btn-blank-light-bg) !important;
+  color: var(--btn-blank-light-text) !important;
+  border: 1px solid var(--btn-blank-light-border);
+}
+
+@media (prefers-color-scheme: light) {
+  :root[data-theme="system"] .btn.btn-black:not(.is-blacked) {
+    background-color: var(--btn-blank-light-bg) !important;
+    color: var(--btn-blank-light-text) !important;
+    border: 1px solid var(--btn-blank-light-border);
+  }
+}
+
+.preview-card.is-inspect-mode .preview-debug-hud {
+  max-width: calc(100% - 162px);
+}
+
+/* Centered big preview in Remote combined mode when physical mouse buttons are hidden */
+body.is-combined-remote.is-mouse-btns-hidden .workspace-shell {
+  align-items: center;
+  justify-content: center;
+}
+
+body.is-combined-remote.is-mouse-btns-hidden .presenter-stage {
+  flex: 1 1 100%;
+  width: 100%;
+  max-width: 100%;
+  height: 100%;
+  align-items: center;
+  justify-content: center;
+}
+
+body.is-combined-remote.is-mouse-btns-hidden .preview-card {
+  width: 100%;
+  height: 100%;
+  max-height: 100%;
+  margin: 0 auto;
+}
+
+body.is-combined-remote.is-mouse-btns-hidden #pointer-panel:not(.has-kbd-open) {
+  display: none !important;
+}
+
+body.is-combined-remote.is-mouse-btns-hidden #pointer-panel.has-kbd-open {
+  position: fixed;
+  left: 12px;
+  right: 12px;
+  bottom: max(10px, env(safe-area-inset-bottom, 10px));
+  z-index: 40;
+  flex: 0 0 auto;
+  max-width: 680px;
+  margin: 0 auto;
+  background: transparent;
+}
+
+body.is-combined-remote.is-mouse-btns-hidden #pointer-panel.has-kbd-open #pointer-surface {
+  display: none;
+}
+
+/* Interactive Zoom Minimap (bottom-right; never collides with bottom-left FPS HUD) */
+.zoom-minimap {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  z-index: 16;
+  width: 136px;
+  height: 82px;
+  border-radius: 9px;
+  overflow: hidden;
+  background: rgba(9, 11, 15, 0.84);
+  border: 1px solid var(--accent-border);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.45);
+  touch-action: none;
+  cursor: grab;
+  user-select: none;
+}
+
+.zoom-minimap:active {
+  cursor: grabbing;
+}
+
+.zoom-minimap-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.zoom-minimap-rect {
+  position: absolute;
+  border: 2px solid #38bdf8;
+  background: rgba(56, 189, 248, 0.22);
+  border-radius: 3px;
+  pointer-events: none;
+  box-shadow: 0 0 0 999px rgba(0, 0, 0, 0.36);
+}
+
+/* Sticky Keyboard Modifier Row */
+.kbd-mods {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   flex-wrap: wrap;
+}
+
+.kbd-mod-btn {
+  min-height: 34px;
+  padding: 4px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
+}
+
+.kbd-mod-btn.active {
+  background: var(--accent);
+  border-color: var(--accent-border);
+  color: var(--text-on-accent);
 }
 
 .media-controls-grid {
@@ -1358,7 +1510,7 @@ body.is-moderator-role #drawer-pane-notes {
 @media (min-width: 768px) and (min-height: 520px) {
   body:has(#pointer-panel:not([hidden])) .workspace-shell {
     display: grid;
-    grid-template-columns: minmax(0, 1.4fr) minmax(300px, 430px);
+    grid-template-columns: minmax(0, 1.45fr) minmax(300px, 430px);
     gap: 12px;
     flex: 1;
     min-height: 0;
@@ -1383,7 +1535,8 @@ body.is-moderator-role #drawer-pane-notes {
     min-height: 0;
   }
 
-  body:has(#pointer-panel:not([hidden])) .preview-img {
+  body:has(#pointer-panel:not([hidden])) .preview-img,
+  body:has(#pointer-panel:not([hidden])) .preview-canvas {
     width: 100%;
     height: 100%;
     max-width: 100%;
@@ -1396,9 +1549,44 @@ body.is-moderator-role #drawer-pane-notes {
     min-height: 0;
   }
 
-  body:has(#controls[data-mode="remote"]:not(.compact-footer)) .preview-card,
-  body:has(#controls[data-mode="remote"]:not(.compact-footer)) .preview-img {
-    max-height: min(46dvh, 420px);
+  /* Combined Preview + Trackpad on tablet/desktop: single-column full-width centered preview
+     (with optional compact mouse buttons neatly below when shown).
+     Use :has(#pointer-panel) specificity so this always beats the 2-column split rule. */
+  body.is-combined-remote:has(#pointer-panel) .workspace-shell,
+  body.is-combined-remote.is-mouse-btns-hidden:has(#pointer-panel) .workspace-shell {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+  }
+
+  body.is-combined-remote:has(#pointer-panel) #presenter-stage,
+  body.is-combined-remote.is-mouse-btns-hidden:has(#pointer-panel) #presenter-stage {
+    flex: 1 1 auto;
+    width: 100%;
+    max-width: 100%;
+    height: 100%;
+    min-height: 0;
+    align-items: center;
+    justify-content: center;
+  }
+
+  body.is-combined-remote:has(#pointer-panel) .preview-card,
+  body.is-combined-remote.is-mouse-btns-hidden:has(#pointer-panel) .preview-card {
+    width: 100%;
+    max-width: 100%;
+    height: 100%;
+    max-height: none;
+    margin: 0 auto;
+  }
+
+  body.is-combined-remote:has(#pointer-panel) .pointer-panel {
+    width: 100%;
+    max-width: 680px;
+    height: auto;
+    flex: 0 0 auto;
+    margin: 0 auto;
   }
 }
 

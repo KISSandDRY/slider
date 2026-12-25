@@ -235,16 +235,22 @@ export function enhanceSelectDropdown(selectEl) {
     const pad = 8;
     menu.style.minWidth = `${Math.round(rect.width)}px`;
     menu.style.maxWidth = `${Math.max(180, vw - pad * 2)}px`;
+    menu.style.maxHeight = "";
     const menuRect = menu.getBoundingClientRect();
-    const spaceBelow = vh - rect.bottom - pad;
-    const spaceAbove = rect.top - pad;
-    const openUp = spaceBelow < Math.min(220, menuRect.height || 180) && spaceAbove > spaceBelow;
-    const maxH = Math.max(120, Math.min(280, (openUp ? spaceAbove : spaceBelow) - 6));
+    const naturalH = Math.max(menuRect.height || 0, menu.scrollHeight || 0, 120);
+    const spaceBelow = Math.max(0, vh - rect.bottom - pad - 4);
+    const spaceAbove = Math.max(0, rect.top - pad - 4);
+    const neededH = Math.min(280, naturalH);
+    const openUp = spaceBelow < neededH && spaceAbove > spaceBelow;
+    const maxH = Math.max(96, Math.min(280, openUp ? spaceAbove : spaceBelow));
+    const renderedH = Math.min(naturalH, maxH);
     menu.style.maxHeight = `${Math.round(maxH)}px`;
+    menu.classList.toggle("is-open-up", openUp);
     const top = openUp
-      ? Math.max(pad, rect.top - Math.min(menuRect.height || maxH, maxH) - 4)
-      : Math.min(vh - pad - 40, rect.bottom + 4);
-    const left = Math.max(pad, Math.min(rect.left, vw - Math.max(rect.width, menuRect.width || rect.width) - pad));
+      ? Math.max(pad, rect.top - renderedH - 4)
+      : Math.min(vh - pad - renderedH, rect.bottom + 4);
+    const measuredW = Math.max(rect.width, menuRect.width || rect.width);
+    const left = Math.max(pad, Math.min(rect.left, vw - measuredW - pad));
     menu.style.top = `${Math.round(top)}px`;
     menu.style.left = `${Math.round(left)}px`;
   }

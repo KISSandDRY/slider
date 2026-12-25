@@ -178,6 +178,8 @@
       </div>
       <div id="preview-empty" class="preview-empty" hidden>Preview unavailable for current window</div>
       <div id="preview-black" class="preview-black" hidden>Screen blacked</div>
+      <canvas id="stage-ink-overlay" class="stage-ink-overlay" aria-hidden="true"></canvas>
+      <div id="stage-drawer-pill" class="stage-drawer-pill" role="status" hidden></div>
       <span id="slide-diff-badge" class="slide-diff-badge" hidden>Updated</span>
       <span id="preview-spinner" class="spinner preview-spinner" aria-hidden="true" hidden></span>
       <button id="preview-refresh-btn" class="preview-refresh-btn" type="button" title="Refresh preview" aria-label="Refresh preview">↻</button>
@@ -185,7 +187,7 @@
 
     <section id="next-preview-card" class="next-preview-card" hidden>
       <div class="stage-pane-header">
-        <span>Next Slide</span>
+        <span data-i18n="next_slide">Next Slide</span>
         <span id="next-slide-badge" class="notes-slide-badge">Slide 2</span>
       </div>
       <div class="next-preview-frame">
@@ -197,16 +199,11 @@
 
     <section id="stage-notes-card" class="stage-notes-card" hidden>
       <div class="stage-pane-header">
-        <span>Speaker Notes</span>
-        <div class="notes-readability-bar">
-          <button id="stage-notes-font-dec" class="mini-btn" type="button" title="Decrease notes font" aria-label="Decrease notes font">A−</button>
-          <button id="stage-notes-font-inc" class="mini-btn" type="button" title="Increase notes font" aria-label="Increase notes font">A+</button>
-          <button id="stage-notes-oled-btn" class="mini-btn" type="button" aria-pressed="false" title="High-contrast OLED black">OLED</button>
-          <span id="stage-notes-badge" class="notes-slide-badge">Slide 1</span>
-        </div>
+        <span data-i18n="speaker_notes">Speaker Notes</span>
+        <span id="stage-notes-badge" class="notes-slide-badge">Slide 1</span>
       </div>
       <div id="stage-notes-cues" class="notes-cue-chips" hidden></div>
-      <div id="stage-notes-body" class="speaker-notes-body is-empty">No speaker notes on this slide.</div>
+      <div id="stage-notes-body" class="speaker-notes-body is-empty" data-i18n="no_speaker_notes">No speaker notes on this slide.</div>
     </section>
   </section>
 
@@ -229,19 +226,25 @@
           spellcheck="false"
           enterkeyhint="send"
           placeholder="Type to PC…"
+          data-i18n-placeholder="keyboard_placeholder"
           aria-label="Type text to desktop"
         >
         <button id="kbd-bksp-btn" class="mini-btn" type="button" title="Backspace" aria-label="Backspace">⌫</button>
         <button id="kbd-enter-btn" class="mini-btn primary" type="button" title="Enter" aria-label="Enter">↵</button>
         <button id="kbd-close-btn" class="mini-btn" type="button" title="Close keyboard" aria-label="Close keyboard">✕</button>
       </div>
-      <div class="kbd-shortcuts" role="group" aria-label="Remote shortcut keys">
-        <button class="kbd-chip" type="button" data-kbd-keys="tab">Tab</button>
-        <button class="kbd-chip" type="button" data-kbd-keys="space">Space</button>
-        <button class="kbd-chip" type="button" data-kbd-keys="alt,tab">Alt+Tab</button>
-        <button class="kbd-chip" type="button" data-kbd-keys="super">Super</button>
+      <div id="kbd-mods" class="kbd-mods" role="group" aria-label="Modifier toggles">
+        <button class="kbd-mod-btn" type="button" aria-pressed="false" data-kbd-mod="ctrl">Ctrl</button>
+        <button class="kbd-mod-btn" type="button" aria-pressed="false" data-kbd-mod="alt">Alt</button>
+        <button class="kbd-mod-btn" type="button" aria-pressed="false" data-kbd-mod="super">Super</button>
+        <button class="kbd-mod-btn" type="button" aria-pressed="false" data-kbd-mod="shift">Shift</button>
+      </div>
+      <div id="kbd-shortcuts" class="kbd-shortcuts" role="group" aria-label="Remote shortcut keys">
         <button class="kbd-chip" type="button" data-kbd-keys="ctrl,c">Ctrl+C</button>
         <button class="kbd-chip" type="button" data-kbd-keys="ctrl,v">Ctrl+V</button>
+        <button class="kbd-chip" type="button" data-kbd-keys="alt,tab">Alt+Tab</button>
+        <button class="kbd-chip" type="button" data-kbd-keys="space">Space</button>
+        <button class="kbd-chip" type="button" data-kbd-keys="tab">Tab</button>
         <button class="kbd-chip" type="button" data-kbd-keys="delete">Del</button>
       </div>
     </div>
@@ -297,14 +300,9 @@
           <div id="drawer-pane-notes" class="drawer-pane" role="tabpanel" aria-labelledby="drawer-tab-notes">
             <div class="notes-pane-meta">
               <span id="notes-slide-badge" class="notes-slide-badge">Slide 1</span>
-              <div class="notes-readability-bar">
-                <button id="notes-font-dec" class="mini-btn" type="button" title="Decrease notes font" aria-label="Decrease notes font">A−</button>
-                <button id="notes-font-inc" class="mini-btn" type="button" title="Increase notes font" aria-label="Increase notes font">A+</button>
-                <button id="notes-oled-btn" class="mini-btn" type="button" aria-pressed="false" title="High-contrast OLED black">OLED</button>
-              </div>
             </div>
             <div id="notes-cue-chips" class="notes-cue-chips" hidden></div>
-            <div id="speaker-notes-body" class="speaker-notes-body is-empty">No speaker notes on this slide.</div>
+            <div id="speaker-notes-body" class="speaker-notes-body is-empty" data-i18n="no_speaker_notes">No speaker notes on this slide.</div>
           </div>
         </div>
       </div>
@@ -355,11 +353,21 @@
         <div class="annotate-title-group">
           <h2 id="annotate-modal-title">Slide Paint</h2>
           <span id="annotate-slide-label" class="notes-slide-badge">Slide 1</span>
+          <span id="annotate-drawer-pill" class="annotate-drawer-pill" role="status" hidden></span>
         </div>
         <div class="annotate-nav-group">
           <button id="annotate-prev-btn" class="mini-btn" type="button" title="Previous slide" aria-label="Previous slide">◀</button>
           <button id="annotate-next-btn" class="mini-btn" type="button" title="Next slide" aria-label="Next slide">▶</button>
           <button class="modal-close" type="button" data-close="annotate-modal" aria-label="Close">✕</button>
+        </div>
+      </div>
+      <div id="annotate-mod-bar" class="annotate-mod-bar" hidden>
+        <div id="annotate-mod-drawers" class="annotate-mod-drawers"></div>
+        <div id="annotate-mod-actions" class="annotate-mod-actions" hidden>
+          <span id="annotate-mod-selected" class="annotate-mod-selected"></span>
+          <button id="annotate-mod-del-stroke" class="mini-btn warn" type="button">Delete Stroke</button>
+          <button id="annotate-mod-clear-client" class="mini-btn warn" type="button">Clear Client</button>
+          <button id="annotate-mod-block-client" class="mini-btn danger-outline" type="button">Block Drawing</button>
         </div>
       </div>
       <div class="annotate-stage-wrap">
@@ -403,7 +411,7 @@
           </div>
         </div>
 
-        <div class="annotate-popover-anchor">
+        <div id="annotate-size-anchor" class="annotate-popover-anchor">
           <button id="annotate-size-toggle" class="mini-btn annotate-dock-btn" type="button" aria-expanded="false" aria-controls="annotate-size-popover" aria-label="Brush size" title="Brush size">
             <span id="annotate-size-preview" class="size-dot size-dot-md" aria-hidden="true"></span>
           </button>
@@ -417,6 +425,7 @@
         </div>
 
         <button id="annotate-zoom-btn" class="mini-btn annotate-dock-btn annotate-zoom-btn" type="button" title="Pinch to zoom/pan · Tap to reset 100%" aria-label="Reset zoom to 100%">100%</button>
+        <button id="annotate-moderate-btn" class="mini-btn annotate-dock-btn" type="button" aria-pressed="false" title="Inspect & moderate client drawings" hidden>Moderate</button>
         <button id="annotate-undo-btn" class="mini-btn annotate-dock-btn" type="button" title="Undo last stroke" aria-label="Undo last stroke"><span aria-hidden="true">↶</span></button>
 
         <div class="annotate-popover-anchor">
@@ -534,7 +543,6 @@
           <span id="admin-status-summary" class="admin-summary">Admin Console</span>
           <div class="admin-toolbar-actions">
             <button id="admin-invite-btn" class="mini-btn" type="button" data-i18n="share_qr">Share QR</button>
-            <button id="admin-refresh-btn" class="mini-btn" type="button" data-i18n="refresh">Refresh</button>
           </div>
         </div>
         <div class="segmented admin-tabs" role="tablist" aria-label="Admin Console sections">
@@ -547,11 +555,11 @@
           <div class="join-policy-row mode-switch-row">
             <span class="join-policy-label" data-i18n="remote_mode_label">Remote mode</span>
             <div id="admin-mode-switch" class="segmented mode-switch-seg" role="group" aria-label="Switch active remote mode live">
-              <button class="seg-btn" type="button" aria-pressed="false" data-mode="presentation">Presentation</button>
-              <button class="seg-btn" type="button" aria-pressed="false" data-mode="remote">Remote</button>
-              <button class="seg-btn" type="button" aria-pressed="false" data-mode="media">Media</button>
-              <button class="seg-btn" type="button" aria-pressed="false" data-mode="navigation">Nav</button>
-              <button class="seg-btn" type="button" aria-pressed="false" data-mode="simple">Simple</button>
+              <button class="seg-btn" type="button" aria-pressed="false" data-mode="presentation" data-i18n="mode_presentation">Presentation</button>
+              <button class="seg-btn" type="button" aria-pressed="false" data-mode="remote" data-i18n="mode_remote">Remote</button>
+              <button class="seg-btn" type="button" aria-pressed="false" data-mode="media" data-i18n="mode_media">Media</button>
+              <button class="seg-btn" type="button" aria-pressed="false" data-mode="navigation" data-i18n="mode_navigation">Nav</button>
+              <button class="seg-btn" type="button" aria-pressed="false" data-mode="simple" data-i18n="mode_simple">Simple</button>
             </div>
           </div>
           <div id="admin-monitor-row" class="join-policy-row" hidden>
@@ -606,13 +614,23 @@
               <div class="admin-subblock">
                 <div class="admin-subblock-head">
                   <span class="admin-subblock-title" data-i18n="host_network_group">Host &amp; Network</span>
-                  <button class="help-tip-btn" type="button" aria-label="About Host and Network" data-help="mDNS advertises slider.local on LAN. Mod Mute/Ban allows moderators to mute or ban bad actors. Mute Host Audio and Host DND suppress local sound and notifications while presenting.">?</button>
+                  <button class="help-tip-btn" type="button" aria-label="About Host and Network" data-help="mDNS advertises slider.local on LAN. Mute Host Audio and Host DND suppress local sound and notifications while presenting.">?</button>
                 </div>
                 <div class="admin-control-grid">
                   <button id="admin-mdns-toggle" class="mini-btn" type="button" aria-pressed="true">mDNS: On</button>
-                  <button id="admin-mod-delegate-toggle" class="mini-btn" type="button" aria-pressed="true">Mod Mute/Ban: On</button>
                   <button id="admin-privacy-audio-btn" class="mini-btn" type="button" aria-pressed="false">Mute Host Audio</button>
                   <button id="admin-privacy-dnd-btn" class="mini-btn" type="button" aria-pressed="false">Host DND</button>
+                </div>
+              </div>
+              <div class="admin-subblock">
+                <div class="admin-subblock-head">
+                  <span class="admin-subblock-title" data-i18n="preview_quality_group">Live Preview Quality</span>
+                  <button class="help-tip-btn" type="button" aria-label="About Live Preview Quality" data-help="Smart Auto dynamically adapts JPEG resolution and compression to connected devices (phones, tablets, desktops) and LAN latency. Switch to Manual to pin a fixed quality level (40–95).">?</button>
+                </div>
+                <div class="admin-quality-row">
+                  <button id="admin-quality-auto-btn" class="mini-btn primary" type="button" aria-pressed="true">Smart Auto</button>
+                  <input id="admin-quality-slider" class="admin-quality-slider" type="range" min="40" max="95" step="5" value="75" aria-label="Preview JPEG quality">
+                  <span id="admin-quality-val" class="admin-quality-val">Auto</span>
                 </div>
               </div>
             </div>
@@ -622,11 +640,15 @@
               <div class="admin-subblock">
                 <div class="admin-subblock-head">
                   <span class="admin-subblock-title" data-i18n="join_invites_group">Join Gate &amp; Invites</span>
-                  <button class="help-tip-btn" type="button" aria-label="About Join Gate and Invites" data-help="Join PIN requires guests to enter a 6-digit code after scanning the QR. 1-Use QR creates a 2-minute single-use invite link.">?</button>
+                  <button class="help-tip-btn" type="button" aria-label="About Join Gate and Invites" data-help="Join PIN requires guests to enter a 4–8 character code after scanning the QR (Admin stays signed in). Leave blank to auto-generate. 1-Use QR creates a 2-minute single-use invite link.">?</button>
+                </div>
+                <div class="admin-pin-inline">
+                  <input id="admin-pin-input" class="log-search-input admin-pin-input" type="text" maxlength="8" inputmode="numeric" placeholder="Custom PIN (4–8, blank=random)" aria-label="Custom Join PIN" autocomplete="off">
+                  <button id="admin-pin-toggle" class="mini-btn" type="button" aria-pressed="false">Join PIN: Off</button>
                 </div>
                 <div class="admin-control-grid">
-                  <button id="admin-pin-toggle" class="mini-btn" type="button" aria-pressed="false">Join PIN: Off</button>
                   <button id="admin-oneuse-invite-btn" class="mini-btn primary" type="button">1-Use QR Invite</button>
+                  <button id="admin-reset-admin-btn" class="mini-btn danger-outline" type="button" data-i18n="reset_admin">Reset Admin</button>
                 </div>
               </div>
               <div class="admin-subblock">
@@ -666,29 +688,46 @@
         </div>
         <div id="admin-tab-clients" class="admin-tab-pane" role="tabpanel" aria-labelledby="admin-tab-btn-clients" hidden>
           <div class="join-policy-row">
-            <span class="join-policy-label">New joiners</span>
+            <span class="join-policy-label" data-i18n="room_access">Room access</span>
+            <div id="admin-room-mode-seg" class="segmented join-policy-seg" role="group" aria-label="Room client access mode">
+              <button class="seg-btn active" type="button" aria-pressed="true" data-room-mode="single" data-i18n="single_client">Single-Client</button>
+              <button class="seg-btn" type="button" aria-pressed="false" data-room-mode="multi" data-i18n="multi_client">Multi-Client</button>
+            </div>
+          </div>
+          <div id="admin-join-policy-row" class="join-policy-row">
+            <span class="join-policy-label" data-i18n="new_joiners">New joiners</span>
             <div id="admin-join-policy" class="segmented join-policy-seg" role="group" aria-label="Default policy for new connections">
-              <button class="seg-btn active" type="button" aria-pressed="true" data-join-policy="allow">Allow</button>
-              <button class="seg-btn" type="button" aria-pressed="false" data-join-policy="viewer">Viewer</button>
-              <button class="seg-btn" type="button" aria-pressed="false" data-join-policy="muted">Mute</button>
-              <button class="seg-btn" type="button" aria-pressed="false" data-join-policy="reject">Reject</button>
+              <button class="seg-btn active" type="button" aria-pressed="true" data-join-policy="allow" data-i18n="policy_allow">Allow</button>
+              <button class="seg-btn" type="button" aria-pressed="false" data-join-policy="viewer" data-i18n="policy_viewer">Viewer</button>
+              <button class="seg-btn" type="button" aria-pressed="false" data-join-policy="muted" data-i18n="policy_muted">Mute</button>
+              <button class="seg-btn" type="button" aria-pressed="false" data-join-policy="reject" data-i18n="policy_reject">Reject</button>
             </div>
           </div>
           <div class="clients-toolbar">
             <div class="search-field">
-              <input id="admin-client-search" class="log-search-input" type="search" placeholder="Search IP / name…" aria-label="Search clients">
+              <input id="admin-client-search" class="log-search-input" type="search" placeholder="Search IP / name…" data-i18n-placeholder="search_clients" aria-label="Search clients">
               <button id="admin-client-search-clear" class="search-clear-btn" type="button" title="Clear search" aria-label="Clear client search" hidden>✕</button>
             </div>
-            <button id="admin-mute-all-btn" class="mini-btn client-action-btn warn" type="button">Mute All Clients</button>
+            <div id="admin-client-search-mode" class="segmented search-mode-seg" role="group" aria-label="Client search mode">
+              <button class="seg-btn active" type="button" aria-pressed="true" data-search-mode="regular" data-i18n="search_regular">Regular</button>
+              <button class="seg-btn" type="button" aria-pressed="false" data-search-mode="fuzzy" data-i18n="search_fuzzy">Fuzzy</button>
+            </div>
           </div>
-          <div id="admin-client-filters" class="client-filter-bar" role="group" aria-label="Filter clients by status">
-            <button class="filter-chip active" type="button" aria-pressed="true" data-client-filter="all">All</button>
-            <button class="filter-chip" type="button" aria-pressed="false" data-client-filter="online">Active</button>
-            <button class="filter-chip" type="button" aria-pressed="false" data-client-filter="offline">Offline</button>
-            <button class="filter-chip" type="button" aria-pressed="false" data-client-filter="viewer">Viewer</button>
-            <button class="filter-chip" type="button" aria-pressed="false" data-client-filter="muted">Muted</button>
-            <button class="filter-chip" type="button" aria-pressed="false" data-client-filter="unmuted">Unmuted</button>
-            <button class="filter-chip" type="button" aria-pressed="false" data-client-filter="banned">Banned</button>
+          <div id="admin-client-filters" class="client-filter-bar" role="group" aria-label="Filter clients by status or role">
+            <button class="filter-chip active" type="button" aria-pressed="true" data-client-filter="all" data-i18n="filter_all">All</button>
+            <button class="filter-chip" type="button" aria-pressed="false" data-client-filter="online" data-i18n="filter_online">Active</button>
+            <button class="filter-chip" type="button" aria-pressed="false" data-client-filter="offline" data-i18n="filter_offline">Offline</button>
+            <button class="filter-chip" type="button" aria-pressed="false" data-client-filter="admin" data-i18n="role_admin">Admin</button>
+            <button class="filter-chip" type="button" aria-pressed="false" data-client-filter="moderator" data-i18n="role_moderator">Moderator</button>
+            <button class="filter-chip" type="button" aria-pressed="false" data-client-filter="presenter" data-i18n="role_presenter">Presenter</button>
+            <button class="filter-chip" type="button" aria-pressed="false" data-client-filter="viewer" data-i18n="filter_viewer">Viewer</button>
+            <button class="filter-chip" type="button" aria-pressed="false" data-client-filter="muted" data-i18n="filter_muted">Muted</button>
+            <button class="filter-chip" type="button" aria-pressed="false" data-client-filter="unmuted" data-i18n="filter_unmuted">Unmuted</button>
+            <button class="filter-chip" type="button" aria-pressed="false" data-client-filter="banned" data-i18n="filter_banned">Banned</button>
+          </div>
+          <div class="clients-list-header">
+            <span id="admin-clients-heading" class="clients-list-heading">Clients (0)</span>
+            <button id="admin-mute-all-btn" class="mini-btn client-action-btn warn" type="button" data-i18n="mute_all_clients">Mute All Clients</button>
           </div>
           <div id="admin-clients-list" class="admin-cards">Loading...</div>
           <div id="admin-trusted-section" class="admin-trusted-section">
@@ -713,14 +752,18 @@
         <div id="admin-tab-logs" class="admin-tab-pane" role="tabpanel" aria-labelledby="admin-tab-btn-logs" hidden>
           <div class="logs-toolbar">
             <select id="admin-log-level" class="log-level-select" aria-label="Minimum log level">
-              <option value="ALL">All levels</option>
+              <option value="ALL" data-i18n="all_levels">All levels</option>
               <option value="INFO" selected>INFO+</option>
               <option value="WARNING">WARNING+</option>
               <option value="ERROR">ERROR</option>
             </select>
             <div class="search-field">
-              <input id="admin-log-search" class="log-search-input" type="search" placeholder="Search logs…" aria-label="Filter logs">
+              <input id="admin-log-search" class="log-search-input" type="search" placeholder="Search logs…" data-i18n-placeholder="search_logs" aria-label="Filter logs">
               <button id="admin-log-search-clear" class="search-clear-btn" type="button" title="Clear search" aria-label="Clear log search" hidden>✕</button>
+            </div>
+            <div id="admin-log-search-mode" class="segmented search-mode-seg" role="group" aria-label="Log search mode">
+              <button class="seg-btn active" type="button" aria-pressed="true" data-search-mode="regular" data-i18n="search_regular">Regular</button>
+              <button class="seg-btn" type="button" aria-pressed="false" data-search-mode="fuzzy" data-i18n="search_fuzzy">Fuzzy</button>
             </div>
             <button id="admin-logs-wrap-btn" class="mini-btn primary" type="button" aria-pressed="true" data-i18n="wrap_lines">Wrap: On</button>
             <button id="admin-logs-follow-btn" class="mini-btn primary" type="button" aria-pressed="true" data-i18n="lock_latest">Lock Latest</button>
@@ -740,15 +783,17 @@
         </div>
         <div id="admin-tab-about" class="admin-tab-pane" role="tabpanel" aria-labelledby="admin-tab-btn-about" hidden>
           <div class="admin-about-card">
-            <div class="admin-section-header">
-              <div class="admin-section-title">Slider Host &amp; Build Info</div>
-              <a id="admin-export-debug-zip" class="mini-btn primary admin-nav-link" href="api/admin/debug-bundle" download>Diagnostics .zip</a>
+            <div class="admin-about-hero">
+              <img class="admin-about-icon" src="favicon.svg" alt="Slider icon" width="44" height="44">
+              <div class="admin-about-title-block">
+                <div id="admin-about-version" class="admin-about-title">Slider</div>
+                <div id="admin-about-details" class="device-meta">LAN Presentation &amp; Desktop Remote Controller</div>
+              </div>
             </div>
-            <div id="admin-about-version" class="device-ip">Loading version…</div>
-            <div id="admin-about-details" class="device-meta">Protocol v2 • Host diagnostics and raw state inspection</div>
+            <div id="admin-about-grid" class="admin-kv-grid"></div>
           </div>
           <details class="admin-raw-wrap">
-            <summary>Raw State JSON (Debug)</summary>
+            <summary data-i18n="raw_state_json">Raw State JSON (Debug)</summary>
             <pre id="admin-raw" class="admin-content"></pre>
           </details>
         </div>
@@ -803,79 +848,85 @@
         <span class="drawer-handle-pill"></span>
       </div>
       <div class="modal-header">
-        <h2 id="settings-modal-title" data-i18n="settings_media">Settings &amp; Media</h2>
+        <h2 id="settings-modal-title" data-i18n="settings">Settings</h2>
         <button class="modal-close" type="button" data-close="settings-modal" aria-label="Close">✕</button>
       </div>
       <div class="settings-scroll">
+        <div id="settings-identity-group" class="settings-group">
+          <div class="settings-group-title" data-i18n="your_session">Your Session</div>
+          <div class="settings-row">
+            <span data-i18n="your_name">Device Name</span>
+            <span id="settings-client-name" class="tag">—</span>
+          </div>
+          <div class="settings-row">
+            <span data-i18n="your_role">Role</span>
+            <span id="settings-client-role" class="tag">—</span>
+          </div>
+        </div>
         <div id="settings-remote-group" class="settings-group">
           <div class="settings-group-title" data-i18n="remote_touchpad">Remote &amp; Touchpad</div>
-          <div class="settings-row">
+          <div id="settings-preview-row" class="settings-row">
             <span data-i18n="live_screen_preview">Live Screen Preview</span>
             <button id="preview-toggle-btn" class="mini-btn primary" type="button" aria-pressed="true">On</button>
           </div>
-          <div class="settings-row">
-            <span>Preview Debug HUD (FPS / RTT)</span>
-            <button id="settings-debug-hud-btn" class="mini-btn" type="button" aria-pressed="false">Off</button>
+          <div id="settings-debug-hud-row" class="settings-row">
+            <span data-i18n="preview_debug_hud">Preview Debug HUD (FPS / RTT)</span>
+            <button id="settings-debug-hud-btn" class="mini-btn" type="button" aria-pressed="false" data-i18n="off">Off</button>
           </div>
-          <div class="settings-row">
+          <div id="settings-combined-row" class="settings-row">
             <span data-i18n="combined_preview">Combined Preview + Trackpad</span>
-            <button id="settings-combined-btn" class="mini-btn primary" type="button" aria-pressed="true">On</button>
+            <button id="settings-combined-btn" class="mini-btn primary" type="button" aria-pressed="true" data-i18n="on">On</button>
           </div>
-          <div class="settings-row">
+          <div id="settings-pointer-mode-row" class="settings-row">
+            <span data-i18n="pointer_mode">Pointer Mode</span>
+            <div id="settings-pointer-mode-seg" class="segmented" role="group" aria-label="Pointer input mode">
+              <button id="pointer-mode-trackpad-btn" class="seg-btn active" type="button" aria-pressed="true" data-pointer-mode="trackpad" data-i18n="mode_trackpad">Trackpad</button>
+              <button id="pointer-mode-direct-btn" class="seg-btn" type="button" aria-pressed="false" data-pointer-mode="direct" data-i18n="mode_direct_touch">Tap to Click</button>
+            </div>
+          </div>
+          <div id="settings-pointer-speed-row" class="settings-row">
             <span data-i18n="pointer_speed">Pointer &amp; Laser Speed</span>
             <label class="speed-bar settings-speed-bar">
               <input id="pointer-speed" type="range" min="0.5" max="3.0" step="0.25" value="1.5">
               <span id="pointer-speed-val">1.5x</span>
             </label>
           </div>
-          <div class="settings-row">
+          <div id="settings-mouse-btns-row" class="settings-row">
             <span data-i18n="mouse_buttons">Mouse Buttons Row</span>
-            <button id="mouse-btns-toggle-btn" class="mini-btn mouse-btns-toggle active" type="button" aria-pressed="true" title="Show or hide physical mouse buttons">Visible</button>
+            <button id="mouse-btns-toggle-btn" class="mini-btn mouse-btns-toggle" type="button" aria-pressed="false" title="Show or hide physical mouse buttons" data-i18n="hidden">Hidden</button>
           </div>
-          <div class="settings-row">
+          <div id="settings-scroll-dir-row" class="settings-row">
             <span data-i18n="scroll_direction">Scroll Direction</span>
             <div class="segmented" role="group" aria-label="Scroll direction">
-              <button id="scroll-natural-btn" class="seg-btn active" type="button" aria-pressed="true">Natural</button>
-              <button id="scroll-regular-btn" class="seg-btn" type="button" aria-pressed="false">Regular</button>
+              <button id="scroll-natural-btn" class="seg-btn active" type="button" aria-pressed="true" data-i18n="natural">Natural</button>
+              <button id="scroll-regular-btn" class="seg-btn" type="button" aria-pressed="false" data-i18n="regular">Regular</button>
             </div>
           </div>
-          <div class="settings-row">
+          <div id="settings-snail-row" class="settings-row">
             <span data-i18n="precision_mode">Precision / Snail Mode</span>
-            <button id="settings-snail-btn" class="mini-btn" type="button" aria-pressed="false">Off</button>
+            <button id="settings-snail-btn" class="mini-btn" type="button" aria-pressed="false" data-i18n="off">Off</button>
           </div>
-          <div class="settings-row">
+          <div id="settings-palm-row" class="settings-row">
             <span data-i18n="palm_rejection">Palm Rejection</span>
-            <button id="settings-palm-btn" class="mini-btn primary" type="button" aria-pressed="true">On</button>
-          </div>
-        </div>
-        <div id="settings-media-group" class="settings-group">
-          <div class="settings-group-title" data-i18n="media_controls">Media Controls</div>
-          <div class="media-controls-grid">
-            <button class="mini-btn" type="button" data-media-action="seek_back">⏮ <span data-i18n="prev">Prev</span></button>
-            <button class="mini-btn primary" type="button" data-media-action="play_pause">⏯ Play</button>
-            <button class="mini-btn" type="button" data-media-action="seek_fwd">⏭ <span data-i18n="next">Next</span></button>
-            <button class="mini-btn" type="button" data-media-action="vol_down"><svg class="media-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5L6 9H3v6h3l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/></svg> Vol −</button>
-            <button class="mini-btn" type="button" data-media-action="mute"><svg class="media-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5L6 9H3v6h3l5 4V5z"/><path d="M22 9l-6 6"/><path d="M16 9l6 6"/></svg> Mute</button>
-            <button class="mini-btn" type="button" data-media-action="vol_up"><svg class="media-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5L6 9H3v6h3l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9 9 0 0 1 0 13"/></svg> Vol +</button>
+            <button id="settings-palm-btn" class="mini-btn primary" type="button" aria-pressed="true" data-i18n="on">On</button>
           </div>
         </div>
         <div id="settings-notes-group" class="settings-group">
           <div class="settings-group-title" data-i18n="speaker_notes_display">Speaker Notes &amp; Display</div>
-          <div class="settings-row">
-            <span>Notes Font Size</span>
+          <div id="settings-notes-font-row" class="settings-row">
+            <span data-i18n="notes_font_size">Notes Font Size</span>
             <div class="notes-readability-bar">
               <button id="settings-notes-dec" class="mini-btn" type="button">A−</button>
               <button id="settings-notes-inc" class="mini-btn" type="button">A+</button>
-              <button id="settings-notes-oled" class="mini-btn" type="button" aria-pressed="false">OLED</button>
             </div>
           </div>
-          <div id="settings-monitor-row" class="settings-row" hidden>
-            <span>Display Monitor</span>
-            <select id="settings-monitor-select" aria-label="Target display monitor"></select>
+          <div id="settings-stylus-pressure-row" class="settings-row">
+            <span data-i18n="stylus_pressure">Stylus Hardness / Pressure</span>
+            <button id="settings-stylus-pressure-btn" class="mini-btn" type="button" aria-pressed="false">Off</button>
           </div>
         </div>
         <div id="settings-appearance-group" class="settings-group">
-          <div class="settings-group-title" data-i18n="theme">Theme &amp; Language</div>
+          <div class="settings-group-title" data-i18n="theme_language">Theme &amp; Language</div>
           <div class="settings-row">
             <span data-i18n="theme">Theme</span>
             <div id="settings-theme-seg" class="segmented" role="group" aria-label="Color theme">
@@ -883,6 +934,10 @@
               <button class="seg-btn" type="button" aria-pressed="false" data-theme-choice="light" data-i18n="theme_light">Light</button>
               <button class="seg-btn" type="button" aria-pressed="false" data-theme-choice="system" data-i18n="theme_system">System</button>
             </div>
+          </div>
+          <div class="settings-row">
+            <span data-i18n="oled_mode">OLED True Black</span>
+            <button id="settings-notes-oled" class="mini-btn" type="button" aria-pressed="false" data-i18n="off">Off</button>
           </div>
           <div class="settings-row">
             <span data-i18n="language">Language</span>

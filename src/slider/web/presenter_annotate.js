@@ -1,8 +1,42 @@
 // Interactive slide annotation (Pen, Translucent Highlighter, Live Visual Laser) canvas controller
 
-import { isModalVisible } from "./dom_utils.js";
+import { el, isModalVisible, safeStorageGet, safeStorageSet } from "./dom_utils.js";
+import { t } from "./i18n.js";
+import { createZoomMinimap } from "./minimap.js";
 
-const PALETTE_COLORS = ["#ef4444", "#facc15", "#38bdf8", "#4ade80", "#ffffff"];
+const PALETTE_COLORS = ["#ef4444", "#facc15", "#38bdf8", "#4ade80", "#ffffff", "#0f172a"];
+export const STYLUS_PRESSURE_PREF_KEY = "slider_stylus_pressure";
+
+export function isLightThemeActive() {
+  if (typeof document === "undefined" || !document.documentElement) {
+    return false;
+  }
+  const attr = document.documentElement.getAttribute("data-theme") || "dark";
+  if (attr === "light") {
+    return true;
+  }
+  if (attr === "system" && typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    return Boolean(window.matchMedia("(prefers-color-scheme: light)").matches);
+  }
+  return false;
+}
+
+export function extractStylusPressure(e) {
+  if (!e || typeof e.pressure !== "number" || !Number.isFinite(e.pressure)) {
+    return null;
+  }
+  const isPen = e.pointerType === "pen";
+  // Mouse / finger touch typically reports constant 0.0 or 0.5; only modulate when real stylus/pressure is present
+  if (!isPen && (e.pressure <= 0 || e.pressure === 0.5 || e.pressure >= 1.0)) {
+    return null;
+  }
+  if (e.pressure <= 0) {
+    return null;
+  }
+  // Map pressure [0.05..1.0] smoothly into stroke width multiplier [0.35..1.75]
+  const clamped = Math.min(1.0, Math.max(0.05, e.pressure));
+  return Number((0.35 + clamped * 1.4).toFixed(3));
+}
 
 const SIZE_LEVELS = [
   { id: "S", pen: 0.0035, highlighter: 0.02, laser: 0.7, dotCls: "size-dot-sm" },
@@ -67,17 +101,32 @@ export function createAnnotateController({
   haptic,
   onTriggerAction,
   onEnsureWs,
+  isAdmin = () => false,
+  showToast = () => {},
 }) {
   const modal = document.getElementById("annotate-modal");
   const overlayWarnEl = document.getElementById("annotate-overlay-warn");
   const stageEl = document.getElementById("annotate-stage");
   const viewportEl = document.getElementById("annotate-viewport");
   const canvas = document.getElementById("annotate-canvas");
+  const stageInkCanvas = document.getElementById("stage-ink-overlay");
+  const stageDrawerPillEl = document.getElementById("stage-drawer-pill");
+  const annotateDrawerPillEl = document.getElementById("annotate-drawer-pill");
+  const moderateBtn = document.getElementById("annotate-moderate-btn");
+  const modBarEl = document.getElementById("annotate-mod-bar");
+  const modDrawersEl = document.getElementById("annotate-mod-drawers");
+  const modActionsEl = document.getElementById("annotate-mod-actions");
+  const modSelectedEl = document.getElementById("annotate-mod-selected");
+  const modDeleteBtn = document.getElementById("annotate-mod-del-stroke");
+  const modClearClientBtn = document.getElementById("annotate-mod-clear-client");
+  const modBlockBtn = document.getElementById("annotate-mod-block-client");
   const bgImg = document.getElementById("annotate-bg-img");
   const slideLabelEl = document.getElementById("annotate-slide-label");
   const prevBtn = document.getElementById("annotate-prev-btn");
   const nextBtn = document.getElementById("annotate-next-btn");
   const sizeGroup = document.getElementById("annotate-sizes");
+  const sizeAnchorEl = document.getElementById("annotate-size-anchor");
+  const settingsStylusPressureBtn = document.getElementById("settings-stylus-pressure-btn");
   const dragHandle = document.getElementById("annotate-drag-handle");
   const undoBtn = document.getElementById("annotate-undo-btn");
   const clearSlideBtn = document.getElementById("annotate-clear-slide-btn");
@@ -111,8 +160,16 @@ export function createAnnotateController({
   let activeTool = "pen";
   let activeColor = PALETTE_COLORS[0];
   let sizeIdx = 1;
+  let stylusPressureEnabled =
+    safeStorageGet(
+      typeof localStorage !== "undefined" ? localStorage : null,
+      STYLUS_PRESSURE_PREF_KEY,
+      "0"
+    ) === "1";
   let currentSlideKey = "0:1";
   let strokes = [];
+  let hlScratchCanvas = null;
+  let hlScratchCtx = null;
   let laserState = { active: false, x: 0.5, y: 0.5, color: "#ef4444", size: 1.0 };
   let activePointerId = null;
   let activeStrokeId = null;
@@ -131,6 +188,43 @@ export function createAnnotateController({
   let vpPanY = 0;
   const activeTouches = new Map();
   let pinchState = null;
+  let moderationMode = false;
+  let selectedStrokeId = null;
+  let selectedAuthorIp = "";
+  let selectedAuthorName = "";
+  let activeDrawerTimer = null;
+  let initialFetched = false;
+  const checkAdmin = typeof isAdmin === "function" ? isAdmin : () => Boolean(isAdmin);
+
+  const zoomMinimap = createZoomMinimap({
+    containerEl: stageEl,
+    getSourceNodes: () => [bgImg, canvas],
+    originMode: "topleft",
+    onPanTo: (tx, ty) => setViewport(vpScale, tx, ty),
+  });
+
+  function syncThemeInkSwatch() {
+    if (!colorGroup) {
+      return;
+    }
+    const swatches = colorGroup.querySelectorAll("[data-annotate-color]");
+    const contrastSwatch = swatches[swatches.length - 1];
+    if (!contrastSwatch) {
+      return;
+    }
+    const light = isLightThemeActive();
+    const targetColor = light ? "#0f172a" : "#ffffff";
+    const oldColor = contrastSwatch.getAttribute("data-annotate-color");
+    if (oldColor !== targetColor) {
+      contrastSwatch.setAttribute("data-annotate-color", targetColor);
+      contrastSwatch.setAttribute("aria-label", light ? "Black" : "White");
+      contrastSwatch.style.backgroundColor = targetColor;
+      if (activeColor === oldColor) {
+        activeColor = targetColor;
+      }
+      syncToolbarUi();
+    }
+  }
 
   const isOpen = () => isModalVisible(modal);
 
@@ -191,6 +285,14 @@ export function createAnnotateController({
       zoomBtn.textContent = `${pct}%`;
       zoomBtn.classList.toggle("is-zoomed", vpScale > 1.01);
     }
+    const rect = cachedStageRect || refreshStageRect();
+    zoomMinimap.update({
+      scale: vpScale,
+      tx: vpPanX,
+      ty: vpPanY,
+      containerW: rect ? rect.width : 1000,
+      containerH: rect ? rect.height : 562,
+    });
   }
 
   function resetZoom() {
@@ -229,25 +331,47 @@ export function createAnnotateController({
     }
   }
 
-  function drawSingleStroke(ctx, stroke, w, h, scale) {
-    const pts = stroke.points || [];
-    if (pts.length === 0) {
-      return;
+  function ensureHighlighterScratch(w, h) {
+    if (typeof document === "undefined" || typeof document.createElement !== "function") {
+      return null;
     }
-    const isHl = stroke.tool === "highlighter";
-    ctx.save();
-    ctx.globalAlpha = isHl ? 0.36 : 0.95;
-    ctx.strokeStyle = stroke.color || "#ef4444";
-    ctx.fillStyle = stroke.color || "#ef4444";
-    const lw = Math.max(2, (stroke.width || 0.005) * scale);
-    ctx.lineWidth = lw;
+    if (!hlScratchCanvas) {
+      hlScratchCanvas = document.createElement("canvas");
+      hlScratchCtx =
+        typeof hlScratchCanvas.getContext === "function"
+          ? hlScratchCanvas.getContext("2d")
+          : null;
+    }
+    if (!hlScratchCtx) {
+      return null;
+    }
+    if (hlScratchCanvas.width !== w || hlScratchCanvas.height !== h) {
+      hlScratchCanvas.width = w;
+      hlScratchCanvas.height = h;
+    }
+    return hlScratchCtx;
+  }
+
+  function strokePolylinePath(ctx, pts, w, h, lw, hasPressure) {
     const x0 = pts[0][0] * w;
     const y0 = pts[0][1] * h;
     if (pts.length === 1) {
+      const p0 = hasPressure && typeof pts[0][2] === "number" ? pts[0][2] : 1;
       ctx.beginPath();
-      ctx.arc(x0, y0, lw / 2, 0, Math.PI * 2);
+      ctx.arc(x0, y0, Math.max(1.5, (lw * p0) / 2), 0, Math.PI * 2);
       ctx.fill();
+    } else if (hasPressure) {
+      for (let i = 1; i < pts.length; i += 1) {
+        const pPrev = typeof pts[i - 1][2] === "number" ? pts[i - 1][2] : 1;
+        const pCur = typeof pts[i][2] === "number" ? pts[i][2] : 1;
+        ctx.lineWidth = Math.max(1.5, lw * ((pPrev + pCur) / 2));
+        ctx.beginPath();
+        ctx.moveTo(pts[i - 1][0] * w, pts[i - 1][1] * h);
+        ctx.lineTo(pts[i][0] * w, pts[i][1] * h);
+        ctx.stroke();
+      }
     } else {
+      ctx.lineWidth = lw;
       ctx.beginPath();
       ctx.moveTo(x0, y0);
       for (let i = 1; i < pts.length; i += 1) {
@@ -255,11 +379,133 @@ export function createAnnotateController({
       }
       ctx.stroke();
     }
+  }
+
+  function drawSingleStroke(ctx, stroke, w, h, scale) {
+    const pts = stroke.points || [];
+    if (pts.length === 0) {
+      return;
+    }
+    const isHl = stroke.tool === "highlighter";
+    const lw = Math.max(2, (stroke.width || 0.005) * scale);
+    const hasPressure = pts.some((pt) => pt.length >= 3 && typeof pt[2] === "number");
+    const col = stroke.color || "#ef4444";
+
+    if (isHl) {
+      // Composite highlighter via an opaque offscreen scratch layer drawn once at 0.34 alpha so
+      // overlapping round caps / pressure segments never compound into opaque dots.
+      const scratch = ensureHighlighterScratch(w, h);
+      if (scratch) {
+        scratch.clearRect(0, 0, w, h);
+        scratch.save();
+        scratch.globalAlpha = 1.0;
+        scratch.lineCap = "round";
+        scratch.lineJoin = "round";
+        scratch.strokeStyle = col;
+        scratch.fillStyle = col;
+        strokePolylinePath(scratch, pts, w, h, lw, hasPressure);
+        scratch.restore();
+        ctx.save();
+        ctx.globalAlpha = 0.34;
+        ctx.drawImage(hlScratchCanvas, 0, 0);
+        ctx.restore();
+        return;
+      }
+    }
+
+    ctx.save();
+    ctx.globalAlpha = isHl ? 0.34 : 0.95;
+    ctx.strokeStyle = col;
+    ctx.fillStyle = col;
+    strokePolylinePath(ctx, pts, w, h, lw, isHl ? false : hasPressure);
+    ctx.restore();
+  }
+
+  function renderLaserDot(ctx, w, h, scale) {
+    if (!laserState.active) {
+      return;
+    }
+    const sizeMul = Math.max(0.5, Math.min(2.2, Number(laserState.size) || 1.0));
+    const r = Math.max(9, scale * 0.028 * sizeMul);
+    const col = laserState.color || "#ef4444";
+    ctx.save();
+    ctx.globalAlpha = 1;
+    const lx = laserState.x * w;
+    const ly = laserState.y * h;
+    const grad = ctx.createRadialGradient(lx, ly, 1, lx, ly, r);
+    grad.addColorStop(0, "rgba(255,245,245,0.98)");
+    grad.addColorStop(0.3, col);
+    grad.addColorStop(1, "rgba(239,68,68,0)");
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(lx, ly, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function renderStageInkOverlay() {
+    if (!stageInkCanvas || typeof stageInkCanvas.getContext !== "function") {
+      return;
+    }
+    const hasContent = strokes.length > 0 || Boolean(laserState.active);
+    stageInkCanvas.hidden = !hasContent;
+    if (!hasContent) {
+      return;
+    }
+    const rect =
+      typeof stageInkCanvas.getBoundingClientRect === "function"
+        ? stageInkCanvas.getBoundingClientRect()
+        : null;
+    if (!rect || rect.width < 4 || rect.height < 4) {
+      return;
+    }
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = Math.max(1, Math.round(rect.width * dpr));
+    const h = Math.max(1, Math.round(rect.height * dpr));
+    if (stageInkCanvas.width !== w || stageInkCanvas.height !== h) {
+      stageInkCanvas.width = w;
+      stageInkCanvas.height = h;
+    }
+    const ctx = stageInkCanvas.getContext("2d");
+    if (!ctx) {
+      return;
+    }
+    const scale = Math.min(w, h);
+    ctx.clearRect(0, 0, w, h);
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    for (let i = 0; i < strokes.length; i += 1) {
+      if (strokes[i].tool === "highlighter") {
+        drawSingleStroke(ctx, strokes[i], w, h, scale);
+      }
+    }
+    for (let i = 0; i < strokes.length; i += 1) {
+      if (strokes[i].tool !== "highlighter") {
+        drawSingleStroke(ctx, strokes[i], w, h, scale);
+      }
+    }
+    renderLaserDot(ctx, w, h, scale);
+  }
+
+  function drawStrokeSelectionHalo(ctx, stroke, w, h, scale) {
+    const pts = stroke.points || [];
+    if (pts.length === 0) {
+      return;
+    }
+    const lw = Math.max(6, (stroke.width || 0.006) * scale + 8);
+    ctx.save();
+    ctx.globalAlpha = 0.72;
+    ctx.strokeStyle = "#38bdf8";
+    ctx.fillStyle = "#38bdf8";
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    strokePolylinePath(ctx, pts, w, h, lw, false);
     ctx.restore();
   }
 
   function drawCanvas() {
     drawRafId = null;
+    renderStageInkOverlay();
     if (!canvas || typeof canvas.getContext !== "function") {
       return;
     }
@@ -285,25 +531,19 @@ export function createAnnotateController({
         drawSingleStroke(ctx, strokes[i], w, h, scale);
       }
     }
-
-    if (laserState.active) {
-      const sizeMul = Math.max(0.5, Math.min(2.2, Number(laserState.size) || 1.0));
-      const r = Math.max(9, scale * 0.028 * sizeMul);
-      const col = laserState.color || "#ef4444";
-      ctx.save();
-      ctx.globalAlpha = 1;
-      const lx = laserState.x * w;
-      const ly = laserState.y * h;
-      const grad = ctx.createRadialGradient(lx, ly, 1, lx, ly, r);
-      grad.addColorStop(0, "rgba(255,245,245,0.98)");
-      grad.addColorStop(0.3, col);
-      grad.addColorStop(1, "rgba(239,68,68,0)");
-      ctx.fillStyle = grad;
-      ctx.beginPath();
-      ctx.arc(lx, ly, r, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
+    if (moderationMode) {
+      for (let i = 0; i < strokes.length; i += 1) {
+        const s = strokes[i];
+        const matchStroke = Boolean(selectedStrokeId && s.id === selectedStrokeId);
+        const matchAuthor = Boolean(
+          !selectedStrokeId && selectedAuthorIp && (s.author || "") === selectedAuthorIp
+        );
+        if (matchStroke || matchAuthor) {
+          drawStrokeSelectionHalo(ctx, s, w, h, scale);
+        }
+      }
     }
+    renderLaserDot(ctx, w, h, scale);
   }
 
   function scheduleDraw() {
@@ -440,6 +680,194 @@ export function createAnnotateController({
       const level = SIZE_LEVELS[sizeIdx] || SIZE_LEVELS[1];
       sizePreviewEl.className = `size-dot ${level.dotCls}`;
     }
+    if (sizeAnchorEl) {
+      const hideManualSize = Boolean(stylusPressureEnabled && activeTool !== "laser");
+      sizeAnchorEl.hidden = hideManualSize;
+      if (hideManualSize) {
+        const sizePop = document.getElementById("annotate-size-popover");
+        if (sizePop) {
+          sizePop.hidden = true;
+        }
+      }
+    }
+    if (settingsStylusPressureBtn) {
+      settingsStylusPressureBtn.classList.toggle("primary", stylusPressureEnabled);
+      settingsStylusPressureBtn.setAttribute("aria-pressed", String(stylusPressureEnabled));
+      settingsStylusPressureBtn.textContent = stylusPressureEnabled
+        ? t("on", "On")
+        : t("off", "Off");
+    }
+    if (moderateBtn) {
+      const canMod = Boolean(checkAdmin());
+      moderateBtn.hidden = !canMod;
+      if (!canMod && moderationMode) {
+        moderationMode = false;
+      }
+      moderateBtn.classList.toggle("primary", moderationMode);
+      moderateBtn.setAttribute("aria-pressed", String(moderationMode));
+    }
+    if (modBarEl) {
+      modBarEl.hidden = !(moderationMode && checkAdmin());
+    }
+    if (canvas) {
+      canvas.style.cursor = moderationMode ? "pointer" : "crosshair";
+    }
+    renderModerationBar();
+  }
+
+  function showActiveDrawer(drawer) {
+    clearTimeout(activeDrawerTimer);
+    activeDrawerTimer = null;
+    const who = drawer
+      ? drawer.client_name || drawer.name || drawer.client_id || drawer.ip || ""
+      : "";
+    const label = who ? `${t("drawing_prefix", "Drawing:")} ${who}` : "";
+    if (!label) {
+      if (stageDrawerPillEl) stageDrawerPillEl.hidden = true;
+      if (annotateDrawerPillEl) annotateDrawerPillEl.hidden = true;
+      return;
+    }
+    if (stageDrawerPillEl) {
+      stageDrawerPillEl.textContent = label;
+      stageDrawerPillEl.hidden = false;
+    }
+    if (annotateDrawerPillEl) {
+      annotateDrawerPillEl.textContent = label;
+      annotateDrawerPillEl.hidden = false;
+    }
+    activeDrawerTimer = setTimeout(() => {
+      if (stageDrawerPillEl) stageDrawerPillEl.hidden = true;
+      if (annotateDrawerPillEl) annotateDrawerPillEl.hidden = true;
+    }, 2400);
+  }
+
+  function renderModerationBar() {
+    if (!modBarEl || !modDrawersEl) {
+      return;
+    }
+    const authors = new Map();
+    for (const s of strokes) {
+      const ip = String(s.author || "").trim();
+      if (!ip) {
+        continue;
+      }
+      const existing = authors.get(ip);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        authors.set(ip, { ip, name: s.author_name || ip, count: 1 });
+      }
+    }
+    if (selectedStrokeId && !strokes.some((s) => s.id === selectedStrokeId)) {
+      selectedStrokeId = null;
+    }
+    if (selectedAuthorIp && !authors.has(selectedAuthorIp)) {
+      selectedAuthorIp = "";
+      selectedAuthorName = "";
+    }
+    const frag = document.createDocumentFragment();
+    if (authors.size === 0) {
+      frag.appendChild(
+        el("span", {
+          class: "annotate-mod-empty",
+          text: t("mod_no_drawings", "Tap a stroke or select a drawer to moderate."),
+        })
+      );
+    } else {
+      for (const info of authors.values()) {
+        const isSel = selectedAuthorIp === info.ip;
+        const chip = el("button", {
+          type: "button",
+          class: `annotate-mod-chip${isSel ? " active" : ""}`,
+          text: `${info.name} (${info.count})`,
+        });
+        chip.addEventListener("click", () => {
+          selectedStrokeId = null;
+          selectedAuthorIp = isSel ? "" : info.ip;
+          selectedAuthorName = isSel ? "" : info.name;
+          renderModerationBar();
+          scheduleDraw();
+        });
+        frag.appendChild(chip);
+      }
+    }
+    modDrawersEl.replaceChildren(frag);
+    const hasSelection = Boolean(selectedStrokeId || selectedAuthorIp);
+    if (modActionsEl) {
+      modActionsEl.hidden = !hasSelection;
+    }
+    if (modSelectedEl) {
+      modSelectedEl.textContent = selectedStrokeId
+        ? `${selectedAuthorName || selectedAuthorIp || "Stroke"}`
+        : selectedAuthorIp
+          ? `${selectedAuthorName || selectedAuthorIp}`
+          : "";
+    }
+    if (modDeleteBtn) {
+      modDeleteBtn.hidden = !selectedStrokeId;
+      modDeleteBtn.disabled = !selectedStrokeId;
+    }
+    if (modClearClientBtn) {
+      modClearClientBtn.disabled = !selectedAuthorIp;
+    }
+    if (modBlockBtn) {
+      modBlockBtn.disabled = !selectedAuthorIp;
+    }
+  }
+
+  function hitTestStroke(pt) {
+    if (!pt || strokes.length === 0) {
+      return null;
+    }
+    const [px, py] = pt;
+    let best = null;
+    let bestDist = 0.04;
+    for (let i = strokes.length - 1; i >= 0; i -= 1) {
+      const s = strokes[i];
+      const pts = s.points || [];
+      const pad = Math.max(0.025, (s.width || 0.006) * 1.4);
+      for (let j = 0; j < pts.length; j += 1) {
+        const d = Math.hypot(px - pts[j][0], py - pts[j][1]);
+        if (d < Math.min(bestDist, pad)) {
+          bestDist = d;
+          best = s;
+        }
+      }
+    }
+    return best;
+  }
+
+  async function postAdminModAction(path, body, okMsg) {
+    try {
+      const resp = await fetch(`${basePath}${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        showToast((data && data.error) || `HTTP ${resp.status}`);
+        return null;
+      }
+      if (okMsg) {
+        showToast(okMsg);
+      }
+      fetchAnnotations();
+      return data;
+    } catch (_) {
+      showToast("Connection lost");
+      return null;
+    }
+  }
+
+  function setStylusPressureEnabled(enabled) {
+    stylusPressureEnabled = Boolean(enabled);
+    safeStorageSet(
+      typeof localStorage !== "undefined" ? localStorage : null,
+      STYLUS_PRESSURE_PREF_KEY,
+      stylusPressureEnabled ? "1" : "0"
+    );
+    syncToolbarUi();
   }
 
   function setSize(idx) {
@@ -524,7 +952,11 @@ export function createAnnotateController({
           tool: s.tool,
           color: s.color,
           width: s.width,
-          points: Array.isArray(s.points) ? s.points.map((pt) => [pt[0], pt[1]]) : [],
+          author: s.client_id || s.author || "",
+          author_name: s.client_name || s.author_name || "",
+          points: Array.isArray(s.points)
+            ? s.points.map((pt) => (pt.length >= 3 ? [pt[0], pt[1], pt[2]] : [pt[0], pt[1]]))
+            : [],
         };
       });
       if (activeLocal && !nextStrokes.some((s) => s.id === activeLocal.id)) {
@@ -538,7 +970,14 @@ export function createAnnotateController({
         x: typeof snap.laser.x === "number" ? snap.laser.x : 0.5,
         y: typeof snap.laser.y === "number" ? snap.laser.y : 0.5,
         color: snap.laser.color || activeColor,
+        size: typeof snap.laser.size === "number" ? snap.laser.size : laserState.size || 1.0,
       };
+    }
+    if (snap.active_drawer) {
+      showActiveDrawer(snap.active_drawer);
+    }
+    if (moderationMode) {
+      renderModerationBar();
     }
     scheduleDraw();
   }
@@ -569,10 +1008,13 @@ export function createAnnotateController({
     if (state.annotation_slide_key && state.annotation_slide_key !== currentSlideKey) {
       currentSlideKey = state.annotation_slide_key;
       resetZoom();
-      if (isOpen()) {
-        fetchAnnotations();
-      }
+      fetchAnnotations();
+    } else if (!initialFetched) {
+      initialFetched = true;
+      fetchAnnotations();
     }
+    syncToolbarUi();
+    scheduleDraw();
     const presFocused = Boolean(state.is_presenting || state.presentation_phase === "slideshow");
     if (prevBtn) {
       prevBtn.hidden = !presFocused;
@@ -687,6 +1129,21 @@ export function createAnnotateController({
     if (!pt) {
       return;
     }
+    if (moderationMode && checkAdmin()) {
+      const hit = hitTestStroke(pt);
+      if (hit) {
+        selectedStrokeId = hit.id;
+        selectedAuthorIp = hit.author || "";
+        selectedAuthorName = hit.author_name || hit.author || "";
+      } else {
+        selectedStrokeId = null;
+      }
+      renderModerationBar();
+      scheduleDraw();
+      return;
+    }
+    const pressureMul = stylusPressureEnabled ? extractStylusPressure(e) : null;
+    const ptWithPressure = pressureMul !== null ? [pt[0], pt[1], pressureMul] : pt;
     activePointerId = pid;
     if (typeof canvas.setPointerCapture === "function" && e.pointerId !== undefined) {
       try {
@@ -702,7 +1159,7 @@ export function createAnnotateController({
     activeStrokeId = sid;
     activeStrokeStartedAt = Date.now();
     const width = strokeWidthForTool(activeTool, sizeIdx);
-    const stroke = { id: sid, tool: activeTool, color: activeColor, width, points: [pt] };
+    const stroke = { id: sid, tool: activeTool, color: activeColor, width, points: [ptWithPressure] };
     strokes.push(stroke);
     pendingPoints = [];
     scheduleDraw();
@@ -714,7 +1171,7 @@ export function createAnnotateController({
         tool: activeTool,
         color: activeColor,
         width,
-        points: [pt],
+        points: [ptWithPressure],
       },
       { fast: true }
     );
@@ -767,8 +1224,10 @@ export function createAnnotateController({
     if (last && Math.hypot(pt[0] - last[0], pt[1] - last[1]) < 0.0025) {
       return;
     }
-    current.points.push(pt);
-    pendingPoints.push(pt);
+    const pressureMul = stylusPressureEnabled ? extractStylusPressure(e) : null;
+    const ptWithPressure = pressureMul !== null ? [pt[0], pt[1], pressureMul] : pt;
+    current.points.push(ptWithPressure);
+    pendingPoints.push(ptWithPressure);
     scheduleDraw();
     if (pendingPoints.length >= 12) {
       flushPendingPoints();
@@ -881,6 +1340,71 @@ export function createAnnotateController({
         setSize(btn.getAttribute("data-annotate-size"));
         closePopovers();
       });
+    });
+  }
+  if (settingsStylusPressureBtn) {
+    settingsStylusPressureBtn.addEventListener("click", () => {
+      haptic();
+      setStylusPressureEnabled(!stylusPressureEnabled);
+    });
+  }
+  if (moderateBtn) {
+    moderateBtn.addEventListener("click", () => {
+      haptic();
+      closePopovers();
+      moderationMode = !moderationMode;
+      selectedStrokeId = null;
+      if (!moderationMode) {
+        selectedAuthorIp = "";
+        selectedAuthorName = "";
+      }
+      syncToolbarUi();
+      scheduleDraw();
+    });
+  }
+  if (modDeleteBtn) {
+    modDeleteBtn.addEventListener("click", async () => {
+      if (!selectedStrokeId) return;
+      haptic();
+      const targetId = selectedStrokeId;
+      selectedStrokeId = null;
+      await postAdminModAction(
+        "/api/admin/annotations/delete-stroke",
+        { stroke_id: targetId, slide_key: currentSlideKey },
+        t("stroke_deleted", "Stroke removed")
+      );
+    });
+  }
+  if (modClearClientBtn) {
+    modClearClientBtn.addEventListener("click", async () => {
+      if (!selectedAuthorIp) return;
+      haptic();
+      const targetIp = selectedAuthorIp;
+      const targetName = selectedAuthorName || targetIp;
+      selectedStrokeId = null;
+      await postAdminModAction(
+        "/api/admin/annotations/clear-client",
+        { ip: targetIp },
+        `Cleared drawings from ${targetName}`
+      );
+    });
+  }
+  if (modBlockBtn) {
+    modBlockBtn.addEventListener("click", async () => {
+      if (!selectedAuthorIp) return;
+      haptic();
+      const targetIp = selectedAuthorIp;
+      const targetName = selectedAuthorName || targetIp;
+      await postAdminModAction(
+        "/api/admin/clients/paint-block",
+        { ip: targetIp, blocked: true },
+        `Blocked drawing for ${targetName}`
+      );
+    });
+  }
+  if (typeof window !== "undefined") {
+    window.addEventListener("slider:localechange", () => {
+      syncToolbarUi();
     });
   }
   if (modal) {
@@ -1014,10 +1538,11 @@ export function createAnnotateController({
     if (isOpen()) {
       refreshStageRect();
       setViewport(vpScale, vpPanX, vpPanY);
-      scheduleDraw();
     }
+    scheduleDraw();
   });
 
+  syncThemeInkSwatch();
   syncToolbarUi();
   applyViewportTransform();
 
@@ -1027,6 +1552,7 @@ export function createAnnotateController({
         return;
       }
       lastBgSrc = "";
+      syncThemeInkSwatch();
       closePopovers();
       resetZoom();
       openModal(modal, triggerEl);
@@ -1070,6 +1596,8 @@ export function createAnnotateController({
     setTool,
     setColor,
     setSize,
+    setStylusPressureEnabled,
+    getStylusPressureEnabled: () => stylusPressureEnabled,
     undo,
     clearSlide,
     clearAll,
@@ -1079,6 +1607,7 @@ export function createAnnotateController({
       tool: activeTool,
       color: activeColor,
       size: SIZE_LEVELS[sizeIdx].id,
+      stylusPressure: stylusPressureEnabled,
       slideKey: currentSlideKey,
       strokeCount: strokes.length,
       zoom: vpScale,
