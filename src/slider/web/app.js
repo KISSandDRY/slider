@@ -292,42 +292,59 @@ function setStatus(state) {
   }
 }
 
+let toastHideTimer = null;
+let toastSeq = 0;
 let toastDragActive = false;
 let toastDragStartX = 0;
 let toastDragStartY = 0;
 let toastDragDx = 0;
 let toastDragDy = 0;
 
-function hideToast({ animated = false } = {}) {
+function hideToast({ animated = false, exitX = 0, exitY = 14 } = {}) {
   clearTimeout(toastTimer);
   toastTimer = null;
+  clearTimeout(toastHideTimer);
+  toastHideTimer = null;
   if (!toastEl || toastEl.hidden) {
     return;
   }
   toastDragActive = false;
+  toastEl.classList.remove("is-entering", "is-dragging");
   if (!animated) {
     toastEl.hidden = true;
-    toastEl.classList.remove("is-help", "is-dragging");
+    toastEl.classList.remove("is-help", "is-dismissing");
     toastEl.style.transform = "";
     toastEl.style.opacity = "";
     return;
   }
-  toastEl.classList.remove("is-dragging");
+  const mySeq = ++toastSeq;
+  toastEl.classList.add("is-dismissing");
+  // Ensure any inline drag transform is committed before transitioning to the exit position.
+  void toastEl.offsetWidth;
+  toastEl.style.transform = `translate3d(calc(-50% + ${Math.round(exitX)}px), ${Math.round(exitY)}px, 0)`;
   toastEl.style.opacity = "0";
-  setTimeout(() => {
-    if (toastEl.style.opacity === "0") {
-      toastEl.hidden = true;
-      toastEl.classList.remove("is-help");
-      toastEl.style.transform = "";
-      toastEl.style.opacity = "";
+  toastHideTimer = setTimeout(() => {
+    if (toastSeq !== mySeq) {
+      return;
     }
-  }, 160);
+    toastHideTimer = null;
+    toastEl.hidden = true;
+    toastEl.classList.remove("is-help", "is-dismissing");
+    toastEl.style.transform = "";
+    toastEl.style.opacity = "";
+  }, 190);
 }
 
 function showToast(message, { isHelp = false, durationMs = 0 } = {}) {
   if (!toastEl) {
     return;
   }
+  toastSeq += 1;
+  clearTimeout(toastTimer);
+  clearTimeout(toastHideTimer);
+  toastHideTimer = null;
+  toastDragActive = false;
+
   const bodySpan = document.createElement("span");
   bodySpan.className = "toast-body";
   bodySpan.textContent = String(message || "");
@@ -340,19 +357,21 @@ function showToast(message, { isHelp = false, durationMs = 0 } = {}) {
     closeBtn.textContent = "✕";
     closeBtn.addEventListener("click", (ev) => {
       ev.stopPropagation();
-      hideToast({ animated: true });
+      hideToast({ animated: true, exitX: 0, exitY: 14 });
     });
     toastEl.appendChild(closeBtn);
   }
+  toastEl.classList.remove("is-dragging", "is-dismissing", "is-entering");
   toastEl.classList.toggle("is-help", Boolean(isHelp));
-  toastEl.classList.remove("is-dragging");
   toastEl.style.transform = "";
   toastEl.style.opacity = "";
   toastEl.hidden = false;
-  clearTimeout(toastTimer);
-  const timeout = durationMs || (isHelp ? 8000 : 2600);
+  void toastEl.offsetWidth;
+  toastEl.classList.add("is-entering");
+
+  const timeout = durationMs || (isHelp ? 6000 : 2600);
   toastTimer = setTimeout(() => {
-    hideToast({ animated: true });
+    hideToast({ animated: true, exitX: 0, exitY: 14 });
   }, timeout);
 }
 
@@ -361,12 +380,16 @@ if (toastEl) {
     if (e.target && e.target.closest && e.target.closest(".toast-close-btn")) {
       return;
     }
+    if (toastEl.classList.contains("is-dismissing")) {
+      return;
+    }
     toastDragActive = true;
     toastDragStartX = e.clientX;
     toastDragStartY = e.clientY;
     toastDragDx = 0;
     toastDragDy = 0;
     clearTimeout(toastTimer);
+    toastEl.classList.remove("is-entering");
     toastEl.classList.add("is-dragging");
     if (typeof toastEl.setPointerCapture === "function") {
       try {
@@ -386,17 +409,32 @@ if (toastEl) {
     if (!toastDragActive) return;
     toastDragActive = false;
     toastEl.classList.remove("is-dragging");
-    if (Math.abs(toastDragDx) >= 56 || toastDragDy >= 38) {
-      const exitX = toastDragDx !== 0 ? Math.sign(toastDragDx) * 260 : 0;
-      const exitY = toastDragDy >= 38 ? 90 : 0;
-      toastEl.style.transform = `translate3d(calc(-50% + ${exitX}px), ${exitY}px, 0)`;
-      hideToast({ animated: true });
+    const absX = Math.abs(toastDragDx);
+    const absY = toastDragDy;
+    if (absX >= 52 || absY >= 36) {
+      // Dismiss cleanly along the dominant swipe axis (left, right, or down) without bouncing down.
+      if (absX >= absY) {
+        hideToast({
+          animated: true,
+          exitX: Math.sign(toastDragDx || 1) * 280,
+          exitY: Math.round(toastDragDy),
+        });
+      } else {
+        hideToast({
+          animated: true,
+          exitX: Math.round(toastDragDx),
+          exitY: 110,
+        });
+      }
       return;
     }
     toastEl.style.transform = "";
     toastEl.style.opacity = "";
     const isHelp = toastEl.classList.contains("is-help");
-    toastTimer = setTimeout(() => hideToast({ animated: true }), isHelp ? 6000 : 2200);
+    toastTimer = setTimeout(
+      () => hideToast({ animated: true, exitX: 0, exitY: 14 }),
+      isHelp ? 5000 : 2200
+    );
   };
   toastEl.addEventListener("pointerup", finishToastDrag);
   toastEl.addEventListener("pointercancel", finishToastDrag);
@@ -409,7 +447,7 @@ document.addEventListener("click", (e) => {
   }
   const msg = helpBtn.getAttribute("data-help");
   if (msg) {
-    showToast(msg, { isHelp: true, durationMs: 8000 });
+    showToast(msg, { isHelp: true, durationMs: 6000 });
   }
 });
 

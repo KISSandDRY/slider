@@ -83,7 +83,7 @@
 
 .preview-debug-hud {
   position: absolute;
-  top: 8px;
+  bottom: 8px;
   left: 8px;
   z-index: 11;
   pointer-events: none;
@@ -100,7 +100,7 @@
   line-height: 1.25;
   backdrop-filter: blur(6px);
   -webkit-backdrop-filter: blur(6px);
-  max-width: calc(100% - 56px);
+  max-width: calc(100% - 16px);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
