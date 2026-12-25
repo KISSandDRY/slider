@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from .config import MODE_ALIASES
@@ -170,6 +172,26 @@ class DirectStateSource:
 
     def panic_clear_overlay(self) -> int:
         return self._server.state.panic_clear_overlay()
+
+    def export_report(
+        self,
+        *,
+        fmt: str = "md",
+        scope: str = "combined",
+        redact_pii: bool = True,
+        output_path: str = "",
+    ) -> Path:
+        raw, _mime, ext = self._server.state.export_session_report(
+            fmt=fmt, scope=scope, redact_pii=redact_pii
+        )
+        if output_path.strip():
+            dest = Path(output_path.strip()).expanduser()
+        else:
+            stamp = datetime.now().strftime("%Y-%m-%d-%H%M")
+            suffix = f"-{scope}" if scope != "combined" else ""
+            dest = Path.cwd() / f"slider-report{suffix}-{stamp}.{ext}"
+        dest.write_bytes(raw)
+        return dest
 
     def request_shutdown(self) -> None:
         if self._on_quit is not None:

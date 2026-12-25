@@ -11,6 +11,7 @@ import contextlib
 from dataclasses import dataclass
 import importlib
 import importlib.util
+import json
 import logging
 import os
 from pathlib import Path
@@ -20,9 +21,10 @@ from typing import TYPE_CHECKING, Any
 import webbrowser
 
 from . import format_version
-from .config import MODES
+from .config import MODES, RemoteConfig
 from .errors import format_user_error
 from .qr import encode_qr_matrix
+from .state import PROTOCOL_VERSION
 from .updates import (
     UpdateCheckResult,
     check_github_releases,
@@ -67,6 +69,33 @@ QLabel#liveStatusPill {
     border-radius: 11px;
     padding: 3px 11px;
     font-size: 12px;
+    font-weight: 600;
+}
+QLabel#healthBadgeOk {
+    background-color: rgba(16, 185, 129, 0.14);
+    color: #34d399;
+    border: 1px solid rgba(16, 185, 129, 0.35);
+    border-radius: 9px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}
+QLabel#healthBadgeWarn {
+    background-color: rgba(245, 158, 11, 0.16);
+    color: #fbbf24;
+    border: 1px solid rgba(245, 158, 11, 0.4);
+    border-radius: 9px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}
+QLabel#healthBadgeInfo {
+    background-color: rgba(59, 130, 246, 0.14);
+    color: #93c5fd;
+    border: 1px solid rgba(59, 130, 246, 0.35);
+    border-radius: 9px;
+    padding: 2px 8px;
+    font-size: 11px;
     font-weight: 600;
 }
 QWidget#cardPanel {
@@ -360,19 +389,276 @@ def _make_card(qt_widgets: Any, *, object_name: str = "cardPanel") -> tuple[Any,
     return card, layout
 
 
+def build_gui_health_badges(server: SliderHTTPServer) -> list[dict[str, str]]:
+    """Build concise live health badge descriptors (backend, TLS, access) with tooltips."""
+    backend_name = str(getattr(server.state.backend, "name", "unknown"))
+    badges: list[dict[str, str]] = []
+
+    if backend_name == "ydotool":
+        sock_ready = any(
+            Path(p).exists()
+            for p in (
+                os.environ.get("YDOTOOL_SOCKET", ""),
+                f"/run/user/{os.getuid()}/.ydotool_socket" if hasattr(os, "getuid") else "",
+                "/tmp/.ydotool_socket",
+            )
+            if p
+        )
+        badges.append(
+            {
+                "id": "backend",
+                "label": "ydotoold: OK" if sock_ready else "ydotoold: Auto",
+                "state": "ok" if sock_ready else "warn",
+                "tooltip": (
+                    "Linux Wayland/X11 input daemon (ydotoold) socket is active."
+                    if sock_ready
+                    else "ydotoold socket not detected yet; Slider auto-starts it on demand or check /dev/uinput permissions."
+                ),
+            }
+        )
+    else:
+        badges.append(
+            {
+                "id": "backend",
+                "label": f"Input: {backend_name}",
+                "state": "ok" if backend_name != "mock" else "info",
+                "tooltip": f"Active OS key/mouse input backend: {backend_name}.",
+            }
+        )
+
+    if server.is_tls:
+        fp = str(server.state.tls_sha256 or "")
+        fp_hint = f" SHA-256: {fp[:23]}…" if fp else ""
+        badges.append(
+            {
+                "id": "tls",
+                "label": "HTTPS (TLS)",
+                "state": "ok",
+                "tooltip": f"Encrypted LAN connection active.{fp_hint}",
+            }
+        )
+    else:
+        badges.append(
+            {
+                "id": "tls",
+                "label": "HTTP (LAN)",
+                "state": "info",
+                "tooltip": "Unencrypted LAN HTTP. Start with --tls for encrypted WebSockets and Admin sessions.",
+            }
+        )
+
+    lock_ip = bool(server.state.config.lock_ip)
+    port = int(server.server_address[1])
+    badges.append(
+        {
+            "id": "access",
+            "label": f"Port {port} · {'IP Lock' if lock_ip else 'Multi-Device'}",
+            "state": "ok" if lock_ip else "warn",
+            "tooltip": (
+                f"Listening on TCP port {port}. First phone to connect claims exclusive access until unlocked."
+                if lock_ip
+                else f"Listening on TCP port {port}. Multi-device access enabled (use Join Policy or PIN to gate attendees)."
+            ),
+        }
+    )
+    return badges
+
+
+def build_sanitized_debug_summary(server: SliderHTTPServer) -> str:
+    """Return a copy-ready sanitized JSON diagnostics summary (zero tokens, passwords, or PINs)."""
+    snap = server.state.get_admin_snapshot()
+    page = server.state.log_buffer.snapshot_page(limit=25)
+    recent_logs = [
+        f"{e.get('ts', '')} [{e.get('level', 'INFO')}] {e.get('logger', '')}: {e.get('message', '')}"
+        for e in (page.get("entries") or [])
+    ]
+    summary: dict[str, Any] = {
+        "slider_version": format_version(),
+        "protocol_version": PROTOCOL_VERSION,
+        "platform": sys.platform,
+        "python": sys.version.split()[0],
+        "mode": snap.get("mode"),
+        "backend": snap.get("backend"),
+        "tls_enabled": bool(server.is_tls),
+        "lock_ip": bool(snap.get("lock_ip")),
+        "join_policy": snap.get("join_policy"),
+        "selected_monitor": snap.get("selected_monitor"),
+        "online_clients": snap.get("online_client_count", 0),
+        "ws_clients": snap.get("ws_clients", 0),
+        "sse_subscribers": snap.get("sse_subscribers", 0),
+        "telemetry": snap.get("telemetry") or {},
+        "health_badges": build_gui_health_badges(server),
+        "recent_logs": recent_logs,
+    }
+    return json.dumps(summary, indent=2, ensure_ascii=False)
+
+
+def build_config_from_gui_options(
+    *,
+    mode: str = "presentation",
+    port: int = 41458,
+    random_port: bool = False,
+    lock_ip: bool = True,
+    join_policy: str = "allow",
+    join_pin: str = "",
+    admin_mode: str = "first",
+    admin_password: str = "",
+    enable_mdns: bool = True,
+    ephemeral: bool = False,
+    retention_minutes: float = 0.0,
+    client_paint_enabled: bool = False,
+) -> RemoteConfig:
+    """Validate guided GUI launcher options and build a ready-to-run ``RemoteConfig``."""
+    norm_mode = (mode or "presentation").strip().lower()
+    if norm_mode not in MODES:
+        raise ValueError(f"Unknown mode {mode!r}. Choose one of: {', '.join(MODES)}.")
+    if not random_port and (not isinstance(port, int) or port < 1024 or port > 65535):
+        raise ValueError("Port must be a number between 1024 and 65535 (or enable Random Port).")
+    norm_policy = (join_policy or "allow").strip().lower()
+    if norm_policy not in ("allow", "viewer", "muted", "reject"):
+        raise ValueError("Join policy must be Allow, Viewer, Muted, or Reject.")
+    clean_pin = (join_pin or "").strip()
+    if clean_pin and (not clean_pin.isdigit() or not (4 <= len(clean_pin) <= 8)):
+        raise ValueError("Join PIN must be 4 to 8 digits (or leave empty to disable).")
+    norm_admin = (admin_mode or "first").strip().lower()
+    if norm_admin not in ("first", "password"):
+        raise ValueError("Admin mode must be 'first' or 'password'.")
+    if norm_admin == "password" and len(admin_password.strip()) < 4:
+        raise ValueError("Admin password must be at least 4 characters when Password mode is chosen.")
+    if retention_minutes < 0:
+        raise ValueError("Auto-purge retention minutes cannot be negative.")
+
+    return RemoteConfig(
+        mode=norm_mode,
+        port=0 if random_port else int(port),
+        random_port=bool(random_port),
+        lock_ip=bool(lock_ip),
+        join_policy=norm_policy,
+        join_pin=clean_pin or None,
+        admin_mode=norm_admin,
+        admin_password=admin_password.strip() if norm_admin == "password" else None,
+        enable_mdns=bool(enable_mdns),
+        ephemeral=bool(ephemeral),
+        retention_minutes=float(retention_minutes),
+        client_paint_enabled=bool(client_paint_enabled),
+    )
+
+
+def run_qt_guided_setup(*, initial_mode: str = "presentation") -> dict[str, Any] | None:
+    """Launch a beginner-friendly Qt pre-start configuration dialog; returns chosen options or None."""
+    mods = _load_pyside6()
+    if mods is None:
+        return None
+    _qt_core, qt_gui, qt_widgets = mods
+    app = qt_widgets.QApplication.instance() or qt_widgets.QApplication(sys.argv[:1])
+    app.setStyleSheet(_SLIDER_QT_QSS)
+    app.setWindowIcon(build_qt_tray_icon(qt_gui))
+
+    dlg = qt_widgets.QDialog()
+    dlg.setWindowTitle("Slider — Quick Start")
+    dlg.resize(500, 460)
+    layout = qt_widgets.QVBoxLayout(dlg)
+    layout.setContentsMargins(18, 16, 18, 16)
+    layout.setSpacing(12)
+
+    title = qt_widgets.QLabel("Start a Slider Session")
+    title.setObjectName("brandTitle")
+    subtitle = qt_widgets.QLabel(
+        "Pick a preset and click Start — sensible defaults work immediately on local Wi-Fi."
+    )
+    subtitle.setObjectName("mutedMeta")
+    layout.addWidget(title)
+    layout.addWidget(subtitle)
+
+    card, form = _make_card(qt_widgets)
+    mode_combo = qt_widgets.QComboBox()
+    for m in MODES:
+        mode_combo.addItem(m)
+    mode_combo.setCurrentText(initial_mode if initial_mode in MODES else "presentation")
+    mode_combo.setToolTip("Presentation: slides + notes + laser. Remote: full desktop touchpad.")
+
+    policy_combo = qt_widgets.QComboBox()
+    policy_combo.addItem("Allow (Presenter)", "allow")
+    policy_combo.addItem("Viewer (Q&A & view only)", "viewer")
+    policy_combo.addItem("Muted (View-only)", "muted")
+    policy_combo.addItem("Reject extra devices", "reject")
+    policy_combo.setToolTip("Controls what new phones can do when they scan the QR code.")
+
+    pin_edit = qt_widgets.QLineEdit()
+    pin_edit.setPlaceholderText("Optional 4-8 digit Join PIN (leave blank for QR-only)")
+    pin_edit.setToolTip("Require guests to enter a short numeric PIN after scanning the QR code.")
+
+    tls_cb = qt_widgets.QCheckBox("Enable HTTPS encryption (--tls)")
+    tls_cb.setToolTip("Recommended on shared/conference Wi-Fi; generates a local self-signed cert.")
+    lock_cb = qt_widgets.QCheckBox("Lock to first device (single-presenter safety)")
+    lock_cb.setChecked(True)
+    lock_cb.setToolTip("Uncheck to let co-presenters or audience Q&A participants connect.")
+    ephemeral_cb = qt_widgets.QCheckBox("Public-PC zero-trace mode (ephemeral)")
+    ephemeral_cb.setToolTip("Keeps all logs and data in RAM only; wipes everything on exit.")
+
+    form.addWidget(qt_widgets.QLabel("Session Mode"))
+    form.addWidget(mode_combo)
+    form.addWidget(qt_widgets.QLabel("New Joiners Policy"))
+    form.addWidget(policy_combo)
+    form.addWidget(qt_widgets.QLabel("Optional Room PIN"))
+    form.addWidget(pin_edit)
+    form.addWidget(tls_cb)
+    form.addWidget(lock_cb)
+    form.addWidget(ephemeral_cb)
+    layout.addWidget(card)
+
+    err_lbl = qt_widgets.QLabel("")
+    err_lbl.setStyleSheet("color: #f87171; font-weight: 600;")
+    err_lbl.setVisible(False)
+    layout.addWidget(err_lbl)
+
+    btn_row = qt_widgets.QHBoxLayout()
+    cancel_btn = qt_widgets.QPushButton("Cancel")
+    start_btn = qt_widgets.QPushButton("Start Slider")
+    start_btn.setObjectName("primaryBtn")
+    btn_row.addStretch(1)
+    btn_row.addWidget(cancel_btn)
+    btn_row.addWidget(start_btn)
+    layout.addLayout(btn_row)
+
+    result_box: list[dict[str, Any] | None] = [None]
+
+    def _on_start() -> None:
+        try:
+            cfg = build_config_from_gui_options(
+                mode=mode_combo.currentText(),
+                lock_ip=bool(lock_cb.isChecked()),
+                join_policy=str(policy_combo.currentData() or "allow"),
+                join_pin=pin_edit.text(),
+                ephemeral=bool(ephemeral_cb.isChecked()),
+            )
+            result_box[0] = {"config": cfg, "tls": bool(tls_cb.isChecked())}
+            dlg.accept()
+        except ValueError as exc:
+            err_lbl.setText(str(exc))
+            err_lbl.setVisible(True)
+
+    cancel_btn.clicked.connect(dlg.reject)
+    start_btn.clicked.connect(_on_start)
+    dlg.exec()
+    return result_box[0]
+
+
 def _build_header_bar(
     qt_widgets: Any,
     *,
     server: SliderHTTPServer,
     get_origin: Callable[[], str],
     on_copy_url: Callable[[], None],
+    on_copy_debug: Callable[[], None],
+    on_quit: Callable[[], None],
 ) -> tuple[Any, Callable[[dict[str, Any]], None]]:
-    """Build the sleek top header bar with brand badge, live status pill, and quick actions."""
+    """Build the top header bar with brand badge, live health badges, and quick actions."""
     bar = qt_widgets.QWidget()
     bar.setObjectName("headerBar")
     row = qt_widgets.QHBoxLayout(bar)
     row.setContentsMargins(18, 12, 18, 12)
-    row.setSpacing(10)
+    row.setSpacing(8)
 
     brand = qt_widgets.QLabel("Slider")
     brand.setObjectName("brandTitle")
@@ -381,27 +667,53 @@ def _build_header_bar(
     live_pill = qt_widgets.QLabel("● Ready")
     live_pill.setObjectName("liveStatusPill")
 
+    badge_labels: dict[str, Any] = {}
+    row.addWidget(brand)
+    row.addWidget(ver_badge)
+    row.addWidget(live_pill)
+    for badge in build_gui_health_badges(server):
+        lbl = qt_widgets.QLabel(badge["label"])
+        state = badge["state"]
+        lbl.setObjectName(
+            "healthBadgeOk"
+            if state == "ok"
+            else ("healthBadgeWarn" if state == "warn" else "healthBadgeInfo")
+        )
+        lbl.setToolTip(badge["tooltip"])
+        badge_labels[badge["id"]] = lbl
+        row.addWidget(lbl)
+
     copy_btn = qt_widgets.QPushButton("Copy URL")
-    admin_btn = qt_widgets.QPushButton("Open Admin")
+    debug_btn = qt_widgets.QPushButton("Copy Debug")
+    debug_btn.setToolTip("Copy sanitized diagnostics JSON (no tokens or passwords) to clipboard.")
+    admin_btn = qt_widgets.QPushButton("Web Admin")
     admin_btn.setObjectName("primaryBtn")
+    stop_btn = qt_widgets.QPushButton("Stop")
+    stop_btn.setObjectName("dangerBtn")
+    stop_btn.setToolTip("Stop the Slider server and clean up overlays & temporary rules.")
 
     copy_btn.clicked.connect(on_copy_url)
+    debug_btn.clicked.connect(on_copy_debug)
     admin_btn.clicked.connect(
         lambda: webbrowser.open(f"{get_origin()}/{server.state.config.token}/admin")
     )
+    stop_btn.clicked.connect(on_quit)
 
-    row.addWidget(brand)
-    row.addWidget(ver_badge)
-    row.addSpacing(6)
-    row.addWidget(live_pill)
     row.addStretch(1)
     row.addWidget(copy_btn)
+    row.addWidget(debug_btn)
     row.addWidget(admin_btn)
+    row.addWidget(stop_btn)
 
     def _refresh(snap: dict[str, Any]) -> None:
         online = sum(1 for c in snap.get("clients", []) if c.get("online") and c.get("role") != "host")
         mode_txt = str(snap.get("mode") or server.state.config.mode).capitalize()
         live_pill.setText(f"● {mode_txt} · {online} online")
+        for badge in build_gui_health_badges(server):
+            lbl = badge_labels.get(badge["id"])
+            if lbl is not None:
+                lbl.setText(badge["label"])
+                lbl.setToolTip(badge["tooltip"])
 
     return bar, _refresh
 
@@ -519,33 +831,21 @@ def _resolve_qt_active_qr(
     return override_qr_url or base_url, "Scan with phone camera to connect"
 
 
-def _build_session_tab(
-    qt_core: Any,
-    qt_gui: Any,
-    qt_widgets: Any,
-    *,
-    server: SliderHTTPServer,
-    parent_win: Any,
-    get_origin: Callable[[], str],
-    on_refresh: Callable[[], None],
-) -> tuple[Any, Callable[[dict[str, Any]], None], Callable[[], str]]:
-    """Build Tab 1: Modern 2-column QR Card + Session, Security & Updates Cards."""
-    tab = qt_widgets.QWidget()
-    root_row = qt_widgets.QHBoxLayout(tab)
-    root_row.setContentsMargins(16, 12, 16, 16)
-    root_row.setSpacing(16)
-
-    # Left column: High-contrast framed QR card + role QR switcher + direct invite link
+def _build_session_qr_column(qt_core: Any, qt_widgets: Any) -> tuple[Any, dict[str, Any]]:
+    """Build the left QR card column for the Session & QR tab."""
     left_col = qt_widgets.QVBoxLayout()
     left_col.setSpacing(10)
     qr_target_row = qt_widgets.QHBoxLayout()
     qr_target_row.addWidget(qt_widgets.QLabel("QR Link"))
     qr_role_combo = qt_widgets.QComboBox()
-    qr_role_combo.addItem("Session (Default)", "session")
-    qr_role_combo.addItem("Co-Presenter Role", "presenter")
-    qr_role_combo.addItem("Moderator Role", "moderator")
-    qr_role_combo.addItem("Viewer (Q&A Only)", "viewer")
-    qr_role_combo.addItem("1-Use Invite (2m)", "one_use")
+    for label, key in (
+        ("Session (Default)", "session"),
+        ("Co-Presenter Role", "presenter"),
+        ("Moderator Role", "moderator"),
+        ("Viewer (Q&A Only)", "viewer"),
+        ("1-Use Invite (2m)", "one_use"),
+    ):
+        qr_role_combo.addItem(label, key)
     qr_target_row.addWidget(qr_role_combo, 1)
     left_col.addLayout(qr_target_row)
 
@@ -570,12 +870,31 @@ def _build_session_tab(
     left_col.addWidget(mdns_label)
     left_col.addWidget(invite_btn)
     left_col.addStretch(1)
-    root_row.addLayout(left_col, 0)
+    return left_col, {
+        "qr_role_combo": qr_role_combo,
+        "qr_label": qr_label,
+        "qr_caption": qr_caption,
+        "url_edit": url_edit,
+        "mdns_label": mdns_label,
+        "invite_btn": invite_btn,
+    }
 
-    # Right column: Session Mode + Security & Retention + Diagnostics & Updates
-    right_col = qt_widgets.QVBoxLayout()
-    right_col.setSpacing(12)
 
+def _sync_combo_data(combo: Any, value: str) -> None:
+    idx = combo.findData(value)
+    if idx >= 0 and combo.currentIndex() != idx:
+        combo.blockSignals(True)
+        combo.setCurrentIndex(idx)
+        combo.blockSignals(False)
+
+
+def _build_session_security_card(
+    qt_widgets: Any,
+    *,
+    server: SliderHTTPServer,
+    on_refresh: Callable[[], None],
+) -> tuple[Any, dict[str, Any]]:
+    """Build the Session & Security card with mode, join policy, monitor, and security buttons."""
     sec_card, sec_layout = _make_card(qt_widgets)
     sec_title = qt_widgets.QLabel("Session & Security")
     sec_title.setObjectName("sectionTitle")
@@ -587,8 +906,30 @@ def _build_session_tab(
     for mode_name in MODES:
         mode_combo.addItem(mode_name)
     mode_combo.setCurrentText(server.state.config.mode)
+    mode_combo.setToolTip("Switch remote controls live without restarting Slider.")
     mode_row.addWidget(mode_combo, 1)
     sec_layout.addLayout(mode_row)
+
+    policy_row = qt_widgets.QHBoxLayout()
+    policy_row.addWidget(qt_widgets.QLabel("New Joiners"))
+    policy_combo = qt_widgets.QComboBox()
+    for p_label, p_val in (
+        ("Allow (Presenter)", "allow"),
+        ("Viewer (Q&A Only)", "viewer"),
+        ("Muted (View-only)", "muted"),
+        ("Reject Extra", "reject"),
+    ):
+        policy_combo.addItem(p_label, p_val)
+    policy_combo.setToolTip("Default permission level assigned to new devices that scan the QR code.")
+    policy_row.addWidget(policy_combo, 1)
+
+    monitor_combo = qt_widgets.QComboBox()
+    monitor_combo.setToolTip("Choose which display monitor is shared in previews and screen overlays.")
+    for mon in server.state.list_monitors():
+        monitor_combo.addItem(str(mon.get("label") or mon.get("id")), str(mon.get("id") or "auto"))
+    policy_row.addWidget(qt_widgets.QLabel("Display"))
+    policy_row.addWidget(monitor_combo, 1)
+    sec_layout.addLayout(policy_row)
 
     pin_label = qt_widgets.QLabel("Join PIN: Off")
     pin_label.setObjectName("pinBadge")
@@ -605,12 +946,80 @@ def _build_session_tab(
     panic_clear_btn = qt_widgets.QPushButton("Panic Clear Overlay")
     purge_btn = qt_widgets.QPushButton("Purge Session Data")
     purge_btn.setObjectName("dangerBtn")
-    btn_row.addWidget(pin_btn)
-    btn_row.addWidget(rotate_btn)
-    btn_row.addWidget(panic_clear_btn)
-    btn_row.addWidget(purge_btn)
+    for b in (pin_btn, rotate_btn, panic_clear_btn, purge_btn):
+        btn_row.addWidget(b)
     sec_layout.addLayout(btn_row)
     sec_layout.addWidget(kick_rotate_cb)
+
+    def _on_mode_changed(m: str) -> None:
+        if m != server.state.config.mode:
+            server.state.set_mode(m)
+            on_refresh()
+
+    def _on_policy_changed(_idx: int) -> None:
+        val = str(policy_combo.currentData() or "allow")
+        if val != server.state.access.join_policy:
+            with contextlib.suppress(ValueError):
+                server.state.set_join_policy(val)
+            on_refresh()
+
+    def _on_monitor_changed(_idx: int) -> None:
+        val = str(monitor_combo.currentData() or "auto")
+        if val != server.state.selected_monitor:
+            server.state.set_target_monitor(val)
+            on_refresh()
+
+    mode_combo.currentTextChanged.connect(_on_mode_changed)
+    policy_combo.currentIndexChanged.connect(_on_policy_changed)
+    monitor_combo.currentIndexChanged.connect(_on_monitor_changed)
+
+    return sec_card, {
+        "policy_combo": policy_combo,
+        "monitor_combo": monitor_combo,
+        "pin_label": pin_label,
+        "status_label": status_label,
+        "pin_btn": pin_btn,
+        "rotate_btn": rotate_btn,
+        "kick_rotate_cb": kick_rotate_cb,
+        "panic_clear_btn": panic_clear_btn,
+        "purge_btn": purge_btn,
+    }
+
+
+def _build_session_tab(
+    qt_core: Any,
+    qt_gui: Any,
+    qt_widgets: Any,
+    *,
+    server: SliderHTTPServer,
+    parent_win: Any,
+    get_origin: Callable[[], str],
+    on_refresh: Callable[[], None],
+) -> tuple[Any, Callable[[dict[str, Any]], None], Callable[[], str]]:
+    """Build Tab 1: Modern 2-column QR Card + Session, Security & Updates Cards."""
+    tab = qt_widgets.QWidget()
+    root_row = qt_widgets.QHBoxLayout(tab)
+    root_row.setContentsMargins(16, 12, 16, 16)
+    root_row.setSpacing(16)
+
+    left_col, qr_refs = _build_session_qr_column(qt_core, qt_widgets)
+    qr_role_combo = qr_refs["qr_role_combo"]
+    qr_label = qr_refs["qr_label"]
+    qr_caption = qr_refs["qr_caption"]
+    url_edit = qr_refs["url_edit"]
+    mdns_label = qr_refs["mdns_label"]
+    invite_btn = qr_refs["invite_btn"]
+    root_row.addLayout(left_col, 0)
+
+    right_col = qt_widgets.QVBoxLayout()
+    right_col.setSpacing(12)
+
+    sec_card, sec_refs = _build_session_security_card(qt_widgets, server=server, on_refresh=on_refresh)
+    policy_combo = sec_refs["policy_combo"]
+    monitor_combo = sec_refs["monitor_combo"]
+    pin_label = sec_refs["pin_label"]
+    status_label = sec_refs["status_label"]
+    kick_rotate_cb = sec_refs["kick_rotate_cb"]
     right_col.addWidget(sec_card)
 
     updates_card, poll_update_label = _build_updates_card(
@@ -623,14 +1032,7 @@ def _build_session_tab(
     override_qr_url: list[str] = [""]
     last_qr_url: list[str] = [""]
 
-    def _on_mode_changed(m: str) -> None:
-        if m != server.state.config.mode:
-            server.state.set_mode(m)
-            on_refresh()
-
-    mode_combo.currentTextChanged.connect(_on_mode_changed)
-
-    def _run_guarded(title: str, action: Callable[[], None]) -> None:
+    def _run_guarded(title: str, action: Callable[[], Any]) -> None:
         try:
             action()
             on_refresh()
@@ -661,20 +1063,21 @@ def _build_session_tab(
         on_refresh()
 
     qr_role_combo.currentIndexChanged.connect(_on_qr_role_changed)
-
-    def _purge_session() -> None:
-        server.state.retention.purge_now(reason="gui_manual")
-
-    def _panic_clear_overlay() -> None:
-        server.state.panic_clear_overlay()
-
-    pin_btn.clicked.connect(lambda: _run_guarded("Join PIN Error", _toggle_pin))
-    rotate_btn.clicked.connect(lambda: _run_guarded("Token Rotation Error", _rotate_token))
+    sec_refs["pin_btn"].clicked.connect(lambda: _run_guarded("Join PIN Error", _toggle_pin))
+    sec_refs["rotate_btn"].clicked.connect(lambda: _run_guarded("Token Rotation Error", _rotate_token))
     invite_btn.clicked.connect(lambda: _run_guarded("Invite Error", _mint_invite))
-    panic_clear_btn.clicked.connect(lambda: _run_guarded("Overlay Clear Error", _panic_clear_overlay))
-    purge_btn.clicked.connect(lambda: _run_guarded("Purge Error", _purge_session))
+    sec_refs["panic_clear_btn"].clicked.connect(
+        lambda: _run_guarded("Overlay Clear Error", server.state.panic_clear_overlay)
+    )
+    sec_refs["purge_btn"].clicked.connect(
+        lambda: _run_guarded(
+            "Purge Error", lambda: server.state.retention.purge_now(reason="gui_manual")
+        )
+    )
 
     def _refresh(snap: dict[str, Any]) -> None:
+        _sync_combo_data(policy_combo, str(snap.get("join_policy") or "allow"))
+        _sync_combo_data(monitor_combo, str(snap.get("selected_monitor") or "auto"))
         base_url = server.state.invite_url or f"{get_origin()}/{server.state.config.token}/"
         active_url, caption = _resolve_qt_active_qr(
             snap,
@@ -710,13 +1113,111 @@ def _build_session_tab(
     return tab, _refresh, lambda: url_edit.text()
 
 
+def _build_tools_tab(
+    qt_widgets: Any,
+    *,
+    server: SliderHTTPServer,
+    on_refresh: Callable[[], None],
+) -> tuple[Any, Callable[[dict[str, Any]], None]]:
+    """Build Tab 2: Room & Presenter Tools with plain-English tooltips on every setting."""
+    tab = qt_widgets.QWidget()
+    layout = qt_widgets.QVBoxLayout(tab)
+    layout.setContentsMargins(16, 12, 16, 16)
+    layout.setSpacing(12)
+
+    room_card, room_box = _make_card(qt_widgets)
+    room_title = qt_widgets.QLabel("Presentation & Audience Tools")
+    room_title.setObjectName("sectionTitle")
+    room_box.addWidget(room_title)
+
+    rehearsal_cb = qt_widgets.QCheckBox("Rehearsal Pacing — track time spent on each slide")
+    qa_cb = qt_widgets.QCheckBox("Live Audience Q&A — let attendees submit and upvote questions")
+    qa_mod_cb = qt_widgets.QCheckBox("Q&A Pre-Approval — require moderator approval before display")
+    reactions_cb = qt_widgets.QCheckBox("Audience Reactions — decaying 👍 / ❓ / ⏩ / 🐢 pulses")
+    paint_cb = qt_widgets.QCheckBox("Allow Client Slide Drawing — off by default to prevent sabotage")
+    for cb, tip in (
+        (rehearsal_cb, "Records per-slide durations and pacing warnings for post-talk reports."),
+        (qa_cb, "Enables the live Q&A inbox on connected phones and viewers."),
+        (qa_mod_cb, "Holds incoming audience questions in a pending queue until approved."),
+        (reactions_cb, "Shows lightweight ephemeral reaction counters without chat clutter."),
+        (paint_cb, "When unchecked, only the Admin can draw ink strokes on slides."),
+    ):
+        cb.setToolTip(tip)
+        room_box.addWidget(cb)
+    layout.addWidget(room_card)
+
+    host_card, host_box = _make_card(qt_widgets)
+    host_title = qt_widgets.QLabel("Host, Network & Privacy Guardrails")
+    host_title.setObjectName("sectionTitle")
+    host_box.addWidget(host_title)
+
+    clip_cb = qt_widgets.QCheckBox("Host Clipboard Sync (Admin only) — copy/paste text from phone")
+    mdns_cb = qt_widgets.QCheckBox("mDNS (.local) Discovery — advertise slider.local on LAN")
+    mod_del_cb = qt_widgets.QCheckBox("Allow Moderators to Mute / Kick / Ban clients")
+    audio_cb = qt_widgets.QCheckBox("Mute Host Desktop Audio while presenting")
+    dnd_cb = qt_widgets.QCheckBox("Enable Host Do-Not-Disturb notifications suppression")
+    for cb, tip in (
+        (clip_cb, "Off by default. Lets only the Admin read or write the host OS clipboard."),
+        (mdns_cb, "Disable on enterprise/locked-down Wi-Fi where multicast is blocked."),
+        (mod_del_cb, "Grants moderators client moderation actions alongside Q&A triage."),
+        (audio_cb, "Temporarily mutes host system audio; automatically restored on exit."),
+        (dnd_cb, "Suppresses desktop notification popups during screen sharing."),
+    ):
+        cb.setToolTip(tip)
+        host_box.addWidget(cb)
+    layout.addWidget(host_card)
+    layout.addStretch(1)
+
+    syncing = [False]
+
+    def _wire(cb: Any, handler: Callable[[bool], Any]) -> None:
+        def _on_toggle(checked: bool) -> None:
+            if syncing[0]:
+                return
+            with contextlib.suppress(Exception):
+                handler(bool(checked))
+            on_refresh()
+
+        cb.toggled.connect(_on_toggle)
+
+    _wire(rehearsal_cb, lambda on: server.state.control_rehearsal("start" if on else "disable"))
+    _wire(qa_cb, lambda on: server.state.set_qa_enabled(on))
+    _wire(qa_mod_cb, lambda on: server.state.set_qa_moderation(on))
+    _wire(reactions_cb, lambda on: server.state.set_reactions_enabled(on))
+    _wire(paint_cb, lambda on: server.state.set_client_paint_enabled(on))
+    _wire(clip_cb, lambda on: server.state.set_clipboard_enabled(on))
+    _wire(mdns_cb, lambda on: server.state.toggle_mdns(on))
+    _wire(mod_del_cb, lambda on: server.state.set_moderator_delegation(on))
+    _wire(audio_cb, lambda on: server.state.set_privacy_guardrails(mute_audio=on))
+    _wire(dnd_cb, lambda on: server.state.set_privacy_guardrails(dnd=on))
+
+    def _refresh(snap: dict[str, Any]) -> None:
+        syncing[0] = True
+        try:
+            rehearsal_cb.setChecked(bool((snap.get("rehearsal") or {}).get("enabled")))
+            qa_cb.setChecked(bool((snap.get("qa") or {}).get("enabled")))
+            qa_mod_cb.setChecked(bool((snap.get("qa") or {}).get("moderation_required")))
+            reactions_cb.setChecked(snap.get("reactions_enabled") is not False)
+            paint_cb.setChecked(bool(snap.get("client_paint_enabled")))
+            clip_cb.setChecked(bool(snap.get("clipboard_enabled")))
+            mdns_cb.setChecked(bool((snap.get("mdns") or {}).get("active")))
+            mod_del_cb.setChecked(snap.get("moderator_can_moderate_clients") is not False)
+            pg = snap.get("privacy_guard") or {}
+            audio_cb.setChecked(bool(pg.get("audio_muted")))
+            dnd_cb.setChecked(bool(pg.get("dnd_active")))
+        finally:
+            syncing[0] = False
+
+    return tab, _refresh
+
+
 def _build_clients_tab(
     qt_widgets: Any,
     *,
     server: SliderHTTPServer,
     on_refresh: Callable[[], None],
 ) -> tuple[Any, Callable[[dict[str, Any]], None]]:
-    """Build Tab 2: Live Clients table with Mute All, Mute 2m, Kick, and Ban controls."""
+    """Build Tab 3: Live Clients table with Role, Clear Paints, Mute, Kick, and Ban controls."""
     tab = qt_widgets.QWidget()
     layout = qt_widgets.QVBoxLayout(tab)
     layout.setContentsMargins(16, 12, 16, 16)
@@ -725,17 +1226,30 @@ def _build_clients_tab(
     toolbar = qt_widgets.QHBoxLayout()
     mute_all_btn = qt_widgets.QPushButton("Mute All")
     mute_all_btn.setObjectName("warnBtn")
+    role_pres_btn = qt_widgets.QPushButton("Presenter")
+    role_mod_btn = qt_widgets.QPushButton("Moderator")
+    role_view_btn = qt_widgets.QPushButton("Viewer")
+    clear_ink_btn = qt_widgets.QPushButton("Clear Paints")
     mute_sel_btn = qt_widgets.QPushButton("Mute 2m")
     kick_btn = qt_widgets.QPushButton("Kick")
     ban_btn = qt_widgets.QPushButton("Ban")
     ban_btn.setObjectName("dangerBtn")
-    for b in (mute_all_btn, mute_sel_btn, kick_btn, ban_btn):
+    for b in (
+        mute_all_btn,
+        role_pres_btn,
+        role_mod_btn,
+        role_view_btn,
+        clear_ink_btn,
+        mute_sel_btn,
+        kick_btn,
+        ban_btn,
+    ):
         toolbar.addWidget(b)
     toolbar.addStretch(1)
     layout.addLayout(toolbar)
 
-    table = qt_widgets.QTableWidget(0, 5)
-    table.setHorizontalHeaderLabels(["Name", "Role", "IP", "Status", "Strokes"])
+    table = qt_widgets.QTableWidget(0, 6)
+    table.setHorizontalHeaderLabels(["Name", "Role", "IP", "Vendor / MAC", "Status", "Strokes"])
     table.setAlternatingRowColors(True)
     table.setShowGrid(False)
     table.setSelectionBehavior(qt_widgets.QAbstractItemView.SelectionBehavior.SelectRows)
@@ -752,7 +1266,7 @@ def _build_clients_tab(
         item = table.item(row, 2)
         return item.text().strip() if item is not None else ""
 
-    def _safe_call(fn: Callable[[], None]) -> None:
+    def _safe_call(fn: Callable[[], Any]) -> None:
         with contextlib.suppress(ValueError):
             fn()
         on_refresh()
@@ -760,6 +1274,26 @@ def _build_clients_tab(
     mute_all_btn.clicked.connect(
         lambda: _safe_call(
             lambda: server.state.set_all_clients_muted(not server.state.access.clients_muted)
+        )
+    )
+    role_pres_btn.clicked.connect(
+        lambda: _safe_call(
+            lambda: server.state.set_client_role(_selected_ip(), "presenter") if _selected_ip() else None
+        )
+    )
+    role_mod_btn.clicked.connect(
+        lambda: _safe_call(
+            lambda: server.state.set_client_role(_selected_ip(), "moderator") if _selected_ip() else None
+        )
+    )
+    role_view_btn.clicked.connect(
+        lambda: _safe_call(
+            lambda: server.state.set_client_role(_selected_ip(), "viewer") if _selected_ip() else None
+        )
+    )
+    clear_ink_btn.clicked.connect(
+        lambda: _safe_call(
+            lambda: server.state.clear_client_annotations(_selected_ip()) if _selected_ip() else None
         )
     )
     mute_sel_btn.clicked.connect(
@@ -788,10 +1322,14 @@ def _build_clients_tab(
             status = "Banned" if c.get("banned") else ("Online" if c.get("online") else "Offline")
             if c.get("muted"):
                 status += " (Muted)"
+            vendor = str(c.get("vendor") or "")
+            mac = str(c.get("mac") or "")
+            net_id = f"{vendor} ({mac})" if (vendor and mac) else (vendor or mac or "—")
             vals = [
                 str(c.get("display_name") or c.get("ip") or ""),
                 str(c.get("role") or ""),
                 str(c.get("ip") or ""),
+                net_id,
                 status,
                 str(c.get("paint_strokes") or 0),
             ]
@@ -806,44 +1344,81 @@ def _build_reports_and_logs_tabs(
     *,
     server: SliderHTTPServer,
     parent_win: Any,
+    on_refresh: Callable[[], None],
 ) -> tuple[Any, Any, Callable[[dict[str, Any]], None]]:
-    """Build Tab 3 (Q&A & Report Export) and Tab 4 (Live Logs)."""
+    """Build Tab 4 (Q&A & Dynamic Report Export) and Tab 5 (Searchable/Wrappable Live Logs)."""
     qa_tab = qt_widgets.QWidget()
     qa_layout = qt_widgets.QVBoxLayout(qa_tab)
     qa_layout.setContentsMargins(16, 12, 16, 16)
     qa_layout.setSpacing(12)
 
-    export_bar = qt_widgets.QHBoxLayout()
+    mod_bar = qt_widgets.QHBoxLayout()
+    approve_btn = qt_widgets.QPushButton("Approve Selected")
+    approve_btn.setObjectName("primaryBtn")
+    decline_btn = qt_widgets.QPushButton("Decline Selected")
+    decline_btn.setObjectName("dangerBtn")
+    mod_bar.addWidget(approve_btn)
+    mod_bar.addWidget(decline_btn)
+    mod_bar.addStretch(1)
+    qa_layout.addLayout(mod_bar)
+
+    export_wrap = qt_widgets.QWidget()
+    export_bar = qt_widgets.QHBoxLayout(export_wrap)
+    export_bar.setContentsMargins(0, 0, 0, 0)
+    scope_combo = qt_widgets.QComboBox()
+    for label, sc in (
+        ("Combined Report", "combined"),
+        ("Q&A Only", "qa"),
+        ("Rehearsal Pacing", "rehearsal"),
+        ("Moderation Log", "moderation"),
+    ):
+        scope_combo.addItem(label, sc)
     redact_cb = qt_widgets.QCheckBox("Redact IP / MAC")
     redact_cb.setChecked(True)
     export_md_btn = qt_widgets.QPushButton("Export Markdown")
     export_md_btn.setObjectName("primaryBtn")
     export_json_btn = qt_widgets.QPushButton("Export JSON")
     export_csv_btn = qt_widgets.QPushButton("Export CSV")
+    export_bar.addWidget(scope_combo)
     export_bar.addWidget(redact_cb)
     export_bar.addStretch(1)
     export_bar.addWidget(export_md_btn)
     export_bar.addWidget(export_json_btn)
     export_bar.addWidget(export_csv_btn)
-    qa_layout.addLayout(export_bar)
+    export_wrap.setVisible(False)
+    qa_layout.addWidget(export_wrap)
 
     qa_table = qt_widgets.QTableWidget(0, 4)
     qa_table.setHorizontalHeaderLabels(["Votes", "Status", "Author", "Question"])
     qa_table.setAlternatingRowColors(True)
     qa_table.setShowGrid(False)
+    qa_table.setSelectionBehavior(qt_widgets.QAbstractItemView.SelectionBehavior.SelectRows)
     qa_table.setEditTriggers(qt_widgets.QAbstractItemView.EditTrigger.NoEditTriggers)
     with contextlib.suppress(Exception):
         qa_table.verticalHeader().setVisible(False)
         qa_table.horizontalHeader().setStretchLastSection(True)
     qa_layout.addWidget(qa_table, 1)
 
+    cached_qa_ids: list[str] = []
+
+    def _moderate_selected(action: str) -> None:
+        row = qa_table.currentRow()
+        if 0 <= row < len(cached_qa_ids):
+            with contextlib.suppress(Exception):
+                server.state.moderate_qa_question(cached_qa_ids[row], action=action, is_admin=True)
+            on_refresh()
+
+    approve_btn.clicked.connect(lambda: _moderate_selected("approve"))
+    decline_btn.clicked.connect(lambda: _moderate_selected("decline"))
+
     def _export_report(fmt: str) -> None:
         try:
+            scope_val = str(scope_combo.currentData() or "combined")
             raw, _mime, ext = server.state.export_session_report(
-                fmt=fmt, scope="combined", redact_pii=bool(redact_cb.isChecked())
+                fmt=fmt, scope=scope_val, redact_pii=bool(redact_cb.isChecked())
             )
             target, _ = qt_widgets.QFileDialog.getSaveFileName(
-                parent_win, f"Save Slider Report (.{ext})", f"slider-report.{ext}"
+                parent_win, f"Save Slider Report (.{ext})", f"slider-report-{scope_val}.{ext}"
             )
             if target:
                 Path(target).write_bytes(raw)
@@ -858,14 +1433,37 @@ def _build_reports_and_logs_tabs(
     logs_layout = qt_widgets.QVBoxLayout(logs_tab)
     logs_layout.setContentsMargins(16, 12, 16, 16)
     logs_layout.setSpacing(10)
+
+    log_bar = qt_widgets.QHBoxLayout()
+    log_search = qt_widgets.QLineEdit()
+    log_search.setPlaceholderText("Filter logs…")
+    log_wrap_cb = qt_widgets.QCheckBox("Wrap Lines")
+    log_wrap_cb.setChecked(True)
+    log_bar.addWidget(log_search, 1)
+    log_bar.addWidget(log_wrap_cb)
+    logs_layout.addLayout(log_bar)
+
     log_view = qt_widgets.QPlainTextEdit()
     log_view.setObjectName("logConsole")
     log_view.setReadOnly(True)
     logs_layout.addWidget(log_view, 1)
     last_log_seq: list[int] = [0]
+    last_query: list[str] = [""]
+
+    def _on_wrap_toggled(checked: bool) -> None:
+        mode = (
+            qt_widgets.QPlainTextEdit.LineWrapMode.WidgetWidth
+            if checked
+            else qt_widgets.QPlainTextEdit.LineWrapMode.NoWrap
+        )
+        log_view.setLineWrapMode(mode)
+
+    log_wrap_cb.toggled.connect(_on_wrap_toggled)
 
     def _refresh(snap: dict[str, Any]) -> None:
-        items = list((snap.get("qa") or {}).get("items") or [])
+        qa_snap = snap.get("qa") or {}
+        items = list(qa_snap.get("items") or [])
+        cached_qa_ids[:] = [str(it.get("id") or "") for it in items]
         qa_table.setRowCount(len(items))
         for idx, it in enumerate(items):
             vals = [
@@ -876,7 +1474,22 @@ def _build_reports_and_logs_tabs(
             ]
             for col, val in enumerate(vals):
                 qa_table.setItem(idx, col, qt_widgets.QTableWidgetItem(val))
-        page = server.state.log_buffer.snapshot_page(since=last_log_seq[0], limit=200)
+
+        reh = snap.get("rehearsal") or {}
+        has_reports = (
+            len(items) > 0
+            or int(reh.get("visited_slides") or 0) > 0
+            or bool(reh.get("slides"))
+            or int(snap.get("moderation_count") or 0) > 0
+        )
+        export_wrap.setVisible(has_reports)
+
+        q_txt = log_search.text().strip()
+        if q_txt != last_query[0]:
+            last_query[0] = q_txt
+            last_log_seq[0] = 0
+            log_view.clear()
+        page = server.state.log_buffer.snapshot_page(since=last_log_seq[0], query=q_txt, limit=200)
         entries = list(page.get("entries") or [])
         if entries:
             last_log_seq[0] = int(page.get("latest_seq", last_log_seq[0]))
@@ -886,6 +1499,45 @@ def _build_reports_and_logs_tabs(
             log_view.appendPlainText("\n".join(lines))
 
     return qa_tab, logs_tab, _refresh
+
+
+def _build_dev_tab(
+    qt_widgets: Any,
+    *,
+    server: SliderHTTPServer,
+    on_copy_debug: Callable[[], None],
+) -> tuple[Any, Callable[[dict[str, Any]], None]]:
+    """Build Tab 6: Dev Mode telemetry, protocol diagnostics, and sanitized raw state JSON."""
+    tab = qt_widgets.QWidget()
+    layout = qt_widgets.QVBoxLayout(tab)
+    layout.setContentsMargins(16, 12, 16, 16)
+    layout.setSpacing(10)
+
+    bar = qt_widgets.QHBoxLayout()
+    summary_lbl = qt_widgets.QLabel(f"Protocol v{PROTOCOL_VERSION} · Waiting for telemetry…")
+    summary_lbl.setObjectName("mutedMeta")
+    copy_btn = qt_widgets.QPushButton("Copy Debug Bundle")
+    copy_btn.setObjectName("primaryBtn")
+    copy_btn.clicked.connect(on_copy_debug)
+    bar.addWidget(summary_lbl, 1)
+    bar.addWidget(copy_btn)
+    layout.addLayout(bar)
+
+    raw_view = qt_widgets.QPlainTextEdit()
+    raw_view.setObjectName("logConsole")
+    raw_view.setReadOnly(True)
+    layout.addWidget(raw_view, 1)
+
+    def _refresh(snap: dict[str, Any]) -> None:
+        tel = snap.get("telemetry") or {}
+        summary_lbl.setText(
+            f"Protocol v{PROTOCOL_VERSION} · Backend: {snap.get('backend', '?')} · "
+            f"RTT: {tel.get('rtt_avg_ms', 0)}ms · Dropped: {tel.get('dropped_frames', 0)} · "
+            f"WS Queue: {tel.get('ws_queue_depth', 0)}"
+        )
+        raw_view.setPlainText(build_sanitized_debug_summary(server))
+
+    return tab, _refresh
 
 
 def _create_qt_tray_icon(
@@ -920,8 +1572,13 @@ def _create_qt_tray_icon(
         server.state.set_join_pin(enabled=not server.state.join_security.pin_required)
         on_refresh()
 
+    def _tray_panic_clear() -> None:
+        server.state.panic_clear_overlay()
+        on_refresh()
+
     menu.addAction("Rotate Token (60s grace)", _tray_rotate)
     menu.addAction("Toggle Join PIN", _tray_toggle_pin)
+    menu.addAction("Panic Clear Overlay", _tray_panic_clear)
     menu.addSeparator()
     menu.addAction("Quit Slider", on_quit)
     tray_icon.setContextMenu(menu)
@@ -1012,8 +1669,23 @@ def run_server_with_qt_gui(
         if cb is not None:
             cb.setText(get_active_url() or f"{origin}/{server.state.config.token}/")
 
+    def _copy_debug_bundle() -> None:
+        cb = qt_widgets.QApplication.clipboard()
+        if cb is not None:
+            cb.setText(build_sanitized_debug_summary(server))
+
+    def _request_quit() -> None:
+        quitting.set()
+        server.state.request_shutdown()
+        app.quit()
+
     header_bar, ref_header = _build_header_bar(
-        qt_widgets, server=server, get_origin=_get_origin, on_copy_url=_copy_active_url
+        qt_widgets,
+        server=server,
+        get_origin=_get_origin,
+        on_copy_url=_copy_active_url,
+        on_copy_debug=_copy_debug_bundle,
+        on_quit=_request_quit,
     )
     shell_layout.addWidget(header_bar)
 
@@ -1026,15 +1698,19 @@ def run_server_with_qt_gui(
     shell_layout.addWidget(tab_wrap, 1)
     win.setCentralWidget(root_shell)
 
+    tools_tab, ref_tools = _build_tools_tab(qt_widgets, server=server, on_refresh=_refresh_all)
     clients_tab, ref_clients = _build_clients_tab(qt_widgets, server=server, on_refresh=_refresh_all)
     qa_tab, logs_tab, ref_qa_logs = _build_reports_and_logs_tabs(
-        qt_widgets, server=server, parent_win=win
+        qt_widgets, server=server, parent_win=win, on_refresh=_refresh_all
     )
-    refreshers.extend([ref_header, ref_session, ref_clients, ref_qa_logs])
+    dev_tab, ref_dev = _build_dev_tab(qt_widgets, server=server, on_copy_debug=_copy_debug_bundle)
+    refreshers.extend([ref_header, ref_session, ref_tools, ref_clients, ref_qa_logs, ref_dev])
     tabs.addTab(session_tab, "Session & QR")
+    tabs.addTab(tools_tab, "Room & Tools")
     tabs.addTab(clients_tab, "Clients")
     tabs.addTab(qa_tab, "Q&A & Reports")
     tabs.addTab(logs_tab, "Logs")
+    tabs.addTab(dev_tab, "Dev Mode")
 
     def _toggle_window() -> None:
         if win.isVisible():
@@ -1043,11 +1719,6 @@ def run_server_with_qt_gui(
             win.show()
             win.raise_()
             win.activateWindow()
-
-    def _request_quit() -> None:
-        quitting.set()
-        server.state.request_shutdown()
-        app.quit()
 
     tray_icon = _create_qt_tray_icon(
         qt_widgets,

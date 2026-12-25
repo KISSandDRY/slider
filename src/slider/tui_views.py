@@ -145,6 +145,22 @@ def build_session_info_lines(
     if tls_fp:
         out.append(f"{_BOLD}TLS SHA-256:{_RESET} {_DIM}{tls_fp}{_RESET}")
 
+    qa_total = int((snap.get("qa") or {}).get("total") or 0)
+    reh = snap.get("rehearsal") or {}
+    reh_slides = max(int(reh.get("visited_slides") or 0), len(reh.get("slides") or []))
+    mod_count = int(snap.get("moderation_count") or 0)
+    if qa_total > 0 or reh_slides > 0 or mod_count > 0:
+        parts: list[str] = []
+        if qa_total > 0:
+            parts.append(f"{qa_total} Q&A")
+        if reh_slides > 0:
+            parts.append(f"{reh_slides} slides")
+        if mod_count > 0:
+            parts.append(f"{mod_count} mod")
+        out.append(
+            f"{_BOLD}Reports:{_RESET}     {_GREEN}{' · '.join(parts)}{_RESET} {_DIM}(:export md|json|csv){_RESET}"
+        )
+
     pres = snap.get("presentation")
     win = snap.get("window") or {}
     if isinstance(pres, dict):

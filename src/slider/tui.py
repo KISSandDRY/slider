@@ -188,7 +188,8 @@ class SliderTUI:
         if cmd in ("help", "h", "?"):
             return (
                 "Commands: info|qr [session|presenter|moderator|viewer|once], pin, rotate [kick], "
-                "logs [lvl], filter <txt>, clients, mode <m>, mute/unmute <ip|all>, ban/unban <ip>, "
+                "export [md|json|csv] [combined|qa|rehearsal|moderation] [path], logs [lvl], "
+                "filter <txt>, clients, mode <m>, mute/unmute <ip|all>, ban/unban <ip>, "
                 "policy <p>, unlock, wrap|nowrap, open, admin, copy, clear, quit"
             )
         if cmd in ("info", "qr"):
@@ -235,6 +236,22 @@ class SliderTUI:
         return None
 
     def _dispatch_security_command(self, cmd: str, args: list[str]) -> str | None:
+        if cmd in ("export", "report"):
+            exporter = getattr(self.source, "export_report", None)
+            if not callable(exporter):
+                return "Report export unavailable in detached mode."
+            redact_pii = True
+            positional: list[str] = []
+            for tok in args:
+                if tok.lower() in ("--no-redact", "--raw", "raw"):
+                    redact_pii = False
+                else:
+                    positional.append(tok)
+            fmt = positional[0].lower() if len(positional) >= 1 else "md"
+            scope = positional[1].lower() if len(positional) >= 2 else "combined"
+            out_path = positional[2] if len(positional) >= 3 else ""
+            dest = exporter(fmt=fmt, scope=scope, redact_pii=redact_pii, output_path=out_path)
+            return f"Exported {scope} report ({fmt}) to {dest}"
         if cmd in ("clear-ink", "panic-clear", "panic"):
             clearer = getattr(self.source, "panic_clear_overlay", None)
             if not callable(clearer):
