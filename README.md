@@ -30,6 +30,8 @@ A lightweight, secure, cross-platform Wi-Fi remote control that turns your phone
   - Responsive touch buttons, manual topbar Enter/Exit fullscreen toggle preserved across `/` ↔ `/admin` navigation, swipe left/right/up/down gestures, haptic vibration, connection status indicator, and screen wake lock.
 - **Security & Privacy:**
   - Random per-session URL token verified with constant-time comparison (`secrets.compare_digest`), automatic first-device IP lock (optional `--no-ip-lock`), Origin-checked WebSockets, optional `--tls` HTTPS/WSS, and session-scoped firewall rules — see [SECURITY.md](SECURITY.md) for the full LAN threat model.
+- **PySide6 (Qt 6) Host Desktop Cockpit (`--gui`, `pip install "slider[gui]"`):**
+  - Launches directly into the **Home & QR Cockpit** with role-specific QR codes (`Remote`, `Admin`, `Co-Presenter`, `Moderator`, `Viewer`, `1-Use QR`), live system health tiles, Quick Start guide, one-click **Attach to Running Daemon (`-d`)**, live **Configuration Studio** covering every CLI flag, **Room & Stage** monitor, virtualized **Clients & Trust Workbench**, **Q&A / Rehearsal / Scoped Reports**, real-time **`pyqtgraph` + `numpy`** telemetry charts (RTT/EWMA jitter, PSF2 encode latency histogram, preview FPS & backpressure), **Dev Workbench** (`--doctor --json`, `--trace-events`, CLI subcommand runner, shell completions), **`Ctrl+K` Command Palette**, **Dark Slate / Light / High Contrast** themes with 60fps animations + **Reduce Animations** toggle, native Qt system tray, and opt-in **GitHub Releases Updater** with SHA-256 verification.
 - **Optional Desktop Tray & QR Control Window (`--tray`):**
   - Launch with `--tray` (and optional `pip install "slider[tray]"`) to display a cross-platform `pystray` system-tray icon (`Show QR Code`, `Open Admin Console`, `Open Remote UI`, `Copy Remote URL`, `Quit`) and a clickable Tkinter QR popup window on Linux and Windows — while keeping terminal logs, interactive TTY commands (`qr`, `status`, `quit`), and `Ctrl+C` active.
 - **Zero-Dependency mDNS (`slider.local`) Discovery:**
@@ -74,9 +76,10 @@ source .venv/bin/activate   # Windows PowerShell: .venv\Scripts\Activate.ps1
 pip install -e .
 
 # Optional user feature extras:
+pip install -e ".[gui]"              # PySide6 Qt 6 Desktop Cockpit, pyqtgraph+numpy charts, qtawesome icons, httpx updater
 pip install -e ".[preview]"          # Pillow C-speed JPEG encode/decode in preview.py
 pip install -e ".[tray]"             # pystray + Pillow desktop system-tray icon (--tray)
-pip install -e ".[qr,preview,tray]"  # All optional features
+pip install -e ".[full]"             # All optional desktop, tray, GUI, and TLS features
 
 # Developer & build dependency groups (PEP 735; requires pip >= 25.1 or uv):
 pip install -e . --group dev                       # ruff, mypy, pytest, coverage
@@ -235,6 +238,15 @@ label = "Present"
 keys = ["shift", "f5"]
 color = "#37474f"
 size = "compact"
+
+# Optional custom Remote Mode keyboard shortcut chips (defaults to Ctrl+C, Ctrl+V, Alt+Tab, Space, Tab, Del)
+[[keyboard_shortcuts]]
+label = "Save"
+keys = ["ctrl", "s"]
+
+[[keyboard_shortcuts]]
+label = "Undo"
+keys = ["ctrl", "z"]
 ```
 
 ## Institutional / Isolated Wi-Fi

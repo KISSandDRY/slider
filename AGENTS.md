@@ -38,7 +38,9 @@ src/slider/
 ├── errors.py                   # Clean user-facing error formatting, SchemaVersionError & recovery steps
 ├── events.py                   # Thread-safe EventBus pub/sub with idle subscriber signaling & trace hook
 ├── firewall.py                 # Cross-distro Linux, Windows & macOS firewall advisor
-├── gui_qt.py                   # Optional PySide6 (Qt 6) Desktop Control GUI, Qt tray & opt-in update check
+├── gui_qt.py                   # Lazy public facade for optional PySide6 (Qt 6) Desktop Cockpit
+├── instance_lock.py            # Cross-platform OS exclusive host lock (fcntl/msvcrt) preventing duplicate servers
+├── qt_gui/                     # Modular Qt 6 Cockpit (theme/QSS, qtawesome icons, 60fps animations, pyqtgraph charts, bridge, models, pages, VS Code palette, Standby Start/Stop, Auto-Apply, updater, tray)
 ├── join_security.py            # Join PIN + per-IP backoff, token rotation grace window & 1-use QR invites
 ├── launch_mode.py              # Smart terminal vs desktop-launcher detection for CLI vs Qt GUI startup
 ├── log_buffer.py               # Rotating disk-spooled (or memory-only ephemeral) paged log buffer

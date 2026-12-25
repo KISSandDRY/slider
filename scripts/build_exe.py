@@ -143,12 +143,14 @@ QT6_PLATFORM_PLUGIN_GLOBS: dict[str, tuple[tuple[str, str], ...]] = {
         ("platforms", "qwindows*.dll"),
         ("platforms", "qoffscreen*.dll"),
         ("styles", "qmodernwindowsstyle*.dll"),
+        ("iconengines", "qsvgicon*.dll"),
         ("imageformats", "qsvg*.dll"),
         ("imageformats", "qjpeg*.dll"),
     ),
     "macos": (
         ("platforms", "qcocoa*.dylib"),
         ("platforms", "qoffscreen*.dylib"),
+        ("iconengines", "libqsvgicon*.dylib"),
         ("imageformats", "libqsvg*.dylib"),
         ("imageformats", "libqjpeg*.dylib"),
     ),
@@ -161,6 +163,7 @@ QT6_PLATFORM_PLUGIN_GLOBS: dict[str, tuple[tuple[str, str], ...]] = {
         ("wayland-graphics-integration-client", "*.so*"),
         ("platformthemes", "*.so*"),
         ("xcbglintegrations", "*.so*"),
+        ("iconengines", "libqsvgicon*.so*"),
         ("imageformats", "libqsvg*.so*"),
         ("imageformats", "libqjpeg*.so*"),
     ),
@@ -188,7 +191,7 @@ def collect_qt6_pyinstaller_args(
 ) -> tuple[list[str], list[str]]:
     """Return ``(extra_cli_args, extra_hidden_imports)`` locking down explicit Qt6 plugins."""
     extra_args: list[str] = []
-    extra_hidden = ["PySide6.QtCore", "PySide6.QtGui", "PySide6.QtWidgets"]
+    extra_hidden = ["PySide6.QtCore", "PySide6.QtGui", "PySide6.QtWidgets", "PySide6.QtSvg"]
     for mod in QT6_EXCLUDED_MODULES:
         extra_args.extend(["--exclude-module", mod])
 
@@ -266,6 +269,50 @@ def smoke_test_binary(
             )
 
     return True, f"Smoke test passed ({ver_out})"
+
+
+def _append_optional_pyinstaller_deps(
+    args: list[str],
+    hidden_imports: list[str],
+    *,
+    os_tag: str,
+    data_sep: str,
+    find_spec: Callable[[str], object | None],
+    qt_plugins_dir: Path | None,
+) -> None:
+    if find_spec("PIL") is not None:
+        hidden_imports.extend(["PIL.Image", "PIL.ImageDraw"])
+    if find_spec("qrcode") is not None:
+        hidden_imports.append("qrcode")
+    if find_spec("pystray") is not None:
+        hidden_imports.append("pystray")
+        args.extend(["--collect-submodules", "pystray"])
+    if find_spec("cryptography") is not None:
+        hidden_imports.extend(
+            [
+                "cryptography.x509",
+                "cryptography.hazmat.primitives.asymmetric.ec",
+                "cryptography.hazmat.primitives.hashes",
+                "cryptography.hazmat.primitives.serialization",
+            ]
+        )
+        args.extend(["--collect-submodules", "cryptography"])
+    if find_spec("PySide6") is not None:
+        qt_args, qt_hidden = collect_qt6_pyinstaller_args(os_tag, data_sep, plugins_dir=qt_plugins_dir)
+        args.extend(qt_args)
+        hidden_imports.extend(qt_hidden)
+    if find_spec("pyqtgraph") is not None:
+        hidden_imports.extend(["pyqtgraph", "numpy"])
+        args.extend(["--collect-submodules", "pyqtgraph"])
+    if find_spec("qtawesome") is not None:
+        hidden_imports.extend(["qtawesome", "qtpy"])
+        args.extend(["--collect-data", "qtawesome"])
+    if find_spec("httpx") is not None:
+        hidden_imports.extend(["httpx", "httpcore", "anyio", "certifi"])
+    if find_spec("packaging") is not None:
+        hidden_imports.append("packaging.version")
+    if find_spec("tabulate") is not None:
+        hidden_imports.append("tabulate")
 
 
 def build_pyinstaller_args(
@@ -359,9 +406,31 @@ def build_pyinstaller_args(
         "slider.reports",
         "slider.retention",
         "slider.errors",
+        "slider.instance_lock",
         "slider.launch_mode",
         "slider.updates",
         "slider.gui_qt",
+        "slider.qt_gui",
+        "slider.qt_gui.animations",
+        "slider.qt_gui.bridge",
+        "slider.qt_gui.charts",
+        "slider.qt_gui.dialogs",
+        "slider.qt_gui.icons",
+        "slider.qt_gui.models",
+        "slider.qt_gui.page_clients",
+        "slider.qt_gui.page_config",
+        "slider.qt_gui.page_dev",
+        "slider.qt_gui.page_logs_telemetry",
+        "slider.qt_gui.page_reports",
+        "slider.qt_gui.page_room",
+        "slider.qt_gui.page_session",
+        "slider.qt_gui.palette",
+        "slider.qt_gui.settings_dialog",
+        "slider.qt_gui.theme",
+        "slider.qt_gui.tray",
+        "slider.qt_gui.updater_dialog",
+        "slider.qt_gui.widgets",
+        "slider.qt_gui.window",
         "slider.mdns",
         "slider.tui",
         "slider.ctl",
@@ -379,29 +448,14 @@ def build_pyinstaller_args(
         hidden_imports.append("tkinter")
 
     if include_optional:
-        if find_spec("PIL") is not None:
-            hidden_imports.extend(["PIL.Image", "PIL.ImageDraw"])
-        if find_spec("qrcode") is not None:
-            hidden_imports.append("qrcode")
-        if find_spec("pystray") is not None:
-            hidden_imports.append("pystray")
-            args.extend(["--collect-submodules", "pystray"])
-        if find_spec("cryptography") is not None:
-            hidden_imports.extend(
-                [
-                    "cryptography.x509",
-                    "cryptography.hazmat.primitives.asymmetric.ec",
-                    "cryptography.hazmat.primitives.hashes",
-                    "cryptography.hazmat.primitives.serialization",
-                ]
-            )
-            args.extend(["--collect-submodules", "cryptography"])
-        if find_spec("PySide6") is not None:
-            qt_args, qt_hidden = collect_qt6_pyinstaller_args(
-                os_tag, data_sep, plugins_dir=qt_plugins_dir
-            )
-            args.extend(qt_args)
-            hidden_imports.extend(qt_hidden)
+        _append_optional_pyinstaller_deps(
+            args,
+            hidden_imports,
+            os_tag=os_tag,
+            data_sep=data_sep,
+            find_spec=find_spec,
+            qt_plugins_dir=qt_plugins_dir,
+        )
 
     for mod in hidden_imports:
         args.extend(["--hidden-import", mod])
@@ -473,6 +527,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             ("pystray", "pystray"),
             ("cryptography", "cryptography"),
             ("PySide6", "PySide6"),
+            ("pyqtgraph", "pyqtgraph"),
+            ("numpy", "numpy"),
+            ("qtawesome", "qtawesome"),
+            ("httpx", "httpx"),
+            ("packaging", "packaging"),
+            ("tabulate", "tabulate"),
         )
         if not args.minimal and importlib.util.find_spec(mod) is None
     ]
