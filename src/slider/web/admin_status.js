@@ -155,6 +155,9 @@ export function buildStatusSections(
             "Encode (p50/p95)",
             `${data.telemetry.encode_ms.p50}ms / ${data.telemetry.encode_ms.p95 ?? "—"}ms (${data.telemetry.encode_ms.avg_kb ?? 0} KB)`,
           ],
+          ...(typeof data.telemetry.encode_ms.fps === "number" && data.mode === "remote"
+            ? [["Preview FPS", `${data.telemetry.encode_ms.fps.toFixed(1)} fps`]]
+            : []),
         ]
       : []),
     ...(data.mdns

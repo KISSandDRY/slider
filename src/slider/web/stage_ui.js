@@ -85,10 +85,12 @@ export function createStageUiController({
   const langSelect = document.getElementById("settings-lang-select");
   const langDropdown = enhanceSelectDropdown(langSelect);
 
+  const handoffGroupEl = document.getElementById("settings-handoff-group");
   const handoffStatusEl = document.getElementById("settings-handoff-status");
   const handoffReqBtn = document.getElementById("settings-handoff-req-btn");
   const handoffCancelBtn = document.getElementById("settings-handoff-cancel-btn");
   const handoffQueueEl = document.getElementById("settings-handoff-queue");
+  const remoteAudioBtn = document.getElementById("remote-audio-btn");
 
   const netSummaryEl = document.getElementById("settings-net-summary");
   const testConnBtn = document.getElementById("settings-test-conn-btn");
@@ -101,8 +103,12 @@ export function createStageUiController({
   );
   let lastRttMs = null;
   let lastTransport = "ws";
-  let reactionsEnabled = true;
+  let reactionsEnabled = false;
   let reactionsAllowedInMode = false;
+  let remoteAudioAllowed = false;
+  let remoteAudioActive = false;
+  let audioAbort = null;
+  let audioCtx = null;
   let isHostClient = false;
   let latestHandoff = null;
   let latestState = null;
@@ -268,38 +274,170 @@ export function createStageUiController({
     });
   }
 
+  function stopRemoteAudio() {
+    remoteAudioActive = false;
+    if (audioAbort) {
+      audioAbort.abort();
+      audioAbort = null;
+    }
+    if (audioCtx && typeof audioCtx.close === "function") {
+      try {
+        audioCtx.close();
+      } catch (_) {}
+      audioCtx = null;
+    }
+    if (remoteAudioBtn) {
+      remoteAudioBtn.classList.remove("primary", "active");
+      remoteAudioBtn.setAttribute("aria-pressed", "false");
+      remoteAudioBtn.textContent = "Audio: Off";
+    }
+  }
+
+  async function startRemoteAudio() {
+    if (!remoteAudioAllowed || isHostClient) {
+      return;
+    }
+    const AudioCtx =
+      typeof window !== "undefined" ? window.AudioContext || window.webkitAudioContext : null;
+    if (!AudioCtx) {
+      showToast("WebAudio unavailable in this browser");
+      return;
+    }
+    stopRemoteAudio();
+    remoteAudioActive = true;
+    if (remoteAudioBtn) {
+      remoteAudioBtn.classList.add("primary", "active");
+      remoteAudioBtn.setAttribute("aria-pressed", "true");
+      remoteAudioBtn.textContent = "Audio: On";
+    }
+    const ctrl = new AbortController();
+    audioAbort = ctrl;
+    const ctx = new AudioCtx({ sampleRate: 24000 });
+    audioCtx = ctx;
+    if (ctx.state === "suspended" && typeof ctx.resume === "function") {
+      await ctx.resume().catch(() => {});
+    }
+    let nextPlayAt = ctx.currentTime + 0.08;
+    let leftover = new Uint8Array(0);
+    try {
+      const resp = await fetch(`${basePath}/api/audio/stream`, {
+        signal: ctrl.signal,
+        cache: "no-store",
+      });
+      if (!resp.ok || !resp.body) {
+        const err = await resp.json().catch(() => ({}));
+        showToast(err.error || "Host audio stream unavailable");
+        stopRemoteAudio();
+        return;
+      }
+      const reader = resp.body.getReader();
+      while (remoteAudioActive) {
+        const { done, value } = await reader.read();
+        if (done || !value || !remoteAudioActive) {
+          break;
+        }
+        const merged = new Uint8Array(leftover.length + value.length);
+        merged.set(leftover, 0);
+        merged.set(value, leftover.length);
+        const usable = merged.length - (merged.length % 2);
+        leftover = merged.subarray(usable);
+        if (usable <= 0) {
+          continue;
+        }
+        const sampleCount = usable / 2;
+        const view = new DataView(merged.buffer, merged.byteOffset, usable);
+        const buf = ctx.createBuffer(1, sampleCount, 24000);
+        const chan = buf.getChannelData(0);
+        for (let i = 0; i < sampleCount; i += 1) {
+          chan[i] = view.getInt16(i * 2, true) / 32768;
+        }
+        const nowT = ctx.currentTime;
+        if (nextPlayAt < nowT || nextPlayAt > nowT + 0.35) {
+          nextPlayAt = nowT + 0.06;
+        }
+        const src = ctx.createBufferSource();
+        src.buffer = buf;
+        src.connect(ctx.destination);
+        src.start(nextPlayAt);
+        nextPlayAt += buf.duration;
+      }
+    } catch (err) {
+      if (err && err.name !== "AbortError") {
+        showToast("Audio stream disconnected");
+      }
+    } finally {
+      if (audioAbort === ctrl) {
+        stopRemoteAudio();
+      }
+    }
+  }
+
+  function syncRemoteAudioUi(audioInfo, isRemoteMode) {
+    const enabled = Boolean(
+      audioInfo && audioInfo.enabled && audioInfo.available && isRemoteMode && !isHostClient
+    );
+    remoteAudioAllowed = enabled;
+    if (remoteAudioBtn) {
+      remoteAudioBtn.hidden = !enabled;
+    }
+    if (!enabled && remoteAudioActive) {
+      stopRemoteAudio();
+    }
+  }
+
+  if (remoteAudioBtn) {
+    remoteAudioBtn.addEventListener("click", () => {
+      haptic();
+      if (remoteAudioActive) {
+        stopRemoteAudio();
+      } else {
+        startRemoteAudio();
+      }
+    });
+  }
+
   function renderHandoff(handoff) {
     latestHandoff = handoff;
     if (!handoff) return;
     const myIp = getMyClientIp();
     const isAdmin = getIsAdmin();
+    const handoffEnabled = handoff.enabled === true;
+    const peerCount = typeof handoff.peer_count === "number" ? handoff.peer_count : 2;
     const queue = Array.isArray(handoff.queue) ? handoff.queue : [];
     const inQueue = Boolean(myIp && queue.some((q) => q.ip === myIp));
     const isActive = Boolean(myIp && handoff.active_ip === myIp);
     const activeLabel = handoff.active_name || "Any presenter";
     const nextLabel = handoff.next_name || "";
+    const hasPeers = peerCount > 1;
+
+    if (handoffGroupEl) {
+      handoffGroupEl.hidden = !handoffEnabled || (!isAdmin && !hasPeers);
+    }
 
     if (handoffPill) {
-      const showPill = !checkAdminRoute() && (queue.length > 0 || Boolean(nextLabel) || Boolean(handoff.active_ip));
+      const showPill =
+        handoffEnabled &&
+        !checkAdminRoute() &&
+        (queue.length > 0 || Boolean(nextLabel) || Boolean(handoff.active_ip));
       handoffPill.hidden = !showPill;
       if (handoffPillText) {
         handoffPillText.textContent = queue.length > 0 ? `Stage (${queue.length})` : "Stage";
       }
     }
     if (confidenceNextSpeaker) {
-      confidenceNextSpeaker.hidden = !nextLabel;
+      confidenceNextSpeaker.hidden = !handoffEnabled || !nextLabel;
       confidenceNextSpeaker.textContent = nextLabel ? `${t("next_speaker", "Next Speaker")}: ${nextLabel}` : "";
     }
     if (handoffBanner && handoffBannerText && handoffBannerActions) {
-      const showBanner = !checkAdminRoute() && (Boolean(nextLabel) || queue.length > 0);
+      const showBanner = handoffEnabled && !checkAdminRoute() && (Boolean(nextLabel) || queue.length > 0);
       handoffBanner.hidden = !showBanner;
       if (showBanner) {
         handoffBannerText.textContent = nextLabel
           ? `On stage: ${activeLabel} • ${t("next_speaker", "Next Speaker")}: ${nextLabel}`
           : `On stage: ${activeLabel} • ${queue.length} waiting`;
         handoffBannerActions.replaceChildren();
-        if ((isAdmin || isActive) && queue.length > 0) {
-          const nextReq = queue[0];
+        const nextReq = queue.find((q) => q.ip !== myIp);
+        if ((isAdmin || isActive) && nextReq) {
           const passBtn = el("button", {
             type: "button",
             className: "mini-btn primary",
@@ -315,13 +453,13 @@ export function createStageUiController({
         ? `On stage: ${activeLabel} • Next: ${nextLabel}`
         : `On stage: ${activeLabel}`;
     }
-    if (handoffReqBtn) handoffReqBtn.hidden = isHostClient || inQueue || isActive;
-    if (handoffCancelBtn) handoffCancelBtn.hidden = !inQueue;
+    if (handoffReqBtn) handoffReqBtn.hidden = !handoffEnabled || isHostClient || !hasPeers || inQueue || isActive;
+    if (handoffCancelBtn) handoffCancelBtn.hidden = !handoffEnabled || !inQueue;
     if (handoffQueueEl) {
       const frag = document.createDocumentFragment();
       for (const entry of queue) {
         const row = el("div", { className: "handoff-queue-row" }, el("span", { text: entry.name }));
-        if (isAdmin || isActive) {
+        if ((isAdmin || isActive) && entry.ip !== myIp) {
           const btn = el("button", {
             type: "button",
             className: "mini-btn primary",
@@ -483,10 +621,13 @@ export function createStageUiController({
       }
       isHostClient = Boolean(config && config.is_host_client);
       reactionsAllowedInMode = Boolean(config && config.presentation_hud && !config.pointer_mode);
+      syncRemoteAudioUi(config && config.remote_audio, Boolean(config && config.pointer_mode));
       applyViewMode(activeView);
       renderReactions(null);
       if (latestHandoff) {
         renderHandoff(latestHandoff);
+      } else if (handoffGroupEl && config && config.stage_handoff_enabled === false) {
+        handoffGroupEl.hidden = true;
       }
       updateNetworkIndicator();
     },
@@ -494,6 +635,7 @@ export function createStageUiController({
       latestState = state;
       if (state.reactions) renderReactions(state.reactions);
       if (state.stage_handoff) renderHandoff(state.stage_handoff);
+      if (state.remote_audio) syncRemoteAudioUi(state.remote_audio, Boolean(state.pointer_mode));
       renderConfidenceAndCaptions(state);
     },
     renderReactions,

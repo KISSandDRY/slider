@@ -50,11 +50,11 @@
   </header>
 
   <div id="offline-banner" class="offline-banner" role="alert" hidden>
-    <span id="offline-banner-text">Server unreachable — reconnecting…</span>
-    <button id="offline-retry-btn" class="mini-btn" type="button">Retry</button>
+    <span id="offline-banner-text" data-i18n="offline_banner">Server unreachable — reconnecting…</span>
+    <button id="offline-retry-btn" class="mini-btn" type="button" data-i18n="retry">Retry</button>
   </div>
 
-  <div id="muted-banner" class="muted-banner" role="status" hidden>
+  <div id="muted-banner" class="muted-banner" role="status" hidden data-i18n="muted_banner">
     View-only mode — input muted by admin
   </div>
 
@@ -64,10 +64,22 @@
   </div>
 
   <div id="reactions-bar" class="reactions-bar" role="region" aria-label="Audience reactions" hidden>
-    <button class="reaction-btn" type="button" data-reaction="thumbs_up" title="Agree / Good">👍 <span class="reaction-count" data-reaction-count="thumbs_up">0</span></button>
-    <button class="reaction-btn" type="button" data-reaction="question" title="Question / Confused">❓ <span class="reaction-count" data-reaction-count="question">0</span></button>
-    <button class="reaction-btn" type="button" data-reaction="speed_up" title="Speed up">⏩ <span class="reaction-count" data-reaction-count="speed_up">0</span></button>
-    <button class="reaction-btn" type="button" data-reaction="slow_down" title="Slow down">🐢 <span class="reaction-count" data-reaction-count="slow_down">0</span></button>
+    <button class="reaction-btn" type="button" data-reaction="thumbs_up" title="Agree / Good">
+      <svg class="reaction-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 10v12"/><path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z"/></svg>
+      <span class="reaction-count" data-reaction-count="thumbs_up">0</span>
+    </button>
+    <button class="reaction-btn" type="button" data-reaction="question" title="Question / Confused">
+      <svg class="reaction-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+      <span class="reaction-count" data-reaction-count="question">0</span>
+    </button>
+    <button class="reaction-btn" type="button" data-reaction="speed_up" title="Speed up">
+      <svg class="reaction-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 19 22 12 13 5 13 19"/><polygon points="2 19 11 12 2 5 2 19"/></svg>
+      <span class="reaction-count" data-reaction-count="speed_up">0</span>
+    </button>
+    <button class="reaction-btn" type="button" data-reaction="slow_down" title="Slow down">
+      <svg class="reaction-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+      <span class="reaction-count" data-reaction-count="slow_down">0</span>
+    </button>
   </div>
 
   <section id="confidence-view" class="confidence-view" hidden>
@@ -158,6 +170,7 @@
   <section id="presenter-stage" class="presenter-stage" hidden>
     <section id="preview-card" class="preview-card" hidden>
       <div id="preview-surface-bar" class="preview-surface-bar" hidden>
+        <button id="remote-audio-btn" class="mini-btn" type="button" aria-pressed="false" title="Listen to host desktop audio" hidden>Audio: Off</button>
         <button id="preview-zoom-reset-btn" class="mini-btn active" type="button" title="Reset preview zoom to 100%" hidden>100% · Reset</button>
       </div>
       <div id="preview-empty" class="preview-empty" hidden>Preview unavailable for current window</div>
@@ -248,9 +261,9 @@
       </div>
       <div class="modal-header">
         <div id="slides-drawer-tabs" class="segmented drawer-tabs" role="tablist" aria-label="Presenter drawer view">
-          <button id="drawer-tab-slides" class="seg-btn active" type="button" role="tab" tabindex="0" aria-selected="true" aria-controls="drawer-pane-slides" data-drawer-pane="slides">All Slides</button>
+          <button id="drawer-tab-slides" class="seg-btn active" type="button" role="tab" tabindex="0" aria-selected="true" aria-controls="drawer-pane-slides" data-drawer-pane="slides" data-i18n="all_slides">All Slides</button>
           <button id="drawer-tab-notes" class="seg-btn drawer-notes-tab" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="drawer-pane-notes" data-drawer-pane="notes">
-            <span>Notes</span>
+            <span data-i18n="notes">Notes</span>
             <span id="notes-tab-dot" class="notes-btn-dot" hidden aria-hidden="true"></span>
           </button>
         </div>
@@ -484,8 +497,8 @@
 
   <section id="admin-page" class="admin-page" hidden>
     <div class="admin-page-bar">
-      <a id="admin-back-link" class="mini-btn admin-nav-link" href="./">← Remote</a>
-      <button id="admin-logout-btn" class="mini-btn" type="button" hidden>Log out</button>
+      <a id="admin-back-link" class="mini-btn admin-nav-link" href="./" data-i18n="back_remote">← Remote</a>
+      <button id="admin-logout-btn" class="mini-btn" type="button" hidden data-i18n="log_out">Log out</button>
     </div>
 
     <div id="admin-login-card" class="admin-auth-card" hidden>
@@ -529,7 +542,7 @@
         </div>
         <div id="admin-tab-status" class="admin-tab-pane" role="tabpanel" aria-labelledby="admin-tab-btn-status">
           <div class="join-policy-row mode-switch-row">
-            <span class="join-policy-label">Remote mode</span>
+            <span class="join-policy-label" data-i18n="remote_mode_label">Remote mode</span>
             <div id="admin-mode-switch" class="segmented mode-switch-seg" role="group" aria-label="Switch active remote mode live">
               <button class="seg-btn" type="button" aria-pressed="false" data-mode="presentation">Presentation</button>
               <button class="seg-btn" type="button" aria-pressed="false" data-mode="remote">Remote</button>
@@ -539,35 +552,94 @@
             </div>
           </div>
           <div id="admin-monitor-row" class="join-policy-row" hidden>
-            <span class="join-policy-label">Display monitor</span>
+            <span class="join-policy-label" data-i18n="display_monitor">Display monitor</span>
             <select id="admin-monitor-select" aria-label="Target host display monitor">
               <option value="auto">Auto (Active / Primary)</option>
             </select>
           </div>
-          <div class="join-policy-row feature-toggle-row">
-            <span class="join-policy-label">Presenter tools</span>
-            <div class="admin-toolbar-actions">
-              <button id="admin-rehearsal-toggle" class="mini-btn" type="button" aria-pressed="false">Rehearsal: Off</button>
-              <button id="admin-qa-toggle" class="mini-btn" type="button" aria-pressed="false">Live Q&amp;A: Off</button>
-              <button id="admin-qa-mod-toggle" class="mini-btn" type="button" aria-pressed="false">Q&amp;A Approval: Off</button>
-              <button id="admin-reactions-toggle" class="mini-btn" type="button" aria-pressed="true">Reactions: On</button>
-              <button id="admin-paint-toggle" class="mini-btn" type="button" aria-pressed="false">Client Paint: Off</button>
-              <button id="admin-clipboard-toggle" class="mini-btn" type="button" aria-pressed="false">Clipboard: Off</button>
-              <button id="admin-mdns-toggle" class="mini-btn" type="button" aria-pressed="true">mDNS: On</button>
-              <button id="admin-mod-delegate-toggle" class="mini-btn" type="button" aria-pressed="true">Mod Mute/Ban: On</button>
-              <button id="admin-privacy-audio-btn" class="mini-btn" type="button" aria-pressed="false">Mute Host Audio</button>
-              <button id="admin-privacy-dnd-btn" class="mini-btn" type="button" aria-pressed="false">Host DND</button>
-              <button id="admin-clear-all-paints-btn" class="mini-btn client-action-btn warn" type="button">Clear All Paints</button>
+          <div id="admin-pres-tools-card" class="join-policy-row feature-toggle-row">
+            <div class="admin-subblocks">
+              <div class="admin-subblock">
+                <div class="admin-subblock-head">
+                  <span class="admin-subblock-title" data-i18n="stage_pacing_group">Stage &amp; Pacing</span>
+                  <button class="help-tip-btn" type="button" aria-label="About Stage and Pacing" data-help="Rehearsal tracks slide timing. Stage Handoff lets one co-presenter hold stage control at a time (does not transfer Admin rights). Client Paint lets connected devices draw on slides.">?</button>
+                </div>
+                <div class="admin-control-grid">
+                  <button id="admin-rehearsal-toggle" class="mini-btn" type="button" aria-pressed="false">Rehearsal: Off</button>
+                  <button id="admin-handoff-toggle" class="mini-btn" type="button" aria-pressed="false">Stage Handoff: Off</button>
+                  <button id="admin-paint-toggle" class="mini-btn" type="button" aria-pressed="false">Client Paint: Off</button>
+                  <button id="admin-clear-all-paints-btn" class="mini-btn danger-outline" type="button">Clear All Paints</button>
+                </div>
+              </div>
+              <div class="admin-subblock">
+                <div class="admin-subblock-head">
+                  <span class="admin-subblock-title" data-i18n="audience_group">Audience Interaction</span>
+                  <button class="help-tip-btn" type="button" aria-label="About Audience Interaction" data-help="Live Q&amp;A lets viewers submit and upvote questions. Q&amp;A Approval holds new questions for moderator review. Reactions show decaying audience pulses.">?</button>
+                </div>
+                <div class="admin-control-grid">
+                  <button id="admin-qa-toggle" class="mini-btn" type="button" aria-pressed="false">Live Q&amp;A: Off</button>
+                  <button id="admin-qa-mod-toggle" class="mini-btn" type="button" aria-pressed="false">Q&amp;A Approval: Off</button>
+                  <button id="admin-reactions-toggle" class="mini-btn" type="button" aria-pressed="false">Reactions: Off</button>
+                </div>
+              </div>
             </div>
           </div>
-          <div class="join-policy-row feature-toggle-row">
-            <span class="join-policy-label">Security &amp; Access</span>
-            <div class="admin-toolbar-actions">
-              <button id="admin-pin-toggle" class="mini-btn" type="button" aria-pressed="false">Join PIN: Off</button>
-              <button id="admin-rotate-token-btn" class="mini-btn client-action-btn warn" type="button">Rotate Token (60s)</button>
-              <button id="admin-rotate-kick-toggle" class="mini-btn" type="button" aria-pressed="false" title="When on, rotating the token disconnects every guest immediately (no grace window)">Kick Guests: Off</button>
-              <button id="admin-oneuse-invite-btn" class="mini-btn primary" type="button">1-Use QR Invite</button>
-              <button id="admin-purge-now-btn" class="mini-btn client-action-btn warn" type="button">Purge Data</button>
+          <div id="admin-remote-tools-card" class="join-policy-row feature-toggle-row" hidden>
+            <div class="admin-subblocks">
+              <div class="admin-subblock">
+                <div class="admin-subblock-head">
+                  <span class="admin-subblock-title" data-i18n="remote_stream_group">Remote Stream &amp; Audio</span>
+                  <div class="admin-toolbar-actions">
+                    <span id="admin-remote-fps-pill" class="admin-fps-pill">0 FPS</span>
+                    <button class="help-tip-btn" type="button" aria-label="About Remote Stream and Audio" data-help="Streams low-latency host audio (24kHz PCM) to remote devices when enabled, and displays live preview capture FPS.">?</button>
+                  </div>
+                </div>
+                <div class="admin-control-grid">
+                  <button id="admin-audio-stream-toggle" class="mini-btn" type="button" aria-pressed="false">Host Audio Stream: Off</button>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div id="admin-host-tools-card" class="join-policy-row feature-toggle-row">
+            <div class="admin-subblocks">
+              <div class="admin-subblock">
+                <div class="admin-subblock-head">
+                  <span class="admin-subblock-title" data-i18n="host_network_group">Host &amp; Network</span>
+                  <button class="help-tip-btn" type="button" aria-label="About Host and Network" data-help="Clipboard lets Admin copy/paste with the host. mDNS advertises slider.local on LAN. Mute Host Audio and Host DND suppress local sound/notifications while presenting.">?</button>
+                </div>
+                <div class="admin-control-grid">
+                  <button id="admin-clipboard-toggle" class="mini-btn" type="button" aria-pressed="false">Clipboard: Off</button>
+                  <button id="admin-mdns-toggle" class="mini-btn" type="button" aria-pressed="true">mDNS: On</button>
+                  <button id="admin-mod-delegate-toggle" class="mini-btn" type="button" aria-pressed="true">Mod Mute/Ban: On</button>
+                  <button id="admin-privacy-audio-btn" class="mini-btn" type="button" aria-pressed="false">Mute Host Audio</button>
+                  <button id="admin-privacy-dnd-btn" class="mini-btn" type="button" aria-pressed="false">Host DND</button>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div id="admin-security-card" class="join-policy-row feature-toggle-row">
+            <div class="admin-subblocks">
+              <div class="admin-subblock">
+                <div class="admin-subblock-head">
+                  <span class="admin-subblock-title" data-i18n="join_invites_group">Join Gate &amp; Invites</span>
+                  <button class="help-tip-btn" type="button" aria-label="About Join Gate and Invites" data-help="Join PIN requires guests to enter a 6-digit code after scanning the QR. 1-Use QR creates a 2-minute single-use invite link.">?</button>
+                </div>
+                <div class="admin-control-grid">
+                  <button id="admin-pin-toggle" class="mini-btn" type="button" aria-pressed="false">Join PIN: Off</button>
+                  <button id="admin-oneuse-invite-btn" class="mini-btn primary" type="button">1-Use QR Invite</button>
+                </div>
+              </div>
+              <div class="admin-subblock">
+                <div class="admin-subblock-head">
+                  <span class="admin-subblock-title" data-i18n="token_retention_group">Session Token &amp; Cleanup</span>
+                  <button class="help-tip-btn" type="button" aria-label="About Session Token and Cleanup" data-help="Rotate Token generates a fresh URL token between talks (60s grace, or immediately disconnects guests when Kick Guests is On). Purge Data wipes Q&amp;A, paints, and logs.">?</button>
+                </div>
+                <div class="admin-control-grid">
+                  <button id="admin-rotate-token-btn" class="mini-btn" type="button">Rotate Token (60s)</button>
+                  <button id="admin-rotate-kick-toggle" class="mini-btn" type="button" aria-pressed="false" title="When on, rotating the token disconnects every guest immediately (no grace window)">Kick Guests: Off</button>
+                  <button id="admin-purge-now-btn" class="mini-btn danger-outline" type="button">Purge Data</button>
+                </div>
+              </div>
             </div>
           </div>
           <div id="admin-reports-card" class="admin-report-card" hidden>
@@ -623,7 +695,7 @@
                 <select id="trust-device-select" class="log-level-select trust-device-select" aria-label="Select connected device to trust">
                   <option value="">Pick a connected device…</option>
                 </select>
-                <input id="trust-mac-input" class="log-search-input trust-mac-input" type="text" placeholder="MAC e.g. aa:bb:cc:dd:ee:ff" aria-label="Device MAC address" autocomplete="off" spellcheck="false">
+                <input id="trust-mac-input" class="log-search-input trust-mac-input" type="text" placeholder="MAC (aa:bb:cc:dd:ee:ff)" aria-label="Device MAC address" autocomplete="off" spellcheck="false">
                 <input id="trust-label-input" class="log-search-input trust-label-input" type="text" placeholder="Label (optional)" aria-label="Trusted device label" maxlength="80">
                 <button id="trust-mac-submit" class="mini-btn client-action-btn trust" type="submit">Trust MAC</button>
               </form>
@@ -707,8 +779,8 @@
           </div>
         </div>
         <div class="settings-row">
-          <span>Redact Client IPs &amp; MACs</span>
           <button id="admin-report-redact-toggle" class="mini-btn primary" type="button" aria-pressed="true">Redact IP/MAC: On</button>
+          <button class="help-tip-btn" type="button" aria-label="About IP and MAC redaction" data-help="When On, client IP addresses and MAC addresses are scrubbed from exported Markdown, JSON, and CSV reports for safe sharing.">?</button>
         </div>
         <div class="transfer-actions">
           <button class="mini-btn" type="button" data-close="report-export-modal" data-i18n="close">Close</button>

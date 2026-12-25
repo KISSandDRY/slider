@@ -247,8 +247,9 @@ export function createPresenterDrawerController({
     const deckId = state.deck_id || 0;
     const deckName = state.deck_name || "";
     const thumbsLoading = Boolean(state.thumbs_loading);
+    const isDeckOpenOnly = state.presentation_phase === "deck_open";
     const deckSig =
-      `${deckId}|${deckName}|${thumbsLoading ? 1 : 0}|` +
+      `${deckId}|${deckName}|${thumbsLoading ? 1 : 0}|${isDeckOpenOnly ? 1 : 0}|` +
       slides
         .map(
           (s) =>
@@ -261,6 +262,8 @@ export function createPresenterDrawerController({
         const num = slides[idx] ? slides[idx].number : idx + 1;
         const isCurrent = num === cur;
         card.classList.toggle("current", isCurrent);
+        card.classList.toggle("is-editor-disabled", isDeckOpenOnly);
+        card.disabled = isDeckOpenOnly;
         if (isCurrent) {
           card.setAttribute("aria-current", "true");
         } else if (typeof card.removeAttribute === "function") {
@@ -278,7 +281,11 @@ export function createPresenterDrawerController({
       card.type = "button";
       const isCurrent = slide.number === cur;
       const diffCls = slide.added ? " is-added" : slide.changed ? " is-changed" : "";
-      card.className = `slide-card${isCurrent ? " current" : ""}${diffCls}`;
+      card.className = `slide-card${isCurrent ? " current" : ""}${isDeckOpenOnly ? " is-editor-disabled" : ""}${diffCls}`;
+      card.disabled = isDeckOpenOnly;
+      if (isDeckOpenOnly) {
+        card.title = "Start slideshow on host to jump slides";
+      }
       if (isCurrent) {
         card.setAttribute("aria-current", "true");
       }
@@ -328,6 +335,9 @@ export function createPresenterDrawerController({
       card.appendChild(title);
 
       card.addEventListener("click", async () => {
+        if (card.disabled) {
+          return;
+        }
         const ok = await onJumpToSlide(slide.number, jumpModeSelect.value);
         if (ok !== false) {
           closeModal(slidesModal);
@@ -355,8 +365,14 @@ export function createPresenterDrawerController({
     if (deckOpenHintEl) {
       deckOpenHintEl.hidden = !isDeckOpenOnly;
     }
-    if (jumpInput && document.activeElement !== jumpInput) {
-      jumpInput.value = String(cur);
+    if (jumpInput) {
+      jumpInput.disabled = isDeckOpenOnly;
+      if (document.activeElement !== jumpInput) {
+        jumpInput.value = String(cur);
+      }
+    }
+    if (jumpGoBtn) {
+      jumpGoBtn.disabled = isDeckOpenOnly;
     }
     if (jumpInput) {
       jumpInput.disabled = isDeckOpenOnly;

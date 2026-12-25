@@ -572,14 +572,14 @@
 }
 
 .field-group input {
-  width: 72px;
+  width: 62px;
 }
 
 .field-inline {
   display: flex;
   align-items: center;
-  gap: 8px;
-  flex: 1 1 220px;
+  gap: 6px;
+  flex: 1 1 135px;
   min-width: 0;
   font-size: 0.84rem;
   color: var(--muted);
@@ -621,14 +621,17 @@
   bottom: 20px;
   transform: translate3d(-50%, 0, 0);
   background: var(--toast-bg);
-  color: var(--text);
-  border: 1px solid var(--border);
+  color: var(--toast-text);
+  border: 1px solid rgba(255, 255, 255, 0.14);
   padding: 10px 16px;
   border-radius: 12px;
   font-size: 0.9rem;
+  font-weight: 500;
   box-shadow: 0 10px 24px rgba(0, 0, 0, 0.45);
-  z-index: 60;
+  z-index: 95;
   pointer-events: none;
+  max-width: min(92vw, 420px);
+  text-align: center;
   animation: toast-in var(--dur-med) var(--ease-out);
 }
 
@@ -648,13 +651,49 @@
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  background: rgba(239, 68, 68, 0.16);
-  border: 1px solid rgba(248, 113, 113, 0.45);
-  color: #fecaca;
+  background: var(--danger-bg);
+  border: 1px solid var(--danger-border);
+  color: var(--danger-text);
   border-radius: 10px;
   padding: 7px 12px;
-  font-size: 0.8rem;
+  font-size: 0.82rem;
   font-weight: 600;
+}
+
+.offline-banner .mini-btn {
+  min-height: 32px;
+  padding: 4px 12px;
+  font-size: 0.78rem;
+  border-color: var(--danger-border);
+  color: var(--danger-text);
+  background: var(--surface);
+}
+
+.help-tip-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  min-width: 22px;
+  min-height: 22px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 700;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: border-color var(--dur-fast) ease, color var(--dur-fast) ease, background var(--dur-fast) ease;
+}
+
+.help-tip-btn:hover,
+.help-tip-btn:focus-visible {
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+  background: var(--accent-soft);
 }
 
 .custom-select-wrap {
@@ -927,17 +966,41 @@ body.is-combined-remote .preview-card {
 .reaction-btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 5px 11px;
-  min-height: 34px;
+  gap: 6px;
+  padding: 6px 12px;
+  min-height: 36px;
   border-radius: 999px;
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--text);
-  font-size: 0.84rem;
+  font-size: 0.8rem;
   font-weight: 600;
   cursor: pointer;
-  transition: transform var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.08);
+  transition: transform var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out);
+}
+
+.reaction-icon-svg {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  color: var(--accent-text);
+}
+
+.reaction-btn[data-reaction="thumbs_up"] .reaction-icon-svg {
+  color: var(--ok-text);
+}
+
+.reaction-btn[data-reaction="question"] .reaction-icon-svg {
+  color: var(--info-text);
+}
+
+.reaction-btn[data-reaction="speed_up"] .reaction-icon-svg {
+  color: var(--warn-text);
+}
+
+.reaction-btn[data-reaction="slow_down"] .reaction-icon-svg {
+  color: var(--danger-text);
 }
 
 .reaction-btn:active {

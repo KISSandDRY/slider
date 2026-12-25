@@ -257,6 +257,11 @@ body.is-combined-remote .preview-canvas {
   border-width: 2px;
 }
 
+.slide-card.is-editor-disabled {
+  cursor: not-allowed;
+  opacity: 0.68;
+}
+
 .slide-card.is-changed {
   border-color: #f59e0b;
 }

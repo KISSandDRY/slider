@@ -67,10 +67,15 @@ export function createAdminController({
   const adminMonitorSelectEl = document.getElementById("admin-monitor-select");
   const adminMonitorDropdown = enhanceSelectDropdown(adminMonitorSelectEl);
   const adminRehearsalToggleBtn = document.getElementById("admin-rehearsal-toggle");
+  const adminHandoffToggleBtn = document.getElementById("admin-handoff-toggle");
   const adminQaToggleBtn = document.getElementById("admin-qa-toggle");
   const adminQaModToggleBtn = document.getElementById("admin-qa-mod-toggle");
   const adminReactionsToggleBtn = document.getElementById("admin-reactions-toggle");
   const adminPaintToggleBtn = document.getElementById("admin-paint-toggle");
+  const adminAudioStreamToggleBtn = document.getElementById("admin-audio-stream-toggle");
+  const adminRemoteFpsPill = document.getElementById("admin-remote-fps-pill");
+  const adminPresToolsCard = document.getElementById("admin-pres-tools-card");
+  const adminRemoteToolsCard = document.getElementById("admin-remote-tools-card");
   const adminClipboardToggleBtn = document.getElementById("admin-clipboard-toggle");
   const adminMdnsToggleBtn = document.getElementById("admin-mdns-toggle");
   const adminModDelegateToggleBtn = document.getElementById("admin-mod-delegate-toggle");
@@ -121,10 +126,12 @@ export function createAdminController({
   let currentMode = "";
   let currentJoinPolicy = "allow";
   let currentRehearsalEnabled = false;
+  let currentHandoffEnabled = false;
   let currentQaEnabled = false;
   let currentQaModEnabled = false;
-  let currentReactionsEnabled = true;
+  let currentReactionsEnabled = false;
   let currentClientPaintEnabled = false;
+  let currentAudioStreamEnabled = false;
   let currentClipboardEnabled = false;
   let currentMdnsActive = true;
   let currentModDelegated = true;
@@ -407,11 +414,45 @@ export function createAdminController({
     syncJoinPolicyUi(adminJoinPolicyEl, currentJoinPolicy);
     refreshAdminMonitors(data.selected_monitor);
     currentRehearsalEnabled = Boolean(data.rehearsal && data.rehearsal.enabled);
+    currentHandoffEnabled = Boolean(
+      data.stage_handoff_enabled || (data.stage_handoff && data.stage_handoff.enabled)
+    );
     currentQaEnabled = Boolean(data.qa && data.qa.enabled);
     currentQaModEnabled = Boolean(data.qa && data.qa.moderation_required);
-    currentReactionsEnabled = data.reactions_enabled !== false;
+    currentReactionsEnabled = Boolean(data.reactions_enabled);
     currentClientPaintEnabled = Boolean(data.client_paint_enabled);
+    currentAudioStreamEnabled = Boolean(data.remote_audio && data.remote_audio.enabled);
     currentClipboardEnabled = Boolean(data.clipboard_enabled);
+
+    if (adminPresToolsCard) {
+      adminPresToolsCard.hidden = currentMode !== "presentation";
+    }
+    if (adminRemoteToolsCard) {
+      adminRemoteToolsCard.hidden = currentMode !== "remote";
+    }
+    if (adminRemoteFpsPill) {
+      const fpsVal =
+        data.telemetry && data.telemetry.encode_ms && typeof data.telemetry.encode_ms.fps === "number"
+          ? data.telemetry.encode_ms.fps
+          : 0;
+      adminRemoteFpsPill.textContent = `${fpsVal.toFixed(1)} FPS`;
+    }
+    if (adminHandoffToggleBtn) {
+      adminHandoffToggleBtn.textContent = currentHandoffEnabled ? "Stage Handoff: On" : "Stage Handoff: Off";
+      adminHandoffToggleBtn.classList.toggle("primary", currentHandoffEnabled);
+      adminHandoffToggleBtn.setAttribute("aria-pressed", String(currentHandoffEnabled));
+    }
+    if (adminAudioStreamToggleBtn) {
+      const audioAvail = Boolean(data.remote_audio && data.remote_audio.available);
+      adminAudioStreamToggleBtn.disabled = !audioAvail;
+      adminAudioStreamToggleBtn.textContent = !audioAvail
+        ? "Host Audio: Unavailable"
+        : currentAudioStreamEnabled
+          ? "Host Audio Stream: On"
+          : "Host Audio Stream: Off";
+      adminAudioStreamToggleBtn.classList.toggle("primary", currentAudioStreamEnabled && audioAvail);
+      adminAudioStreamToggleBtn.setAttribute("aria-pressed", String(currentAudioStreamEnabled));
+    }
     currentMdnsActive = Boolean(data.mdns && data.mdns.active);
     currentModDelegated = data.moderator_can_moderate_clients !== false;
     currentPrivacyAudio = Boolean(data.privacy_guard && data.privacy_guard.audio_muted);
@@ -775,6 +816,30 @@ export function createAdminController({
         { action: next ? "start" : "disable" },
         next ? "Rehearsal mode started" : "Rehearsal mode stopped",
         adminRehearsalToggleBtn
+      );
+    });
+  }
+
+  if (adminHandoffToggleBtn) {
+    adminHandoffToggleBtn.addEventListener("click", () => {
+      const next = !currentHandoffEnabled;
+      postAdmin(
+        "handoff/toggle",
+        { enabled: next },
+        next ? "Stage handoff queue enabled" : "Stage handoff queue disabled (all presenters active)",
+        adminHandoffToggleBtn
+      );
+    });
+  }
+
+  if (adminAudioStreamToggleBtn) {
+    adminAudioStreamToggleBtn.addEventListener("click", () => {
+      const next = !currentAudioStreamEnabled;
+      postAdmin(
+        "audio/toggle",
+        { enabled: next },
+        next ? "Host audio streaming enabled for Remote mode" : "Host audio streaming disabled",
+        adminAudioStreamToggleBtn
       );
     });
   }

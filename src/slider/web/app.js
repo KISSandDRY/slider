@@ -288,6 +288,22 @@ function showToast(message) {
   }, 2400);
 }
 
+document.addEventListener("click", (e) => {
+  const helpBtn = e.target && e.target.closest ? e.target.closest("[data-help]") : null;
+  if (!helpBtn) {
+    return;
+  }
+  const msg = helpBtn.getAttribute("data-help");
+  if (msg) {
+    toastEl.textContent = msg;
+    toastEl.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      toastEl.hidden = true;
+    }, 5200);
+  }
+});
+
 function haptic() {
   if (typeof navigator.vibrate === "function") {
     navigator.vibrate(20);

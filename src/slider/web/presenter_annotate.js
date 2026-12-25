@@ -137,7 +137,36 @@ export function createAnnotateController({
   function closePopovers() {
     for (const p of popovers) {
       p.panel.hidden = true;
+      if (p.panel.style) {
+        p.panel.style.transform = "";
+      }
       p.toggle.setAttribute("aria-expanded", "false");
+    }
+  }
+
+  function clampPopoverToViewport(panel) {
+    if (!panel || !panel.style || typeof panel.getBoundingClientRect !== "function") {
+      return;
+    }
+    panel.style.transform = "";
+    const vw = typeof window !== "undefined" ? window.innerWidth || 0 : 0;
+    if (vw <= 0) {
+      return;
+    }
+    const pad = 8;
+    const rect = panel.getBoundingClientRect();
+    let shiftX = 0;
+    if (rect.left < pad) {
+      shiftX = pad - rect.left;
+    } else if (rect.right > vw - pad) {
+      shiftX = vw - pad - rect.right;
+    }
+    if (shiftX !== 0) {
+      const isRightAligned =
+        panel.classList && panel.classList.contains("annotate-popover-right");
+      panel.style.transform = isRightAligned
+        ? `translateX(${Math.round(shiftX)}px)`
+        : `translateX(calc(-50% + ${Math.round(shiftX)}px))`;
     }
   }
 
@@ -544,16 +573,27 @@ export function createAnnotateController({
         fetchAnnotations();
       }
     }
+    const presFocused = Boolean(state.is_presenting || state.presentation_phase === "slideshow");
+    if (prevBtn) {
+      prevBtn.hidden = !presFocused;
+    }
+    if (nextBtn) {
+      nextBtn.hidden = !presFocused;
+    }
     if (slideLabelEl) {
-      const cur = state.current_slide || 1;
-      const tot = state.total_slides;
-      slideLabelEl.textContent = tot ? `Slide ${cur} / ${tot}` : `Slide ${cur}`;
+      if (!presFocused) {
+        slideLabelEl.textContent = "Live Screen";
+      } else {
+        const cur = state.current_slide || 1;
+        const tot = state.total_slides;
+        slideLabelEl.textContent = tot ? `Slide ${cur} / ${tot}` : `Slide ${cur}`;
+      }
     }
     if (bgImg && isOpen()) {
       const deckId = state.deck_id || 0;
       const cur = state.current_slide || 1;
       let nextSrc = "";
-      if (state.preview_source === "deck" && state.thumbs_ready && deckId > 0) {
+      if (presFocused && state.preview_source === "deck" && state.thumbs_ready && deckId > 0) {
         nextSrc = `${basePath}/api/slides/${cur}/thumb?d=${deckId}`;
       } else if (state.preview_available) {
         const ver = state.preview_version || 0;
@@ -804,6 +844,9 @@ export function createAnnotateController({
       closePopovers();
       pop.panel.hidden = !willOpen;
       pop.toggle.setAttribute("aria-expanded", String(willOpen));
+      if (willOpen) {
+        clampPopoverToViewport(pop.panel);
+      }
     });
   }
   if (zoomBtn) {
