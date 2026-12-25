@@ -390,6 +390,7 @@ function getAllModalElements() {
     adminCtrl ? adminCtrl.confirmModalElement : null,
     adminCtrl ? adminCtrl.transferModalElement : null,
     adminCtrl ? adminCtrl.inviteModalElement : null,
+    document.getElementById("report-export-modal"),
     pinModalEl,
     settingsModalEl,
     slidesModal,
@@ -458,8 +459,14 @@ function openModal(modalEl, triggerEl) {
       quickFocus.focus();
     }
   };
+  // Force initial closed layout flush before adding .is-open so top/bottom sheets always animate smoothly.
+  if (typeof modalEl.getBoundingClientRect === "function") {
+    void modalEl.getBoundingClientRect();
+  }
   if (typeof requestAnimationFrame === "function") {
-    requestAnimationFrame(openNow);
+    requestAnimationFrame(() => {
+      requestAnimationFrame(openNow);
+    });
   } else {
     openNow();
   }
@@ -850,6 +857,7 @@ window.addEventListener("offline", () => {
   { id: "qa-modal", scroll: ".qa-list", ignore: "textarea, input" },
   { id: "settings-modal", scroll: ".settings-scroll", ignore: "input, select" },
   { id: "invite-modal", scroll: null },
+  { id: "report-export-modal", scroll: null },
   { id: "confirm-modal", scroll: null },
   { id: "transfer-modal", scroll: null, ignore: "input" },
 ].forEach(({ id, scroll, ignore }) => {
@@ -1089,6 +1097,46 @@ function makeAnnotateToggleButton() {
   return btn;
 }
 
+const VECTOR_ACTION_ICONS = {
+  vol_down: [
+    "M11 5L6 9H3v6h3l5 4V5z",
+    "M15.5 8.5a5 5 0 0 1 0 7",
+  ],
+  vol_up: [
+    "M11 5L6 9H3v6h3l5 4V5z",
+    "M15.5 8.5a5 5 0 0 1 0 7",
+    "M18.5 5.5a9 9 0 0 1 0 13",
+  ],
+  mute: [
+    "M11 5L6 9H3v6h3l5 4V5z",
+    "M22 9l-6 6",
+    "M16 9l6 6",
+  ],
+};
+
+function appendActionIcon(iconSpan, iconKey) {
+  const paths = VECTOR_ACTION_ICONS[iconKey];
+  if (paths && typeof document.createElementNS === "function") {
+    const svgNS = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    paths.forEach((d) => {
+      const p = document.createElementNS(svgNS, "path");
+      p.setAttribute("d", d);
+      svg.appendChild(p);
+    });
+    iconSpan.appendChild(svg);
+    return;
+  }
+  iconSpan.textContent = iconKey;
+}
+
 function makeButton(action) {
   const btn = document.createElement("button");
   btn.type = "button";
@@ -1108,7 +1156,7 @@ function makeButton(action) {
     const iconSpan = document.createElement("span");
     iconSpan.className = "btn-icon";
     iconSpan.setAttribute("aria-hidden", "true");
-    iconSpan.textContent = action.icon;
+    appendActionIcon(iconSpan, action.icon);
     btn.appendChild(iconSpan);
   }
   const labelSpan = document.createElement("span");

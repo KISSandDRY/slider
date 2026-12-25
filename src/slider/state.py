@@ -701,13 +701,13 @@ class ServerState:
         norm_fmt = fmt.strip().lower()
         if norm_fmt in ("md", "markdown"):
             return (
-                export_report_markdown(report).encode("utf-8"),
+                export_report_markdown(report, scope=scope).encode("utf-8"),
                 "text/markdown; charset=utf-8",
                 "md",
             )
         if norm_fmt == "json":
             return (
-                export_report_json(report).encode("utf-8"),
+                export_report_json(report, scope=scope).encode("utf-8"),
                 "application/json; charset=utf-8",
                 "json",
             )

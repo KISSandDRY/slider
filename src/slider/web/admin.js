@@ -82,12 +82,18 @@ export function createAdminController({
   const adminRotateKickToggle = document.getElementById("admin-rotate-kick-toggle");
   let rotateKickGuests = false;
   const adminOneUseInviteBtn = document.getElementById("admin-oneuse-invite-btn");
+  const adminReportsCard = document.getElementById("admin-reports-card");
+  const adminReportsSummary = document.getElementById("admin-reports-summary");
+  const adminOpenReportBtn = document.getElementById("admin-open-report-btn");
+  const reportExportModal = document.getElementById("report-export-modal");
+  const reportScopeSeg = document.getElementById("report-scope-seg");
+  const reportFormatSeg = document.getElementById("report-format-seg");
+  const reportExportHintEl = document.getElementById("report-export-hint");
   const adminReportRedactBtn = document.getElementById("admin-report-redact-toggle");
-  const adminExportMdLink = document.getElementById("admin-export-md");
-  const adminExportJsonLink = document.getElementById("admin-export-json");
-  const adminExportQaCsvLink = document.getElementById("admin-export-qa-csv");
-  const adminExportRehCsvLink = document.getElementById("admin-export-reh-csv");
+  const reportDownloadBtn = document.getElementById("report-download-btn");
   const adminExportDebugZipLink = document.getElementById("admin-export-debug-zip");
+  const adminAboutVersionEl = document.getElementById("admin-about-version");
+  const adminAboutDetailsEl = document.getElementById("admin-about-details");
   const adminPurgeNowBtn = document.getElementById("admin-purge-now-btn");
   const adminQaPendingSection = document.getElementById("admin-qa-pending-section");
   const adminQaPendingTitle = document.getElementById("admin-qa-pending-title");
@@ -126,6 +132,8 @@ export function createAdminController({
   let currentPrivacyDnd = false;
   let currentPinEnabled = false;
   let reportRedactPii = true;
+  let reportScope = "combined";
+  let reportFormat = "md";
   let lastPendingQaSig = "";
   let trustStoreEnabled = true;
   let cachedTrustedDevices = [];
@@ -138,7 +146,7 @@ export function createAdminController({
   const activeClientFilters = new Set();
 
   const savedTab = safeStorageGet(typeof sessionStorage !== "undefined" ? sessionStorage : null, ADMIN_TAB_KEY);
-  if (savedTab && ["status", "clients", "logs"].includes(savedTab)) {
+  if (savedTab && ["status", "clients", "logs", "about"].includes(savedTab)) {
     activeAdminTab = savedTab;
   }
 
@@ -152,6 +160,13 @@ export function createAdminController({
     if (adminClientsListEl) adminClientsListEl.replaceChildren();
     if (adminTrustedList) adminTrustedList.replaceChildren();
     if (adminRawEl) adminRawEl.textContent = "";
+    if (reportExportModal && !reportExportModal.hidden) {
+      if (closeModal) {
+        closeModal(reportExportModal, { fromPopstate: true });
+      } else {
+        reportExportModal.hidden = true;
+      }
+    }
     if (adminLoginError) {
       adminLoginError.hidden = true;
       adminLoginError.textContent = "";
@@ -359,10 +374,29 @@ export function createAdminController({
 
   function renderAdminState(data) {
     lastAdminStateData = data;
-    adminSummaryEl.textContent = `v${data.version_full || data.version || "?"} • ${data.mode || "?"} • ${data.backend || "?"} • ${data.admin_mode || "first"}`;
+    const onlineCnt =
+      typeof data.online_client_count === "number"
+        ? data.online_client_count
+        : (Array.isArray(data.clients) ? data.clients : []).filter(
+            (c) => c && c.online && c.role !== "host"
+          ).length;
+    adminSummaryEl.textContent = `${data.mode || "?"} • ${onlineCnt} online • ${data.admin_mode || "first"}`;
+    if (adminAboutVersionEl) {
+      adminAboutVersionEl.textContent = `Slider v${data.version_full || data.version || "?"}`;
+    }
+    if (adminAboutDetailsEl) {
+      const details = [
+        `Backend: ${data.backend || "?"}`,
+        `Platform: ${data.platform || "?"}`,
+        `Window Source: ${data.window_source || "auto"}`,
+        `Clients: ${onlineCnt} online (${data.ws_clients || 0} WS, ${data.sse_subscribers || 0} SSE)`,
+      ];
+      adminAboutDetailsEl.textContent = details.join(" • ");
+    }
     if (adminRawEl && (!adminRawWrapEl || adminRawWrapEl.open)) {
       adminRawEl.textContent = JSON.stringify(data, null, 2);
     }
+    updateReportsAvailability(data);
     clientsMuted = Boolean(data.clients_muted);
     currentMode = data.mode || "";
     currentJoinPolicy = data.join_policy || "allow";
@@ -597,6 +631,10 @@ export function createAdminController({
     document.getElementById("admin-tab-status").hidden = tabName !== "status";
     document.getElementById("admin-tab-clients").hidden = tabName !== "clients";
     document.getElementById("admin-tab-logs").hidden = tabName !== "logs";
+    const aboutTab = document.getElementById("admin-tab-about");
+    if (aboutTab) {
+      aboutTab.hidden = tabName !== "about";
+    }
     if (tabName === "logs") {
       logPanel.load({ reset: !logPanel.hasLoadedOnce() });
     }
@@ -849,6 +887,49 @@ export function createAdminController({
     });
   }
 
+  function updateReportsAvailability(data) {
+    const qaTotal = data && data.qa ? Number(data.qa.total) || 0 : 0;
+    const rehSlides =
+      data && data.rehearsal && Array.isArray(data.rehearsal.slides)
+        ? data.rehearsal.slides.length
+        : 0;
+    const rehVisited =
+      data && data.rehearsal ? Number(data.rehearsal.visited_slides) || 0 : 0;
+    const hasReh = rehSlides > 0 || rehVisited > 0;
+    const modCount = data ? Number(data.moderation_count) || 0 : 0;
+    const hasAny = qaTotal > 0 || hasReh || modCount > 0;
+    if (adminReportsCard) {
+      adminReportsCard.hidden = !hasAny;
+    }
+    if (adminReportsSummary) {
+      const parts = [];
+      if (qaTotal > 0) parts.push(`${qaTotal} Q&A`);
+      if (hasReh) parts.push(`${Math.max(rehSlides, rehVisited)} slide timings`);
+      if (modCount > 0) parts.push(`${modCount} moderation event${modCount === 1 ? "" : "s"}`);
+      adminReportsSummary.textContent = parts.length
+        ? `Available: ${parts.join(" • ")}`
+        : "No report data yet";
+    }
+    if (reportScopeSeg) {
+      const availMap = {
+        combined: hasAny,
+        qa: qaTotal > 0,
+        rehearsal: hasReh,
+        moderation: modCount > 0,
+      };
+      reportScopeSeg.querySelectorAll("[data-report-scope]").forEach((btn) => {
+        const sc = btn.getAttribute("data-report-scope") || "combined";
+        const ok = Boolean(availMap[sc]);
+        btn.hidden = !ok;
+        btn.disabled = !ok;
+      });
+      if (!availMap[reportScope]) {
+        reportScope = hasAny ? "combined" : "combined";
+      }
+      syncReportExportLinks();
+    }
+  }
+
   function syncReportExportLinks() {
     const rFlag = reportRedactPii ? "1" : "0";
     if (adminReportRedactBtn) {
@@ -856,23 +937,66 @@ export function createAdminController({
       adminReportRedactBtn.classList.toggle("primary", reportRedactPii);
       adminReportRedactBtn.setAttribute("aria-pressed", String(reportRedactPii));
     }
-    if (adminExportMdLink) {
-      adminExportMdLink.href = `${basePath}/api/admin/reports/export?format=md&redact=${rFlag}`;
+    if (reportScopeSeg) {
+      reportScopeSeg.querySelectorAll("[data-report-scope]").forEach((btn) => {
+        const active = btn.getAttribute("data-report-scope") === reportScope;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-pressed", String(active));
+      });
     }
-    if (adminExportJsonLink) {
-      adminExportJsonLink.href = `${basePath}/api/admin/reports/export?format=json&redact=${rFlag}`;
+    if (reportFormatSeg) {
+      reportFormatSeg.querySelectorAll("[data-report-format]").forEach((btn) => {
+        const active = btn.getAttribute("data-report-format") === reportFormat;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-pressed", String(active));
+      });
     }
-    if (adminExportQaCsvLink) {
-      adminExportQaCsvLink.href = `${basePath}/api/admin/reports/export?format=csv&scope=qa&redact=${rFlag}`;
+    if (reportExportHintEl) {
+      const hints = {
+        combined: "Includes approved Q&A, per-slide rehearsal pacing, and moderation actions.",
+        qa: "Includes approved & moderated audience Q&A questions, votes, tags, and outcomes.",
+        rehearsal: "Includes presentation pacing summary and timing breakdown per slide.",
+        moderation: "Includes moderation actions and security event history from this session.",
+      };
+      reportExportHintEl.textContent = hints[reportScope] || hints.combined;
     }
-    if (adminExportRehCsvLink) {
-      adminExportRehCsvLink.href = `${basePath}/api/admin/reports/export?format=csv&scope=rehearsal&redact=${rFlag}`;
+    if (reportDownloadBtn) {
+      reportDownloadBtn.href = `${basePath}/api/admin/reports/export?format=${encodeURIComponent(reportFormat)}&scope=${encodeURIComponent(reportScope)}&redact=${rFlag}`;
     }
     if (adminExportDebugZipLink) {
       adminExportDebugZipLink.href = `${basePath}/api/admin/debug-bundle`;
     }
   }
   syncReportExportLinks();
+
+  if (adminOpenReportBtn && reportExportModal) {
+    adminOpenReportBtn.addEventListener("click", () => {
+      syncReportExportLinks();
+      if (openModal) {
+        openModal(reportExportModal, adminOpenReportBtn);
+      } else {
+        reportExportModal.hidden = false;
+      }
+    });
+  }
+
+  if (reportScopeSeg) {
+    reportScopeSeg.addEventListener("click", (ev) => {
+      const btn = ev.target && ev.target.closest ? ev.target.closest("[data-report-scope]") : null;
+      if (!btn || btn.disabled) return;
+      reportScope = btn.getAttribute("data-report-scope") || "combined";
+      syncReportExportLinks();
+    });
+  }
+
+  if (reportFormatSeg) {
+    reportFormatSeg.addEventListener("click", (ev) => {
+      const btn = ev.target && ev.target.closest ? ev.target.closest("[data-report-format]") : null;
+      if (!btn) return;
+      reportFormat = btn.getAttribute("data-report-format") || "md";
+      syncReportExportLinks();
+    });
+  }
 
   if (adminPurgeNowBtn) {
     adminPurgeNowBtn.addEventListener("click", async () => {

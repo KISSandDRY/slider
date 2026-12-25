@@ -32,7 +32,7 @@ function makeLogLineElement(entry) {
   );
 }
 
-export function renderFilteredLogs({ feedEl, searchEl, logs }) {
+export function renderFilteredLogs({ feedEl, searchEl, logs, autoScroll = true }) {
   const q = (searchEl.value || "").trim().toLowerCase();
   const filtered = filterLogs(logs, q);
 
@@ -41,7 +41,7 @@ export function renderFilteredLogs({ feedEl, searchEl, logs }) {
     return;
   }
 
-  const nearBottom = feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight < 40;
+  const nearBottom = autoScroll && feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight < 40;
   const frag = document.createDocumentFragment();
   filtered.forEach((entry) => frag.appendChild(makeLogLineElement(entry)));
   feedEl.replaceChildren(frag);

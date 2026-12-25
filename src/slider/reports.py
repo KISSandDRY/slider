@@ -217,48 +217,62 @@ def build_session_report(
     }
 
 
-def export_report_json(report: dict[str, Any]) -> str:
-    """Serialize *report* as pretty-printed UTF-8 JSON."""
-    return json.dumps(report, indent=2, ensure_ascii=False) + "\n"
+VALID_REPORT_SCOPES = frozenset({"combined", "qa", "rehearsal", "moderation"})
 
 
-def export_report_markdown(report: dict[str, Any]) -> str:
-    """Render *report* as a clean GitHub-Flavored Markdown document."""
-    session = report.get("session") or {}
-    reh = report.get("rehearsal") or {}
-    qa = report.get("qa") or {}
-    participants = report.get("participants") or []
+def _normalize_report_scope(scope: str) -> str:
+    norm = (scope or "combined").strip().lower()
+    if norm not in VALID_REPORT_SCOPES:
+        raise ValueError(
+            f"Unsupported report scope {scope!r}; expected one of: combined, qa, rehearsal, moderation."
+        )
+    return norm
 
-    title = str(session.get("title") or "Slider Session Report")
+
+def export_report_json(report: dict[str, Any], *, scope: str = "combined") -> str:
+    """Serialize *report* as pretty-printed UTF-8 JSON filtered by *scope*."""
+    norm_scope = _normalize_report_scope(scope)
+    if norm_scope == "combined":
+        return json.dumps(report, indent=2, ensure_ascii=False) + "\n"
+    filtered: dict[str, Any] = {
+        "schema_version": report.get("schema_version", REPORT_SCHEMA_VERSION),
+        "generated_at": report.get("generated_at", ""),
+        "redacted": bool(report.get("redacted", True)),
+        "scope": norm_scope,
+        "session": report.get("session") or {},
+    }
+    if norm_scope == "qa":
+        filtered["qa"] = report.get("qa") or {}
+        filtered["participants"] = report.get("participants") or []
+    elif norm_scope == "rehearsal":
+        filtered["rehearsal"] = report.get("rehearsal") or {}
+    elif norm_scope == "moderation":
+        filtered["moderation"] = report.get("moderation") or {}
+        filtered["participants"] = report.get("participants") or []
+    return json.dumps(filtered, indent=2, ensure_ascii=False) + "\n"
+
+
+def _append_rehearsal_markdown(lines: list[str], reh: dict[str, Any]) -> None:
     target_min = reh.get("target_minutes")
     target_str = f"{target_min} min" if target_min is not None else "Unset"
     overtime_val = float(reh.get("overtime_s") or 0)
     overtime_str = _fmt_duration(overtime_val) if overtime_val > 0 else "None"
-    lines = [
-        f"# {title}",
-        "",
-        f"- **Generated:** `{report.get('generated_at', '')}`",
-        f"- **Mode:** `{session.get('mode', 'presentation')}`",
-        f"- **Deck:** `{session.get('deck') or 'N/A'}`",
-        f"- **PII Redaction (IP/MAC):** `{'ON' if report.get('redacted') else 'OFF'}`",
-        "",
-        "## Rehearsal Pacing Summary",
-        "",
-        f"- **Elapsed:** {_fmt_duration(reh.get('elapsed_s'))}",
-        f"- **Target:** {target_str}",
-        f"- **Overtime:** {overtime_str}",
-        f"- **Pace Status:** `{reh.get('pace_status', 'idle')}`",
-        f"- **Avg / Slide:** {_fmt_duration(reh.get('avg_seconds_per_slide'))}",
-        "",
-    ]
-
+    lines.extend(
+        [
+            "## Rehearsal Pacing Summary",
+            "",
+            f"- **Elapsed:** {_fmt_duration(reh.get('elapsed_s'))}",
+            f"- **Target:** {target_str}",
+            f"- **Overtime:** {overtime_str}",
+            f"- **Pace Status:** `{reh.get('pace_status', 'idle')}`",
+            f"- **Avg / Slide:** {_fmt_duration(reh.get('avg_seconds_per_slide'))}",
+            "",
+        ]
+    )
     slides = reh.get("slides") or []
     if slides:
         lines.extend(
-            [
-                "| Slide | Title | Time | Visits | Share |",
-                "| ---: | :--- | ---: | ---: | ---: |",
-            ]
+            ["| Slide | Title | Time | Visits | Share |", "| ---: | :--- | ---: | ---: | ---: |"]
         )
         for s in slides:
             slide_title = str(s["title"]) or f"Slide {s['slide']}"
@@ -270,6 +284,8 @@ def export_report_markdown(report: dict[str, Any]) -> str:
     else:
         lines.extend(["_No per-slide timing recorded._", ""])
 
+
+def _append_qa_markdown(lines: list[str], qa: dict[str, Any]) -> None:
     lines.extend(
         [
             "## Live Audience Q&A",
@@ -279,7 +295,6 @@ def export_report_markdown(report: dict[str, Any]) -> str:
             "",
         ]
     )
-
     items = qa.get("items") or []
     if items:
         lines.extend(
@@ -304,23 +319,8 @@ def export_report_markdown(report: dict[str, Any]) -> str:
     else:
         lines.extend(["_No audience questions recorded._", ""])
 
-    if participants:
-        lines.extend(
-            [
-                "## Connected Participants",
-                "",
-                "| Name | Role | Device | IP | MAC | Requests |",
-                "| :--- | :--- | :--- | :--- | :--- | ---: |",
-            ]
-        )
-        lines.extend(
-            f"| {_md_escape(p['display_name'])} | `{p['role']}` | {_md_escape(p['device'])} | "
-            f"`{p['ip']}` | `{p['mac']}` | {p['requests']} |"
-            for p in participants
-        )
-        lines.append("")
 
-    mod_events = (report.get("moderation") or {}).get("events") or []
+def _append_moderation_markdown(lines: list[str], mod_events: list[dict[str, Any]]) -> None:
     lines.extend(["## Moderation Log", ""])
     if mod_events:
         lines.extend(
@@ -339,12 +339,56 @@ def export_report_markdown(report: dict[str, Any]) -> str:
     else:
         lines.extend(["_No moderation events recorded._", ""])
 
+
+def export_report_markdown(report: dict[str, Any], *, scope: str = "combined") -> str:
+    """Render *report* as a clean GitHub-Flavored Markdown document filtered by *scope*."""
+    norm_scope = _normalize_report_scope(scope)
+    session = report.get("session") or {}
+    reh = report.get("rehearsal") or {}
+    qa = report.get("qa") or {}
+    participants = report.get("participants") or []
+    mod_events = (report.get("moderation") or {}).get("events") or []
+
+    title = str(session.get("title") or "Slider Session Report")
+    lines = [
+        f"# {title}",
+        "",
+        f"- **Generated:** `{report.get('generated_at', '')}`",
+        f"- **Mode:** `{session.get('mode', 'presentation')}`",
+        f"- **Deck:** `{session.get('deck') or 'N/A'}`",
+        f"- **Scope:** `{norm_scope}`",
+        f"- **PII Redaction (IP/MAC):** `{'ON' if report.get('redacted') else 'OFF'}`",
+        "",
+    ]
+
+    if norm_scope in ("combined", "rehearsal"):
+        _append_rehearsal_markdown(lines, reh)
+    if norm_scope in ("combined", "qa"):
+        _append_qa_markdown(lines, qa)
+    if norm_scope in ("combined", "qa", "moderation") and participants:
+        lines.extend(
+            [
+                "## Connected Participants",
+                "",
+                "| Name | Role | Device | IP | MAC | Requests |",
+                "| :--- | :--- | :--- | :--- | :--- | ---: |",
+            ]
+        )
+        lines.extend(
+            f"| {_md_escape(p['display_name'])} | `{p['role']}` | {_md_escape(p['device'])} | "
+            f"`{p['ip']}` | `{p['mac']}` | {p['requests']} |"
+            for p in participants
+        )
+        lines.append("")
+    if norm_scope in ("combined", "moderation"):
+        _append_moderation_markdown(lines, mod_events)
+
     return "\n".join(lines)
 
 
 def export_report_csv(report: dict[str, Any], *, scope: str = "combined") -> str:
-    """Render Q&A, Rehearsal, or combined report as formula-safe UTF-8 CSV."""
-    norm_scope = scope.strip().lower()
+    """Render Q&A, Rehearsal, Moderation, or combined report as formula-safe UTF-8 CSV."""
+    norm_scope = _normalize_report_scope(scope)
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\n")
 

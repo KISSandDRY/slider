@@ -858,14 +858,23 @@ body.is-combined-remote .preview-card {
 }
 
 .muted-banner {
-  background: rgba(245, 158, 11, 0.14);
-  border: 1px solid rgba(251, 191, 36, 0.45);
-  color: var(--warn);
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-text);
   border-radius: 10px;
   padding: 7px 12px;
   font-size: 0.8rem;
   font-weight: 600;
   text-align: center;
+}
+
+.btn-icon svg,
+.media-icon-svg {
+  width: 1.15em;
+  height: 1.15em;
+  display: inline-block;
+  vertical-align: -0.18em;
+  flex-shrink: 0;
 }
 
 .handoff-banner {

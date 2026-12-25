@@ -130,10 +130,12 @@ MODES: dict[str, ModeDefinition] = {
                 "media_next", "Next", ("media_next",), color="#37474f", size="normal", icon="⏭"
             ),
             ActionConfig(
-                "vol_down", "Vol -", ("volume_down",), color="#1565c0", size="compact", icon="🔉"
+                "vol_down", "Vol -", ("volume_down",), color="#1565c0", size="compact", icon="vol_down"
             ),
-            ActionConfig("mute", "Mute", ("mute",), color="#b71c1c", size="compact", icon="🔇"),
-            ActionConfig("vol_up", "Vol +", ("volume_up",), color="#1565c0", size="compact", icon="🔊"),
+            ActionConfig("mute", "Mute", ("mute",), color="#b71c1c", size="compact", icon="mute"),
+            ActionConfig(
+                "vol_up", "Vol +", ("volume_up",), color="#1565c0", size="compact", icon="vol_up"
+            ),
         ),
     ),
     "navigation": ModeDefinition(
@@ -152,12 +154,14 @@ MODES: dict[str, ModeDefinition] = {
         title="Desktop Remote",
         actions=(
             ActionConfig(
-                "vol_down", "Vol -", ("volume_down",), color="#1565c0", size="compact", icon="🔉"
+                "vol_down", "Vol -", ("volume_down",), color="#1565c0", size="compact", icon="vol_down"
             ),
             ActionConfig(
                 "play_pause", "Play", ("media_play_pause",), color="#2e7d32", size="compact", icon="⏯"
             ),
-            ActionConfig("vol_up", "Vol +", ("volume_up",), color="#1565c0", size="compact", icon="🔊"),
+            ActionConfig(
+                "vol_up", "Vol +", ("volume_up",), color="#1565c0", size="compact", icon="vol_up"
+            ),
             ActionConfig("prev", "Prev", ("left",), color="#37474f", size="compact", icon="◀"),
             ActionConfig("next", "Next", ("right",), color="#37474f", size="compact", icon="▶"),
             ActionConfig("exit", "Esc", ("escape",), color="#b71c1c", size="compact", icon="✕"),

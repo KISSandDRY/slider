@@ -256,15 +256,15 @@
 }
 
 .device-badge.is-online {
-  background: rgba(34, 197, 94, 0.14);
-  border-color: rgba(74, 222, 128, 0.4);
-  color: #86efac;
+  background: var(--ok-bg);
+  border-color: var(--ok-border);
+  color: var(--ok-text);
 }
 
 .device-badge.is-offline {
-  background: rgba(148, 163, 184, 0.12);
-  border-color: rgba(148, 163, 184, 0.3);
-  color: #94a3b8;
+  background: var(--neutral-bg);
+  border-color: var(--neutral-border);
+  color: var(--neutral-text);
 }
 
 .device-card.is-offline-card {
@@ -277,45 +277,45 @@
 }
 
 .device-badge.role-viewer {
-  background: rgba(14, 165, 233, 0.16);
-  border-color: rgba(56, 189, 248, 0.45);
-  color: #bae6fd;
+  background: var(--info-bg);
+  border-color: var(--info-border);
+  color: var(--info-text);
 }
 
 .device-badge.is-warn {
-  background: rgba(239, 68, 68, 0.18);
-  border-color: rgba(248, 113, 113, 0.45);
-  color: #fecaca;
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+  color: var(--danger-text);
 }
 
 .device-badge.is-muted {
-  background: rgba(245, 158, 11, 0.16);
-  border-color: rgba(251, 191, 36, 0.45);
-  color: #fde68a;
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn-text);
 }
 
 .device-badge.is-banned {
-  background: rgba(198, 40, 40, 0.2);
-  border-color: rgba(239, 68, 68, 0.45);
-  color: #fca5a5;
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+  color: var(--danger-text);
 }
 
 .device-badge.is-trusted {
-  background: rgba(56, 189, 248, 0.16);
-  border-color: rgba(56, 189, 248, 0.45);
-  color: #7dd3fc;
+  background: var(--info-bg);
+  border-color: var(--info-border);
+  color: var(--info-text);
 }
 
 .device-badge.is-ws {
-  background: rgba(34, 197, 94, 0.12);
-  border-color: rgba(74, 222, 128, 0.35);
-  color: #86efac;
+  background: var(--ok-bg);
+  border-color: var(--ok-border);
+  color: var(--ok-text);
 }
 
 .device-badge.is-http {
-  background: rgba(245, 158, 11, 0.14);
-  border-color: rgba(251, 191, 36, 0.35);
-  color: #fde68a;
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn-text);
 }
 
 .device-meta {
@@ -338,18 +338,21 @@
 }
 
 .client-action-btn.danger {
-  border-color: rgba(239, 68, 68, 0.45);
-  color: #fca5a5;
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+  color: var(--danger-text);
 }
 
 .client-action-btn.warn {
-  border-color: rgba(251, 191, 36, 0.45);
-  color: #fde68a;
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn-text);
 }
 
 .client-action-btn.trust {
-  border-color: rgba(56, 189, 248, 0.45);
-  color: #7dd3fc;
+  background: var(--info-bg);
+  border-color: var(--info-border);
+  color: var(--info-text);
 }
 
 .join-policy-row {
@@ -381,13 +384,15 @@
 }
 
 .join-policy-seg .seg-btn[data-join-policy="muted"].active {
-  background: rgba(245, 158, 11, 0.24);
-  color: #fde68a;
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn-text);
 }
 
 .join-policy-seg .seg-btn[data-join-policy="reject"].active {
-  background: rgba(198, 40, 40, 0.34);
-  color: #fca5a5;
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+  color: var(--danger-text);
 }
 
 .mode-switch-row,
@@ -458,9 +463,9 @@
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
-  background: rgba(245, 158, 11, 0.14);
-  border: 1px solid rgba(251, 191, 36, 0.4);
-  color: #fde68a;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-text);
   border-radius: 10px;
   padding: 8px 10px;
   font-size: 0.78rem;
@@ -595,6 +600,15 @@
   -webkit-user-select: text;
 }
 
+.log-feed.is-nowrap {
+  overflow-x: auto;
+}
+
+.log-feed.is-nowrap .log-line {
+  white-space: nowrap;
+  word-break: normal;
+}
+
 .log-line {
   display: flex;
   gap: 6px;
@@ -613,11 +627,11 @@
 
 .log-lvl-ERROR,
 .log-lvl-CRITICAL {
-  color: #f87171;
+  color: var(--danger-text);
 }
 
 .log-lvl-WARNING {
-  color: #fbbf24;
+  color: var(--warn-text);
 }
 
 .log-lvl-INFO {
@@ -626,6 +640,40 @@
 
 .log-lvl-DEBUG {
   color: var(--muted);
+}
+
+.admin-report-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 12px;
+}
+
+.admin-report-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.admin-about-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px;
+}
+
+.report-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
 }
 
 .admin-raw-wrap {

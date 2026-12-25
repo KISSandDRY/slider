@@ -18,6 +18,8 @@ export function createAdminLogPanelController({
   const adminLogLevelDropdown = enhanceSelectDropdown(adminLogLevelEl);
   const adminLogSearchEl = document.getElementById("admin-log-search");
   const adminLogSearchClearBtn = document.getElementById("admin-log-search-clear");
+  const adminLogsWrapBtn = document.getElementById("admin-logs-wrap-btn");
+  const adminLogsFollowBtn = document.getElementById("admin-logs-follow-btn");
   const adminLogsExportBtn = document.getElementById("admin-logs-export-btn");
   const adminLogsClearBtn = document.getElementById("admin-logs-clear-btn");
   const adminLogsCountEl = document.getElementById("admin-logs-count");
@@ -40,6 +42,54 @@ export function createAdminLogPanelController({
   let logSearchPending = false;
   let logSearchDebounce = null;
   let cachedLogs = [];
+  let wrapLines = true;
+  let lockToLatest = true;
+
+  function findTopVisibleAnchor() {
+    if (!adminLogsFeedEl || !adminLogsFeedEl.children || adminLogsFeedEl.children.length === 0) {
+      return null;
+    }
+    const scrollTop = adminLogsFeedEl.scrollTop || 0;
+    for (const child of Array.from(adminLogsFeedEl.children)) {
+      const top = Number(child.offsetTop) || 0;
+      const height = Number(child.offsetHeight) || 0;
+      if (top + height >= scrollTop) {
+        return {
+          seq: child.dataset ? child.dataset.seq : null,
+          delta: scrollTop - top,
+        };
+      }
+    }
+    return null;
+  }
+
+  function restoreVisibleAnchor(anchor) {
+    if (!anchor || !anchor.seq || !adminLogsFeedEl) {
+      return;
+    }
+    const target = Array.from(adminLogsFeedEl.children).find(
+      (child) => child.dataset && String(child.dataset.seq) === String(anchor.seq)
+    );
+    if (target) {
+      adminLogsFeedEl.scrollTop = Math.max(0, (Number(target.offsetTop) || 0) + (anchor.delta || 0));
+    }
+  }
+
+  function syncLogModeButtons() {
+    if (adminLogsWrapBtn) {
+      adminLogsWrapBtn.textContent = wrapLines ? "Wrap: On" : "Wrap: Off";
+      adminLogsWrapBtn.classList.toggle("primary", wrapLines);
+      adminLogsWrapBtn.setAttribute("aria-pressed", String(wrapLines));
+    }
+    if (adminLogsFollowBtn) {
+      adminLogsFollowBtn.textContent = lockToLatest ? "Lock Latest: On" : "Lock Latest: Off";
+      adminLogsFollowBtn.classList.toggle("primary", lockToLatest);
+      adminLogsFollowBtn.setAttribute("aria-pressed", String(lockToLatest));
+    }
+    if (adminLogsFeedEl && adminLogsFeedEl.classList) {
+      adminLogsFeedEl.classList.toggle("is-nowrap", !wrapLines);
+    }
+  }
 
   function updateLogsMetaBar() {
     if (adminLogsCountEl) {
@@ -90,6 +140,7 @@ export function createAdminLogPanelController({
       feedEl: adminLogsFeedEl,
       searchEl: adminLogSearchEl,
       logs: cachedLogs,
+      autoScroll: lockToLatest,
     });
     updateLogsMetaBar();
   }
@@ -176,6 +227,7 @@ export function createAdminLogPanelController({
               feedEl: adminLogsFeedEl,
               newEntries: fresh,
               maxDomNodes: MAX_WEB_LOG_WINDOW,
+              autoScroll: lockToLatest,
             });
           } else {
             refreshLogsView();
@@ -343,8 +395,45 @@ export function createAdminLogPanelController({
       }
     });
   }
+  if (adminLogsWrapBtn) {
+    adminLogsWrapBtn.addEventListener("click", () => {
+      const anchor = findTopVisibleAnchor();
+      const wasAtBottom =
+        adminLogsFeedEl &&
+        adminLogsFeedEl.scrollHeight - adminLogsFeedEl.scrollTop - adminLogsFeedEl.clientHeight < 24;
+      wrapLines = !wrapLines;
+      withSuppressedLogScroll(() => {
+        syncLogModeButtons();
+        if (lockToLatest && wasAtBottom && adminLogsFeedEl) {
+          adminLogsFeedEl.scrollTop = adminLogsFeedEl.scrollHeight;
+        } else {
+          restoreVisibleAnchor(anchor);
+        }
+      });
+    });
+  }
+  if (adminLogsFollowBtn) {
+    adminLogsFollowBtn.addEventListener("click", () => {
+      lockToLatest = !lockToLatest;
+      syncLogModeButtons();
+      if (lockToLatest && adminLogsFeedEl) {
+        if (logHasNewer) {
+          load({ reset: true });
+        } else {
+          withSuppressedLogScroll(() => {
+            adminLogsFeedEl.scrollTop = adminLogsFeedEl.scrollHeight;
+          });
+        }
+      }
+    });
+  }
+  syncLogModeButtons();
   if (adminLogsLiveBtn) {
-    adminLogsLiveBtn.addEventListener("click", () => load({ reset: true }));
+    adminLogsLiveBtn.addEventListener("click", () => {
+      lockToLatest = true;
+      syncLogModeButtons();
+      load({ reset: true });
+    });
   }
   if (adminLogsFeedEl) {
     adminLogsFeedEl.addEventListener(
@@ -352,6 +441,12 @@ export function createAdminLogPanelController({
       () => {
         if (suppressLogScroll || logSearchPending || logLoading) {
           return;
+        }
+        const atBottom =
+          adminLogsFeedEl.scrollHeight - adminLogsFeedEl.scrollTop - adminLogsFeedEl.clientHeight < 28;
+        if (!atBottom && lockToLatest) {
+          lockToLatest = false;
+          syncLogModeButtons();
         }
         if (adminLogsFeedEl.scrollTop <= 24 && logHasOlder && cachedLogs.length > 0) {
           load({ before: Number(cachedLogs[0].seq || 0) });

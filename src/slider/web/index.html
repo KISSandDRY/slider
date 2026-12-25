@@ -515,16 +515,17 @@
     <div id="admin-page-host" class="admin-page-host">
       <div id="admin-console-panel" class="admin-console-panel">
         <div class="admin-toolbar">
-          <span id="admin-status-summary" class="admin-summary">Host diagnostics</span>
+          <span id="admin-status-summary" class="admin-summary">Admin Console</span>
           <div class="admin-toolbar-actions">
-            <button id="admin-invite-btn" class="mini-btn" type="button">Share QR</button>
-            <button id="admin-refresh-btn" class="mini-btn" type="button">Refresh</button>
+            <button id="admin-invite-btn" class="mini-btn" type="button" data-i18n="share_qr">Share QR</button>
+            <button id="admin-refresh-btn" class="mini-btn" type="button" data-i18n="refresh">Refresh</button>
           </div>
         </div>
         <div class="segmented admin-tabs" role="tablist" aria-label="Admin Console sections">
-          <button id="admin-tab-btn-status" class="seg-btn active" type="button" role="tab" tabindex="0" aria-selected="true" aria-controls="admin-tab-status" data-admin-tab="status">Status</button>
-          <button id="admin-tab-btn-clients" class="seg-btn" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="admin-tab-clients" data-admin-tab="clients">Clients</button>
-          <button id="admin-tab-btn-logs" class="seg-btn" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="admin-tab-logs" data-admin-tab="logs">Logs</button>
+          <button id="admin-tab-btn-status" class="seg-btn active" type="button" role="tab" tabindex="0" aria-selected="true" aria-controls="admin-tab-status" data-admin-tab="status" data-i18n="admin_status">Status</button>
+          <button id="admin-tab-btn-clients" class="seg-btn" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="admin-tab-clients" data-admin-tab="clients" data-i18n="admin_clients">Clients</button>
+          <button id="admin-tab-btn-logs" class="seg-btn" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="admin-tab-logs" data-admin-tab="logs" data-i18n="admin_logs">Logs</button>
+          <button id="admin-tab-btn-about" class="seg-btn" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="admin-tab-about" data-admin-tab="about" data-i18n="admin_about">About</button>
         </div>
         <div id="admin-tab-status" class="admin-tab-pane" role="tabpanel" aria-labelledby="admin-tab-btn-status">
           <div class="join-policy-row mode-switch-row">
@@ -560,20 +561,21 @@
             </div>
           </div>
           <div class="join-policy-row feature-toggle-row">
-            <span class="join-policy-label">Security &amp; Reports</span>
+            <span class="join-policy-label">Security &amp; Access</span>
             <div class="admin-toolbar-actions">
               <button id="admin-pin-toggle" class="mini-btn" type="button" aria-pressed="false">Join PIN: Off</button>
               <button id="admin-rotate-token-btn" class="mini-btn client-action-btn warn" type="button">Rotate Token (60s)</button>
               <button id="admin-rotate-kick-toggle" class="mini-btn" type="button" aria-pressed="false" title="When on, rotating the token disconnects every guest immediately (no grace window)">Kick Guests: Off</button>
               <button id="admin-oneuse-invite-btn" class="mini-btn primary" type="button">1-Use QR Invite</button>
-              <button id="admin-report-redact-toggle" class="mini-btn primary" type="button" aria-pressed="true">Redact IP/MAC: On</button>
-              <a id="admin-export-md" class="mini-btn admin-nav-link" href="api/admin/reports/export?format=md&amp;redact=1" download>Report .md</a>
-              <a id="admin-export-json" class="mini-btn admin-nav-link" href="api/admin/reports/export?format=json&amp;redact=1" download>Report .json</a>
-              <a id="admin-export-qa-csv" class="mini-btn admin-nav-link" href="api/admin/reports/export?format=csv&amp;scope=qa&amp;redact=1" download>Q&amp;A .csv</a>
-              <a id="admin-export-reh-csv" class="mini-btn admin-nav-link" href="api/admin/reports/export?format=csv&amp;scope=rehearsal&amp;redact=1" download>Rehearsal .csv</a>
-              <a id="admin-export-debug-zip" class="mini-btn admin-nav-link" href="api/admin/debug-bundle" download>Diagnostics .zip</a>
               <button id="admin-purge-now-btn" class="mini-btn client-action-btn warn" type="button">Purge Data</button>
             </div>
+          </div>
+          <div id="admin-reports-card" class="admin-report-card" hidden>
+            <div class="admin-report-meta">
+              <span class="join-policy-label" data-i18n="session_reports">Session Reports</span>
+              <span id="admin-reports-summary" class="device-meta">Ready to export session activity</span>
+            </div>
+            <button id="admin-open-report-btn" class="mini-btn primary" type="button" data-i18n="export_report">Export Report…</button>
           </div>
           <div id="admin-qa-pending-section" class="admin-section" hidden>
             <div class="admin-section-header">
@@ -582,10 +584,6 @@
             <div id="admin-qa-pending-list" class="admin-cards"></div>
           </div>
           <div id="admin-status-cards" class="admin-cards">Loading...</div>
-          <details class="admin-raw-wrap">
-            <summary>Raw JSON</summary>
-            <pre id="admin-raw" class="admin-content"></pre>
-          </details>
         </div>
         <div id="admin-tab-clients" class="admin-tab-pane" role="tabpanel" aria-labelledby="admin-tab-btn-clients" hidden>
           <div class="join-policy-row">
@@ -645,8 +643,10 @@
               <input id="admin-log-search" class="log-search-input" type="search" placeholder="Search logs…" aria-label="Filter logs">
               <button id="admin-log-search-clear" class="search-clear-btn" type="button" title="Clear search" aria-label="Clear log search" hidden>✕</button>
             </div>
-            <button id="admin-logs-export-btn" class="mini-btn" type="button">Download</button>
-            <button id="admin-logs-clear-btn" class="mini-btn" type="button">Clear</button>
+            <button id="admin-logs-wrap-btn" class="mini-btn primary" type="button" aria-pressed="true" data-i18n="wrap_lines">Wrap: On</button>
+            <button id="admin-logs-follow-btn" class="mini-btn primary" type="button" aria-pressed="true" data-i18n="lock_latest">Lock Latest</button>
+            <button id="admin-logs-export-btn" class="mini-btn" type="button" data-i18n="download">Download</button>
+            <button id="admin-logs-clear-btn" class="mini-btn" type="button" data-i18n="clear">Clear</button>
           </div>
           <div class="logs-meta-bar">
             <span id="admin-logs-count" class="logs-count-label"></span>
@@ -659,9 +659,64 @@
           </div>
           <div id="admin-logs-feed" class="log-feed" role="log" aria-live="polite">Loading logs...</div>
         </div>
+        <div id="admin-tab-about" class="admin-tab-pane" role="tabpanel" aria-labelledby="admin-tab-btn-about" hidden>
+          <div class="admin-about-card">
+            <div class="admin-section-header">
+              <div class="admin-section-title">Slider Host &amp; Build Info</div>
+              <a id="admin-export-debug-zip" class="mini-btn primary admin-nav-link" href="api/admin/debug-bundle" download>Diagnostics .zip</a>
+            </div>
+            <div id="admin-about-version" class="device-ip">Loading version…</div>
+            <div id="admin-about-details" class="device-meta">Protocol v2 • Host diagnostics and raw state inspection</div>
+          </div>
+          <details class="admin-raw-wrap">
+            <summary>Raw State JSON (Debug)</summary>
+            <pre id="admin-raw" class="admin-content"></pre>
+          </details>
+        </div>
       </div>
     </div>
   </section>
+
+  <div id="report-export-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="report-export-title" hidden>
+    <div class="modal-backdrop" data-close="report-export-modal"></div>
+    <div class="modal-sheet transfer-sheet">
+      <div class="drawer-handle drawer-handle-top" aria-hidden="true">
+        <span class="drawer-handle-pill"></span>
+      </div>
+      <div class="modal-header">
+        <h2 id="report-export-title" data-i18n="export_report">Export Session Report</h2>
+        <button class="modal-close" type="button" data-close="report-export-modal" aria-label="Close">✕</button>
+      </div>
+      <div class="report-dialog-body">
+        <div class="settings-group">
+          <div class="settings-group-title">Sections to Include</div>
+          <div id="report-scope-seg" class="segmented" role="group" aria-label="Report scope">
+            <button class="seg-btn active" type="button" aria-pressed="true" data-report-scope="combined">Combined</button>
+            <button class="seg-btn" type="button" aria-pressed="false" data-report-scope="qa">Q&amp;A</button>
+            <button class="seg-btn" type="button" aria-pressed="false" data-report-scope="rehearsal">Rehearsal</button>
+            <button class="seg-btn" type="button" aria-pressed="false" data-report-scope="moderation">Moderation</button>
+          </div>
+          <div id="report-export-hint" class="device-meta">Includes approved Q&amp;A, per-slide rehearsal pacing, and moderation actions.</div>
+        </div>
+        <div class="settings-group">
+          <div class="settings-group-title">Export Format</div>
+          <div id="report-format-seg" class="segmented" role="group" aria-label="Report format">
+            <button class="seg-btn active" type="button" aria-pressed="true" data-report-format="md">Markdown (.md)</button>
+            <button class="seg-btn" type="button" aria-pressed="false" data-report-format="json">JSON (.json)</button>
+            <button class="seg-btn" type="button" aria-pressed="false" data-report-format="csv">CSV (.csv)</button>
+          </div>
+        </div>
+        <div class="settings-row">
+          <span>Redact Client IPs &amp; MACs</span>
+          <button id="admin-report-redact-toggle" class="mini-btn primary" type="button" aria-pressed="true">Redact IP/MAC: On</button>
+        </div>
+        <div class="transfer-actions">
+          <button class="mini-btn" type="button" data-close="report-export-modal" data-i18n="close">Close</button>
+          <a id="report-download-btn" class="mini-btn primary admin-nav-link" href="api/admin/reports/export?format=md&amp;scope=combined&amp;redact=1" download data-i18n="download">Download Report</a>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <div id="settings-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title" hidden>
     <div class="modal-backdrop" data-close="settings-modal"></div>
@@ -670,10 +725,73 @@
         <span class="drawer-handle-pill"></span>
       </div>
       <div class="modal-header">
-        <h2 id="settings-modal-title">Settings &amp; Media</h2>
+        <h2 id="settings-modal-title" data-i18n="settings_media">Settings &amp; Media</h2>
         <button class="modal-close" type="button" data-close="settings-modal" aria-label="Close">✕</button>
       </div>
       <div class="settings-scroll">
+        <div id="settings-remote-group" class="settings-group">
+          <div class="settings-group-title" data-i18n="remote_touchpad">Remote &amp; Touchpad</div>
+          <div class="settings-row">
+            <span data-i18n="live_screen_preview">Live Screen Preview</span>
+            <button id="preview-toggle-btn" class="mini-btn primary" type="button" aria-pressed="true">On</button>
+          </div>
+          <div class="settings-row">
+            <span data-i18n="combined_preview">Combined Preview + Trackpad</span>
+            <button id="settings-combined-btn" class="mini-btn primary" type="button" aria-pressed="true">On</button>
+          </div>
+          <div class="settings-row">
+            <span data-i18n="pointer_speed">Pointer &amp; Laser Speed</span>
+            <label class="speed-bar settings-speed-bar">
+              <input id="pointer-speed" type="range" min="0.5" max="3.0" step="0.25" value="1.5">
+              <span id="pointer-speed-val">1.5x</span>
+            </label>
+          </div>
+          <div class="settings-row">
+            <span data-i18n="mouse_buttons">Mouse Buttons Row</span>
+            <button id="mouse-btns-toggle-btn" class="mini-btn mouse-btns-toggle active" type="button" aria-pressed="true" title="Show or hide physical mouse buttons">Visible</button>
+          </div>
+          <div class="settings-row">
+            <span data-i18n="scroll_direction">Scroll Direction</span>
+            <div class="segmented" role="group" aria-label="Scroll direction">
+              <button id="scroll-natural-btn" class="seg-btn active" type="button" aria-pressed="true">Natural</button>
+              <button id="scroll-regular-btn" class="seg-btn" type="button" aria-pressed="false">Regular</button>
+            </div>
+          </div>
+          <div class="settings-row">
+            <span data-i18n="precision_mode">Precision / Snail Mode</span>
+            <button id="settings-snail-btn" class="mini-btn" type="button" aria-pressed="false">Off</button>
+          </div>
+          <div class="settings-row">
+            <span data-i18n="palm_rejection">Palm Rejection</span>
+            <button id="settings-palm-btn" class="mini-btn primary" type="button" aria-pressed="true">On</button>
+          </div>
+        </div>
+        <div id="settings-media-group" class="settings-group">
+          <div class="settings-group-title" data-i18n="media_controls">Media Controls</div>
+          <div class="media-controls-grid">
+            <button class="mini-btn" type="button" data-media-action="seek_back">⏮ <span data-i18n="prev">Prev</span></button>
+            <button class="mini-btn primary" type="button" data-media-action="play_pause">⏯ Play</button>
+            <button class="mini-btn" type="button" data-media-action="seek_fwd">⏭ <span data-i18n="next">Next</span></button>
+            <button class="mini-btn" type="button" data-media-action="vol_down"><svg class="media-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5L6 9H3v6h3l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/></svg> Vol −</button>
+            <button class="mini-btn" type="button" data-media-action="mute"><svg class="media-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5L6 9H3v6h3l5 4V5z"/><path d="M22 9l-6 6"/><path d="M16 9l6 6"/></svg> Mute</button>
+            <button class="mini-btn" type="button" data-media-action="vol_up"><svg class="media-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5L6 9H3v6h3l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9 9 0 0 1 0 13"/></svg> Vol +</button>
+          </div>
+        </div>
+        <div id="settings-notes-group" class="settings-group">
+          <div class="settings-group-title" data-i18n="speaker_notes_display">Speaker Notes &amp; Display</div>
+          <div class="settings-row">
+            <span>Notes Font Size</span>
+            <div class="notes-readability-bar">
+              <button id="settings-notes-dec" class="mini-btn" type="button">A−</button>
+              <button id="settings-notes-inc" class="mini-btn" type="button">A+</button>
+              <button id="settings-notes-oled" class="mini-btn" type="button" aria-pressed="false">OLED</button>
+            </div>
+          </div>
+          <div id="settings-monitor-row" class="settings-row" hidden>
+            <span>Display Monitor</span>
+            <select id="settings-monitor-select" aria-label="Target display monitor"></select>
+          </div>
+        </div>
         <div id="settings-appearance-group" class="settings-group">
           <div class="settings-group-title" data-i18n="theme">Theme &amp; Language</div>
           <div class="settings-row">
@@ -698,7 +816,7 @@
           </div>
         </div>
         <div id="settings-handoff-group" class="settings-group">
-          <div class="settings-group-title">Stage Handoff &amp; Queue</div>
+          <div class="settings-group-title" data-i18n="stage_handoff">Stage Handoff &amp; Queue</div>
           <div id="settings-handoff-status" class="device-meta">Active presenter: Any presenter</div>
           <div class="settings-row">
             <button id="settings-handoff-req-btn" class="mini-btn primary" type="button" data-i18n="request_control">Request Control</button>
@@ -706,8 +824,18 @@
           </div>
           <div id="settings-handoff-queue" class="handoff-queue-list"></div>
         </div>
+        <div id="settings-clipboard-group" class="settings-group" hidden>
+          <div class="settings-group-title" data-i18n="host_clipboard">Host Clipboard Sync</div>
+          <div class="settings-row">
+            <input id="settings-clipboard-input" class="kbd-input" type="text" placeholder="Text to send to host clipboard…" aria-label="Clipboard text">
+          </div>
+          <div class="settings-row">
+            <button id="settings-clipboard-send" class="mini-btn primary" type="button">Send to Host</button>
+            <button id="settings-clipboard-pull" class="mini-btn" type="button">Pull from Host</button>
+          </div>
+        </div>
         <div id="settings-diagnostics-group" class="settings-group">
-          <div class="settings-group-title">LAN Diagnostics &amp; Telemetry</div>
+          <div class="settings-group-title" data-i18n="lan_diagnostics">LAN Diagnostics &amp; Telemetry</div>
           <div class="settings-row">
             <span id="settings-net-summary" class="device-meta">Transport: WebSocket</span>
             <button id="settings-test-conn-btn" class="mini-btn primary" type="button" data-i18n="test_connection">Test Connection</button>
@@ -717,79 +845,6 @@
             <summary>Dev Telemetry</summary>
             <pre id="settings-telemetry-pre" class="admin-content">No samples yet.</pre>
           </details>
-        </div>
-        <div id="settings-media-group" class="settings-group">
-          <div class="settings-group-title">Media Controls</div>
-          <div class="media-controls-grid">
-            <button class="mini-btn" type="button" data-media-action="seek_back">⏮ Prev</button>
-            <button class="mini-btn primary" type="button" data-media-action="play_pause">⏯ Play</button>
-            <button class="mini-btn" type="button" data-media-action="seek_fwd">⏭ Next</button>
-            <button class="mini-btn" type="button" data-media-action="vol_down">🔉 Vol −</button>
-            <button class="mini-btn" type="button" data-media-action="mute">🔇 Mute</button>
-            <button class="mini-btn" type="button" data-media-action="vol_up">🔊 Vol +</button>
-          </div>
-        </div>
-        <div id="settings-remote-group" class="settings-group">
-          <div class="settings-group-title">Remote &amp; Touchpad</div>
-          <div class="settings-row">
-            <span>Live Screen Preview</span>
-            <button id="preview-toggle-btn" class="mini-btn primary" type="button" aria-pressed="true">On</button>
-          </div>
-          <div class="settings-row">
-            <span>Combined Preview + Trackpad</span>
-            <button id="settings-combined-btn" class="mini-btn primary" type="button" aria-pressed="true">On</button>
-          </div>
-          <div class="settings-row">
-            <span>Pointer Speed</span>
-            <label class="speed-bar settings-speed-bar">
-              <input id="pointer-speed" type="range" min="0.5" max="3.0" step="0.25" value="1.5">
-              <span id="pointer-speed-val">1.5x</span>
-            </label>
-          </div>
-          <div class="settings-row">
-            <span>Mouse Buttons Row</span>
-            <button id="mouse-btns-toggle-btn" class="mini-btn mouse-btns-toggle active" type="button" aria-pressed="true" title="Show or hide physical mouse buttons">Visible</button>
-          </div>
-          <div class="settings-row">
-            <span>Scroll Direction</span>
-            <div class="segmented" role="group" aria-label="Scroll direction">
-              <button id="scroll-natural-btn" class="seg-btn active" type="button" aria-pressed="true">Natural</button>
-              <button id="scroll-regular-btn" class="seg-btn" type="button" aria-pressed="false">Regular</button>
-            </div>
-          </div>
-          <div class="settings-row">
-            <span>Precision / Snail Mode</span>
-            <button id="settings-snail-btn" class="mini-btn" type="button" aria-pressed="false">Off</button>
-          </div>
-          <div class="settings-row">
-            <span>Palm Rejection</span>
-            <button id="settings-palm-btn" class="mini-btn primary" type="button" aria-pressed="true">On</button>
-          </div>
-        </div>
-        <div id="settings-notes-group" class="settings-group">
-          <div class="settings-group-title">Speaker Notes &amp; Display</div>
-          <div class="settings-row">
-            <span>Notes Font Size</span>
-            <div class="notes-readability-bar">
-              <button id="settings-notes-dec" class="mini-btn" type="button">A−</button>
-              <button id="settings-notes-inc" class="mini-btn" type="button">A+</button>
-              <button id="settings-notes-oled" class="mini-btn" type="button" aria-pressed="false">OLED</button>
-            </div>
-          </div>
-          <div id="settings-monitor-row" class="settings-row" hidden>
-            <span>Display Monitor</span>
-            <select id="settings-monitor-select" aria-label="Target display monitor"></select>
-          </div>
-        </div>
-        <div id="settings-clipboard-group" class="settings-group" hidden>
-          <div class="settings-group-title">Host Clipboard Sync</div>
-          <div class="settings-row">
-            <input id="settings-clipboard-input" class="kbd-input" type="text" placeholder="Text to send to host clipboard…" aria-label="Clipboard text">
-          </div>
-          <div class="settings-row">
-            <button id="settings-clipboard-send" class="mini-btn primary" type="button">Send to Host</button>
-            <button id="settings-clipboard-pull" class="mini-btn" type="button">Pull from Host</button>
-          </div>
         </div>
       </div>
     </div>
