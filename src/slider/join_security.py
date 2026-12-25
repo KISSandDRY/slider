@@ -160,18 +160,25 @@ class JoinSecurityManager:
         return ("invalid", 0)
 
     def rotate_token(
-        self, *, grace_seconds: float = 60.0, new_token: str | None = None
+        self,
+        *,
+        grace_seconds: float = 60.0,
+        new_token: str | None = None,
+        clear_grace: bool = False,
     ) -> tuple[str, str, float]:
         """Rotate the active session token, keeping the previous token valid for *grace_seconds*."""
         if isinstance(grace_seconds, bool) or not isinstance(grace_seconds, int | float):
             raise ValueError("grace_seconds must be a number between 0 and 600.")
-        grace = max(0.0, min(MAX_GRACE_SECONDS, float(grace_seconds)))
+        grace = 0.0 if clear_grace else max(0.0, min(MAX_GRACE_SECONDS, float(grace_seconds)))
         fresh = (new_token or secrets.token_urlsafe(16)).strip()
         if not fresh or len(fresh) < 8:
             raise ValueError("New token must be at least 8 characters.")
         now = float(self._clock())
         with self._lock:
-            self._prune_grace_locked(now)
+            if clear_grace:
+                self._grace_tokens.clear()
+            else:
+                self._prune_grace_locked(now)
             old_tok = self._active_token
             if grace > 0.0 and old_tok and not const_eq(old_tok, fresh):
                 self._grace_tokens.append((old_tok, now + grace))
@@ -180,6 +187,18 @@ class JoinSecurityManager:
             self._active_token = fresh
             self._rotation_count += 1
         return old_tok, fresh, grace
+
+    def revoke_pin_for_ips(self, ips: list[str] | set[str]) -> None:
+        """Revoke cached PIN verifications and PIN cookies bound to *ips*."""
+        targets = {ip.strip() for ip in ips if ip and ip.strip()}
+        if not targets:
+            return
+        with self._lock:
+            for ip in targets:
+                self._verified_ips.pop(ip, None)
+            stale = [tok for tok, bound_ip in self._pin_cookies.items() if bound_ip in targets]
+            for tok in stale:
+                self._pin_cookies.pop(tok, None)
 
     def token_status(self) -> dict[str, Any]:
         now = float(self._clock())

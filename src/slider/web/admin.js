@@ -76,6 +76,8 @@ export function createAdminController({
   const adminClearAllPaintsBtn = document.getElementById("admin-clear-all-paints-btn");
   const adminPinToggleBtn = document.getElementById("admin-pin-toggle");
   const adminRotateTokenBtn = document.getElementById("admin-rotate-token-btn");
+  const adminRotateKickToggle = document.getElementById("admin-rotate-kick-toggle");
+  let rotateKickGuests = false;
   const adminOneUseInviteBtn = document.getElementById("admin-oneuse-invite-btn");
   const adminReportRedactBtn = document.getElementById("admin-report-redact-toggle");
   const adminExportMdLink = document.getElementById("admin-export-md");
@@ -848,21 +850,41 @@ export function createAdminController({
     });
   }
 
+  function syncRotateKickUi() {
+    if (adminRotateKickToggle) {
+      adminRotateKickToggle.setAttribute("aria-pressed", String(rotateKickGuests));
+      adminRotateKickToggle.classList.toggle("danger", rotateKickGuests);
+      adminRotateKickToggle.textContent = rotateKickGuests ? "Kick Guests: On" : "Kick Guests: Off";
+    }
+    if (adminRotateTokenBtn) {
+      adminRotateTokenBtn.textContent = rotateKickGuests ? "Rotate Token (kick now)" : "Rotate Token (60s)";
+    }
+  }
+
+  if (adminRotateKickToggle) {
+    adminRotateKickToggle.addEventListener("click", () => {
+      rotateKickGuests = !rotateKickGuests;
+      syncRotateKickUi();
+    });
+  }
+
   if (adminRotateTokenBtn) {
     adminRotateTokenBtn.addEventListener("click", async () => {
+      const kick = rotateKickGuests;
       const ok = await modals.confirmAction({
-        title: "Rotate session token?",
-        message:
-          "Generate a brand-new URL token for the next talk. Existing devices keep working for a 60s grace window.",
-        confirmLabel: "Rotate Token",
-        danger: false,
+        title: kick ? "Rotate token and kick all guests?" : "Rotate session token?",
+        message: kick
+          ? "Generate a brand-new URL token and disconnect every guest right now. Only you (admin) stay connected; others must scan the new QR."
+          : "Generate a brand-new URL token for the next talk. Existing devices keep working for a 60s grace window.",
+        confirmLabel: kick ? "Rotate & Kick" : "Rotate Token",
+        danger: kick,
         triggerEl: adminRotateTokenBtn,
       });
       if (!ok) return;
       const res = await postAdmin(
         "security/rotate-token",
-        { grace_seconds: 60 },
-        "Token rotated (60s grace window)",
+        { grace_seconds: kick ? 0 : 60, kick_guests: kick },
+        kick ? "Token rotated — guests disconnected" : "Token rotated (60s grace window)",
         adminRotateTokenBtn
       );
       if (res && res.new_base_path) {

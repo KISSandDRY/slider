@@ -1318,10 +1318,14 @@ if (pinVerifyForm && pinVerifyInput) {
     if (pinVerifyError) pinVerifyError.hidden = true;
     if (pinVerifySubmit) pinVerifySubmit.disabled = true;
     try {
+      const urlParams = new URLSearchParams(window.location.search || "");
+      const roleKey = (urlParams.get("role_key") || "").trim();
+      const bodyPayload = { pin: pinVerifyInput.value.trim() };
+      if (roleKey) bodyPayload.role_key = roleKey;
       const resp = await fetch(`${basePath}/api/pin/verify`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ pin: pinVerifyInput.value.trim() }),
+        body: JSON.stringify(bodyPayload),
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {

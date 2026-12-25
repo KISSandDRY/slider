@@ -557,9 +557,22 @@ class ServerState:
         self.notify_state_changed(invalidate_preview=False)
         return self.join_security.pin_status()
 
-    def rotate_session_token(self, *, grace_seconds: float = 60.0) -> dict[str, Any]:
-        """Rotate the active URL token with a grace window and update log redaction & URLs."""
-        old_tok, new_tok, grace = self.join_security.rotate_token(grace_seconds=grace_seconds)
+    def rotate_session_token(
+        self,
+        *,
+        grace_seconds: float = 60.0,
+        kick_guests: bool = False,
+        caller_ip: str = "",
+    ) -> dict[str, Any]:
+        """Rotate the active URL token with a grace window and update log redaction & URLs.
+
+        With *kick_guests*, the grace window is forced to 0, prior grace tokens are cleared,
+        and every non-admin guest is disconnected immediately (clean hand-over between talks).
+        """
+        old_tok, new_tok, grace = self.join_security.rotate_token(
+            grace_seconds=0.0 if kick_guests else grace_seconds,
+            clear_grace=kick_guests,
+        )
         self.config.token = new_tok
         self.log_buffer.set_redacted_token(new_tok)
         self._token_filter.set_token(new_tok)
@@ -567,7 +580,14 @@ class ServerState:
             self.invite_url = self.invite_url.replace(f"/{old_tok}", f"/{new_tok}")
         if self.mdns_url and old_tok in self.mdns_url:
             self.mdns_url = self.mdns_url.replace(f"/{old_tok}", f"/{new_tok}")
-        logger.info("Session URL token rotated (grace=%.0fs)", grace)
+        kicked_ips: list[str] = []
+        if kick_guests:
+            kicked_ips = self.access.kick_all_guests(exclude_ip=caller_ip)
+            self.join_security.revoke_pin_for_ips(kicked_ips)
+            for ip in kicked_ips:
+                self.stage_handoff.clear_client(ip)
+        kicked = len(kicked_ips)
+        logger.info("Session URL token rotated (grace=%.0fs, kicked_guests=%d)", grace, kicked)
         self.event_bus.publish(
             "token_rotated",
             {
@@ -582,6 +602,7 @@ class ServerState:
             "invite_url": self.invite_url,
             "mdns_url": self.mdns_url,
             "grace_seconds": int(grace),
+            "kicked_guests": kicked,
             "token_status": self.join_security.token_status(),
         }
 
@@ -707,6 +728,9 @@ class ServerState:
         cookie_header: str = "",
         role_invite_code: str = "",
     ) -> bool:
+        if not self.is_pin_verified(client_ip, cookie_header, ctl_header):
+            # PIN gate first: never admit / IP-lock / grant first-join Admin before the PIN.
+            return self.access.check_pre_admission(token_segment, client_ip)
         return self.access.authorize(
             token_segment,
             client_ip,

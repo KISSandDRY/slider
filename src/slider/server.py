@@ -958,7 +958,13 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 self._send_forbidden(send_body=send_body)
                 return
             dest_suffix = "qa" if invited_role == "viewer" else ""
-            loc = f"/{self.server.state.config.token}/{dest_suffix}"
+            pin_ok = self.server.state.is_pin_verified(
+                self.client_address[0],
+                self.headers.get("Cookie", ""),
+                self.headers.get("X-Slider-Ctl", ""),
+            )
+            query_suffix = "" if pin_ok else f"?role_key={subpath[1]}"
+            loc = f"/{self.server.state.config.token}/{dest_suffix}{query_suffix}"
             self.send_response(HTTPStatus.FOUND)
             self.send_header("Location", loc)
             self.send_header("Content-Length", "0")
@@ -1730,6 +1736,26 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             )
             return
         self._pending_pin_cookie = val
+        role_key = str(body.get("role_key") or "").strip()
+        cookie_hdr = self.headers.get("Cookie", "")
+        user_agent = self.headers.get("User-Agent", "")
+        admitted = self.server.state.authorize(
+            self.server.state.config.token,
+            client_ip,
+            user_agent=user_agent,
+            ctl_header=self.headers.get("X-Slider-Ctl", ""),
+            cookie_header=f"{cookie_hdr}; slider_pin={val}" if cookie_hdr else f"slider_pin={val}",
+            role_invite_code=role_key,
+        )
+        if not admitted:
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "error": "Access denied by session lock or join policy."},
+            )
+            return
+        bound_cookie = self.server.state.get_client_cookie_for_ip(client_ip)
+        if bound_cookie:
+            self._pending_client_cookie = bound_cookie
         self._send_json(HTTPStatus.OK, {"ok": True, "pin_verified": True})
 
     def do_POST(self) -> None:

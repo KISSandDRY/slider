@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable
+import contextlib
 import logging
 import secrets
 import threading
@@ -446,6 +447,26 @@ class ClientAccessManager:
             self._mute_until.pop(client_ip, None)
             self._unmuted_ips.add(client_ip)
 
+    def _token_segment_valid(self, token_segment: str) -> bool:
+        if not token_segment:
+            return False
+        if self._token_validator is not None:
+            status, _rem = self._token_validator(token_segment)
+            return status != "invalid"
+        return const_eq(token_segment, self._config.token)
+
+    def check_pre_admission(self, token_segment: str, client_ip: str) -> bool:
+        """Validate token + ban list only, WITHOUT admitting, IP-locking, or claiming first admin.
+
+        Used while a client still has to pass the Join PIN gate so an attacker who only
+        knows the URL cannot hijack first-join Admin or the IP lock before entering the PIN.
+        """
+        if not self._token_segment_valid(token_segment):
+            return False
+        with self._ip_lock:
+            self._prune_expired_locked()
+            return client_ip not in self._banned_ips
+
     def authorize(
         self,
         token_segment: str,
@@ -457,13 +478,7 @@ class ClientAccessManager:
         role_invite_code: str = "",
     ) -> bool:
         """Verify URL token, ban list, join policy, IP lock, roaming session, and first-admin role."""
-        if not token_segment:
-            return False
-        if self._token_validator is not None:
-            status, _rem = self._token_validator(token_segment)
-            if status == "invalid":
-                return False
-        elif not const_eq(token_segment, self._config.token):
+        if not self._token_segment_valid(token_segment):
             return False
 
         if (
@@ -751,6 +766,23 @@ class ClientAccessManager:
         if val > MAX_TIMED_DURATION_S:
             raise ValueError(f"duration_s cannot exceed {int(MAX_TIMED_DURATION_S)} seconds.")
         return val
+
+    def kick_all_guests(self, *, exclude_ip: str = "") -> list[str]:
+        """Kick every admitted non-admin, non-host client (used on token rotation between talks)."""
+        admin_ip = self._admin_policy.get_admin_ip()
+        excl = exclude_ip.strip()
+        with self._ip_lock:
+            targets = [
+                ip
+                for ip in self._admitted_ips
+                if ip != admin_ip and ip != excl and not self._is_local_host(ip)
+            ]
+        kicked: list[str] = []
+        for ip in targets:
+            with contextlib.suppress(ValueError):
+                self.kick_client(ip)
+                kicked.append(ip)
+        return kicked
 
     def kick_client(self, target_ip: str) -> None:
         """Disconnect *target_ip* and revoke its session without permanently banning it."""

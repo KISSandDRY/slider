@@ -850,7 +850,14 @@ def _post_security_or_invites_admin(handler: RemoteRequestHandler, key: tuple[st
             )
             return True
         grace_s = float(raw_grace)
-        _send_admin_mutation(handler, lambda: state.rotate_session_token(grace_seconds=grace_s))
+        kick_guests = body.get("kick_guests") is True
+        caller_ip = handler.client_address[0]
+        _send_admin_mutation(
+            handler,
+            lambda: state.rotate_session_token(
+                grace_seconds=grace_s, kick_guests=kick_guests, caller_ip=caller_ip
+            ),
+        )
         return True
 
     if key == ("invites",):

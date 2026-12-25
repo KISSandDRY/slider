@@ -472,6 +472,94 @@ class Phase2HttpIntegrationTests(ServerTestBase):
         self.assertIn("text/csv", hdrs_csv.get("content-type", ""))
         self.assertIn(b"Alice", body_csv)
 
+    def test_first_join_admin_and_ip_lock_require_pin_before_admission(self) -> None:
+        from slider.state import ServerState
+
+        cfg = RemoteConfig(
+            host="127.0.0.1",
+            port=0,
+            token="pin-first-tok-99",
+            mode="presentation",
+            lock_ip=True,
+            admin_mode="first",
+            join_pin="5511",
+            enable_overlay=False,
+        )
+        state = ServerState(
+            cfg,
+            MockBackend(),
+            client_resolver=ClientResolver(enable_dns=False),
+            preview_cache=PreviewCache(enabled=False),
+        )
+        try:
+            # Attacker loads URL without PIN -> allowed to see PIN gate, NOT admitted / NOT admin / NOT IP-locked
+            self.assertTrue(state.authorize("pin-first-tok-99", "198.51.100.77"))
+            self.assertIsNone(state.authorized_ip)
+            self.assertIsNone(state.admin_policy.get_admin_ip())
+
+            # Presenter enters valid PIN, then authorizes -> becomes first-join Admin & locks IP
+            ok, pin_cookie, _ = state.verify_join_pin("198.51.100.88", "5511")
+            self.assertTrue(ok)
+            self.assertTrue(
+                state.authorize(
+                    "pin-first-tok-99",
+                    "198.51.100.88",
+                    cookie_header=f"slider_pin={pin_cookie}",
+                )
+            )
+            self.assertEqual(state.authorized_ip, "198.51.100.88")
+            self.assertEqual(state.admin_policy.get_admin_ip(), "198.51.100.88")
+        finally:
+            state.close()
+
+    def test_rotate_token_kick_guests_clears_grace_and_preserves_calling_admin(self) -> None:
+        from slider.state import ServerState
+
+        cfg = RemoteConfig(
+            host="127.0.0.1",
+            port=0,
+            token="rot-kick-tok-01",
+            mode="presentation",
+            lock_ip=False,
+            admin_mode="password",
+            admin_password="secret",
+            join_pin="9988",
+            enable_overlay=False,
+        )
+        state = ServerState(
+            cfg,
+            MockBackend(),
+            client_resolver=ClientResolver(enable_dns=False),
+            preview_cache=PreviewCache(enabled=False),
+        )
+        try:
+            # Admit calling admin (on phone IP) and two guests
+            for ip in ("198.51.100.10", "198.51.100.20", "198.51.100.30"):
+                ok, ck, _ = state.verify_join_pin(ip, "9988")
+                self.assertTrue(ok)
+                self.assertTrue(state.authorize("rot-kick-tok-01", ip, cookie_header=f"slider_pin={ck}"))
+            state.stage_handoff.request_control("198.51.100.20", "Guest-20")
+
+            # First rotation with grace window -> old token still in grace
+            first_res = state.rotate_session_token(grace_seconds=60.0)
+            self.assertTrue(first_res["token_status"]["grace_active"])
+
+            # Second rotation with kick_guests=True -> grace cleared, guests kicked, calling admin preserved
+            res = state.rotate_session_token(
+                grace_seconds=60.0, kick_guests=True, caller_ip="198.51.100.10"
+            )
+            self.assertEqual(res["grace_seconds"], 0)
+            self.assertEqual(res["kicked_guests"], 2)
+            self.assertFalse(res["token_status"]["grace_active"])
+            self.assertEqual(state.validate_url_token("rot-kick-tok-01"), ("invalid", 0))
+            self.assertEqual(state.stage_handoff.snapshot()["queue"], [])
+            # Calling admin stayed PIN-verified; kicked guests had PIN verification revoked
+            self.assertTrue(state.is_pin_verified("198.51.100.10"))
+            self.assertFalse(state.is_pin_verified("198.51.100.20"))
+            self.assertFalse(state.is_pin_verified("198.51.100.30"))
+        finally:
+            state.close()
+
 
 if __name__ == "__main__":
     unittest.main()
