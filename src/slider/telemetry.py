@@ -5,11 +5,13 @@ from __future__ import annotations
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 import threading
+import time
 from typing import Any
 
 MAX_RTT_SAMPLES = 128
 MAX_ENCODE_SAMPLES = 256
 MAX_TRACKED_CLIENTS = 64
+FPS_WINDOW_S = 3.0
 
 
 def _percentile(sorted_vals: list[float], pct: float) -> float:
@@ -77,6 +79,7 @@ class TelemetryTracker:
         self._encode_skipped = 0
         self._encode_bytes_total = 0
         self._encode_packets_total = 0
+        self._encode_frame_times: deque[float] = deque(maxlen=180)
         self._dropped_strokes: dict[str, int] = {}
         self._rate_limits: dict[str, int] = {}
 
@@ -154,8 +157,10 @@ class TelemetryTracker:
                 self._encode_skipped += 1
             elif is_keyframe:
                 self._encode_keyframes += 1
+                self._encode_frame_times.append(time.monotonic())
             else:
                 self._encode_deltas += 1
+                self._encode_frame_times.append(time.monotonic())
             if packet_bytes > 0:
                 self._encode_bytes_total += int(packet_bytes)
                 self._encode_packets_total += 1
@@ -214,6 +219,11 @@ class TelemetryTracker:
             enc_kf = self._encode_keyframes
             enc_delta = self._encode_deltas
             enc_skip = self._encode_skipped
+            now_mono = time.monotonic()
+            cutoff = now_mono - FPS_WINDOW_S
+            while self._encode_frame_times and self._encode_frame_times[0] < cutoff:
+                self._encode_frame_times.popleft()
+            live_fps = round(len(self._encode_frame_times) / FPS_WINDOW_S, 1)
             avg_kb = (
                 round((self._encode_bytes_total / self._encode_packets_total) / 1024.0, 2)
                 if self._encode_packets_total > 0
@@ -242,6 +252,7 @@ class TelemetryTracker:
                 "avg": enc_avg,
                 "p50": enc_p50,
                 "p95": enc_p95,
+                "fps": live_fps,
                 "samples": len(enc_samples),
                 "buckets": enc_buckets,
                 "keyframes": enc_kf,

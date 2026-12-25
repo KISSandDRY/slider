@@ -75,6 +75,7 @@ class DesktopWatcher:
         self._watcher_started = False
         self._stream_started = False
         self._last_pointer_activity = 0.0
+        self._last_visual_change = 0.0
         self._last_sse_stream_push = 0.0
         self._last_win_fp: tuple[str, str, int | None, int | None] | None = None
         self._last_watcher_grid: tuple[float, ...] | None = None
@@ -194,6 +195,16 @@ class DesktopWatcher:
         ):
             self.notify_state_changed(invalidate_preview=True, delay_preview_s=0.20)
 
+    def reset_preview_stream(self) -> None:
+        """Reset delta encoder and cached preview grids when switching remote/presentation modes."""
+        self._tile_encoder.reset()
+        with self._watcher_lock:
+            self._last_watcher_grid = None
+        cache = self._preview_cache
+        if cache is not None:
+            cache.invalidate()
+        self._pointer_activity_event.set()
+
     def _push_remote_frame(
         self,
         win: WindowInfo,
@@ -202,9 +213,9 @@ class DesktopWatcher:
         scale: float,
         fast_resize: bool = True,
         force_keyframe: bool = False,
-    ) -> None:
+    ) -> bool:
         if self._preview_cache is None or not self._preview_cache.enabled:
-            return
+            return False
         need_kf = force_keyframe or self._presence.needs_any_ws_keyframe()
         now_push = time.monotonic()
         wants_sse_push = (now_push - self._last_sse_stream_push) >= 0.25
@@ -217,7 +228,7 @@ class DesktopWatcher:
             blocking=False,
         )
         if frame is None:
-            return
+            return False
 
         enc_t0 = time.monotonic()
         encoded = self._tile_encoder.encode_frame(
@@ -227,12 +238,14 @@ class DesktopWatcher:
             include_keyframe=need_kf,
         )
         enc_ms = (time.monotonic() - enc_t0) * 1000.0
+        sent_change = False
         if encoded is not None:
             delta_pkt, kf_pkt = encoded
             if delta_pkt is None:
                 if self._telemetry is not None:
                     self._telemetry.record_encode(enc_ms, skipped=True)
-                return
+                return False
+            sent_change = True
             if self._telemetry is not None:
                 self._telemetry.record_encode(
                     enc_ms,
@@ -245,6 +258,7 @@ class DesktopWatcher:
                 keyframe_packet=kf_pkt or None,
             )
         elif frame.data:
+            sent_change = True
             if self._telemetry is not None:
                 self._telemetry.record_encode(enc_ms, is_keyframe=True, packet_bytes=len(frame.data))
             self._presence.broadcast_ws_preview(frame)
@@ -252,6 +266,7 @@ class DesktopWatcher:
         if wants_sse_push and frame.data:
             self._last_sse_stream_push = now_push
             self._event_bus.publish("preview", {"preview_version": frame.version})
+        return sent_change
 
     def _pointer_stream_loop(self) -> None:
         try:
@@ -270,20 +285,24 @@ class DesktopWatcher:
 
                 now = time.monotonic()
                 since_pointer = now - self._last_pointer_activity
+                since_visual = now - self._last_visual_change
                 active_motion = since_pointer < POINTER_BOOST_WINDOW_S
+                active_video = since_visual < POINTER_BOOST_WINDOW_S
                 max_q, _dropped = self._presence.ws_queue_pressure()
                 congested = max_q >= 2
                 if congested and self._telemetry is not None:
                     self._telemetry.record_backpressure()
 
-                if active_motion:
-                    needs_refine = True
+                if active_motion or active_video:
+                    needs_refine = active_motion
                     t0 = time.monotonic()
                     win = self._window_inspector.get_active_window()
-                    q = 48 if congested else 62
-                    sc = 0.45 if congested else 0.58
+                    q = 52 if congested else 66
+                    # Keep resolution steady across active/idle transitions to prevent canvas resize flicker.
+                    sc = 0.52 if congested else 0.65
                     interval = 0.08 if congested else POINTER_STREAM_INTERVAL_S
-                    self._push_remote_frame(win, quality=q, scale=sc, fast_resize=True)
+                    if self._push_remote_frame(win, quality=q, scale=sc, fast_resize=congested):
+                        self._last_visual_change = time.monotonic()
                     sleep_s = max(0.016, interval - (time.monotonic() - t0))
                     if self._stop_event.wait(sleep_s):
                         return
@@ -293,7 +312,7 @@ class DesktopWatcher:
                     needs_refine = False
                     win = self._window_inspector.get_active_window()
                     self._push_remote_frame(
-                        win, quality=80, scale=0.68, fast_resize=False, force_keyframe=True
+                        win, quality=80, scale=0.65, fast_resize=False, force_keyframe=True
                     )
                     continue
 
@@ -301,12 +320,14 @@ class DesktopWatcher:
                 if self._presence.has_ws_clients():
                     t0 = time.monotonic()
                     win = self._window_inspector.get_active_window()
-                    self._push_remote_frame(
+                    changed = self._push_remote_frame(
                         win,
-                        quality=64 if congested else 76,
-                        scale=0.55 if congested else 0.65,
+                        quality=66 if congested else 76,
+                        scale=0.52 if congested else 0.65,
                         fast_resize=congested,
                     )
+                    if changed:
+                        self._last_visual_change = time.monotonic()
                     wait_s = max(0.05, POINTER_IDLE_STREAM_INTERVAL_S - (time.monotonic() - t0))
                     if self._pointer_activity_event.wait(timeout=wait_s):
                         self._pointer_activity_event.clear()

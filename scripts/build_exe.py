@@ -343,6 +343,7 @@ def build_pyinstaller_args(
 
     hidden_imports = [
         "slider.annotations",
+        "slider.audio_stream",
         "slider.overlay",
         "slider.overlay_linux",
         "slider.overlay_win32",

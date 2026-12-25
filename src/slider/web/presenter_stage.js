@@ -92,6 +92,8 @@ export function createPresenterStageController({ basePath, getFlags }) {
   let previewImg = null;
   let previewCanvas = null;
   let previewCanvasCtx = null;
+  let hasCanvasKeyframe = false;
+  let lastWsPreviewAt = 0;
   let previewVisible = true;
   let lastPreviewVersion = -1;
   let lastPreviewKey = "";
@@ -275,6 +277,7 @@ export function createPresenterStageController({ basePath, getFlags }) {
   }
 
   function hidePreviewCanvas() {
+    hasCanvasKeyframe = false;
     if (previewCanvas) {
       previewCanvas.hidden = true;
     }
@@ -344,6 +347,9 @@ export function createPresenterStageController({ basePath, getFlags }) {
           previewSpinner.hidden = true;
         }
       }
+      return;
+    }
+    if (f.pointerMode && !force && Date.now() - lastWsPreviewAt < 1500) {
       return;
     }
     if (
@@ -481,6 +487,7 @@ export function createPresenterStageController({ basePath, getFlags }) {
       return;
     }
     const reqToken = ++previewLoadSeq;
+    lastWsPreviewAt = Date.now();
     const rectDecodes = decoded.rects.map((r) =>
       createImageBitmap(new Blob([r.payload], { type: decoded.mime })).then((bmp) => ({
         x: r.x,
@@ -497,9 +504,18 @@ export function createPresenterStageController({ basePath, getFlags }) {
           items.forEach((it) => it.bmp && typeof it.bmp.close === "function" && it.bmp.close());
           return;
         }
-        if (canvas.width !== decoded.width || canvas.height !== decoded.height) {
+        const sizeMismatch = canvas.width !== decoded.width || canvas.height !== decoded.height;
+        if (!decoded.keyframe && (!hasCanvasKeyframe || sizeMismatch)) {
+          // Never wipe the canvas or draw partial dirty tiles before a full keyframe at this size.
+          items.forEach((it) => it.bmp && typeof it.bmp.close === "function" && it.bmp.close());
+          return;
+        }
+        if (sizeMismatch) {
           canvas.width = decoded.width;
           canvas.height = decoded.height;
+        }
+        if (decoded.keyframe) {
+          hasCanvasKeyframe = true;
         }
         for (const it of items) {
           ctx.drawImage(it.bmp, it.x, it.y, it.w, it.h);
