@@ -153,13 +153,14 @@
   </section>
 
   <section id="presenter-bar" class="presenter-bar" hidden>
-    <div class="window-meta">
+    <button id="deck-info-btn" class="window-meta window-meta-btn" type="button" title="Inspect presentation file &amp; metadata" aria-haspopup="dialog">
       <span id="window-icon" class="window-icon" aria-hidden="true"></span>
       <div class="window-text">
         <div id="window-title" class="window-title">Active window</div>
         <div id="window-app" class="window-app">Detecting...</div>
       </div>
-    </div>
+      <span class="window-meta-chevron" aria-hidden="true">ⓘ</span>
+    </button>
     <button id="slides-open-btn" class="slides-pill" type="button" hidden>
       <span id="slide-counter">Slide 1</span>
       <span class="slides-pill-sub">All</span>
@@ -169,8 +170,10 @@
   <div class="workspace-shell">
   <section id="presenter-stage" class="presenter-stage" hidden>
     <section id="preview-card" class="preview-card" hidden>
+      <div id="preview-debug-hud" class="preview-debug-hud" aria-live="off" hidden></div>
       <div id="preview-surface-bar" class="preview-surface-bar" hidden>
         <button id="remote-audio-btn" class="mini-btn" type="button" aria-pressed="false" title="Listen to host desktop audio" hidden>Audio: Off</button>
+        <button id="remote-clipboard-btn" class="mini-btn" type="button" title="Bidirectional host clipboard sync" hidden>Clipboard</button>
         <button id="preview-zoom-reset-btn" class="mini-btn active" type="button" title="Reset preview zoom to 100%" hidden>100% · Reset</button>
       </div>
       <div id="preview-empty" class="preview-empty" hidden>Preview unavailable for current window</div>
@@ -588,14 +591,12 @@
             <div class="admin-subblocks">
               <div class="admin-subblock">
                 <div class="admin-subblock-head">
-                  <span class="admin-subblock-title" data-i18n="remote_stream_group">Remote Stream &amp; Audio</span>
-                  <div class="admin-toolbar-actions">
-                    <span id="admin-remote-fps-pill" class="admin-fps-pill">0 FPS</span>
-                    <button class="help-tip-btn" type="button" aria-label="About Remote Stream and Audio" data-help="Streams low-latency host audio (24kHz PCM) to remote devices when enabled, and displays live preview capture FPS.">?</button>
-                  </div>
+                  <span class="admin-subblock-title" data-i18n="remote_stream_group">Remote Stream, Audio &amp; Clipboard</span>
+                  <button class="help-tip-btn" type="button" aria-label="About Remote Stream, Audio and Clipboard" data-help="Host Audio Stream sends live 24kHz PCM desktop audio to remote devices. Clipboard Sync lets Admin copy and paste bidirectionally between client and host in Remote mode. Live FPS, Ping, and RTT appear directly on the remote preview.">?</button>
                 </div>
                 <div class="admin-control-grid">
                   <button id="admin-audio-stream-toggle" class="mini-btn" type="button" aria-pressed="false">Host Audio Stream: Off</button>
+                  <button id="admin-clipboard-toggle" class="mini-btn" type="button" aria-pressed="false">Clipboard Sync: Off</button>
                 </div>
               </div>
             </div>
@@ -605,10 +606,9 @@
               <div class="admin-subblock">
                 <div class="admin-subblock-head">
                   <span class="admin-subblock-title" data-i18n="host_network_group">Host &amp; Network</span>
-                  <button class="help-tip-btn" type="button" aria-label="About Host and Network" data-help="Clipboard lets Admin copy/paste with the host. mDNS advertises slider.local on LAN. Mute Host Audio and Host DND suppress local sound/notifications while presenting.">?</button>
+                  <button class="help-tip-btn" type="button" aria-label="About Host and Network" data-help="mDNS advertises slider.local on LAN. Mod Mute/Ban allows moderators to mute or ban bad actors. Mute Host Audio and Host DND suppress local sound and notifications while presenting.">?</button>
                 </div>
                 <div class="admin-control-grid">
-                  <button id="admin-clipboard-toggle" class="mini-btn" type="button" aria-pressed="false">Clipboard: Off</button>
                   <button id="admin-mdns-toggle" class="mini-btn" type="button" aria-pressed="true">mDNS: On</button>
                   <button id="admin-mod-delegate-toggle" class="mini-btn" type="button" aria-pressed="true">Mod Mute/Ban: On</button>
                   <button id="admin-privacy-audio-btn" class="mini-btn" type="button" aria-pressed="false">Mute Host Audio</button>
@@ -656,6 +656,13 @@
             <div id="admin-qa-pending-list" class="admin-cards"></div>
           </div>
           <div id="admin-status-cards" class="admin-cards">Loading...</div>
+          <div id="admin-health-section" class="admin-section">
+            <div class="admin-section-header">
+              <div class="admin-section-title">System Health &amp; Live Telemetry</div>
+              <button class="help-tip-btn" type="button" aria-label="About System Health Telemetry" data-help="Live rolling 60-sample charts tracking Remote Preview FPS, Network Ping/RTT and Jitter, Frame Encode Latency, Throughput (KB/s), and per-client latency.">?</button>
+            </div>
+            <div id="admin-health-charts" class="health-charts-host">Collecting telemetry…</div>
+          </div>
         </div>
         <div id="admin-tab-clients" class="admin-tab-pane" role="tabpanel" aria-labelledby="admin-tab-btn-clients" hidden>
           <div class="join-policy-row">
@@ -806,6 +813,10 @@
           <div class="settings-row">
             <span data-i18n="live_screen_preview">Live Screen Preview</span>
             <button id="preview-toggle-btn" class="mini-btn primary" type="button" aria-pressed="true">On</button>
+          </div>
+          <div class="settings-row">
+            <span>Preview Debug HUD (FPS / RTT)</span>
+            <button id="settings-debug-hud-btn" class="mini-btn primary" type="button" aria-pressed="true">On</button>
           </div>
           <div class="settings-row">
             <span data-i18n="combined_preview">Combined Preview + Trackpad</span>
@@ -999,6 +1010,55 @@
           <button id="invite-tls-copy-btn" class="mini-btn" type="button">Copy</button>
         </div>
         <div class="device-meta">Verify this fingerprint when accepting the self-signed HTTPS warning on your phone.</div>
+      </div>
+    </div>
+  </div>
+
+  <div id="deck-info-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="deck-info-title" hidden>
+    <div class="modal-backdrop" data-close="deck-info-modal"></div>
+    <div class="modal-sheet transfer-sheet">
+      <div class="drawer-handle drawer-handle-top" aria-hidden="true">
+        <span class="drawer-handle-pill"></span>
+      </div>
+      <div class="modal-header">
+        <h2 id="deck-info-title">Presentation File Info</h2>
+        <button class="modal-close" type="button" data-close="deck-info-modal" aria-label="Close">✕</button>
+      </div>
+      <div id="deck-info-body" class="deck-info-body"></div>
+      <div class="transfer-actions">
+        <button class="mini-btn primary" type="button" data-close="deck-info-modal">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="clipboard-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="clipboard-modal-title" hidden>
+    <div class="modal-backdrop" data-close="clipboard-modal"></div>
+    <div class="modal-sheet transfer-sheet">
+      <div class="drawer-handle drawer-handle-top" aria-hidden="true">
+        <span class="drawer-handle-pill"></span>
+      </div>
+      <div class="modal-header">
+        <h2 id="clipboard-modal-title">Bidirectional Clipboard Sync</h2>
+        <button class="modal-close" type="button" data-close="clipboard-modal" aria-label="Close">✕</button>
+      </div>
+      <div class="clipboard-modal-body">
+        <div class="settings-group">
+          <div class="settings-group-title">Host Clipboard (PC → This Device)</div>
+          <textarea id="clipboard-host-text" class="kbd-input clipboard-textarea" rows="3" readonly placeholder="Click Pull from Host to read PC clipboard…"></textarea>
+          <div class="clipboard-actions-row">
+            <button id="clipboard-pull-btn" class="mini-btn primary" type="button">Pull from Host</button>
+            <button id="clipboard-copy-local-btn" class="mini-btn" type="button">Copy to Device</button>
+          </div>
+        </div>
+        <div class="settings-group">
+          <div class="settings-group-title">Send to Host (This Device → PC)</div>
+          <textarea id="clipboard-send-text" class="kbd-input clipboard-textarea" rows="3" placeholder="Paste or type text to copy onto the host PC…"></textarea>
+          <div class="clipboard-actions-row">
+            <button id="clipboard-paste-local-btn" class="mini-btn" type="button">Read Device</button>
+            <button id="clipboard-send-btn" class="mini-btn primary" type="button">Copy to Host</button>
+            <button id="clipboard-send-paste-btn" class="mini-btn" type="button">Copy &amp; Paste (Ctrl+V)</button>
+          </div>
+        </div>
       </div>
     </div>
   </div>

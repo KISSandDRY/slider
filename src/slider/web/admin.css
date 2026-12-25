@@ -715,6 +715,155 @@
   color: var(--info-text);
 }
 
+.health-charts-host {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.health-charts-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.health-chart-card {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.health-chart-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.health-chart-title {
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.health-chart-readout {
+  font-size: 0.9rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+.health-chart-svg {
+  width: 100%;
+  height: 86px;
+  display: block;
+}
+
+.health-grid-line {
+  stroke: var(--border);
+  stroke-width: 1;
+  stroke-dasharray: 2 3;
+}
+
+.health-axis-label {
+  fill: var(--muted);
+  font-size: 9px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.health-chart-sub {
+  font-size: 0.72rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.health-hist-bars {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 6px;
+  height: 86px;
+  align-items: end;
+  padding-top: 4px;
+}
+
+.health-hist-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  height: 100%;
+}
+
+.health-hist-track {
+  flex: 1;
+  width: 100%;
+  background: var(--bg);
+  border-radius: 6px;
+  display: flex;
+  align-items: flex-end;
+  overflow: hidden;
+  padding: 2px;
+}
+
+.health-hist-fill {
+  width: 100%;
+  background: var(--accent);
+  border-radius: 4px;
+  transition: height 220ms var(--ease-out);
+}
+
+.health-hist-fill.is-warn {
+  background: var(--warn);
+}
+
+.health-hist-fill.is-danger {
+  background: var(--err);
+}
+
+.health-hist-cnt {
+  font-size: 0.68rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+.health-hist-lbl {
+  font-size: 0.64rem;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.health-metrics-strip,
+.health-clients-rtt {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.health-metric-chip,
+.health-client-chip {
+  font-size: 0.73rem;
+  font-variant-numeric: tabular-nums;
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+
+.health-client-chip {
+  color: var(--accent-text);
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
 .log-line {
   display: flex;
   gap: 6px;

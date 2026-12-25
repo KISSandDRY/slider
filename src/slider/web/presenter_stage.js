@@ -1,5 +1,9 @@
 // Live preview image/binary WS decoder, window app icon, and automatic tablet 3-pane stage
 
+import { safeStorageGet, safeStorageSet } from "./dom_utils.js";
+
+const DEBUG_HUD_PREF_KEY = "slider_preview_debug_hud";
+
 const ICON_SPECS = {
   powerpoint: { color: "#c2391b", label: "P" },
   impress: { color: "#c2410c", label: "I" },
@@ -82,6 +86,8 @@ export function createPresenterStageController({ basePath, getFlags }) {
   const previewBlack = document.getElementById("preview-black");
   const previewSpinner = document.getElementById("preview-spinner");
   const previewRefreshBtn = document.getElementById("preview-refresh-btn");
+  const previewDebugHudEl = document.getElementById("preview-debug-hud");
+  const settingsDebugHudBtn = document.getElementById("settings-debug-hud-btn");
   const nextPreviewCard = document.getElementById("next-preview-card");
   const nextSlideBadge = document.getElementById("next-slide-badge");
   const nextPreviewImg = document.getElementById("next-preview-img");
@@ -103,6 +109,86 @@ export function createPresenterStageController({ basePath, getFlags }) {
   let previewLoadSeq = 0;
   let nextThumbLoadSeq = 0;
   let psf2DecodeQueue = Promise.resolve();
+  let debugHudEnabled =
+    safeStorageGet(typeof localStorage !== "undefined" ? localStorage : null, DEBUG_HUD_PREF_KEY, "1") !== "0";
+  const renderedFrameEvents = [];
+  let debugRttMs = null;
+  let debugJitterMs = null;
+  let debugTransport = "WS";
+  let debugLastFrameType = "";
+  let debugHudTimer = null;
+
+  function syncDebugHudButton() {
+    if (!settingsDebugHudBtn) return;
+    settingsDebugHudBtn.classList.toggle("primary", debugHudEnabled);
+    settingsDebugHudBtn.setAttribute("aria-pressed", String(debugHudEnabled));
+    settingsDebugHudBtn.textContent = debugHudEnabled ? "On" : "Off";
+  }
+
+  function renderDebugHud() {
+    if (!previewDebugHudEl) return;
+    const f = getFlags();
+    const show = Boolean(debugHudEnabled && f.pointerMode && canShowPreview() && previewVisible);
+    previewDebugHudEl.hidden = !show;
+    if (!show) return;
+    const now = Date.now();
+    const windowMs = 2000;
+    while (renderedFrameEvents.length > 0 && now - renderedFrameEvents[0].t > windowMs) {
+      renderedFrameEvents.shift();
+    }
+    const fps = renderedFrameEvents.length / (windowMs / 1000);
+    const totalBytes = renderedFrameEvents.reduce((acc, ev) => acc + ev.bytes, 0);
+    const kbps = (totalBytes / 1024) / (windowMs / 1000);
+    const parts = [`${fps.toFixed(1)} FPS`];
+    if (debugRttMs !== null) {
+      const jit = debugJitterMs !== null && debugJitterMs > 0 ? ` ±${Math.round(debugJitterMs)}ms` : "";
+      parts.push(`RTT ${Math.round(debugRttMs)}ms${jit}`);
+    } else {
+      parts.push("RTT —");
+    }
+    if (kbps > 0) {
+      parts.push(`${kbps.toFixed(0)} KB/s`);
+    }
+    if (debugLastFrameType) {
+      parts.push(debugLastFrameType);
+    }
+    parts.push(debugTransport);
+    previewDebugHudEl.textContent = parts.join(" · ");
+  }
+
+  function recordRenderedFrame(byteLength = 0, frameTag = "") {
+    renderedFrameEvents.push({ t: Date.now(), bytes: Number(byteLength) || 0 });
+    if (renderedFrameEvents.length > 120) {
+      renderedFrameEvents.shift();
+    }
+    if (frameTag) {
+      debugLastFrameType = frameTag;
+    }
+    renderDebugHud();
+  }
+
+  function ensureDebugHudTicker(active) {
+    if (active && !debugHudTimer && typeof setInterval === "function") {
+      debugHudTimer = setInterval(renderDebugHud, 500);
+    } else if (!active && debugHudTimer) {
+      clearInterval(debugHudTimer);
+      debugHudTimer = null;
+    }
+  }
+
+  syncDebugHudButton();
+  if (settingsDebugHudBtn) {
+    settingsDebugHudBtn.addEventListener("click", () => {
+      debugHudEnabled = !debugHudEnabled;
+      safeStorageSet(
+        typeof localStorage !== "undefined" ? localStorage : null,
+        DEBUG_HUD_PREF_KEY,
+        debugHudEnabled ? "1" : "0"
+      );
+      syncDebugHudButton();
+      renderDebugHud();
+    });
+  }
 
   const tabletStageMq =
     typeof window.matchMedia === "function"
@@ -464,9 +550,13 @@ export function createPresenterStageController({ basePath, getFlags }) {
       if (previewSpinner) {
         previewSpinner.hidden = true;
       }
+      ensureDebugHudTicker(false);
+      renderDebugHud();
       syncTabletStage(f.latestState);
       return;
     }
+    ensureDebugHudTicker(Boolean(f.pointerMode && debugHudEnabled));
+    renderDebugHud();
     syncTabletStage(f.latestState);
     if (!showBlack) {
       syncPreviewForState(f.latestState, { force: !f.latestState && lastPreviewVersion < 0 });
@@ -533,6 +623,8 @@ export function createPresenterStageController({ basePath, getFlags }) {
         if (previewSpinner) {
           previewSpinner.hidden = true;
         }
+        const packetBytes = decoded.rects.reduce((sum, r) => sum + (r.payload ? r.payload.byteLength : 0), 14);
+        recordRenderedFrame(packetBytes, decoded.keyframe ? "KF" : "Δ");
       })
       .catch(() => {});
   }
@@ -560,6 +652,7 @@ export function createPresenterStageController({ basePath, getFlags }) {
       if (prevUrl && prevUrl !== blobUrl) {
         URL.revokeObjectURL(prevUrl);
       }
+      recordRenderedFrame(decoded.payload ? decoded.payload.byteLength : 0, "PSF1");
     };
     if (typeof Image === "function" && previewCard.classList.contains("is-loaded")) {
       const preloader = new Image();
@@ -628,16 +721,39 @@ export function createPresenterStageController({ basePath, getFlags }) {
     updatePreviewVisibility,
     syncTabletStage,
     handleBinaryPreview,
+    updateDebugNetworkStats({ rttMs, jitterMs, transport } = {}) {
+      if (typeof rttMs === "number" && Number.isFinite(rttMs)) {
+        if (debugRttMs !== null) {
+          const diff = Math.abs(rttMs - debugRttMs);
+          debugJitterMs = debugJitterMs === null ? diff : debugJitterMs + (diff - debugJitterMs) / 8;
+        }
+        debugRttMs = rttMs;
+      }
+      if (typeof jitterMs === "number" && Number.isFinite(jitterMs)) {
+        debugJitterMs = jitterMs;
+      }
+      if (transport) {
+        debugTransport = String(transport).toUpperCase();
+      }
+      renderDebugHud();
+    },
     resetForModeSwitch() {
       lastPreviewKey = "";
       lastPreviewVersion = -1;
+      renderedFrameEvents.length = 0;
+      debugLastFrameType = "";
       revokeActiveBlob();
+      renderDebugHud();
     },
     resetPreviewVersion() {
       lastPreviewVersion = -1;
       lastPreviewKey = "";
     },
     hideAll() {
+      ensureDebugHudTicker(false);
+      if (previewDebugHudEl) {
+        previewDebugHudEl.hidden = true;
+      }
       hidePreviewCanvas();
       if (presenterStage) {
         presenterStage.hidden = true;

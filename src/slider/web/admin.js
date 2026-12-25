@@ -7,6 +7,7 @@ import {
   syncClientFilterButtons,
   syncTrustDevicePicker,
 } from "./admin_clients.js";
+import { renderAdminHealthCharts } from "./admin_charts.js";
 import { createAdminLogPanelController } from "./admin_log_panel.js";
 import { createAdminModalsController } from "./admin_modals.js";
 import {
@@ -73,7 +74,7 @@ export function createAdminController({
   const adminReactionsToggleBtn = document.getElementById("admin-reactions-toggle");
   const adminPaintToggleBtn = document.getElementById("admin-paint-toggle");
   const adminAudioStreamToggleBtn = document.getElementById("admin-audio-stream-toggle");
-  const adminRemoteFpsPill = document.getElementById("admin-remote-fps-pill");
+  const adminHealthChartsEl = document.getElementById("admin-health-charts");
   const adminPresToolsCard = document.getElementById("admin-pres-tools-card");
   const adminRemoteToolsCard = document.getElementById("admin-remote-tools-card");
   const adminClipboardToggleBtn = document.getElementById("admin-clipboard-toggle");
@@ -430,12 +431,8 @@ export function createAdminController({
     if (adminRemoteToolsCard) {
       adminRemoteToolsCard.hidden = currentMode !== "remote";
     }
-    if (adminRemoteFpsPill) {
-      const fpsVal =
-        data.telemetry && data.telemetry.encode_ms && typeof data.telemetry.encode_ms.fps === "number"
-          ? data.telemetry.encode_ms.fps
-          : 0;
-      adminRemoteFpsPill.textContent = `${fpsVal.toFixed(1)} FPS`;
+    if (adminHealthChartsEl && data.telemetry) {
+      renderAdminHealthCharts(adminHealthChartsEl, data.telemetry);
     }
     if (adminHandoffToggleBtn) {
       adminHandoffToggleBtn.textContent = currentHandoffEnabled ? "Stage Handoff: On" : "Stage Handoff: Off";
@@ -494,7 +491,7 @@ export function createAdminController({
       adminPaintToggleBtn.setAttribute("aria-pressed", String(currentClientPaintEnabled));
     }
     if (adminClipboardToggleBtn) {
-      adminClipboardToggleBtn.textContent = currentClipboardEnabled ? "Clipboard: On" : "Clipboard: Off";
+      adminClipboardToggleBtn.textContent = currentClipboardEnabled ? "Clipboard Sync: On" : "Clipboard Sync: Off";
       adminClipboardToggleBtn.classList.toggle("primary", currentClipboardEnabled);
       adminClipboardToggleBtn.setAttribute("aria-pressed", String(currentClipboardEnabled));
     }

@@ -1,7 +1,7 @@
 // Theme/i18n settings, Deep-Link Views (Q&A, Confidence Monitor, Captions/Notes),
 // Stage Handoff & Queue, Ephemeral Quick Reactions, and LAN Diagnostics / Telemetry.
 
-import { el, enhanceSelectDropdown, safeStorageGet, safeStorageSet } from "./dom_utils.js";
+import { el, enhanceSelectDropdown, safeStorageGet, safeStorageSet, syncPreviewSurfaceBar } from "./dom_utils.js";
 import { getLocale, initI18n, setLocale, t } from "./i18n.js";
 import { formatDuration } from "./presenter_qa_rehearsal.js";
 
@@ -49,6 +49,7 @@ export function createStageUiController({
   haptic,
   openSettings,
   openQaInline,
+  onNetworkStats,
   getMyClientIp = () => "",
   getIsAdmin = () => false,
   getRehearsalLive = () => null,
@@ -312,10 +313,12 @@ export function createStageUiController({
     }
     const ctrl = new AbortController();
     audioAbort = ctrl;
-    const ctx = new AudioCtx({ sampleRate: 24000 });
+    // Use native device sample rate so Android/iOS/desktop WebAudio never throws NotSupportedError;
+    // AudioContext automatically resamples 24kHz PCM buffers cleanly.
+    const ctx = new AudioCtx();
     audioCtx = ctx;
     if (ctx.state === "suspended" && typeof ctx.resume === "function") {
-      await ctx.resume().catch(() => {});
+      ctx.resume().catch(() => {});
     }
     let nextPlayAt = ctx.currentTime + 0.08;
     let leftover = new Uint8Array(0);
@@ -329,6 +332,9 @@ export function createStageUiController({
         showToast(err.error || "Host audio stream unavailable");
         stopRemoteAudio();
         return;
+      }
+      if (ctx.state === "suspended" && typeof ctx.resume === "function") {
+        await ctx.resume().catch(() => {});
       }
       const reader = resp.body.getReader();
       while (remoteAudioActive) {
@@ -380,6 +386,7 @@ export function createStageUiController({
     if (remoteAudioBtn) {
       remoteAudioBtn.hidden = !enabled;
     }
+    syncPreviewSurfaceBar();
     if (!enabled && remoteAudioActive) {
       stopRemoteAudio();
     }
@@ -562,6 +569,9 @@ export function createStageUiController({
     const rttTxt = lastRttMs !== null ? ` · ${lastRttMs}ms` : "";
     if (netSummaryEl) {
       netSummaryEl.textContent = `Transport: ${tLabel}${rttTxt}`;
+    }
+    if (typeof onNetworkStats === "function") {
+      onNetworkStats({ rttMs: lastRttMs, transport: lastTransport });
     }
   }
 

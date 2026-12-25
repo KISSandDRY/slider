@@ -497,3 +497,146 @@ export function attachSheetSwipeToClose(
   sheet.addEventListener("touchend", finishDrag, { passive: true });
   sheet.addEventListener("touchcancel", finishDrag, { passive: true });
 }
+
+export function syncPreviewSurfaceBar() {
+  if (typeof document === "undefined") {
+    return;
+  }
+  const bar = document.getElementById("preview-surface-bar");
+  if (!bar) {
+    return;
+  }
+  const anyVisible = Array.from(bar.children || []).some((child) => !child.hidden);
+  bar.hidden = !anyVisible;
+}
+
+export async function copyTextWithFallback(text) {
+  const str = String(text ?? "");
+  if (!str) {
+    return false;
+  }
+  if (
+    typeof navigator !== "undefined" &&
+    navigator.clipboard &&
+    typeof navigator.clipboard.writeText === "function"
+  ) {
+    try {
+      await navigator.clipboard.writeText(str);
+      return true;
+    } catch (_) {}
+  }
+  if (typeof document === "undefined" || !document.body) {
+    return false;
+  }
+  const ta = document.createElement("textarea");
+  ta.value = str;
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed";
+  ta.style.top = "-9999px";
+  ta.style.left = "-9999px";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  try {
+    ta.focus();
+    ta.select();
+    ta.setSelectionRange(0, str.length);
+    return Boolean(document.execCommand && document.execCommand("copy"));
+  } catch (_) {
+    return false;
+  } finally {
+    if (ta.parentNode) {
+      ta.parentNode.removeChild(ta);
+    }
+  }
+}
+
+export function attachSegmentedIndicator(container) {
+  if (!container || typeof document === "undefined" || container._segIndicatorAttached) {
+    return () => {};
+  }
+  container._segIndicatorAttached = true;
+  const pill = document.createElement("span");
+  pill.className = "seg-indicator";
+  pill.setAttribute("aria-hidden", "true");
+  container.insertBefore(pill, container.firstChild);
+  container.classList.add("has-indicator");
+
+  let initialized = false;
+  let rafId = 0;
+
+  function update({ instant = false } = {}) {
+    const active = container.querySelector(".seg-btn.active:not([hidden])");
+    if (!active || active.offsetWidth <= 0 || active.offsetHeight <= 0) {
+      pill.style.opacity = "0";
+      initialized = false;
+      return;
+    }
+    const x = active.offsetLeft;
+    const y = active.offsetTop;
+    const w = active.offsetWidth;
+    const h = active.offsetHeight;
+    if (instant || !initialized) {
+      pill.style.transition = "none";
+      pill.style.width = `${w}px`;
+      pill.style.height = `${h}px`;
+      pill.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+      pill.style.opacity = "1";
+      void pill.offsetWidth;
+      pill.style.transition = "";
+      initialized = true;
+      return;
+    }
+    pill.style.width = `${w}px`;
+    pill.style.height = `${h}px`;
+    pill.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+    pill.style.opacity = "1";
+  }
+
+  function scheduleUpdate(opts) {
+    if (typeof requestAnimationFrame === "function") {
+      if (typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafId);
+      }
+      rafId = requestAnimationFrame(() => update(opts));
+    } else {
+      update(opts);
+    }
+  }
+
+  if (typeof MutationObserver === "function") {
+    const mo = new MutationObserver(() => scheduleUpdate());
+    mo.observe(container, {
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["class", "hidden"],
+      childList: true,
+    });
+  }
+  if (typeof ResizeObserver === "function") {
+    const ro = new ResizeObserver(() => scheduleUpdate({ instant: !initialized }));
+    ro.observe(container);
+  }
+  if (typeof window !== "undefined") {
+    window.addEventListener("resize", () => scheduleUpdate({ instant: true }), { passive: true });
+  }
+  container._syncSegIndicator = scheduleUpdate;
+  scheduleUpdate({ instant: true });
+  return scheduleUpdate;
+}
+
+export function initSegmentedIndicators(root = typeof document !== "undefined" ? document : null) {
+  if (!root || typeof root.querySelectorAll !== "function") {
+    return () => {};
+  }
+  const syncAll = () => {
+    root.querySelectorAll(".segmented").forEach((seg) => {
+      if (!seg._segIndicatorAttached) {
+        attachSegmentedIndicator(seg);
+      } else if (typeof seg._syncSegIndicator === "function") {
+        seg._syncSegIndicator();
+      }
+    });
+  };
+  syncAll();
+  return syncAll;
+}

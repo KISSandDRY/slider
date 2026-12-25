@@ -58,6 +58,9 @@ export function createPresenterController({
   const checkUiSuppressed =
     typeof isUiSuppressed === "function" ? isUiSuppressed : () => Boolean(isUiSuppressed);
   const presenterBar = document.getElementById("presenter-bar");
+  const deckInfoBtn = document.getElementById("deck-info-btn");
+  const deckInfoModal = document.getElementById("deck-info-modal");
+  const deckInfoBody = document.getElementById("deck-info-body");
   const windowTitleEl = document.getElementById("window-title");
   const windowAppEl = document.getElementById("window-app");
   const slideCounterEl = document.getElementById("slide-counter");
@@ -218,6 +221,9 @@ export function createPresenterController({
       if (pointerMode) {
         stage.updatePreviewVisibility();
         stage.syncPreviewForState(state);
+      }
+      if (onPresenterStateChange) {
+        onPresenterStateChange(state);
       }
       return;
     }
@@ -570,6 +576,86 @@ export function createPresenterController({
     drawer.open(triggerEl || slidesOpenBtn, latestState, pane);
   }
 
+  function formatBytes(bytes) {
+    const n = Number(bytes) || 0;
+    if (n <= 0) return "—";
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function renderDeckInfoModal(state) {
+    if (!deckInfoBody) return;
+    const info = state && state.deck_info ? state.deck_info : null;
+    const win = (state && state.window) || {};
+    const meta = (info && info.metadata) || {};
+    const phase = (state && state.presentation_phase) || "idle";
+    const phaseLabel =
+      phase === "presenting"
+        ? "Fullscreen Slideshow"
+        : phase === "deck_open"
+          ? "Deck Open (Editor)"
+          : "Active Window";
+    const rows = [
+      ["File / Window", (info && info.file_name) || (state && state.deck_name) || win.title || "—"],
+      ["Application", meta.application || win.app_id || win.icon_key || "—"],
+      ["Status", phaseLabel],
+      [
+        "Slides",
+        info
+          ? `${state.current_slide || 1} / ${info.total_slides} (${info.notes_count || 0} with speaker notes)`
+          : state && state.total_slides
+            ? `${state.current_slide || 1} / ${state.total_slides}`
+            : `Slide ${(state && state.current_slide) || 1}`,
+      ],
+    ];
+    if (info) {
+      rows.push(["Format", info.format || "—"]);
+      rows.push(["File Size", formatBytes(info.size_bytes)]);
+      if (meta.title) rows.push(["Document Title", meta.title]);
+      if (meta.author) rows.push(["Author", meta.author]);
+      if (meta.subject) rows.push(["Subject", meta.subject]);
+      if (meta.page_size) rows.push(["Page Size", meta.page_size]);
+      if (meta.modified || info.modified_ts) {
+        const modText =
+          meta.modified ||
+          (info.modified_ts ? new Date(info.modified_ts * 1000).toLocaleString() : "");
+        if (modText) rows.push(["Modified", modText]);
+      }
+      rows.push([
+        "Thumbnails",
+        info.thumbs_ready ? "Rendered & ready" : info.thumbs_loading ? "Rendering…" : "Unavailable",
+      ]);
+      if (info.file_path) rows.push(["File Path", info.file_path]);
+    } else if (win.title) {
+      rows.push(["Window Title", win.title]);
+      rows.push(["Note", "No local .pptx/.odp/.pdf file matched — showing live window metadata."]);
+    }
+
+    const frag = document.createDocumentFragment();
+    rows.forEach(([k, v]) => {
+      const row = document.createElement("div");
+      row.className = "deck-info-row";
+      const kEl = document.createElement("div");
+      kEl.className = "deck-info-k";
+      kEl.textContent = k;
+      const vEl = document.createElement("div");
+      vEl.className = "deck-info-v";
+      vEl.textContent = String(v);
+      row.append(kEl, vEl);
+      frag.appendChild(row);
+    });
+    deckInfoBody.replaceChildren(frag);
+  }
+
+  if (deckInfoBtn && deckInfoModal) {
+    deckInfoBtn.addEventListener("click", () => {
+      haptic();
+      renderDeckInfoModal(latestState);
+      openModal(deckInfoModal, deckInfoBtn);
+    });
+  }
+
   slidesOpenBtn.addEventListener("click", () => openSlidesModal(slidesOpenBtn));
 
   return {
@@ -600,6 +686,7 @@ export function createPresenterController({
     connectEvents,
     disconnectEvents,
     handleBinaryPreview: stage.handleBinaryPreview,
+    updateDebugNetworkStats: stage.updateDebugNetworkStats,
     openSlidesModal: () => openSlidesModal(slidesOpenBtn),
     getLatestState: () => latestState,
     hideAll() {

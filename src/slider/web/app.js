@@ -1,9 +1,12 @@
 import { createAdminController } from "./admin.js";
 import {
   attachSheetSwipeToClose,
+  copyTextWithFallback,
   enhanceSelectDropdown,
   getFocusableElements,
+  initSegmentedIndicators,
   isModalVisible,
+  syncPreviewSurfaceBar,
 } from "./dom_utils.js";
 import { createFullscreenController } from "./fullscreen.js";
 import { createPresenterController } from "./presenter.js";
@@ -38,6 +41,16 @@ const settingsClipboardGroup = document.getElementById("settings-clipboard-group
 const settingsClipboardInput = document.getElementById("settings-clipboard-input");
 const settingsClipboardSend = document.getElementById("settings-clipboard-send");
 const settingsClipboardPull = document.getElementById("settings-clipboard-pull");
+const remoteClipboardBtn = document.getElementById("remote-clipboard-btn");
+const clipboardModalEl = document.getElementById("clipboard-modal");
+const clipboardHostTextEl = document.getElementById("clipboard-host-text");
+const clipboardSendTextEl = document.getElementById("clipboard-send-text");
+const clipboardPullBtn = document.getElementById("clipboard-pull-btn");
+const clipboardCopyLocalBtn = document.getElementById("clipboard-copy-local-btn");
+const clipboardPasteLocalBtn = document.getElementById("clipboard-paste-local-btn");
+const clipboardSendBtn = document.getElementById("clipboard-send-btn");
+const clipboardSendPasteBtn = document.getElementById("clipboard-send-paste-btn");
+const deckInfoModalEl = document.getElementById("deck-info-modal");
 const adminBtnEl = document.getElementById("admin-btn");
 const adminBackLinkEl = document.getElementById("admin-back-link");
 const adminDeniedBackEl = document.getElementById("admin-denied-back");
@@ -279,13 +292,114 @@ function setStatus(state) {
   }
 }
 
-function showToast(message) {
-  toastEl.textContent = message;
+let toastDragActive = false;
+let toastDragStartX = 0;
+let toastDragStartY = 0;
+let toastDragDx = 0;
+let toastDragDy = 0;
+
+function hideToast({ animated = false } = {}) {
+  clearTimeout(toastTimer);
+  toastTimer = null;
+  if (!toastEl || toastEl.hidden) {
+    return;
+  }
+  toastDragActive = false;
+  if (!animated) {
+    toastEl.hidden = true;
+    toastEl.classList.remove("is-help", "is-dragging");
+    toastEl.style.transform = "";
+    toastEl.style.opacity = "";
+    return;
+  }
+  toastEl.classList.remove("is-dragging");
+  toastEl.style.opacity = "0";
+  setTimeout(() => {
+    if (toastEl.style.opacity === "0") {
+      toastEl.hidden = true;
+      toastEl.classList.remove("is-help");
+      toastEl.style.transform = "";
+      toastEl.style.opacity = "";
+    }
+  }, 160);
+}
+
+function showToast(message, { isHelp = false, durationMs = 0 } = {}) {
+  if (!toastEl) {
+    return;
+  }
+  const bodySpan = document.createElement("span");
+  bodySpan.className = "toast-body";
+  bodySpan.textContent = String(message || "");
+  toastEl.replaceChildren(bodySpan);
+  if (isHelp) {
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "toast-close-btn";
+    closeBtn.setAttribute("aria-label", "Dismiss help message");
+    closeBtn.textContent = "✕";
+    closeBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      hideToast({ animated: true });
+    });
+    toastEl.appendChild(closeBtn);
+  }
+  toastEl.classList.toggle("is-help", Boolean(isHelp));
+  toastEl.classList.remove("is-dragging");
+  toastEl.style.transform = "";
+  toastEl.style.opacity = "";
   toastEl.hidden = false;
   clearTimeout(toastTimer);
+  const timeout = durationMs || (isHelp ? 8000 : 2600);
   toastTimer = setTimeout(() => {
-    toastEl.hidden = true;
-  }, 2400);
+    hideToast({ animated: true });
+  }, timeout);
+}
+
+if (toastEl) {
+  toastEl.addEventListener("pointerdown", (e) => {
+    if (e.target && e.target.closest && e.target.closest(".toast-close-btn")) {
+      return;
+    }
+    toastDragActive = true;
+    toastDragStartX = e.clientX;
+    toastDragStartY = e.clientY;
+    toastDragDx = 0;
+    toastDragDy = 0;
+    clearTimeout(toastTimer);
+    toastEl.classList.add("is-dragging");
+    if (typeof toastEl.setPointerCapture === "function") {
+      try {
+        toastEl.setPointerCapture(e.pointerId);
+      } catch (_) {}
+    }
+  });
+  toastEl.addEventListener("pointermove", (e) => {
+    if (!toastDragActive) return;
+    toastDragDx = e.clientX - toastDragStartX;
+    toastDragDy = Math.max(0, e.clientY - toastDragStartY);
+    const dist = Math.hypot(toastDragDx, toastDragDy);
+    toastEl.style.transform = `translate3d(calc(-50% + ${Math.round(toastDragDx)}px), ${Math.round(toastDragDy)}px, 0)`;
+    toastEl.style.opacity = String(Math.max(0.2, 1 - dist / 180));
+  });
+  const finishToastDrag = () => {
+    if (!toastDragActive) return;
+    toastDragActive = false;
+    toastEl.classList.remove("is-dragging");
+    if (Math.abs(toastDragDx) >= 56 || toastDragDy >= 38) {
+      const exitX = toastDragDx !== 0 ? Math.sign(toastDragDx) * 260 : 0;
+      const exitY = toastDragDy >= 38 ? 90 : 0;
+      toastEl.style.transform = `translate3d(calc(-50% + ${exitX}px), ${exitY}px, 0)`;
+      hideToast({ animated: true });
+      return;
+    }
+    toastEl.style.transform = "";
+    toastEl.style.opacity = "";
+    const isHelp = toastEl.classList.contains("is-help");
+    toastTimer = setTimeout(() => hideToast({ animated: true }), isHelp ? 6000 : 2200);
+  };
+  toastEl.addEventListener("pointerup", finishToastDrag);
+  toastEl.addEventListener("pointercancel", finishToastDrag);
 }
 
 document.addEventListener("click", (e) => {
@@ -295,12 +409,7 @@ document.addEventListener("click", (e) => {
   }
   const msg = helpBtn.getAttribute("data-help");
   if (msg) {
-    toastEl.textContent = msg;
-    toastEl.hidden = false;
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => {
-      toastEl.hidden = true;
-    }, 5200);
+    showToast(msg, { isHelp: true, durationMs: 8000 });
   }
 });
 
@@ -407,6 +516,8 @@ function getAllModalElements() {
     adminCtrl ? adminCtrl.transferModalElement : null,
     adminCtrl ? adminCtrl.inviteModalElement : null,
     document.getElementById("report-export-modal"),
+    deckInfoModalEl,
+    clipboardModalEl,
     pinModalEl,
     settingsModalEl,
     slidesModal,
@@ -468,6 +579,7 @@ function openModal(modalEl, triggerEl) {
   }
   const openNow = () => {
     modalEl.classList.add("is-open");
+    syncSegmentedIndicators();
     const quickFocus =
       (sheet && sheet.querySelector("[data-autofocus], .modal-close")) ||
       getFocusableElements(sheet || modalEl)[0];
@@ -608,6 +720,9 @@ const presenterCtrl = createPresenterController({
     currentPresentationPhase = (state && state.presentation_phase) || "";
     syncBlankAvailability();
     syncHostStudioState(state);
+    if (state && state.clipboard_enabled !== undefined) {
+      syncClipboardUi(Boolean(state.clipboard_enabled), Boolean(state.is_admin), Boolean(state.pointer_mode));
+    }
     if (annotateCtrl) {
       annotateCtrl.syncFromPresenterState(state);
     }
@@ -718,6 +833,11 @@ stageUiCtrl = createStageUiController({
       qaRehearsalCtrl.openQaInline();
     }
   },
+  onNetworkStats: (stats) => {
+    if (presenterCtrl && typeof presenterCtrl.updateDebugNetworkStats === "function") {
+      presenterCtrl.updateDebugNetworkStats(stats);
+    }
+  },
   getMyClientIp: () => lastKnownClientIp,
   getIsAdmin: () => Boolean(adminCtrl && adminCtrl.isAdmin()),
   getRehearsalLive: () =>
@@ -796,40 +916,138 @@ if (settingsMonitorSelect) {
   });
 }
 
-if (settingsClipboardSend && settingsClipboardInput) {
-  settingsClipboardSend.addEventListener("click", async () => {
-    const text = settingsClipboardInput.value;
-    if (!text) {
+const syncSegmentedIndicators = initSegmentedIndicators();
+
+function syncClipboardUi(enabled, isAdmin, isRemote) {
+  const canUse = Boolean(enabled && isAdmin);
+  if (settingsClipboardGroup) {
+    settingsClipboardGroup.hidden = !canUse;
+  }
+  if (remoteClipboardBtn) {
+    remoteClipboardBtn.hidden = !(canUse && isRemote && !(lastRenderedConfig && lastRenderedConfig.is_host_client));
+  }
+  syncPreviewSurfaceBar();
+}
+
+async function pullHostClipboard({ copyToLocal = false } = {}) {
+  try {
+    const resp = await fetch(`${basePath}/api/clipboard`);
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      showToast(data.error || `HTTP ${resp.status}`);
+      return null;
+    }
+    const text = String(data.text || "");
+    if (clipboardHostTextEl) {
+      clipboardHostTextEl.value = text;
+    }
+    if (settingsClipboardInput) {
+      settingsClipboardInput.value = text;
+    }
+    if (copyToLocal && text) {
+      const copied = await copyTextWithFallback(text);
+      showToast(copied ? "Copied host clipboard to this device" : "Pulled host clipboard — select text to copy");
+    } else {
+      showToast(text ? "Pulled host clipboard" : "Host clipboard is empty");
+    }
+    return text;
+  } catch (_) {
+    showToast("Clipboard pull failed");
+    return null;
+  }
+}
+
+async function pushHostClipboard(text, { paste = false } = {}) {
+  if (!text) {
+    showToast("Enter or paste text to send to host");
+    return false;
+  }
+  const res = await postControlJson("/api/clipboard", { text, paste });
+  if (res) {
+    showToast(paste ? "Copied & pasted on host (Ctrl+V)" : "Copied to host clipboard");
+    if (clipboardHostTextEl) {
+      clipboardHostTextEl.value = text;
+    }
+    return true;
+  }
+  return false;
+}
+
+if (remoteClipboardBtn && clipboardModalEl) {
+  remoteClipboardBtn.addEventListener("click", () => {
+    haptic();
+    openModal(clipboardModalEl, remoteClipboardBtn);
+    pullHostClipboard({ copyToLocal: false });
+  });
+}
+
+if (clipboardPullBtn) {
+  clipboardPullBtn.addEventListener("click", () => {
+    haptic();
+    pullHostClipboard({ copyToLocal: false });
+  });
+}
+
+if (clipboardCopyLocalBtn && clipboardHostTextEl) {
+  clipboardCopyLocalBtn.addEventListener("click", async () => {
+    haptic();
+    const txt = clipboardHostTextEl.value;
+    if (!txt) {
+      showToast("Host clipboard text is empty — tap Pull first");
       return;
     }
-    const res = await postControlJson("/api/clipboard", { text });
-    if (res) {
+    const ok = await copyTextWithFallback(txt);
+    showToast(ok ? "Copied to device clipboard" : "Select the text box to copy manually");
+  });
+}
+
+if (clipboardPasteLocalBtn && clipboardSendTextEl) {
+  clipboardPasteLocalBtn.addEventListener("click", async () => {
+    haptic();
+    if (navigator.clipboard && typeof navigator.clipboard.readText === "function") {
+      try {
+        const txt = await navigator.clipboard.readText();
+        if (txt) {
+          clipboardSendTextEl.value = txt;
+          showToast("Read from device clipboard");
+          return;
+        }
+      } catch (_) {}
+    }
+    clipboardSendTextEl.focus();
+    showToast("Paste directly into the box (browser blocks auto-read over plain HTTP)");
+  });
+}
+
+if (clipboardSendBtn && clipboardSendTextEl) {
+  clipboardSendBtn.addEventListener("click", async () => {
+    haptic();
+    if (await pushHostClipboard(clipboardSendTextEl.value, { paste: false })) {
+      clipboardSendTextEl.value = "";
+    }
+  });
+}
+
+if (clipboardSendPasteBtn && clipboardSendTextEl) {
+  clipboardSendPasteBtn.addEventListener("click", async () => {
+    haptic();
+    if (await pushHostClipboard(clipboardSendTextEl.value, { paste: true })) {
+      clipboardSendTextEl.value = "";
+    }
+  });
+}
+
+if (settingsClipboardSend && settingsClipboardInput) {
+  settingsClipboardSend.addEventListener("click", async () => {
+    if (await pushHostClipboard(settingsClipboardInput.value, { paste: false })) {
       settingsClipboardInput.value = "";
-      showToast("Copied to host clipboard");
     }
   });
 }
 
 if (settingsClipboardPull) {
-  settingsClipboardPull.addEventListener("click", async () => {
-    try {
-      const resp = await fetch(`${basePath}/api/clipboard`);
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        showToast(data.error || `HTTP ${resp.status}`);
-        return;
-      }
-      const text = String(data.text || "");
-      if (settingsClipboardInput) {
-        settingsClipboardInput.value = text;
-      }
-      if (text && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-        await navigator.clipboard.writeText(text).catch(() => {});
-      }
-      showToast(text ? "Pulled host clipboard" : "Host clipboard is empty");
-    } catch (_) {
-      showToast("Clipboard pull failed");
-    }
+  settingsClipboardPull.addEventListener("click", () => {
+    pullHostClipboard({ copyToLocal: true });
   });
 }
 
@@ -874,6 +1092,8 @@ window.addEventListener("offline", () => {
   { id: "settings-modal", scroll: ".settings-scroll", ignore: "input, select" },
   { id: "invite-modal", scroll: null },
   { id: "report-export-modal", scroll: null },
+  { id: "deck-info-modal", scroll: ".deck-info-body" },
+  { id: "clipboard-modal", scroll: null, ignore: "textarea, input" },
   { id: "confirm-modal", scroll: null },
   { id: "transfer-modal", scroll: null, ignore: "input" },
 ].forEach(({ id, scroll, ignore }) => {
@@ -946,11 +1166,12 @@ function connectControlSocket() {
     let lastWsRttMs = null;
     clearInterval(wsPingTimer);
     sendWs({ t: "ping", ts: Date.now() });
+    const pingIntervalMs = pointerCtrl && pointerCtrl.isEnabled() ? 3000 : 12000;
     wsPingTimer = setInterval(() => {
       if (controlWs === ws && ws.readyState === WebSocket.OPEN) {
         sendWs({ t: "ping", ts: Date.now(), ...(lastWsRttMs !== null ? { rtt_ms: lastWsRttMs } : {}) });
       }
-    }, 15000);
+    }, pingIntervalMs);
     ws._setLastRtt = (v) => {
       lastWsRttMs = v;
     };
@@ -1229,9 +1450,7 @@ function renderControls(config) {
     }
     serverBootEpoch = config.epoch;
   }
-  if (settingsClipboardGroup) {
-    settingsClipboardGroup.hidden = !(config.clipboard_enabled && config.is_admin);
-  }
+  syncClipboardUi(Boolean(config.clipboard_enabled), Boolean(config.is_admin), Boolean(config.pointer_mode));
   if (settingsMonitorRow && !config.is_admin) {
     settingsMonitorRow.hidden = true;
   }

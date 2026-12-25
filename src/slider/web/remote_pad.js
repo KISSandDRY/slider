@@ -1,7 +1,7 @@
 // Pointer touchpad controller (remote mode: move/click/drag/2D-scroll/optical-pinch/keyboard)
 // and dedicated visual-only Laser Pointer pad (presentation mode)
 
-import { isModalVisible, safeStorageGet, safeStorageSet } from "./dom_utils.js";
+import { isModalVisible, safeStorageGet, safeStorageSet, syncPreviewSurfaceBar } from "./dom_utils.js";
 
 const SCROLL_PREF_KEY = "slider_scroll_mode";
 const SPEED_PREF_KEY = "slider_pointer_speed";
@@ -219,9 +219,7 @@ export function createPointerController({
       previewZoomResetBtn.hidden = !zoomed;
       previewZoomResetBtn.textContent = `${Math.round(inspectScale * 100)}% · Reset`;
     }
-    if (previewSurfaceBar) {
-      previewSurfaceBar.hidden = !zoomed;
-    }
+    syncPreviewSurfaceBar();
   }
 
   function resetPreviewZoom() {
