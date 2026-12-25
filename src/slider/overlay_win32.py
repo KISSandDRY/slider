@@ -38,6 +38,9 @@ WM_DESTROY = 0x0002
 WM_CLOSE = 0x0010
 WM_HOTKEY = 0x0312
 WM_APP_RENDER = 0x8001
+WM_APP_MONITOR = 0x8002
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
 
 MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
@@ -207,6 +210,17 @@ def bind_win32_overlay_apis(
     if hasattr(user32, "UnregisterHotKey"):
         user32.UnregisterHotKey.argtypes = (ctypes.c_void_p, ctypes.c_int)
         user32.UnregisterHotKey.restype = ctypes.c_int
+    if hasattr(user32, "SetWindowPos"):
+        user32.SetWindowPos.argtypes = (
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint32,
+        )
+        user32.SetWindowPos.restype = ctypes.c_int
     user32.UpdateLayeredWindow.argtypes = (
         ctypes.c_void_p,
         ctypes.c_void_p,
@@ -378,6 +392,8 @@ class Win32OverlayWindow:  # pragma: no cover - Win32 runtime
     def __init__(self, *, on_panic_clear: Callable[[], Any] | None = None) -> None:
         self._lock = threading.Lock()
         self._on_panic_clear = on_panic_clear
+        self._target_monitor: str = "auto"
+        self._bounds: tuple[int, int, int, int] = (0, 0, 1920, 1080)
         self._latest_snapshot: dict[str, Any] = {"strokes": [], "laser": {"active": False}}
         self._hwnd: int = 0
         self._thread: threading.Thread | None = None
@@ -410,6 +426,16 @@ class Win32OverlayWindow:  # pragma: no cover - Win32 runtime
             raise RuntimeError(self._start_error)
         if not self._hwnd:
             raise RuntimeError("Win32 overlay window failed to initialize")
+
+    def set_target_monitor(self, monitor_id: str) -> None:
+        """Reposition the DPI-aware layered overlay window onto *monitor_id*."""
+        with self._lock:
+            self._target_monitor = (monitor_id or "auto").strip() or "auto"
+            hwnd = self._hwnd
+            user32 = self._user32
+        if hwnd and user32 is not None:
+            with contextlib.suppress(Exception):
+                user32.PostMessageW(hwnd, WM_APP_MONITOR, 0, 0)
 
     def push_state(self, snapshot: dict[str, Any]) -> None:
         with self._lock:
@@ -504,9 +530,33 @@ class Win32OverlayWindow:  # pragma: no cover - Win32 runtime
         self._buf_size = (width, height)
         return True
 
+    def _resolve_monitor_bounds(self, user32: Any) -> tuple[int, int, int, int]:
+        from .preview import _enumerate_win32_monitors
+        from .window_info import _enable_windows_dpi_awareness
+
+        _enable_windows_dpi_awareness(user32)
+        with self._lock:
+            target = self._target_monitor.lower()
+        monitors = _enumerate_win32_monitors(user32)
+        if monitors:
+            if target not in ("", "auto"):
+                for mon_id, _lbl, rect, is_primary in monitors:
+                    if target == mon_id.lower() or (target == "primary" and is_primary):
+                        return rect
+            for _mon_id, _lbl, rect, is_primary in monitors:
+                if is_primary:
+                    return rect
+            return monitors[0][2]
+        w = max(1, int(user32.GetSystemMetrics(SM_CXSCREEN)))
+        h = max(1, int(user32.GetSystemMetrics(SM_CYSCREEN)))
+        return 0, 0, w, h
+
     def _present_frame(self, hwnd: int, width: int, height: int) -> None:
         with self._lock:
             snap = dict(self._latest_snapshot)
+            left, top, bw, bh = self._bounds
+        width = max(1, bw or width)
+        height = max(1, bh or height)
         screen_dc = self._user32.GetDC(None)
         if not screen_dc:
             return
@@ -521,7 +571,7 @@ class Win32OverlayWindow:  # pragma: no cover - Win32 runtime
                 snap.get("strokes", []),
                 snap.get("laser", {"active": False}),
             )
-            dst_pt = _POINT(0, 0)
+            dst_pt = _POINT(left, top)
             src_pt = _POINT(0, 0)
             size = _SIZE(width, height)
             blend = _BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)
@@ -559,8 +609,9 @@ class Win32OverlayWindow:  # pragma: no cover - Win32 runtime
             self._ready.set()
             return
 
-        width = max(1, int(user32.GetSystemMetrics(SM_CXSCREEN)))
-        height = max(1, int(user32.GetSystemMetrics(SM_CYSCREEN)))
+        left, top, width, height = self._resolve_monitor_bounds(user32)
+        with self._lock:
+            self._bounds = (left, top, width, height)
 
         wndproc_t = ctypes.WINFUNCTYPE(
             ctypes.c_ssize_t, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_size_t, ctypes.c_ssize_t
@@ -569,6 +620,15 @@ class Win32OverlayWindow:  # pragma: no cover - Win32 runtime
         def wndproc(hwnd: Any, msg: int, wparam: int, lparam: int) -> int:
             if msg == WM_APP_RENDER:
                 self._present_frame(int(hwnd), width, height)
+                return 0
+            if msg == WM_APP_MONITOR:
+                new_bounds = self._resolve_monitor_bounds(user32)
+                with self._lock:
+                    self._bounds = new_bounds
+                nl, nt, nw, nh = new_bounds
+                if hasattr(user32, "SetWindowPos"):
+                    user32.SetWindowPos(hwnd, None, nl, nt, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE)
+                self._present_frame(int(hwnd), nw, nh)
                 return 0
             if msg == WM_HOTKEY and int(wparam) == PANIC_HOTKEY_ID:
                 if self._on_panic_clear is not None:
@@ -619,8 +679,8 @@ class Win32OverlayWindow:  # pragma: no cover - Win32 runtime
                 class_name,
                 "Slider Overlay",
                 WS_POPUP | WS_VISIBLE,
-                0,
-                0,
+                left,
+                top,
                 width,
                 height,
                 None,

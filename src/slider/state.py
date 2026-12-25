@@ -231,6 +231,8 @@ class ServerState:
                 on_status_change=lambda: self.notify_state_changed(invalidate_preview=False),
                 on_panic_clear=lambda: self.panic_clear_overlay(),
             )
+        if self.selected_monitor and self.selected_monitor != "auto":
+            self.overlay.set_target_monitor(self.selected_monitor)
         self.rehearsal = RehearsalTracker(
             enabled=bool(self.config.rehearsal_mode),
             target_minutes=self.config.target_minutes,
@@ -855,6 +857,8 @@ class ServerState:
         self.selected_monitor = clean
         if self.preview_cache is not None:
             self.preview_cache.set_target_monitor(clean)
+        if self.overlay is not None:
+            self.overlay.set_target_monitor(clean)
         logger.info("Target display monitor set to %s", clean)
         self.notify_state_changed(invalidate_preview=True, delay_preview_s=0.05)
         return clean

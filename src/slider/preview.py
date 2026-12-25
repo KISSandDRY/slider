@@ -33,6 +33,7 @@ class PreviewFrame:
     content_type: str
     captured_at: float
     version: int = 1
+    rgb_image: Any = None
 
     @property
     def etag(self) -> str:
@@ -209,16 +210,58 @@ class _WinBitmapInfoHeader(ctypes.Structure):
     ]
 
 
+def _enumerate_win32_monitors(user32: Any) -> list[tuple[str, str, tuple[int, int, int, int], bool]]:
+    """Return ``[(id, label, (left, top, w, h), is_primary), ...]`` via Win32 EnumDisplayMonitors."""
+    if not (hasattr(user32, "EnumDisplayMonitors") and hasattr(user32, "GetMonitorInfoW")):
+        return []
+    winfunctype = getattr(ctypes, "WINFUNCTYPE", None)
+    if winfunctype is None:
+        return []
+    monitors: list[tuple[str, str, tuple[int, int, int, int], bool]] = []
+    cb_type = winfunctype(
+        ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(_WinRect), ctypes.c_ssize_t
+    )
+
+    def _cb(hmon: Any, _hdc: Any, _lprect: Any, _lparam: Any) -> int:
+        mi = _WinMonitorInfo(cbSize=ctypes.sizeof(_WinMonitorInfo))
+        if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            left = int(mi.rcMonitor.left)
+            top = int(mi.rcMonitor.top)
+            w = int(mi.rcMonitor.right - mi.rcMonitor.left)
+            h = int(mi.rcMonitor.bottom - mi.rcMonitor.top)
+            if w > 10 and h > 10:
+                idx = len(monitors) + 1
+                is_primary = bool(mi.dwFlags & 0x00000001)
+                mon_id = "primary" if is_primary else f"monitor:{idx}"
+                suffix = " [Primary]" if is_primary else ""
+                monitors.append(
+                    (mon_id, f"Display {idx} ({w}x{h}){suffix}", (left, top, w, h), is_primary)
+                )
+        return 1
+
+    try:
+        user32.EnumDisplayMonitors(None, None, cb_type(_cb), 0)
+    except Exception:
+        return []
+    return monitors
+
+
 def _resolve_win32_capture_rect(
     user32: Any,
     window: WindowInfo,
     *,
     full_screen: bool,
+    target_monitor: str = "auto",
 ) -> tuple[int, int, int, int] | None:
-    """Resolve ``(left, top, width, height)`` for either the full active monitor or foreground window."""
+    """Resolve ``(left, top, width, height)`` for either the full active/selected monitor or window."""
     from ctypes import wintypes
 
     if full_screen:
+        clean_mon = (target_monitor or "auto").strip().lower()
+        if clean_mon not in ("", "auto"):
+            for mon_id, _lbl, rect, is_primary in _enumerate_win32_monitors(user32):
+                if clean_mon == mon_id.lower() or (clean_mon == "primary" and is_primary):
+                    return rect
         hmon = None
         if hasattr(user32, "GetCursorPos") and hasattr(user32, "MonitorFromRect"):
             pt = _WinPoint()
@@ -297,6 +340,7 @@ def _capture_windows_foreground_raw(
     max_width: int = 960,
     full_screen: bool = False,
     include_cursor: bool = False,
+    target_monitor: str = "auto",
     platform: str | None = None,
     user32: Any | None = None,
     gdi32: Any | None = None,
@@ -316,7 +360,9 @@ def _capture_windows_foreground_raw(
         _enable_windows_dpi_awareness(user32)
         _configure_win32_gdi_apis(user32, gdi32)
 
-        rect = _resolve_win32_capture_rect(user32, window, full_screen=full_screen)
+        rect = _resolve_win32_capture_rect(
+            user32, window, full_screen=full_screen, target_monitor=target_monitor
+        )
         if rect is None:
             return None
         src_left, src_top, src_w, src_h = rect
@@ -600,6 +646,22 @@ def _query_hyprland_monitors(
         return []
 
 
+def parse_xrandr_monitor_geometries(output: str) -> dict[str, tuple[int, int, int, int]]:
+    """Parse ``xrandr --listactivemonitors`` into ``{name: (x, y, width, height)}``."""
+    import re
+
+    geoms: dict[str, tuple[int, int, int, int]] = {}
+    geo_re = re.compile(r"^(\d+)(?:/\d+)?x(\d+)(?:/\d+)?\+(\d+)\+(\d+)$")
+    for line in output.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        m = geo_re.match(parts[2])
+        if m:
+            geoms[parts[-1]] = (int(m.group(3)), int(m.group(4)), int(m.group(1)), int(m.group(2)))
+    return geoms
+
+
 def _query_xrandr_monitors(
     which: Callable[[str], str | None],
     run: Callable[..., subprocess.CompletedProcess[str]],
@@ -653,8 +715,84 @@ def list_available_monitors(
                     _add(mon_id, label)
                 break
     elif plat == "win32":
-        _add("primary", "Primary Monitor")
+        added_win = False
+        if sys.platform == "win32":
+            try:
+                user32 = ctypes.WinDLL("user32", use_last_error=False)
+                _enable_windows_dpi_awareness(user32)
+                for mon_id, label, _rect, _is_pri in _enumerate_win32_monitors(user32):
+                    _add(mon_id, label)
+                    added_win = True
+            except Exception:
+                pass
+        if not added_win:
+            _add("primary", "Primary Monitor")
+    elif plat == "darwin":
+        _add("1", "Display 1 (Primary)")
+        _add("2", "Display 2")
     return monitors
+
+
+def _capture_wayland_raw_rgb(
+    grim: str,
+    window: WindowInfo,
+    *,
+    include_cursor: bool,
+    target_monitor: str = "auto",
+    scale: float = 0.60,
+    fast_resize: bool = True,
+    run: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
+) -> Any | None:
+    """Fast Wayland capture via ``grim -t ppm -`` (skipping grim's slow ``-s`` Pixman scaler)."""
+    pil_image = _load_pil_image()
+    if pil_image is None:
+        return None
+    chosen_output = (
+        target_monitor
+        if (target_monitor and target_monitor not in ("auto", "primary"))
+        else window.output_name
+    )
+
+    def _cmd(*, with_output: bool) -> list[str]:
+        cmd = [grim, "-t", "ppm"]
+        if include_cursor:
+            cmd.append("-c")
+        if with_output and chosen_output:
+            cmd.extend(["-o", chosen_output])
+        cmd.append("-")
+        return cmd
+
+    try:
+        res = run(
+            _cmd(with_output=True),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=2.5,
+            check=False,
+        )
+        if (res.returncode != 0 or not res.stdout.startswith(b"P6")) and chosen_output:
+            res = run(
+                _cmd(with_output=False),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=2.5,
+                check=False,
+            )
+        if res.returncode != 0 or not res.stdout.startswith(b"P6"):
+            return None
+        with pil_image.open(io.BytesIO(res.stdout)) as opened:
+            w, h = opened.size
+            if w <= 0 or h <= 0:
+                return None
+            clamped_s = max(0.35, min(1.0, float(scale)))
+            tw = max(320, min(w, int(w * clamped_s)))
+            th = max(180, int(h * tw / w))
+            if tw >= w and th >= h:
+                return opened.convert("RGB")
+            resample = pil_image.Resampling.NEAREST if fast_resize else pil_image.Resampling.BOX
+            return opened.resize((tw, th), resample).convert("RGB")
+    except Exception:
+        return None
 
 
 def _capture_wayland_preview(
@@ -715,6 +853,54 @@ def _capture_wayland_preview(
     return None
 
 
+def _capture_x11_preview(
+    im_import: str,
+    window: WindowInfo,
+    *,
+    full_screen: bool,
+    include_cursor: bool,
+    target_monitor: str,
+    quality: int,
+    which: Callable[[str], str | None],
+    run: Callable[..., subprocess.CompletedProcess[bytes]],
+) -> tuple[bytes, str] | None:
+    target = "root" if (full_screen or not window.wid) else str(window.wid)
+    q_str = str(max(35, min(95, int(quality))))
+    cmd = [im_import, "-window", target]
+    if full_screen and target_monitor and target_monitor not in ("auto", "primary"):
+        xrandr_bin = which("xrandr")
+        if xrandr_bin:
+            try:
+                xr = subprocess.run(
+                    [xrandr_bin, "--listactivemonitors"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=1.0,
+                    check=False,
+                )
+                if xr.returncode == 0:
+                    geo = parse_xrandr_monitor_geometries(xr.stdout).get(target_monitor)
+                    if geo is not None:
+                        gx, gy, gw, gh = geo
+                        cmd.extend(["-crop", f"{gw}x{gh}+{gx}+{gy}"])
+            except Exception:
+                pass
+    cmd.extend(["-resize", "960x", "-quality", q_str, "jpg:-"])
+    try:
+        res = run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=2.5, check=False)
+        if res.returncode == 0 and res.stdout:
+            data = res.stdout
+            if include_cursor and full_screen and run is subprocess.run:
+                pos = _query_x11_normalized_cursor()
+                if pos is not None:
+                    data = _overlay_cursor_on_jpeg(data, pos[0], pos[1])
+            return data, "image/jpeg"
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None
+
+
 def capture_window_preview(
     window: WindowInfo,
     *,
@@ -737,6 +923,7 @@ def capture_window_preview(
             max_width=target_w,
             full_screen=full_screen,
             include_cursor=include_cursor,
+            target_monitor=target_monitor,
             platform=plat,
         )
         return _encode_windows_dib_preview(*raw_win, quality=quality) if raw_win is not None else None
@@ -757,6 +944,10 @@ def capture_window_preview(
             cmd = [screencap, "-x"]
             if include_cursor:
                 cmd.append("-C")
+            if full_screen and target_monitor and target_monitor not in ("auto", "primary"):
+                mon_idx = target_monitor.removeprefix("monitor:")
+                if mon_idx.isdigit():
+                    cmd.extend(["-D", mon_idx])
             cmd.extend(["-t", "jpg", str(tmp_path)])
             res = run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=2.5, check=False)
             if res.returncode == 0 and tmp_path.is_file():
@@ -783,20 +974,16 @@ def capture_window_preview(
             )
 
         if im_import and os.environ.get("DISPLAY"):
-            target = "root" if (full_screen or not window.wid) else str(window.wid)
-            q_str = str(max(35, min(95, int(quality))))
-            cmd = [im_import, "-window", target, "-resize", "960x", "-quality", q_str, "jpg:-"]
-            try:
-                res = run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=2.5, check=False)
-                if res.returncode == 0 and res.stdout:
-                    data = res.stdout
-                    if include_cursor and full_screen and run is subprocess.run:
-                        pos = _query_x11_normalized_cursor()
-                        if pos is not None:
-                            data = _overlay_cursor_on_jpeg(data, pos[0], pos[1])
-                    return data, "image/jpeg"
-            except (OSError, subprocess.SubprocessError):
-                return None
+            return _capture_x11_preview(
+                im_import,
+                window,
+                full_screen=full_screen,
+                include_cursor=include_cursor,
+                target_monitor=target_monitor,
+                quality=quality,
+                which=which,
+                run=run,
+            )
 
     return None
 
@@ -1315,6 +1502,89 @@ class PreviewCache:
         finally:
             self._capture_lock.release()
 
+    def capture_remote_rgb_frame(
+        self,
+        window: WindowInfo,
+        *,
+        quality: int = 64,
+        scale: float = 0.60,
+        fast_resize: bool = True,
+        encode_jpeg_data: bool = True,
+        blocking: bool = False,
+    ) -> PreviewFrame | None:
+        """Fast-path remote capture avoiding double JPEG encode/decode when possible."""
+        if not self.enabled or not self._capture_lock.acquire(blocking=blocking):
+            return None
+        try:
+            with self._lock:
+                mon = self.target_monitor
+            rgb_img: Any = None
+            raw_bytes: bytes = b""
+            ctype = "image/jpeg"
+
+            if (
+                self._custom_capturer is None
+                and sys.platform.startswith("linux")
+                and os.environ.get("WAYLAND_DISPLAY")
+            ):
+                grim, _im, _sc = _resolve_default_capture_bins()
+                if grim:
+                    rgb_img = _capture_wayland_raw_rgb(
+                        grim,
+                        window,
+                        include_cursor=True,
+                        target_monitor=mon,
+                        scale=scale,
+                        fast_resize=fast_resize,
+                    )
+            if rgb_img is not None:
+                if encode_jpeg_data:
+                    buf = io.BytesIO()
+                    rgb_img.save(
+                        buf,
+                        format="JPEG",
+                        quality=max(38, min(90, int(quality))),
+                        subsampling="4:2:0",
+                        optimize=False,
+                    )
+                    raw_bytes = buf.getvalue()
+                with self._lock:
+                    self._version += 1
+                    frame = PreviewFrame(
+                        data=raw_bytes,
+                        content_type=ctype,
+                        captured_at=time.monotonic(),
+                        version=self._version,
+                        rgb_image=rgb_img,
+                    )
+                    if raw_bytes:
+                        self._latest = frame
+                        self._dirty = False
+                return frame
+
+            captured = self._capture(
+                window,
+                full_screen=True,
+                include_cursor=True,
+                quality=quality,
+                scale=scale,
+            )
+            if captured is None:
+                return None
+            with self._lock:
+                self._version += 1
+                frame = PreviewFrame(
+                    data=captured[0],
+                    content_type=captured[1],
+                    captured_at=time.monotonic(),
+                    version=self._version,
+                )
+                self._latest = frame
+                self._dirty = False
+            return frame
+        finally:
+            self._capture_lock.release()
+
     def store_if_changed(
         self,
         window: WindowInfo,
@@ -1471,16 +1741,22 @@ class RemoteTileStreamEncoder:
         from PIL import ImageChops
 
         diff_gray = ImageChops.difference(prev_rgb, cur_rgb).convert("L")
-        if diff_gray.getbbox() is None:
+        bbox = diff_gray.getbbox()
+        if bbox is None:
             return [], 0
+        bx0, by0, bx1, by1 = bbox
         cols, rows = self._cols, self._rows
+        r_start = max(0, (by0 * rows) // height)
+        r_end = min(rows, ((by1 * rows) + height - 1) // height)
+        c_start = max(0, (bx0 * cols) // width)
+        c_end = min(cols, ((bx1 * cols) + width - 1) // width)
         dirty = [[False] * cols for _ in range(rows)]
         dirty_count = 0
         thresh = self._pixel_threshold
-        for r in range(rows):
+        for r in range(r_start, r_end):
             y0 = (r * height) // rows
             y1 = ((r + 1) * height) // rows
-            for c in range(cols):
+            for c in range(c_start, c_end):
                 x0 = (c * width) // cols
                 x1 = ((c + 1) * width) // cols
                 extrema: Any = diff_gray.crop((x0, y0, x1, y1)).getextrema()
@@ -1496,35 +1772,41 @@ class RemoteTileStreamEncoder:
         *,
         tile_quality: int = 64,
         force_keyframe: bool = False,
+        include_keyframe: bool = True,
     ) -> tuple[bytes | None, bytes] | None:
         """Return ``(delta_or_none, keyframe_packet)`` or ``None`` when Pillow is unavailable."""
         pil_image = _load_pil_image()
         if pil_image is None:
             return None
-        try:
-            with pil_image.open(io.BytesIO(frame.data)) as opened:
-                cur_rgb = opened.convert("RGB")
-        except Exception:
-            return None
+        if frame.rgb_image is not None:
+            cur_rgb = frame.rgb_image
+        else:
+            try:
+                with pil_image.open(io.BytesIO(frame.data)) as opened:
+                    cur_rgb = opened.convert("RGB")
+            except Exception:
+                return None
 
         width, height = cur_rgb.size
         if width <= 0 or height <= 0:
             return None
 
-        q = max(45, min(90, int(tile_quality)))
-        if frame.content_type == "image/jpeg":
-            full_jpeg = frame.data
-        else:
-            buf = io.BytesIO()
-            cur_rgb.save(buf, format="JPEG", quality=q, subsampling="4:2:0", optimize=False)
-            full_jpeg = buf.getvalue()
-        keyframe_pkt = encode_psf2_packet(
-            frame.version,
-            width,
-            height,
-            [(0, 0, width, height, full_jpeg)],
-            keyframe=True,
-        )
+        q = max(40, min(90, int(tile_quality)))
+
+        def _make_keyframe() -> bytes:
+            if frame.content_type == "image/jpeg" and frame.data:
+                full_jpeg = frame.data
+            else:
+                buf = io.BytesIO()
+                cur_rgb.save(buf, format="JPEG", quality=q, subsampling="4:2:0", optimize=False)
+                full_jpeg = buf.getvalue()
+            return encode_psf2_packet(
+                frame.version,
+                width,
+                height,
+                [(0, 0, width, height, full_jpeg)],
+                keyframe=True,
+            )
 
         with self._lock:
             prev_rgb = self._prev_rgb
@@ -1533,13 +1815,15 @@ class RemoteTileStreamEncoder:
             self._prev_size = (width, height)
 
         if force_keyframe or prev_rgb is None or prev_size != (width, height):
-            return keyframe_pkt, keyframe_pkt
+            kf_pkt = _make_keyframe()
+            return kf_pkt, kf_pkt
 
         dirty, dirty_count = self._find_dirty_grid(prev_rgb, cur_rgb, width, height)
         if dirty_count == 0:
             return None, b""
         if (dirty_count / (self._cols * self._rows)) >= self._keyframe_ratio:
-            return keyframe_pkt, keyframe_pkt
+            kf_pkt = _make_keyframe()
+            return kf_pkt, kf_pkt
 
         merged = _merge_dirty_tile_grid(dirty, self._cols, self._rows, width, height)
         rect_payloads: list[tuple[int, int, int, int, bytes]] = []
@@ -1551,6 +1835,9 @@ class RemoteTileStreamEncoder:
             rect_payloads.append((rx, ry, rw, rh, rbuf.getvalue()))
 
         delta_pkt = encode_psf2_packet(frame.version, width, height, rect_payloads, keyframe=False)
-        if len(delta_pkt) >= int(len(keyframe_pkt) * 0.92):
-            return keyframe_pkt, keyframe_pkt
-        return delta_pkt, keyframe_pkt
+        if not include_keyframe:
+            return delta_pkt, b""
+        kf_pkt = _make_keyframe()
+        if len(delta_pkt) >= int(len(kf_pkt) * 0.92):
+            return kf_pkt, kf_pkt
+        return delta_pkt, kf_pkt

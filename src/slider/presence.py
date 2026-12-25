@@ -87,6 +87,10 @@ class _WsPreviewSender:
             ).start()
         return True
 
+    def needs_keyframe(self) -> bool:
+        with self._cond:
+            return self._needs_keyframe
+
     def stats(self) -> tuple[int, int, int]:
         with self._cond:
             return len(self._queue), self._sent, self._dropped
@@ -140,6 +144,9 @@ class _InlinePreviewTarget:
             self._needs_keyframe = True
             self._dropped += 1
         return ok
+
+    def needs_keyframe(self) -> bool:
+        return self._needs_keyframe
 
     def stats(self) -> tuple[int, int, int]:
         return 0, self._sent, self._dropped
@@ -322,6 +329,25 @@ class PresenceHub:
     def has_ws_clients(self) -> bool:
         with self._ws_lock:
             return bool(self._ws_sockets)
+
+    def needs_any_ws_keyframe(self) -> bool:
+        """Return True when at least one connected WS preview client still needs a keyframe."""
+        with self._ws_lock:
+            senders = list(self._ws_frame_senders.values())
+        return any(s.needs_keyframe() for s in senders)
+
+    def ws_queue_pressure(self) -> tuple[int, int]:
+        """Return ``(max_queue_depth, total_dropped_frames)`` across active WS preview senders."""
+        with self._ws_lock:
+            senders = list(self._ws_frame_senders.values())
+        max_q = 0
+        total_drop = 0
+        for s in senders:
+            q_len, _sent, dropped = s.stats()
+            if q_len > max_q:
+                max_q = q_len
+            total_drop += dropped
+        return max_q, total_drop
 
     def unregister_ws(self, sock: socket.socket) -> None:
         now = time.monotonic()

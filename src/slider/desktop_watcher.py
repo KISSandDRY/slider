@@ -197,41 +197,44 @@ class DesktopWatcher:
         *,
         quality: int,
         scale: float,
+        fast_resize: bool = True,
         force_keyframe: bool = False,
     ) -> None:
         if self._preview_cache is None or not self._preview_cache.enabled:
             return
-        with self._watcher_lock:
-            prev_grid = self._last_watcher_grid
-        frame, changed, new_grid = self._preview_cache.store_if_changed(
+        need_kf = force_keyframe or self._presence.needs_any_ws_keyframe()
+        now_push = time.monotonic()
+        wants_sse_push = (now_push - self._last_sse_stream_push) >= 0.25
+        frame = self._preview_cache.capture_remote_rgb_frame(
             win,
-            prev_grid=prev_grid,
-            full_screen=True,
-            include_cursor=True,
-            skip_visual_dedup=True,
-            blocking=False,
             quality=quality,
             scale=scale,
+            fast_resize=fast_resize,
+            encode_jpeg_data=need_kf or wants_sse_push or not self._presence.has_ws_clients(),
+            blocking=False,
         )
-        if new_grid is not None:
-            with self._watcher_lock:
-                self._last_watcher_grid = new_grid
-        if not changed or frame is None:
+        if frame is None:
             return
 
         encoded = self._tile_encoder.encode_frame(
-            frame, tile_quality=quality, force_keyframe=force_keyframe
+            frame,
+            tile_quality=quality,
+            force_keyframe=force_keyframe,
+            include_keyframe=need_kf,
         )
         if encoded is not None:
             delta_pkt, kf_pkt = encoded
             if delta_pkt is None:
                 return
-            self._presence.broadcast_ws_preview(frame, delta_packet=delta_pkt, keyframe_packet=kf_pkt)
-        else:
+            self._presence.broadcast_ws_preview(
+                frame,
+                delta_packet=delta_pkt,
+                keyframe_packet=kf_pkt or None,
+            )
+        elif frame.data:
             self._presence.broadcast_ws_preview(frame)
 
-        now_push = time.monotonic()
-        if (now_push - self._last_sse_stream_push) >= 0.25:
+        if wants_sse_push and frame.data:
             self._last_sse_stream_push = now_push
             self._event_bus.publish("preview", {"preview_version": frame.version})
 
@@ -253,13 +256,18 @@ class DesktopWatcher:
                 now = time.monotonic()
                 since_pointer = now - self._last_pointer_activity
                 active_motion = since_pointer < POINTER_BOOST_WINDOW_S
+                max_q, _dropped = self._presence.ws_queue_pressure()
+                congested = max_q >= 2
 
                 if active_motion:
                     needs_refine = True
                     t0 = time.monotonic()
                     win = self._window_inspector.get_active_window()
-                    self._push_remote_frame(win, quality=62, scale=0.55)
-                    sleep_s = max(0.025, POINTER_STREAM_INTERVAL_S - (time.monotonic() - t0))
+                    q = 48 if congested else 62
+                    sc = 0.45 if congested else 0.58
+                    interval = 0.08 if congested else POINTER_STREAM_INTERVAL_S
+                    self._push_remote_frame(win, quality=q, scale=sc, fast_resize=True)
+                    sleep_s = max(0.016, interval - (time.monotonic() - t0))
                     if self._stop_event.wait(sleep_s):
                         return
                     continue
@@ -267,14 +275,21 @@ class DesktopWatcher:
                 if needs_refine and since_pointer >= POINTER_REFINE_DELAY_S:
                     needs_refine = False
                     win = self._window_inspector.get_active_window()
-                    self._push_remote_frame(win, quality=82, scale=0.65, force_keyframe=True)
+                    self._push_remote_frame(
+                        win, quality=80, scale=0.68, fast_resize=False, force_keyframe=True
+                    )
                     continue
 
                 # Idle background delta stream while WS clients watch remote desktop
                 if self._presence.has_ws_clients():
                     t0 = time.monotonic()
                     win = self._window_inspector.get_active_window()
-                    self._push_remote_frame(win, quality=76, scale=0.65)
+                    self._push_remote_frame(
+                        win,
+                        quality=64 if congested else 76,
+                        scale=0.55 if congested else 0.65,
+                        fast_resize=congested,
+                    )
                     wait_s = max(0.05, POINTER_IDLE_STREAM_INTERVAL_S - (time.monotonic() - t0))
                     if self._pointer_activity_event.wait(timeout=wait_s):
                         self._pointer_activity_event.clear()
@@ -378,7 +393,7 @@ class DesktopWatcher:
             self._preview_cache is not None
             and self._preview_cache.enabled
             and (
-                snap.pointer_mode
+                (snap.pointer_mode and not self._presence.has_ws_clients())
                 or (
                     snap.presentation_hud
                     and now_presenting

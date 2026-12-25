@@ -192,6 +192,16 @@ class LinuxOverlayProcess:
         except (OSError, ValueError):
             pass
 
+    def set_target_monitor(self, monitor_id: str) -> None:
+        """Move the overlay window to *monitor_id* (connector name or 1-based index)."""
+        proc = self._proc
+        if self._stopped or proc is None or proc.poll() is not None or proc.stdin is None:
+            return
+        payload = json.dumps({"cmd": "monitor", "monitor": monitor_id or "auto"}, separators=(",", ":"))
+        with self._write_lock, contextlib.suppress(OSError, ValueError):
+            proc.stdin.write(payload + "\n")
+            proc.stdin.flush()
+
     def push_laser(self, laser: dict[str, Any]) -> None:
         """Send a lightweight laser-only update over stdin without re-serializing strokes."""
         proc = self._proc
@@ -387,6 +397,48 @@ def _configure_overlay_window(
     return mode
 
 
+def _resolve_gdk_monitor(gdk: Any, monitor_id: str) -> Any | None:  # pragma: no cover - GUI runtime
+    display = gdk.Display.get_default()
+    if display is None:
+        return None
+    n = int(display.get_n_monitors())
+    if n <= 0:
+        return None
+    clean = (monitor_id or "auto").strip().lower()
+    if clean in ("", "auto", "primary"):
+        return display.get_primary_monitor() or display.get_monitor(0)
+    idx_str = clean.removeprefix("monitor:")
+    if idx_str.isdigit():
+        idx = max(0, min(n - 1, int(idx_str) - 1))
+        return display.get_monitor(idx)
+    for i in range(n):
+        mon = display.get_monitor(i)
+        connector = ""
+        if hasattr(mon, "get_connector"):
+            connector = str(mon.get_connector() or "").lower()
+        model = str(mon.get_model() or "").lower() if hasattr(mon, "get_model") else ""
+        if clean in (connector, model) or (connector and clean in connector):
+            return mon
+    return display.get_primary_monitor() or display.get_monitor(0)
+
+
+def _apply_overlay_monitor(
+    win: Any, gdk: Any, layer_shell: Any | None, mode: str, monitor_id: str
+) -> None:  # pragma: no cover - GUI runtime
+    mon = _resolve_gdk_monitor(gdk, monitor_id)
+    if mon is None:
+        return
+    if mode == "wayland" and layer_shell is not None:
+        with contextlib.suppress(Exception):
+            layer_shell.set_monitor(win, mon)
+        return
+    # GDK logical geometry automatically respects fractional/integer display scale factors.
+    geo = mon.get_geometry()
+    win.move(geo.x, geo.y)
+    win.set_default_size(geo.width, geo.height)
+    win.resize(geo.width, geo.height)
+
+
 def _apply_overlay_command(state: dict[str, Any], line: str) -> tuple[bool, bool]:
     """Apply one JSON stdin line to *state*; return ``(should_quit, should_redraw)``."""
     if not line.strip():
@@ -398,6 +450,10 @@ def _apply_overlay_command(state: dict[str, Any], line: str) -> tuple[bool, bool
     cmd = msg.get("cmd")
     if cmd == "quit":
         return True, False
+    if cmd == "monitor":
+        state["monitor"] = str(msg.get("monitor") or "auto")
+        state["monitor_dirty"] = True
+        return False, True
     if cmd == "state":
         state["strokes"] = msg.get("strokes", [])
     elif cmd != "laser":
@@ -464,6 +520,8 @@ def _run_overlay_process(argv: list[str]) -> int:  # pragma: no cover - runs und
                 gtk.main_quit()
                 return False
             redraw = redraw or did_redraw
+        if state.pop("monitor_dirty", False):
+            _apply_overlay_monitor(win, gdk, layer_shell, mode, str(state.get("monitor") or "auto"))
         if redraw:
             drawing.queue_draw()
         return True

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import contextlib
 from dataclasses import dataclass
 import logging
 import os
@@ -148,7 +149,21 @@ class ScreenOverlayController:
         self._last_snapshot_strokes: list[dict[str, Any]] = []
         self._pending_snapshot: dict[str, Any] | None = None
         self._pending_laser: tuple[dict[str, Any], int] | None = None
+        self._target_monitor: str = "auto"
         self._worker: threading.Thread | None = None
+
+    def set_target_monitor(self, monitor_id: str) -> str:
+        """Select the host display monitor targeted by the click-through overlay."""
+        clean = (monitor_id or "auto").strip()[:64] or "auto"
+        with self._lock:
+            self._target_monitor = clean
+            backend = self._backend
+        if backend is not None:
+            setter = getattr(backend, "set_target_monitor", None)
+            if callable(setter):
+                with contextlib.suppress(Exception):
+                    setter(clean)
+        return clean
 
     def _ensure_cap_checked(self) -> None:
         with self._lock:
@@ -198,6 +213,7 @@ class ScreenOverlayController:
                 "failed": self._failed,
                 "fallback_reason": self._fallback_reason,
                 "panic_hotkey": panic_hint,
+                "target_monitor": self._target_monitor,
             }
 
     @staticmethod
@@ -291,8 +307,14 @@ class ScreenOverlayController:
                 return None
             self._backend = backend
             self._backend_name = getattr(backend, "backend_mode", name)
+            target_mon = self._target_monitor
             logger.info("Desktop annotation overlay active (%s)", self._backend_name)
-            return backend
+        if target_mon and target_mon != "auto":
+            setter = getattr(backend, "set_target_monitor", None)
+            if callable(setter):
+                with contextlib.suppress(Exception):
+                    setter(target_mon)
+        return backend
 
     def _run_worker(self) -> None:
         last_push = 0.0
