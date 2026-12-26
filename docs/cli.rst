@@ -8,12 +8,14 @@ Common Commands
 
    slider --mode presentation --tls --require-pin
    slider --mode remote --no-ip-lock --join-policy viewer
+   slider --mdns --mdns-name lecture-hall
+   slider --webhook http://127.0.0.1:8123/api/webhook/slider --webhook-secret my-hmac-key
    slider -c workshop.toml --monitor DP-1
    slider --doctor --json
    slider debug-bundle -o slider-debug.zip
    slider config lint workshop.toml
    slider config migrate workshop.toml
-   slider completion bash
+   slider completions bash
    slider purge-traces
 
 Dependencies & Optional Extras

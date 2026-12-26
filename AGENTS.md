@@ -43,6 +43,7 @@ src/slider/
 ├── qt_gui/                     # Modular Qt 6 Cockpit (theme/QSS, qtawesome icons, 60fps animations, pyqtgraph charts, bridge, models, pages, VS Code palette, Standby Start/Stop, Auto-Apply, updater, tray)
 ├── join_security.py            # Join PIN + per-IP backoff, token rotation grace window & 1-use QR invites
 ├── launch_mode.py              # Smart terminal vs desktop-launcher detection for CLI vs Qt GUI startup
+├── local_api.py                # Strict HMAC-SHA256 loopback Local REST automation API (/api/v1/local/*)
 ├── log_buffer.py               # Rotating disk-spooled (or memory-only ephemeral) paged log buffer
 ├── mac_oui.py                  # Offline IEEE MAC OUI vendor lookup & randomized-MAC detection
 ├── mdns.py                     # Built-in dual-stack IPv4/IPv6 + Avahi RFC 6762 mDNS responder w/ conflict rename
@@ -77,6 +78,7 @@ src/slider/
 ├── tui_source.py               # TuiDataSource protocol & direct ServerState adapter
 ├── tui_views.py                # Info/QR, Logs, Clients, footer & confirmation dialog renderers
 ├── updates.py                  # Opt-in HTTPS GitHub Releases version checker & preference helper
+├── webhooks.py                 # Non-blocking HMAC-SHA256 outgoing webhook dispatcher & signature helpers
 ├── window_info.py              # Cross-platform active window title/app/slide inspector
 ├── ws.py                       # Pure-Python RFC 6455 WebSocket framing codec
 ├── ws_handler.py               # WebSocket upgrade handshake, Origin check, trace & frame dispatch

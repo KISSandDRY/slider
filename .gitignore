@@ -20,6 +20,7 @@ htmlcov/
 .mypy_cache/
 .ruff_cache/
 dist-bin/
+docs/_build/
 release-notes.md
 
 # OS / IDE

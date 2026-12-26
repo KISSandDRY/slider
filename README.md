@@ -31,7 +31,10 @@ A lightweight, secure, cross-platform Wi-Fi remote control that turns your phone
 - **Security & Privacy:**
   - Random per-session URL token verified with constant-time comparison (`secrets.compare_digest`), automatic first-device IP lock (optional `--no-ip-lock`), Origin-checked WebSockets, optional `--tls` HTTPS/WSS, and session-scoped firewall rules — see [SECURITY.md](SECURITY.md) for the full LAN threat model.
 - **PySide6 (Qt 6) Host Desktop Cockpit (`--gui`, `pip install "slider[gui]"`):**
-  - Launches directly into the **Home & QR Cockpit** with role-specific QR codes (`Remote`, `Admin`, `Co-Presenter`, `Moderator`, `Viewer`, `1-Use QR`), live system health tiles, Quick Start guide, one-click **Attach to Running Daemon (`-d`)**, live **Configuration Studio** covering every CLI flag, **Room & Stage** monitor, virtualized **Clients & Trust Workbench**, **Q&A / Rehearsal / Scoped Reports**, real-time **`pyqtgraph` + `numpy`** telemetry charts (RTT/EWMA jitter, PSF2 encode latency histogram, preview FPS & backpressure), **Dev Workbench** (`--doctor --json`, `--trace-events`, CLI subcommand runner, shell completions), **`Ctrl+K` Command Palette**, **Dark Slate / Light / High Contrast** themes with 60fps animations + **Reduce Animations** toggle, native Qt system tray, and opt-in **GitHub Releases Updater** with SHA-256 verification.
+  - Launches directly into the **Home Cockpit** with horizontal role-specific QR codes (`Remote`, `Admin`, `Co-Presenter`, `Moderator`, `Viewer`, `1-Use QR`), TLS status chip with direct **Enable TLS**, live mode/access/policy/monitor controls, deduplicated KPI tiles, and one-click **Attach to Running Server**.
+  - Includes **Stage** (read-only **Live Preview & Slide Ink Review** with composited pen/highlighter strokes + **Rehearsal Pacing & Activity Summary**, Live Q&A, Analytics, Moderation, and Scoped Reports), modern **Clients** cards with multi-tag & fuzzy search + Inspector drawer, single-page auto-saving **Settings**, Dev-gated **Dev Workbench** (`pyqtgraph` + `numpy` live telemetry charts, unified **Logs** with `Trace SSE / WS`, auto-refreshing 8-card **Host Diagnostics**, redacted **Live Session State** & Raw JSON drawer), **`Ctrl+K` Command Palette**, **Dark Slate / Light / High Contrast** themes with smooth 60fps animations & animated floating dropdowns, native Qt system tray, and opt-in **GitHub Releases Updater** with SHA-256 verification.
+- **Signed Local REST, Webhook & Plugin API (`/api/v1/local/*`, `--webhook`, `--webhook-secret`):**
+  - Loopback-only (`127.0.0.1` / `::1`) strict HMAC-SHA256 authenticated automation endpoints (`status`, `action`, `webhooks`) plus a non-blocking signed outgoing webhook dispatcher (`on_slide_change`, `on_qa_approved`, `on_black_screen`, `on_mode_change`, `on_client_join`, `on_client_leave`, `on_rehearsal_overtime`) for Stream Deck, Home Assistant, OBS, and local scripts — see [docs/protocol.rst](docs/protocol.rst).
 - **Optional Desktop Tray & QR Control Window (`--tray`):**
   - Launch with `--tray` (and optional `pip install "slider[tray]"`) to display a cross-platform `pystray` system-tray icon (`Show QR Code`, `Open Admin Console`, `Open Remote UI`, `Copy Remote URL`, `Quit`) and a clickable Tkinter QR popup window on Linux and Windows — while keeping terminal logs, interactive TTY commands (`qr`, `status`, `quit`), and `Ctrl+C` active.
 - **Zero-Dependency mDNS (`slider.local`) Discovery:**
@@ -62,7 +65,7 @@ python scripts/build_exe.py
 
 ### 2. Running with Python 3.11+ (`pip` & `pyproject.toml`)
 
-This project uses modern `pyproject.toml` packaging (PEP 621 + PEP 735 `[dependency-groups]`). Core runtime `dependencies = []` stays empty so `python main.py` runs out of the box with zero mandatory third-party packages.
+This project uses modern `pyproject.toml` packaging (PEP 621 + PEP 735 `[dependency-groups]`). Core CLI runtime stays lightweight (zero mandatory third-party packages on Linux/macOS; Windows includes `cryptography` and `pillow` so `--tls` and fast previews work out of the box), with optional feature extras for GUI, tray, TLS, and previews.
 
 ```bash
 # Direct checkout run (zero extra installs)
@@ -339,6 +342,9 @@ slider/
 │   ├── desktop_watcher.py      # Zero-idle desktop watcher, adaptive pointer stream & slide sync
 │   ├── events.py               # Thread-safe EventBus pub/sub with idle wakeup signaling
 │   ├── firewall.py             # Cross-distro Linux, Windows & macOS firewall advisor
+│   ├── gui_qt.py               # Lazy public facade for optional PySide6 (Qt 6) Desktop Cockpit
+│   ├── qt_gui/                 # Modular Qt 6 Cockpit (cards, charts, animated dropdowns, Dev Workbench)
+│   ├── local_api.py            # Strict HMAC-SHA256 loopback Local REST automation API (/api/v1/local/*)
 │   ├── log_buffer.py           # Rotating disk-spooled paged log buffer with token redaction
 │   ├── mdns.py                 # Zero-dep dual-stack IPv4/IPv6 + Avahi mDNS (slider.local) responder
 │   ├── network.py              # Offline-safe LAN IP & QR helpers
@@ -365,11 +371,13 @@ slider/
 │   ├── tui_logs.py             # Bidirectional paged log window state for TUI Logs
 │   ├── tui_source.py           # TuiDataSource protocol & ServerState adapter
 │   ├── tui_views.py            # TUI Info/QR, Logs, Clients & confirmation dialog renderers
+│   ├── webhooks.py             # Non-blocking HMAC-SHA256 outgoing webhook dispatcher & signer
 │   ├── window_info.py          # Cross-platform active window title/icon inspector
 │   ├── ws.py                   # Pure-Python RFC 6455 WebSocket framing helper
 │   ├── ws_handler.py           # WebSocket upgrade handshake, Origin check & message dispatch
 │   ├── backends/               # Windows SendInput, macOS CGEvent, Linux ydotool/xdotool/wtype, Mock
 │   └── web/                    # Modular CSS (tokens/style/presenter/admin) & ES modules + favicon
+├── docs/                       # Sphinx codebase documentation (architecture, config, CLI, protocol)
 └── tests/                      # Automated Python unittest & Node (--test) frontend tests
 ```
 

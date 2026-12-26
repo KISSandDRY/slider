@@ -30,8 +30,10 @@ Annotated ``remote.toml`` Example
    # tls_cert = "/path/cert.pem"
    # tls_key = "/path/key.pem"
    trusted_proxies = []           # Reverse-proxy IPs allowed to send X-Forwarded-*
-   enable_mdns = true
+   enable_mdns = false            # Opt-in RFC 6762 (.local) LAN discovery
    mdns_name = "slider"
+   webhooks = []                  # Outgoing HTTP/HTTPS webhook targets for Stream Deck / OBS / HA
+   # webhook_secret = "change-me" # Shared HMAC-SHA256 secret for /api/v1/local/* & webhooks
 
    # Mode, Presentation & Display
    mode = "presentation"          # presentation | remote | media | navigation | simple

@@ -10,7 +10,8 @@ Presentation Surfaces
 
 * **CLI** (``slider.cli``, ``slider.cli_args``, ``slider.cli_doctor``, ``slider.ctl``) — server lifecycle, diagnostics, daemon control, config linting/migration.
 * **Interactive TUI** (``slider.tui``, ``slider.tui_views``, ``slider.tui_source``) — live terminal console for QR/URL, logs, and clients.
-* **PySide6 Desktop GUI** (``slider.gui_qt``) — optional Qt 6 desktop control app and native Qt tray (auto-launched when started outside a terminal unless ``--no-gui``).
+* **PySide6 Desktop GUI** (``slider.gui_qt``, ``slider.qt_gui``) — optional Qt 6 desktop cockpit and native Qt tray (auto-launched when started outside a terminal unless ``--no-gui``).
+* **Local Automation & Webhooks** (``slider.local_api``, ``slider.webhooks``) — strict HMAC-SHA256 loopback REST endpoints (``/api/v1/local/*``) and non-blocking signed outgoing webhooks.
 * **Web UI** (``src/slider/web/``) — responsive ES module frontend consuming REST, SSE, and WebSocket APIs.
 
 Core Backend Modules
@@ -38,4 +39,8 @@ Core Backend Modules
 
 .. automodule:: slider.tls
    :members: TlsConfig, prepare_tls_config, has_cryptography_backend, format_windows_trust_instructions
+   :no-index:
+
+.. automodule:: slider.webhooks
+   :members: WEBHOOK_EVENTS, WebhookSubscription, WebhookDispatcher, sign_payload, sign_http_request, verify_http_signature, verify_webhook_signature
    :no-index:

@@ -104,10 +104,10 @@ Guidelines:
 `pyproject.toml` (`[project].version`) is the single source of truth for `slider.__version__` and CLI output (`--version`, `--doctor`, Admin Console). To publish a synchronized release:
 
 1. Update `[project].version` in `pyproject.toml` and add a matching `## [<version>]` section in `CHANGELOG.md`.
-2. Run all quality checks (`make ci` or `ruff`, `mypy`, `lint_js.mjs`, `node --test`, `unittest`, `--doctor`) and commit cleanly (e.g. `chore(release): prepare v1.3.1`).
+2. Run all quality checks (`make ci` or `ruff`, `mypy`, `lint_js.mjs`, `node --test`, `unittest`, `--doctor`) and commit cleanly (e.g. `chore(release): prepare v2.0.0`).
 3. Create an annotated Git tag matching the exact version and push both `main` and the tag:
    ```bash
-   git tag -a v1.3.1 -m "Release v1.3.1"
-   git push origin main v1.3.1
+   git tag -a v2.0.0 -m "Release v2.0.0"
+   git push origin main v2.0.0
    ```
    Pushing `v*` triggers `.github/workflows/release.yml`, which verifies `tag == v<pyproject.toml version> == slider.__version__`, runs CI tests, builds the wheel, source tarball, and standalone Linux/Windows PyInstaller executables, validates metadata with `twine check`, smoke-tests the installed wheel and binaries outside the repo, and publishes the GitHub Release with SHA-256 checksums.
