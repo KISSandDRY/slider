@@ -105,7 +105,7 @@ def is_newer_version(latest: str, current: str) -> bool:
     try:
         from packaging.version import InvalidVersion, Version
 
-        return Version(latest.strip().lstrip("vV")) > Version(current.strip().lstrip("vV"))
+        return bool(Version(latest.strip().lstrip("vV")) > Version(current.strip().lstrip("vV")))
     except ImportError:
         pass
     except InvalidVersion:
@@ -145,7 +145,7 @@ def _http_get_bytes(url: str, *, timeout: float, accept: str, user_agent: str, m
                 and urlsplit(str(resp.url)).netloc.lower() != "api.github.com"
             ):
                 raise ValueError(f"Refusing redirect to untrusted host: {resp.url}")
-            return resp.content[:max_bytes]
+            return bytes(resp.content[:max_bytes])
     except ImportError:
         req = Request(url, headers=headers)
         with urlopen(req, timeout=timeout) as resp:

@@ -141,6 +141,30 @@ def get_icon(name: str, *, color: str = "#f3f5f8") -> Any:
     return icon_obj
 
 
+def _qt_core_or_shim() -> Any:
+    """Return ``PySide6.QtCore`` when installed, or a minimal shim for mocked QtGui tests."""
+    try:
+        from PySide6 import QtCore
+
+        return QtCore
+    except ImportError:
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            QRectF=lambda x, y, w, h: (x, y, w, h),
+            QPointF=lambda x, y: (x, y),
+            Qt=SimpleNamespace(
+                PenStyle=SimpleNamespace(NoPen=0),
+                GlobalColor=SimpleNamespace(transparent=0),
+                PenCapStyle=SimpleNamespace(RoundCap=0),
+                PenJoinStyle=SimpleNamespace(RoundJoin=0),
+                AspectRatioMode=SimpleNamespace(KeepAspectRatio=1),
+                TransformationMode=SimpleNamespace(FastTransformation=0),
+                AlignmentFlag=SimpleNamespace(AlignCenter=0),
+            ),
+        )
+
+
 def render_qr_matrix_to_pixmap(
     url_or_matrix: str | list[list[bool]],
     qt_gui: Any | None = None,
@@ -149,7 +173,7 @@ def render_qr_matrix_to_pixmap(
     border: int = 2,
 ) -> Any:
     """Render a URL or pre-encoded QR matrix into a crisp high-DPI ``QPixmap``."""
-    from PySide6 import QtCore
+    qt_core = _qt_core_or_shim()
 
     if qt_gui is None:
         from PySide6 import QtGui as qt_gui_mod
@@ -182,7 +206,7 @@ def render_qr_matrix_to_pixmap(
     image = qt_gui_mod.QImage(img_px, img_px, qt_gui_mod.QImage.Format.Format_RGB32)
     image.fill(qt_gui_mod.QColor("#ffffff"))
     painter = qt_gui_mod.QPainter(image)
-    painter.setPen(QtCore.Qt.PenStyle.NoPen)
+    painter.setPen(qt_core.Qt.PenStyle.NoPen)
     painter.setBrush(qt_gui_mod.QColor("#0f172a"))
     for row_idx, row in enumerate(matrix):
         y = (row_idx + border) * scale
@@ -196,8 +220,8 @@ def render_qr_matrix_to_pixmap(
         pixmap = pixmap.scaled(
             size_px,
             size_px,
-            QtCore.Qt.AspectRatioMode.KeepAspectRatio,
-            QtCore.Qt.TransformationMode.FastTransformation,
+            qt_core.Qt.AspectRatioMode.KeepAspectRatio,
+            qt_core.Qt.TransformationMode.FastTransformation,
         )
     return pixmap
 
@@ -210,7 +234,7 @@ def build_qt_tray_icon(
     is_online: bool = True,
 ) -> Any:
     """Build a crisp split-panel Slider Qt tray/window ``QIcon`` with optional client count badge."""
-    from PySide6 import QtCore
+    qt_core = _qt_core_or_shim()
 
     if isinstance(size_or_qt_gui, int):
         size = size_px if size_px is not None else size_or_qt_gui
@@ -220,24 +244,24 @@ def build_qt_tray_icon(
         size = size_px if size_px is not None else 64
 
     pixmap = qt_gui_mod.QPixmap(size, size)
-    pixmap.fill(QtCore.Qt.GlobalColor.transparent)
+    pixmap.fill(qt_core.Qt.GlobalColor.transparent)
     painter = qt_gui_mod.QPainter(pixmap)
     painter.setRenderHint(qt_gui_mod.QPainter.RenderHint.Antialiasing)
 
     pad = max(2, size // 16)
-    rect = QtCore.QRectF(pad, pad, size - 2 * pad, size - 2 * pad)
+    rect = qt_core.QRectF(pad, pad, size - 2 * pad, size - 2 * pad)
     radius = size * 0.22
     path = qt_gui_mod.QPainterPath()
     path.addRoundedRect(rect, radius, radius)
     painter.setClipPath(path)
 
     half_w = size / 2.0
-    painter.fillRect(QtCore.QRectF(0, 0, half_w, size), qt_gui_mod.QColor("#1d4ed8"))
-    painter.fillRect(QtCore.QRectF(half_w, 0, half_w, size), qt_gui_mod.QColor("#15803d"))
+    painter.fillRect(qt_core.QRectF(0, 0, half_w, size), qt_gui_mod.QColor("#1d4ed8"))
+    painter.fillRect(qt_core.QRectF(half_w, 0, half_w, size), qt_gui_mod.QColor("#15803d"))
 
     pen = qt_gui_mod.QPen(qt_gui_mod.QColor("#ffffff"), max(2.2, size * 0.085))
-    pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
-    pen.setJoinStyle(QtCore.Qt.PenJoinStyle.RoundJoin)
+    pen.setCapStyle(qt_core.Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(qt_core.Qt.PenJoinStyle.RoundJoin)
     painter.setPen(pen)
 
     cy = size * 0.5
@@ -245,18 +269,18 @@ def build_qt_tray_icon(
     painter.drawPolyline(
         qt_gui_mod.QPolygonF(
             [
-                QtCore.QPointF(size * 0.34, cy - off),
-                QtCore.QPointF(size * 0.20, cy),
-                QtCore.QPointF(size * 0.34, cy + off),
+                qt_core.QPointF(size * 0.34, cy - off),
+                qt_core.QPointF(size * 0.20, cy),
+                qt_core.QPointF(size * 0.34, cy + off),
             ]
         )
     )
     painter.drawPolyline(
         qt_gui_mod.QPolygonF(
             [
-                QtCore.QPointF(size * 0.66, cy - off),
-                QtCore.QPointF(size * 0.80, cy),
-                QtCore.QPointF(size * 0.66, cy + off),
+                qt_core.QPointF(size * 0.66, cy - off),
+                qt_core.QPointF(size * 0.80, cy),
+                qt_core.QPointF(size * 0.66, cy + off),
             ]
         )
     )
@@ -270,7 +294,7 @@ def build_qt_tray_icon(
         badge_color = qt_gui_mod.QColor("#22c55e" if is_online else "#ef4444")
         painter.setPen(qt_gui_mod.QPen(qt_gui_mod.QColor("#0f1115"), max(1.5, size * 0.04)))
         painter.setBrush(badge_color)
-        painter.drawEllipse(QtCore.QPointF(bx, by), badge_r, badge_r)
+        painter.drawEllipse(qt_core.QPointF(bx, by), badge_r, badge_r)
         if client_count > 0:
             font = qt_gui_mod.QFont("Sans", max(7, int(size * 0.21)))
             font.setBold(True)
@@ -278,8 +302,8 @@ def build_qt_tray_icon(
             painter.setPen(qt_gui_mod.QColor("#ffffff"))
             label = str(min(99, client_count))
             painter.drawText(
-                QtCore.QRectF(bx - badge_r, by - badge_r, badge_r * 2, badge_r * 2),
-                QtCore.Qt.AlignmentFlag.AlignCenter,
+                qt_core.QRectF(bx - badge_r, by - badge_r, badge_r * 2, badge_r * 2),
+                qt_core.Qt.AlignmentFlag.AlignCenter,
                 label,
             )
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import io
 from pathlib import Path
 import sys
@@ -34,6 +35,7 @@ from slider.window_info import WindowInfo
 
 
 class RemoteStreamingAndMonitorTests(unittest.TestCase):
+    @unittest.skipUnless(importlib.util.find_spec("PIL") is not None, "Pillow not installed")
     def test_remote_tile_encoder_zero_decode_rgb_and_skip_keyframe_on_delta(self) -> None:
         from PIL import Image, ImageDraw
 
@@ -83,6 +85,7 @@ class RemoteStreamingAndMonitorTests(unittest.TestCase):
         )
         self.assertEqual(same_res, (None, b""))
 
+    @unittest.skipUnless(importlib.util.find_spec("PIL") is not None, "Pillow not installed")
     def test_capture_wayland_raw_rgb_skips_slow_grim_scale_and_resizes_in_pillow(self) -> None:
         from PIL import Image
 

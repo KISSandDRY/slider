@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
+import importlib
 from typing import Any
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from .theme import ThemeTokens
 
+_np: Any = None
+_pg: Any = None
 try:
-    import numpy as _np
-    import pyqtgraph as _pg
-
+    _np = importlib.import_module("numpy")
+    _pg = importlib.import_module("pyqtgraph")
     HAS_PYQTGRAPH = True
 except Exception:
-    _np = None  # type: ignore[assignment]
+    _np = None
     _pg = None
     HAS_PYQTGRAPH = False
 

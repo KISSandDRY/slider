@@ -103,8 +103,13 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
-      - name: Install package and dev tools
-        run: python -m pip install --upgrade pip && pip install . --group dev
+      - if: matrix.os == 'ubuntu-latest'
+        name: Install Qt 6 offscreen system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libxkbcommon0 libdbus-1-3
+      - name: Install package, optional extras, and dev tools
+        run: python -m pip install --upgrade pip && pip install ".[gui,tls,preview,qr]" --group dev
       - if: matrix.os == 'ubuntu-latest'
         name: Lint, format, typecheck, dependency audit, JS lint, and frontend unit tests
         run: |
@@ -115,6 +120,9 @@ jobs:
           node scripts/lint_js.mjs
           node --test tests/js/*.test.mjs
       - name: Run unit tests and doctor diagnostics
+        env:
+          QT_QPA_PLATFORM: offscreen
+          QT_API: pyside6
         run: |
           coverage run -m unittest discover -s tests -v
           coverage report --skip-covered --fail-under=78
@@ -134,9 +142,16 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
+      - if: matrix.os == 'ubuntu-latest'
+        name: Install Qt 6 offscreen system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libxkbcommon0 libdbus-1-3
       - name: Install package, optional extras (incl. Qt6 GUI), and PyInstaller
         run: python -m pip install --upgrade pip && pip install ".[qr,preview,tray,tls,gui]" --group build
       - name: Build and smoke-test standalone executable (with Qt6 plugin checks)
+        env:
+          QT_QPA_PLATFORM: offscreen
         run: python scripts/build_exe.py --include-version --output-dir dist-bin --smoke-test
       - name: Smoke-test standalone executable outside repo
         shell: bash

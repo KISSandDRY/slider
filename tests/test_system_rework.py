@@ -182,15 +182,20 @@ class SystemReworkBackendTests(unittest.TestCase):
             lock_path = Path(tmp) / "slider.lock"
             lock1 = SingleInstanceLock(lock_path)
             lock2 = SingleInstanceLock(lock_path)
-            self.assertTrue(lock1.acquire())
-            self.assertTrue(lock1.is_held)
-            self.assertEqual(lock1.holder_pid(), os.getpid())
-            self.assertFalse(lock2.acquire())
-            lock1.release()
-            self.assertFalse(lock1.is_held)
-            with lock2:
-                self.assertTrue(lock2.acquired)
-            self.assertFalse(lock2.acquired)
+            try:
+                self.assertTrue(lock1.acquire())
+                self.assertTrue(lock1.is_held)
+                self.assertEqual(lock1.holder_pid(), os.getpid())
+                self.assertEqual(lock2.holder_pid(), os.getpid())
+                self.assertFalse(lock2.acquire())
+                lock1.release()
+                self.assertFalse(lock1.is_held)
+                with lock2:
+                    self.assertTrue(lock2.acquired)
+                self.assertFalse(lock2.acquired)
+            finally:
+                lock1.release()
+                lock2.release()
 
     def test_ws_keyframe_request_marks_sender_and_wakes_watcher(self) -> None:
         from unittest.mock import MagicMock

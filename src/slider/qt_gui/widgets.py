@@ -1108,7 +1108,7 @@ class SegmentedControl(QtWidgets.QFrame):
                         break
             elif et == QtCore.QEvent.Type.Leave and self._buttons.get(self._hover_key) is watched:
                 self._animate_hover(0.0)
-        return super().eventFilter(watched, event)
+        return bool(super().eventFilter(watched, event))
 
     def _animate_hover(self, target: float) -> None:
         dur = self._motion.duration(135)
@@ -1313,7 +1313,7 @@ class SegmentedTabsAdapter:
         self._labels = labels
 
     def count(self) -> int:
-        return self._stack.count()
+        return int(self._stack.count())
 
     def tabText(self, index: int) -> str:
         if 0 <= index < len(self._labels):
@@ -1321,7 +1321,7 @@ class SegmentedTabsAdapter:
         return ""
 
     def currentIndex(self) -> int:
-        return self._stack.currentIndex()
+        return int(self._stack.currentIndex())
 
     def setCurrentIndex(self, index: int) -> None:
         if 0 <= index < len(self._keys):
@@ -1342,4 +1342,4 @@ def confirm_danger(
 ) -> bool:
     """Show our polished custom animated confirmation modal."""
     dlg = ConfirmDialog(parent, title, body, confirm_label=confirm_label, danger=danger)
-    return dlg.exec() == int(QtWidgets.QDialog.DialogCode.Accepted)
+    return bool(dlg.exec() == int(QtWidgets.QDialog.DialogCode.Accepted))

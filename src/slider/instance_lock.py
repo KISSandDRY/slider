@@ -19,6 +19,9 @@ def default_instance_lock_path() -> Path:
     return default_state_dir() / "slider.lock"
 
 
+_WIN32_LOCK_OFFSET = 1024
+
+
 class SingleInstanceLock:
     """Non-blocking OS-enforced exclusive lock (``flock`` on POSIX, ``msvcrt.locking`` on Win32)."""
 
@@ -37,8 +40,11 @@ class SingleInstanceLock:
 
     def holder_pid(self) -> int | None:
         """Read the PID recorded in the lock file, or None if unavailable."""
+        if self._acquired:
+            return os.getpid()
         try:
-            raw = self.path.read_text(encoding="ascii").strip()
+            with self.path.open("rb") as fh:
+                raw = fh.read(32).split(b"\x00", 1)[0].decode("ascii", errors="ignore").strip()
             return int(raw) if raw.isdigit() else None
         except (OSError, ValueError):
             return None
@@ -66,12 +72,8 @@ class SingleInstanceLock:
             if sys.platform == "win32":
                 import msvcrt
 
-                fp.seek(0)
-                if fp.read(1) == b"":
-                    fp.seek(0)
-                    fp.write(b"\0")
-                    fp.flush()
-                fp.seek(0)
+                # Lock at offset 1024 so the ASCII PID at bytes 0..31 remains readable on Windows.
+                fp.seek(_WIN32_LOCK_OFFSET)
                 msvcrt.locking(fp.fileno(), msvcrt.LK_NBLCK, 1)
             else:
                 import fcntl
@@ -84,8 +86,12 @@ class SingleInstanceLock:
 
         with contextlib.suppress(OSError):
             fp.seek(0)
-            fp.truncate()
-            fp.write(f"{os.getpid()}\n".encode("ascii"))
+            if sys.platform != "win32":
+                fp.truncate()
+            pid_bytes = f"{os.getpid()}\n".encode("ascii")
+            if sys.platform == "win32":
+                pid_bytes = pid_bytes.ljust(32, b"\x00")
+            fp.write(pid_bytes)
             fp.flush()
         self._fp = fp
         self._acquired = True
@@ -104,7 +110,7 @@ class SingleInstanceLock:
                 if sys.platform == "win32":
                     import msvcrt
 
-                    fp.seek(0)
+                    fp.seek(_WIN32_LOCK_OFFSET)
                     msvcrt.locking(fp.fileno(), msvcrt.LK_UNLCK, 1)
                 else:
                     import fcntl

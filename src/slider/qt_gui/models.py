@@ -240,7 +240,7 @@ class ClientsFilterProxyModel(QtCore.QSortFilterProxyModel):
                     if s_left != s_right:
                         # Higher fuzzy score ranks first
                         return s_left > s_right
-        return super().lessThan(source_left, source_right)
+        return bool(super().lessThan(source_left, source_right))
 
 
 class LogsListModel(QtCore.QAbstractListModel):

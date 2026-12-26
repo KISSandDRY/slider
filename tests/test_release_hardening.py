@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -167,7 +168,7 @@ class LaunchModeAndSchemaGuardTests(unittest.TestCase):
             "plain",
         )
         # Linux desktop launcher (frozen, no TTY, non-pipe stdout) -> GUI
-        with open("/dev/null", "r+b") as devnull:
+        with open(os.devnull, "r+b") as devnull:
             self.assertEqual(
                 detect_launch_mode(
                     self._ns(),

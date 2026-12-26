@@ -12,6 +12,11 @@ from .icons import get_icon, qt_text
 from .theme import ThemeTokens, parse_qcolor
 
 
+def _attach_anim(owner: Any, key: str, anim: Any) -> None:
+    """Keep a strong reference to a Qt animation on its owning widget without mypy/B010 noise."""
+    setattr(owner, key, anim)
+
+
 def _clear_effect(widget: QtWidgets.QWidget) -> None:
     widget.setGraphicsEffect(cast(Any, None))
 
@@ -75,7 +80,7 @@ class AnimatedNavRail(QtWidgets.QFrame):
     pillY = QtCore.Property(float, _get_pill_y, _set_pill_y)
 
     def _get_rail_width(self) -> int:
-        return self.width()
+        return int(self.width())
 
     def _set_rail_width(self, value: int) -> None:
         self.setFixedWidth(max(self._collapsed_width, int(value)))
@@ -468,7 +473,7 @@ class ToastManager(QtCore.QObject):
             group.addAnimation(slide)
             group.finished.connect(lambda: _clear_effect(frame))
             group.start()
-            frame._slider_toast_in = group  # type: ignore[attr-defined]
+            _attach_anim(frame, "_slider_toast_in", group)
 
         QtCore.QTimer.singleShot(max(1400, duration_ms), lambda f=frame: self._dismiss(f))
 
@@ -511,7 +516,7 @@ class ToastManager(QtCore.QObject):
 
         anim.finished.connect(_finish)
         anim.start()
-        frame._slider_toast_out = anim  # type: ignore[attr-defined]
+        _attach_anim(frame, "_slider_toast_out", anim)
 
 
 def animate_dialog_entrance(dialog: QtWidgets.QDialog, motion: MotionConfig) -> None:
@@ -538,7 +543,7 @@ def animate_dialog_entrance(dialog: QtWidgets.QDialog, motion: MotionConfig) -> 
     anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
     anim.finished.connect(lambda: _clear_effect(target))
     anim.start()
-    dialog._slider_dlg_anim = anim  # type: ignore[attr-defined]
+    _attach_anim(dialog, "_slider_dlg_anim", anim)
 
 
 def animate_qr_reveal(widget: QtWidgets.QWidget, motion: MotionConfig) -> None:
@@ -556,7 +561,7 @@ def animate_qr_reveal(widget: QtWidgets.QWidget, motion: MotionConfig) -> None:
     anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
     anim.finished.connect(lambda: _clear_effect(widget))
     anim.start()
-    widget._slider_qr_anim = anim  # type: ignore[attr-defined]
+    _attach_anim(widget, "_slider_qr_anim", anim)
 
 
 def pulse_card_feedback(widget: QtWidgets.QWidget, motion: MotionConfig) -> None:
@@ -574,7 +579,7 @@ def pulse_card_feedback(widget: QtWidgets.QWidget, motion: MotionConfig) -> None
     anim.setEasingCurve(QtCore.QEasingCurve.Type.OutQuad)
     anim.finished.connect(lambda: _clear_effect(widget))
     anim.start()
-    widget._slider_pulse_anim = anim  # type: ignore[attr-defined]
+    _attach_anim(widget, "_slider_pulse_anim", anim)
 
 
 def fade_in_staggered(widgets: list[QtWidgets.QWidget], motion: MotionConfig) -> None:
@@ -597,7 +602,7 @@ def fade_in_staggered(widgets: list[QtWidgets.QWidget], motion: MotionConfig) ->
         group.addAnimation(anim)
         group.finished.connect(lambda w=widget: _clear_effect(w))
         group.start()
-        widget._slider_stagger_anim = group  # type: ignore[attr-defined]
+        _attach_anim(widget, "_slider_stagger_anim", group)
 
 
 def _lerp_color(a: QtGui.QColor, b: QtGui.QColor, t: float) -> str:

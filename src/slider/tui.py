@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import contextlib
+import os
 import shlex
 import time
 from typing import Any
@@ -495,7 +496,10 @@ class SliderTUI:
         if not stripped:
             return ""
         try:
-            parts = shlex.split(stripped)
+            parts = [
+                tok.strip('"').strip("'") if os.name == "nt" else tok
+                for tok in shlex.split(stripped, posix=(os.name != "nt"))
+            ]
         except ValueError as exc:
             return f"Parse error: {exc}"
         if not parts:
@@ -541,7 +545,10 @@ class SliderTUI:
         if not stripped:
             return ""
         try:
-            parts = shlex.split(stripped)
+            parts = [
+                tok.strip('"').strip("'") if os.name == "nt" else tok
+                for tok in shlex.split(stripped, posix=(os.name != "nt"))
+            ]
         except ValueError as exc:
             return f"Parse error: {exc}"
         if not parts:

@@ -100,19 +100,28 @@ def _exec_qt_with_clean_signals(
 
 def run_attached_qt_gui(session: Any, *, start_minimized: bool = False) -> bool:
     """Attach Slider's Qt 6 Desktop Cockpit to an already-running local Slider server."""
-    cap = detect_qt_capability()
-    if not cap.can_launch:
-        logger.info("PySide6 Qt GUI unavailable: %s", cap.reason)
-        return False
-
     try:
         loaded = _load_pyside6()
         if not loaded:
+            logger.info("PySide6 Qt GUI unavailable (PySide6 not installed).")
             return False
         qt_core, _qt_gui, qt_widgets = loaded
     except Exception as exc:
         logger.warning("Could not import PySide6: %s", exc)
         return False
+
+    try:
+        from PySide6 import QtWidgets as _real_qtw
+
+        is_real_module = qt_widgets is _real_qtw
+    except Exception:
+        is_real_module = False
+
+    if is_real_module:
+        cap = detect_qt_capability()
+        if not cap.can_launch:
+            logger.info("PySide6 Qt GUI unavailable: %s", cap.reason)
+            return False
 
     app = qt_widgets.QApplication.instance()
     if app is None:
@@ -120,9 +129,9 @@ def run_attached_qt_gui(session: Any, *, start_minimized: bool = False) -> bool:
     app.setQuitOnLastWindowClosed(True)
 
     try:
-        from PySide6 import QtWidgets as _real_qtw
+        from PySide6 import QtWidgets as _real_qtw2
 
-        is_real_qt = isinstance(app, _real_qtw.QApplication)
+        is_real_qt = isinstance(app, _real_qtw2.QApplication)
     except Exception:
         is_real_qt = False
 
@@ -168,19 +177,28 @@ def run_server_with_qt_gui(
     | None = None,
 ) -> bool:
     """Start the HTTP server thread and launch Slider's PySide6 (Qt 6) Desktop Cockpit."""
-    cap = detect_qt_capability()
-    if not cap.can_launch:
-        logger.info("PySide6 Qt GUI unavailable: %s", cap.reason)
-        return False
-
     try:
         loaded = _load_pyside6()
         if not loaded:
+            logger.info("PySide6 Qt GUI unavailable (PySide6 not installed).")
             return False
         qt_core, _qt_gui, qt_widgets = loaded
     except Exception as exc:
         logger.warning("Could not import PySide6: %s", exc)
         return False
+
+    try:
+        from PySide6 import QtWidgets as _real_qtw
+
+        is_real_module = qt_widgets is _real_qtw
+    except Exception:
+        is_real_module = False
+
+    if is_real_module:
+        cap = detect_qt_capability()
+        if not cap.can_launch:
+            logger.info("PySide6 Qt GUI unavailable: %s", cap.reason)
+            return False
 
     app = qt_widgets.QApplication.instance()
     if app is None:
@@ -191,9 +209,9 @@ def run_server_with_qt_gui(
     server_thread.start()
 
     try:
-        from PySide6 import QtWidgets as _real_qtw
+        from PySide6 import QtWidgets as _real_qtw2
 
-        is_real_qt = isinstance(app, _real_qtw.QApplication)
+        is_real_qt = isinstance(app, _real_qtw2.QApplication)
     except Exception:
         is_real_qt = False
 

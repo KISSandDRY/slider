@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
 import logging
@@ -102,6 +103,7 @@ class TelemetryUnitTests(unittest.TestCase):
 
 
 class PerformanceBudgetTests(unittest.TestCase):
+    @unittest.skipUnless(importlib.util.find_spec("PIL") is not None, "Pillow not installed")
     def test_remote_tile_encoder_latency_and_bandwidth_budgets(self) -> None:
         from PIL import Image, ImageDraw
 
