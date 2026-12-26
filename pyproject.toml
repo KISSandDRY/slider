@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "slider"
-version = "2.0.0"
+version = "2.0.1"
 description = "Cross-platform mobile web remote control for presentations, media, cursor input, and shortcuts"
 readme = "README.md"
 requires-python = ">=3.11"

@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-26
+
+### Fixed
+- **Windows Instance Lock & TUI Command Parsing:** Fixed `SingleInstanceLock` (`instance_lock.py`) on Windows to use `os.lseek` at offset `1024` and unbuffered 32-byte reads in `holder_pid()` so the recorded PID remains readable under Win32 mandatory byte locking without `PermissionError`; fixed Windows path backslashes in TUI `:export`/`:report` commands (`shlex.split(..., posix=(os.name != "nt"))`); replaced hardcoded `"/dev/null"` with `os.devnull` in launch-mode tests.
+- **Qt 6 GUI Shutdown & Optional-Dependency Resilience:** Added explicit `server.shutdown()` in `run_server_with_qt_gui` teardown (`gui_qt.py`) to eliminate Windows `WinError 10038` socket-close races; guarded mocked `QtGui` icon/QR helpers (`qt_gui/icons.py`), mocked PySide6 lifecycle tests, and Pillow-only unit tests so core CLI installations run cleanly without optional packages.
+- **Minimal-Environment Type Checking & CI/Release Pipelines:** Resolved all `mypy` strict checks in both full (`slider[gui]`) and minimal (`--no-site-packages`) environments, and updated GitHub Actions CI & Release workflows to test both core CLI and full Qt 6 offscreen GUI coverage.
+
 ## [2.0.0] - 2026-12-26
 
 ### Added
