@@ -72,8 +72,9 @@ class SingleInstanceLock:
             if sys.platform == "win32":
                 import msvcrt
 
-                # Lock at offset 1024 so the ASCII PID at bytes 0..31 remains readable on Windows.
-                fp.seek(_WIN32_LOCK_OFFSET)
+                # Move the underlying OS fd (not just Python's buffer) to offset 1024 so
+                # bytes 0..31 remain readable by other processes checking holder_pid().
+                os.lseek(fp.fileno(), _WIN32_LOCK_OFFSET, os.SEEK_SET)
                 msvcrt.locking(fp.fileno(), msvcrt.LK_NBLCK, 1)
             else:
                 import fcntl
@@ -85,14 +86,13 @@ class SingleInstanceLock:
             return False
 
         with contextlib.suppress(OSError):
-            fp.seek(0)
+            os.lseek(fp.fileno(), 0, os.SEEK_SET)
             if sys.platform != "win32":
-                fp.truncate()
+                os.ftruncate(fp.fileno(), 0)
             pid_bytes = f"{os.getpid()}\n".encode("ascii")
             if sys.platform == "win32":
                 pid_bytes = pid_bytes.ljust(32, b"\x00")
-            fp.write(pid_bytes)
-            fp.flush()
+            os.write(fp.fileno(), pid_bytes)
         self._fp = fp
         self._acquired = True
         return True
@@ -110,7 +110,7 @@ class SingleInstanceLock:
                 if sys.platform == "win32":
                     import msvcrt
 
-                    fp.seek(_WIN32_LOCK_OFFSET)
+                    os.lseek(fp.fileno(), _WIN32_LOCK_OFFSET, os.SEEK_SET)
                     msvcrt.locking(fp.fileno(), msvcrt.LK_UNLCK, 1)
                 else:
                     import fcntl

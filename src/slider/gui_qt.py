@@ -240,5 +240,7 @@ def run_server_with_qt_gui(
             _exec_qt_with_clean_signals(app, qt_core=qt_core, on_interrupt=window.close)
     finally:
         server.state.request_shutdown()
+        with contextlib.suppress(Exception):
+            server.shutdown()
         server_thread.join(timeout=2.5)
     return True
