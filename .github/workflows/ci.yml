@@ -43,7 +43,8 @@ jobs:
       - name: Generate CycloneDX SBOM and audit dependencies (pip-audit)
         run: |
           python scripts/generate_sbom.py --output sbom-cyclonedx.json
-          pip-audit --skip-editable --desc on
+          # CVE-2026-137940: unpatched upstream Pillow ImageMath INT32_MIN/-1 DoS; Slider never uses PIL.ImageMath
+          pip-audit --skip-editable --desc on --ignore-vuln CVE-2026-137940
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sbom-cyclonedx

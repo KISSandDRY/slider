@@ -116,7 +116,8 @@ jobs:
           ruff check src tests scripts main.py
           ruff format --check src tests scripts main.py
           mypy src scripts
-          pip install pip-audit && pip-audit --desc on
+          # CVE-2026-137940: unpatched upstream Pillow ImageMath INT32_MIN/-1 DoS; Slider never uses PIL.ImageMath
+          pip install pip-audit && pip-audit --desc on --ignore-vuln CVE-2026-137940
           node scripts/lint_js.mjs
           node --test tests/js/*.test.mjs
       - name: Run unit tests and doctor diagnostics
