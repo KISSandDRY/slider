@@ -123,6 +123,7 @@ def _hydrate_daemon_child_secrets(args: argparse.Namespace) -> None:
         ("SLIDER_TOKEN", "token"),
         ("SLIDER_ADMIN_PASSWORD", "admin_password"),
         ("SLIDER_TRANSFER_PASSWORD", "transfer_password"),
+        ("SLIDER_WEBHOOK_SECRET", "webhook_secret"),
     ):
         env_val = os.environ.pop(env_key, None)
         if getattr(args, attr, None) is None and env_val is not None:
@@ -366,6 +367,8 @@ def _build_runtime_config(args: argparse.Namespace) -> RemoteConfig:
         ephemeral=True if args.ephemeral else None,
         trusted_proxies=args.trust_proxy,
         target_monitor=args.monitor,
+        webhooks=args.webhook,
+        webhook_secret=args.webhook_secret,
     )
 
 

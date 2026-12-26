@@ -14,6 +14,7 @@ from typing import Any
 
 from .mdns import DEFAULT_MDNS_NAME, validate_mdns_name
 from .network import is_local_host_ip
+from .webhooks import validate_webhook_url
 
 logger = logging.getLogger(__name__)
 
@@ -256,6 +257,8 @@ class RemoteConfig:
     retention_minutes: float = 0.0
     purge_on_exit: bool = False
     ephemeral: bool = False
+    webhooks: tuple[str, ...] = ()
+    webhook_secret: str = ""
     keyboard_shortcuts: tuple[dict[str, Any], ...] = DEFAULT_KEYBOARD_SHORTCUTS
 
     def _validate_network_and_slides(self) -> None:
@@ -318,6 +321,16 @@ class RemoteConfig:
             if not re.fullmatch(r"[A-Za-z0-9]{4,8}", cleaned_pin):
                 raise ConfigError("join_pin must be 4-8 letters or digits.")
             self.join_pin = cleaned_pin
+        if self.webhooks:
+            cleaned_hooks: list[str] = []
+            for raw_url in self.webhooks:
+                try:
+                    cleaned_hooks.append(validate_webhook_url(str(raw_url)))
+                except ValueError as exc:
+                    raise ConfigError(str(exc)) from exc
+            self.webhooks = tuple(cleaned_hooks)
+        if self.webhook_secret and len(self.webhook_secret) > 256:
+            raise ConfigError("webhook_secret must be at most 256 characters.")
         if self.admin_password and self.admin_mode == "first":
             self.admin_mode = "password"
         if self.admin_mode not in VALID_ADMIN_MODES:
@@ -559,6 +572,8 @@ def build_config(
     ephemeral: bool | None = None,
     trusted_proxies: Sequence[str] | None = None,
     target_monitor: str | None = None,
+    webhooks: Sequence[str] | None = None,
+    webhook_secret: str | None = None,
 ) -> RemoteConfig:
     """Build a validated RemoteConfig from defaults, optional file, and CLI overrides."""
     raw: dict[str, Any] = {}
@@ -697,5 +712,19 @@ def build_config(
             purge_on_exit if purge_on_exit is not None else bool(raw.get("purge_on_exit", False))
         ),
         ephemeral=(ephemeral if ephemeral is not None else bool(raw.get("ephemeral", False))),
+        webhooks=tuple(
+            str(u).strip()
+            for u in (
+                webhooks
+                if webhooks is not None
+                else (raw["webhooks"] if isinstance(raw.get("webhooks"), list | tuple) else ())
+            )
+            if str(u).strip()
+        ),
+        webhook_secret=(
+            str(webhook_secret).strip()
+            if webhook_secret is not None
+            else str(raw.get("webhook_secret") or "").strip()
+        ),
         keyboard_shortcuts=_parse_keyboard_shortcuts(raw.get("keyboard_shortcuts")),
     )

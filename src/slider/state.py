@@ -74,6 +74,7 @@ from .retention import RetentionManager, RetentionPolicy
 from .stage_handoff import StageHandoffManager
 from .telemetry import TelemetryTracker
 from .trust_store import TrustStore
+from .webhooks import WebhookDispatcher
 from .window_info import WindowInfo, WindowInspector
 
 __all__ = [
@@ -183,6 +184,8 @@ class ServerState:
     telemetry: TelemetryTracker = field(init=False)
     join_security: JoinSecurityManager = field(init=False)
     retention: RetentionManager = field(init=False)
+    webhooks: WebhookDispatcher = field(init=False)
+    _overtime_emitted: bool = field(default=False, init=False)
     privacy_guard: PrivacyGuardController = field(default_factory=PrivacyGuardController)
     _mdns_responder: Any = field(default=None, init=False, repr=False)
     invite_url: str = ""
@@ -277,6 +280,10 @@ class ServerState:
             ),
             purge_callback=self.purge_session_data,
             stop_event=self._stop_event,
+        )
+        self.webhooks = WebhookDispatcher(
+            secret=self.local_api_secret,
+            initial_urls=self.config.webhooks,
         )
         self.client_paint_enabled = bool(self.config.client_paint_enabled)
         self.clipboard_enabled = bool(self.config.clipboard_enabled)
@@ -491,6 +498,15 @@ class ServerState:
             delay_preview_s=delay_preview_s,
         )
 
+    @property
+    def local_api_secret(self) -> str:
+        """Shared HMAC-SHA256 secret for local REST endpoints and outgoing webhooks."""
+        return self.config.webhook_secret or self.ctl_secret
+
+    def uptime_seconds(self) -> float:
+        """Return elapsed server uptime in seconds."""
+        return max(0.0, time.monotonic() - self._started_monotonic)
+
     def close(self) -> None:
         """Stop background watcher/timers, wake SSE subscribers, and free caches (idempotent)."""
         with self._close_lock:
@@ -499,6 +515,7 @@ class ServerState:
             self._closed = True
         self._stop_event.set()
         self.retention.on_session_end()
+        self.webhooks.close()
         self.watcher.close()
         logging.getLogger("slider").removeHandler(self.log_buffer)
         for target in self._filtered_targets:
@@ -549,6 +566,10 @@ class ServerState:
             return
         self.access.note_client_offline(client_ip)
         self.admin_policy.cancel_on_client_offline(client_ip)
+        self.webhooks.emit(
+            "on_client_leave",
+            {"ip": client_ip, "name": self.get_client_display_name(client_ip)},
+        )
         self.notify_state_changed(invalidate_preview=False)
 
     def request_ws_keyframe(self, sock: socket.socket) -> None:
@@ -818,7 +839,8 @@ class ServerState:
         if not self.is_pin_verified(client_ip, cookie_header, ctl_header):
             # PIN gate first: never admit / IP-lock / grant first-join Admin before the PIN.
             return self.access.check_pre_admission(token_segment, client_ip)
-        return self.access.authorize(
+        was_known = self.client_resolver.has_client(client_ip)
+        allowed = self.access.authorize(
             token_segment,
             client_ip,
             user_agent=user_agent,
@@ -826,6 +848,16 @@ class ServerState:
             cookie_header=cookie_header,
             role_invite_code=role_invite_code,
         )
+        if allowed and not was_known and not is_local_host_ip(client_ip):
+            self.webhooks.emit(
+                "on_client_join",
+                {
+                    "ip": client_ip,
+                    "name": self.get_client_display_name(client_ip),
+                    "role": self.get_client_role(client_ip, cookie_header),
+                },
+            )
+        return allowed
 
     def resolve_role_invite_code(self, code: str) -> str | None:
         return self.access.resolve_role_invite_code(code)
@@ -1231,6 +1263,8 @@ class ServerState:
         identity = self.client_resolver.observe(client_ip, user_agent=user_agent, action_id=action.id)
         slide_tag = ""
         if snap.presentation_hud and self.presentation is not None:
+            prev_slide = self.presentation.current_slide
+            prev_blacked = self.presentation.is_blacked
             if win is None:
                 win = self.window_inspector.get_active_window()
             is_presenting = self.presentation.is_active_presentation(win)
@@ -1245,6 +1279,24 @@ class ServerState:
                 if action.id in ("blank", "exit") and is_presenting and not suppressed:
                     self.presentation.apply_action(action.id)
                 slide_tag = " [outside presentation]"
+            if self.presentation.current_slide != prev_slide:
+                self.webhooks.emit(
+                    "on_slide_change",
+                    {
+                        "previous_slide": prev_slide,
+                        "slide": self.presentation.current_slide,
+                        "total_slides": self.presentation.total_slides,
+                        "action": action.id,
+                    },
+                )
+            if self.presentation.is_blacked != prev_blacked:
+                self.webhooks.emit(
+                    "on_black_screen",
+                    {
+                        "is_blacked": bool(self.presentation.is_blacked),
+                        "slide": self.presentation.current_slide,
+                    },
+                )
             if suppressed:
                 slide_tag += " [boundary-guard]"
             use_deck_thumb = is_presenting and self.presentation.matches_active_window(win)
@@ -1326,8 +1378,19 @@ class ServerState:
         if self.presentation is None:
             raise RuntimeError("Presentation controller is not initialized.")
         start = time.perf_counter()
+        prev_slide = self.presentation.current_slide
         with self._input_lock:
             new_slide = self.presentation.jump_to_slide(target, self.backend)
+        if new_slide != prev_slide:
+            self.webhooks.emit(
+                "on_slide_change",
+                {
+                    "previous_slide": prev_slide,
+                    "slide": new_slide,
+                    "total_slides": self.presentation.total_slides,
+                    "action": "jump",
+                },
+            )
         elapsed_ms = (time.perf_counter() - start) * 1000.0
         identity = self.client_resolver.observe(
             client_ip, user_agent=user_agent, action_id=f"jump:{target}"
@@ -1451,6 +1514,11 @@ class ServerState:
             next_snapshot.presentation_hud,
             next_snapshot.pointer_mode,
         )
+        if canonical != prev_mode:
+            self.webhooks.emit(
+                "on_mode_change",
+                {"previous_mode": prev_mode, "mode": canonical},
+            )
         self.event_bus.publish(
             "config",
             {
@@ -1916,7 +1984,18 @@ class ServerState:
         return self.presentation.total_slides if self.presentation is not None else None
 
     def get_rehearsal_snapshot(self) -> dict[str, Any]:
-        return self.rehearsal.snapshot(total_slides=self._current_total_slides())
+        snap = self.rehearsal.snapshot(total_slides=self._current_total_slides())
+        if snap.get("overtime") and not self._overtime_emitted:
+            self._overtime_emitted = True
+            self.webhooks.emit(
+                "on_rehearsal_overtime",
+                {
+                    "elapsed_s": float(snap.get("elapsed_s") or 0.0),
+                    "target_minutes": snap.get("target_minutes"),
+                    "slide": self.presentation.current_slide if self.presentation is not None else 1,
+                },
+            )
+        return snap
 
     def export_rehearsal_csv(self) -> str:
         return self.rehearsal.export_csv(total_slides=self._current_total_slides())
@@ -1936,6 +2015,7 @@ class ServerState:
         act = action.strip().lower()
         cur_slide = self.presentation.current_slide if self.presentation is not None else 1
         if act == "start":
+            self._overtime_emitted = False
             self.rehearsal.start(
                 target_minutes=target_minutes if has_target else None,
                 current_slide=cur_slide,
@@ -1951,6 +2031,7 @@ class ServerState:
         elif act == "enable":
             self.rehearsal.set_enabled(True)
         elif act == "reset":
+            self._overtime_emitted = False
             self.rehearsal.reset(current_slide=cur_slide, restart=False)
         elif act == "configure":
             if has_target:
@@ -2035,6 +2116,16 @@ class ServerState:
             tags=tags,
             slide_num=cur_slide,
         )
+        if item.get("status") == "approved":
+            self.webhooks.emit(
+                "on_qa_approved",
+                {
+                    "id": item.get("id", ""),
+                    "text": item.get("text", ""),
+                    "author": item.get("author", ""),
+                    "slide": item.get("slide_num"),
+                },
+            )
         self.event_bus.publish("qa", self.qa.snapshot())
         return item
 
@@ -2059,6 +2150,16 @@ class ServerState:
             actor_ip=client_ip,
             detail=f"question_id={question_id}",
         )
+        if action.strip().lower() == "approve" and updated is not None:
+            self.webhooks.emit(
+                "on_qa_approved",
+                {
+                    "id": updated.get("id", question_id),
+                    "text": updated.get("text", ""),
+                    "author": updated.get("author", ""),
+                    "slide": updated.get("slide_num"),
+                },
+            )
         if (
             jump_slide
             and updated is not None

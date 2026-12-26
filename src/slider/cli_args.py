@@ -168,6 +168,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Trusted reverse-proxy IP allowed to supply X-Forwarded-Proto/Host headers (repeatable).",
     )
     parser.add_argument(
+        "--webhook",
+        action="append",
+        default=None,
+        help="Outgoing HTTP/HTTPS webhook URL to receive HMAC-SHA256 signed session events (repeatable).",
+    )
+    parser.add_argument(
+        "--webhook-secret",
+        default=None,
+        help="Shared secret used to sign outgoing webhooks and verify /api/v1/local/* HMAC-SHA256 requests.",
+    )
+    parser.add_argument(
         "--trust-store",
         default=None,
         help="Optional path to persistent trusted-MAC JSON store.",

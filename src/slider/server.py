@@ -36,6 +36,7 @@ from .backends.base import BackendError, InputBackend
 from .client_info import ClientResolver
 from .config import RANDOM_PORT_MAX, RANDOM_PORT_MIN, RemoteConfig
 from .join_security import InviteTokenError, PinRateLimitError
+from .local_api import handle_local_api_delete, handle_local_api_get, handle_local_api_post
 from .log_buffer import LogBufferHandler
 from .presentation import DeckError, PresentationState
 from .preview import PreviewCache
@@ -904,6 +905,10 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         )
 
     def _handle_api_get(self, subpath: list[str], query: str, *, send_body: bool) -> None:
+        if len(subpath) >= 3 and subpath[:3] == ["api", "v1", "local"]:
+            handle_local_api_get(self, subpath[3:], send_body=send_body)
+            return
+
         if subpath == ["api", "config"]:
             self._handle_config_get(send_body=send_body)
             return
@@ -1976,6 +1981,10 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Cross-origin POST rejected"})
             return
 
+        if len(subpath) >= 3 and subpath[:3] == ["api", "v1", "local"]:
+            handle_local_api_post(self, subpath[3:])
+            return
+
         client_ip = self.client_address[0]
         user_agent = self.headers.get("User-Agent", "")
 
@@ -2024,6 +2033,25 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 return
 
         self._dispatch_unmuted_post(subpath, client_ip, user_agent)
+
+    def do_DELETE(self) -> None:
+        if self.server.state.is_stopping():
+            self.close_connection = True
+            self._send_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"ok": False, "error": "Server is shutting down"},
+            )
+            return
+        subpath = self._authorize_request()
+        if subpath is None:
+            return
+        if not self._is_same_origin():
+            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Cross-origin DELETE rejected"})
+            return
+        if len(subpath) >= 3 and subpath[:3] == ["api", "v1", "local"]:
+            handle_local_api_delete(self, subpath[3:])
+            return
+        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
 
     def log_message(self, format: str, *args: object) -> None:
         msg = sanitize_terminal_text(format % args)

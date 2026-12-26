@@ -50,3 +50,45 @@ Remote mode streams dirty-tile JPEG deltas over WebSocket binary frames (magic `
 12-byte big-endian header ``(!4sBHHHB)`` followed by ``rect_count`` rectangles ``(!HHHHI)`` plus
 compressed tile payloads. New joins and clients recovering from dropped frames automatically receive
 a full keyframe.
+
+Signed Local REST, Webhook & Plugin API (``/api/v1/local/*``)
+-------------------------------------------------------------
+
+For local automation tools (**Stream Deck**, **Home Assistant**, **OBS**, or shell scripts),
+Slider exposes strict HMAC-SHA256 authenticated endpoints restricted exclusively to loopback
+(``127.0.0.1`` / ``::1``).
+
+Authentication (Strict HMAC-SHA256 Only)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Every request to ``/<token>/api/v1/local/*`` must come from loopback and include:
+
+* ``X-Slider-Timestamp``: current Unix epoch seconds (validated within a ``±60s`` replay window).
+* ``X-Slider-Signature``: ``sha256=<hex>`` computed via HMAC-SHA256 using ``--webhook-secret``
+  (or the session ``ctl_secret`` if omitted) over::
+
+    <timestamp>.<METHOD>.<raw_path>.<raw_body_bytes>
+
+Endpoints
+~~~~~~~~~
+
+* ``GET /<token>/api/v1/local/status`` — returns current mode, slide, deck name, black-screen flag,
+  online clients, Q&A counters, rehearsal state, uptime, and webhook delivery counters.
+* ``POST /<token>/api/v1/local/action`` — dispatches local commands:
+  ``{"action": "next" | "prev" | "black_screen" | "jump" | "mode" | "rehearsal" | "clear_ink" | "mute_all"}``.
+* ``GET /<token>/api/v1/local/webhooks`` — lists registered outgoing webhook subscriptions and stats.
+* ``POST /<token>/api/v1/local/webhooks`` — registers a subscription
+  (``{"url": "http://127.0.0.1:8123/api/webhook/slider", "events": ["on_slide_change"], "label": "OBS"}``)
+  or dispatches a signed connectivity ping (``{"action": "test"}``).
+* ``DELETE /<token>/api/v1/local/webhooks/<id>`` — removes a webhook subscription live.
+
+Outgoing Webhook Events
+~~~~~~~~~~~~~~~~~~~~~~~
+
+Configure targets via ``--webhook URL`` (repeatable), ``webhooks = [...]`` in TOML, or
+``POST /<token>/api/v1/local/webhooks``. Every delivery is signed over ``<timestamp>.<body>``
+in ``X-Slider-Signature: sha256=<hex>`` alongside ``X-Slider-Event``, ``X-Slider-Delivery``,
+and ``X-Slider-Timestamp``.
+
+Supported events: ``on_slide_change``, ``on_qa_approved``, ``on_black_screen``,
+``on_mode_change``, ``on_client_join``, ``on_client_leave``, and ``on_rehearsal_overtime``.
