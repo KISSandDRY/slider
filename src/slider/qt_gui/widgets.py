@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+import time
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from .animations import MotionConfig
+from .animations import AnimatedStackedWidget, MotionConfig
 from .dialogs import ConfirmDialog
 from .icons import get_icon, qt_text
 from .theme import ThemeTokens, parse_qcolor
@@ -141,8 +142,323 @@ class StyledDoubleSpinBox(QtWidgets.QDoubleSpinBox):
         _paint_spinbox_arrows(self, self._hovered)
 
 
+class _DropdownOptionList(QtWidgets.QWidget):
+    """Painted dropdown option list with animated gliding hover highlight pill & active checkmark."""
+
+    itemActivated = QtCore.Signal(int)
+
+    def __init__(
+        self,
+        items: list[str],
+        current_index: int,
+        *,
+        reduced_motion: bool = False,
+        parent: QtWidgets.QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._items = list(items)
+        self._current = current_index
+        self._hovered = current_index if 0 <= current_index < len(items) else 0
+        self._row_h = 32
+        self._pad_v = 5
+        self._reduced = reduced_motion
+        self._hover_y = float(self._pad_v + max(0, self._hovered) * self._row_h)
+        self._hover_alpha = 1.0 if items else 0.0
+        self.setMouseTracking(True)
+        self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+
+        self._hover_anim = QtCore.QPropertyAnimation(self, b"hoverY", self)
+        self._hover_anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+        self._hover_anim.setDuration(0 if reduced_motion else 115)
+
+        total_h = self._pad_v * 2 + max(1, len(self._items)) * self._row_h
+        self.setFixedHeight(total_h)
+
+    def _get_hover_y(self) -> float:
+        return self._hover_y
+
+    def _set_hover_y(self, y: float) -> None:
+        self._hover_y = float(y)
+        self.update()
+
+    hoverY = QtCore.Property(float, _get_hover_y, _set_hover_y)
+
+    @property
+    def hovered_index(self) -> int:
+        return self._hovered
+
+    def set_hovered(self, idx: int, *, animate: bool = True) -> None:
+        if not self._items:
+            return
+        clamped = max(0, min(len(self._items) - 1, idx))
+        if clamped == self._hovered and self._hover_alpha >= 0.99:
+            return
+        self._hovered = clamped
+        self._hover_alpha = 1.0
+        target_y = float(self._pad_v + clamped * self._row_h)
+        if not animate or self._reduced:
+            self._hover_anim.stop()
+            self._hover_y = target_y
+            self.update()
+            return
+        self._hover_anim.stop()
+        self._hover_anim.setStartValue(self._hover_y)
+        self._hover_anim.setEndValue(target_y)
+        self._hover_anim.start()
+
+    def move_selection(self, delta: int) -> None:
+        if not self._items:
+            return
+        self.set_hovered((self._hovered + delta) % len(self._items), animate=True)
+
+    def _index_at(self, y: float) -> int:
+        if not self._items:
+            return -1
+        idx = int((y - self._pad_v) // self._row_h)
+        return idx if 0 <= idx < len(self._items) else -1
+
+    def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
+        idx = self._index_at(event.position().y())
+        if idx >= 0:
+            self.set_hovered(idx, animate=True)
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QtGui.QMouseEvent) -> None:
+        if event.button() == QtCore.Qt.MouseButton.LeftButton:
+            idx = self._index_at(event.position().y())
+            if idx >= 0:
+                self.itemActivated.emit(idx)
+                return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        pal = self.palette()
+        accent = pal.color(QtGui.QPalette.ColorRole.Highlight)
+        text_col = pal.color(QtGui.QPalette.ColorRole.Text)
+        w = float(self.width())
+
+        # Subtle tint behind currently active item
+        if 0 <= self._current < len(self._items):
+            cur_y = float(self._pad_v + self._current * self._row_h)
+            cur_bg = QtGui.QColor(accent)
+            cur_bg.setAlpha(28)
+            painter.setPen(QtCore.Qt.PenStyle.NoPen)
+            painter.setBrush(cur_bg)
+            painter.drawRoundedRect(
+                QtCore.QRectF(5.0, cur_y + 1.0, w - 10.0, self._row_h - 2.0), 7.5, 7.5
+            )
+
+        # Gliding hover highlight pill
+        if self._items and self._hover_alpha > 0.01:
+            hov_bg = QtGui.QColor(accent)
+            hov_bg.setAlpha(int(48 * self._hover_alpha))
+            hov_bd = QtGui.QColor(accent)
+            hov_bd.setAlpha(int(95 * self._hover_alpha))
+            painter.setPen(QtGui.QPen(hov_bd, 1.0))
+            painter.setBrush(hov_bg)
+            painter.drawRoundedRect(
+                QtCore.QRectF(5.0, self._hover_y + 1.0, w - 10.0, self._row_h - 2.0), 7.5, 7.5
+            )
+
+        fm = QtGui.QFontMetrics(self.font())
+        for idx, label in enumerate(self._items):
+            ry = float(self._pad_v + idx * self._row_h)
+            is_cur = idx == self._current
+            font = QtGui.QFont(self.font())
+            font.setWeight(QtGui.QFont.Weight.DemiBold if is_cur else QtGui.QFont.Weight.Normal)
+            painter.setFont(font)
+            painter.setPen(accent if is_cur else text_col)
+            text_rect = QtCore.QRectF(14.0, ry, max(24.0, w - 40.0), float(self._row_h))
+            elided = fm.elidedText(label, QtCore.Qt.TextElideMode.ElideRight, int(text_rect.width()))
+            painter.drawText(
+                text_rect,
+                int(QtCore.Qt.AlignmentFlag.AlignVCenter | QtCore.Qt.AlignmentFlag.AlignLeft),
+                elided,
+            )
+            if is_cur:
+                pen = QtGui.QPen(accent, 1.9)
+                pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
+                pen.setJoinStyle(QtCore.Qt.PenJoinStyle.RoundJoin)
+                painter.setPen(pen)
+                cx = w - 21.0
+                cy = ry + self._row_h / 2.0
+                painter.drawPolyline(
+                    QtGui.QPolygonF(
+                        [
+                            QtCore.QPointF(cx - 4.0, cy + 0.5),
+                            QtCore.QPointF(cx - 1.0, cy + 3.6),
+                            QtCore.QPointF(cx + 4.8, cy - 3.2),
+                        ]
+                    )
+                )
+        painter.end()
+
+
+class _AnimatedDropdownPopup(QtWidgets.QFrame):
+    """Wayland-safe floating dropdown card with opacity + vertical slide entrance."""
+
+    itemSelected = QtCore.Signal(int)
+    closed = QtCore.Signal()
+
+    def __init__(self, combo: StyledComboBox) -> None:
+        super().__init__(combo)
+        self._combo = combo
+        self.setWindowFlags(
+            QtCore.Qt.WindowType.Popup
+            | QtCore.Qt.WindowType.FramelessWindowHint
+            | QtCore.Qt.WindowType.NoDropShadowWindowHint
+        )
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
+
+        self._outer = QtWidgets.QVBoxLayout(self)
+        self._outer.setContentsMargins(0, 6, 0, 6)
+        self._outer.setSpacing(0)
+
+        self._card = QtWidgets.QFrame(self)
+        self._card.setObjectName("DropdownPopupCard")
+        card_lay = QtWidgets.QVBoxLayout(self._card)
+        card_lay.setContentsMargins(0, 0, 0, 0)
+        card_lay.setSpacing(0)
+
+        self._scroll = QtWidgets.QScrollArea(self._card)
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        card_lay.addWidget(self._scroll)
+
+        self._opacity = QtWidgets.QGraphicsOpacityEffect(self._card)
+        self._opacity.setOpacity(1.0)
+        self._card.setGraphicsEffect(self._opacity)
+        self._outer.addWidget(self._card)
+
+        self._list: _DropdownOptionList | None = None
+        self._anim_group: QtCore.QParallelAnimationGroup | None = None
+
+    def show_for(self, combo: StyledComboBox) -> None:
+        items = [combo.itemText(i) for i in range(combo.count())]
+        if not items:
+            return
+        reduced = False
+        app = QtWidgets.QApplication.instance()
+        if app is not None and bool(app.property("slider_reduce_motion")):
+            reduced = True
+
+        self._list = _DropdownOptionList(
+            items,
+            combo.currentIndex(),
+            reduced_motion=reduced,
+            parent=self._scroll,
+        )
+        self._list.setFont(combo.font())
+        self._list.itemActivated.connect(self._select_and_close)
+        self._scroll.setWidget(self._list)
+
+        pal = combo.palette()
+        bg = pal.color(QtGui.QPalette.ColorRole.Window)
+        base = pal.color(QtGui.QPalette.ColorRole.Base)
+        text = pal.color(QtGui.QPalette.ColorRole.Text)
+        card_bg = base if base.lightness() > bg.lightness() else bg.lighter(115)
+        border = QtGui.QColor(text)
+        border.setAlpha(48)
+        self._card.setStyleSheet(
+            f"QFrame#DropdownPopupCard {{"
+            f"  background-color: {card_bg.name()};"
+            f"  border: 1px solid rgba({border.red()},{border.green()},{border.blue()},{border.alpha()});"
+            f"  border-radius: 11px;"
+            f"}}"
+        )
+
+        fm = QtGui.QFontMetrics(combo.font())
+        max_text_w = max((fm.horizontalAdvance(t) for t in items), default=80)
+        popup_w = max(combo.width(), min(360, max_text_w + 54))
+        max_visible = 8
+        list_h = self._list.height()
+        vis_h = min(list_h, 10 + max_visible * 32)
+        self._scroll.setFixedHeight(vis_h)
+        self.setFixedSize(popup_w, vis_h + 12)
+
+        below = combo.mapToGlobal(QtCore.QPoint(0, combo.height() - 2))
+        screen = QtGui.QGuiApplication.screenAt(below) or QtGui.QGuiApplication.primaryScreen()
+        open_up = False
+        pos = QtCore.QPoint(below)
+        if screen is not None:
+            avail = screen.availableGeometry()
+            if pos.y() + self.height() > avail.bottom():
+                above = combo.mapToGlobal(QtCore.QPoint(0, -self.height() + 2))
+                if above.y() >= avail.top():
+                    pos = above
+                    open_up = True
+            pos.setX(max(avail.left() + 4, min(pos.x(), avail.right() - self.width() - 4)))
+        self.move(pos)
+        self.show()
+        self.setFocus()
+
+        if self._list is not None and combo.currentIndex() >= 0:
+            self._scroll.ensureVisible(0, combo.currentIndex() * 32 + 16, 0, 32)
+
+        if reduced:
+            self._opacity.setOpacity(1.0)
+            return
+
+        if self._anim_group is not None:
+            self._anim_group.stop()
+        self._opacity.setOpacity(0.0)
+        start_y = 6 if open_up else -6
+        end_pos = self._card.pos()
+        start_pos = QtCore.QPoint(end_pos.x(), end_pos.y() + start_y)
+        self._card.move(start_pos)
+
+        fade = QtCore.QPropertyAnimation(self._opacity, b"opacity", self)
+        fade.setDuration(140)
+        fade.setStartValue(0.0)
+        fade.setEndValue(1.0)
+        fade.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+
+        slide = QtCore.QPropertyAnimation(self._card, b"pos", self)
+        slide.setDuration(140)
+        slide.setStartValue(start_pos)
+        slide.setEndValue(end_pos)
+        slide.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+
+        grp = QtCore.QParallelAnimationGroup(self)
+        grp.addAnimation(fade)
+        grp.addAnimation(slide)
+        self._anim_group = grp
+        grp.start()
+
+    def _select_and_close(self, idx: int) -> None:
+        self.itemSelected.emit(idx)
+        self.close()
+
+    def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
+        key = event.key()
+        if key == QtCore.Qt.Key.Key_Escape:
+            self.close()
+            return
+        if self._list is not None:
+            if key == QtCore.Qt.Key.Key_Down:
+                self._list.move_selection(1)
+                self._scroll.ensureVisible(0, self._list.hovered_index * 32 + 16, 0, 32)
+                return
+            if key == QtCore.Qt.Key.Key_Up:
+                self._list.move_selection(-1)
+                self._scroll.ensureVisible(0, self._list.hovered_index * 32 + 16, 0, 32)
+                return
+            if key in (QtCore.Qt.Key.Key_Return, QtCore.Qt.Key.Key_Enter, QtCore.Qt.Key.Key_Space):
+                self._select_and_close(self._list.hovered_index)
+                return
+        super().keyPressEvent(event)
+
+    def hideEvent(self, event: QtGui.QHideEvent) -> None:
+        super().hideEvent(event)
+        self.closed.emit()
+
+
 class StyledComboBox(QtWidgets.QComboBox):
-    """Compact dropdown with crisp painted chevron arrow, content-fitted width & rounded popup."""
+    """Compact dropdown with animated rotating chevron & floating gliding-pill menu popup."""
 
     def __init__(
         self,
@@ -158,17 +474,65 @@ class StyledComboBox(QtWidgets.QComboBox):
         self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Maximum, QtWidgets.QSizePolicy.Policy.Fixed)
         self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         self._hovered = False
+        self._chevron_angle = 0.0
+        self._popup: _AnimatedDropdownPopup | None = None
+        self._last_popup_closed = 0.0
+        self._chev_anim = QtCore.QPropertyAnimation(self, b"chevronAngle", self)
+        self._chev_anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+        self._chev_anim.setDuration(150)
+
+    def _get_chevron(self) -> float:
+        return self._chevron_angle
+
+    def _set_chevron(self, deg: float) -> None:
+        self._chevron_angle = float(deg)
+        self.update()
+
+    chevronAngle = QtCore.Property(float, _get_chevron, _set_chevron)
+
+    def _animate_chevron(self, open_state: bool) -> None:
+        target = 180.0 if open_state else 0.0
+        app = QtWidgets.QApplication.instance()
+        reduced = app is not None and bool(app.property("slider_reduce_motion"))
+        if reduced:
+            self._chev_anim.stop()
+            self._chevron_angle = target
+            self.update()
+            return
+        self._chev_anim.stop()
+        self._chev_anim.setStartValue(self._chevron_angle)
+        self._chev_anim.setEndValue(target)
+        self._chev_anim.start()
+
+    def isPopupVisible(self) -> bool:
+        return self._popup is not None and self._popup.isVisible()
 
     def showPopup(self) -> None:
-        popup_win = self.view().window()
-        if popup_win is not None:
-            popup_win.setWindowFlags(
-                popup_win.windowFlags()
-                | QtCore.Qt.WindowType.FramelessWindowHint
-                | QtCore.Qt.WindowType.NoDropShadowWindowHint
-            )
-            popup_win.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        super().showPopup()
+        if self.count() <= 0:
+            return
+        if time.monotonic() - self._last_popup_closed < 0.12:
+            return
+        if self._popup is None:
+            self._popup = _AnimatedDropdownPopup(self)
+            self._popup.itemSelected.connect(self._on_popup_selected)
+            self._popup.closed.connect(self._on_popup_closed)
+        self._animate_chevron(True)
+        self._popup.show_for(self)
+
+    def hidePopup(self) -> None:
+        if self._popup is not None and self._popup.isVisible():
+            self._popup.close()
+        else:
+            super().hidePopup()
+
+    def _on_popup_selected(self, idx: int) -> None:
+        if 0 <= idx < self.count():
+            self.setCurrentIndex(idx)
+            self.activated.emit(idx)
+
+    def _on_popup_closed(self) -> None:
+        self._last_popup_closed = time.monotonic()
+        self._animate_chevron(False)
 
     def enterEvent(self, event: QtGui.QEnterEvent) -> None:
         self._hovered = True
@@ -187,23 +551,27 @@ class StyledComboBox(QtWidgets.QComboBox):
         fg = self.palette().color(QtGui.QPalette.ColorRole.Text)
         if not self.isEnabled():
             fg.setAlpha(110)
-        elif not self._hovered:
+        elif not self._hovered and not self.isPopupVisible():
             fg.setAlpha(190)
         pen = QtGui.QPen(fg, 1.7)
         pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
         pen.setJoinStyle(QtCore.Qt.PenJoinStyle.RoundJoin)
         painter.setPen(pen)
         cx = self.width() - 14.0
-        cy = self.height() / 2.0 + 1.0
+        cy = self.height() / 2.0 + 0.5
+        painter.save()
+        painter.translate(cx, cy)
+        painter.rotate(self._chevron_angle)
         painter.drawPolyline(
             QtGui.QPolygonF(
                 [
-                    QtCore.QPointF(cx - 4.0, cy - 2.5),
-                    QtCore.QPointF(cx, cy + 2.0),
-                    QtCore.QPointF(cx + 4.0, cy - 2.5),
+                    QtCore.QPointF(-4.0, -2.0),
+                    QtCore.QPointF(0.0, 2.2),
+                    QtCore.QPointF(4.0, -2.0),
                 ]
             )
         )
+        painter.restore()
         painter.end()
 
 
@@ -635,7 +1003,7 @@ class FlowContainer(QtWidgets.QWidget):
 
 
 class SegmentedControl(QtWidgets.QFrame):
-    """Animated segmented pill selector supporting horizontal (auto-wrapping) and vertical modes."""
+    """Animated segmented pill selector supporting horizontal (auto-wrapping), compact, and vertical modes."""
 
     selectionChanged = QtCore.Signal(str)
 
@@ -648,15 +1016,17 @@ class SegmentedControl(QtWidgets.QFrame):
         *,
         orientation: str = "horizontal",
         compact: bool = False,
+        fit_content: bool = False,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("SubCard")
         self._orientation = "vertical" if orientation == "vertical" else "horizontal"
         self._compact = bool(compact)
-        self._btn_height = 28 if self._compact else 32
+        self._fit_content = bool(fit_content)
+        self._btn_height = 28 if self._compact else 34
         if self._orientation == "vertical":
             self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Fixed, QtWidgets.QSizePolicy.Policy.Fixed)
-        elif self._compact:
+        elif self._compact or self._fit_content:
             self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Maximum, QtWidgets.QSizePolicy.Policy.Fixed)
         else:
             self.setSizePolicy(
@@ -667,6 +1037,8 @@ class SegmentedControl(QtWidgets.QFrame):
         self._buttons: dict[str, QtWidgets.QPushButton] = {}
         self._order: list[str] = []
         self._current_key = ""
+        self._hover_key = ""
+        self._hover_alpha = 0.0
         self._two_row = False
         self._thumb_x = 0.0
         self._thumb_y = 4.0
@@ -684,24 +1056,74 @@ class SegmentedControl(QtWidgets.QFrame):
         self._anim_group.addAnimation(self._anim_y)
         self._anim_group.addAnimation(self._anim_w)
 
+        self._hover_anim = QtCore.QPropertyAnimation(self, b"hoverAlpha", self)
+        self._hover_anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+
         self._grid = QtWidgets.QGridLayout(self)
         self._grid.setContentsMargins(4, 4, 4, 4)
         self._grid.setSpacing(3)
         for key, label in options:
             btn = QtWidgets.QPushButton(qt_text(label), self)
+            btn.setProperty("noHoverAnim", True)
             btn.setToolTip(label)
             btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-            btn.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed)
+            btn.setSizePolicy(
+                QtWidgets.QSizePolicy.Policy.Preferred
+                if self._fit_content
+                else QtWidgets.QSizePolicy.Policy.Expanding,
+                QtWidgets.QSizePolicy.Policy.Fixed,
+            )
             btn.setFixedHeight(self._btn_height)
             if self._compact:
                 btn.setMinimumWidth(72)
+            elif self._fit_content:
+                fm = QtGui.QFontMetrics(btn.font())
+                btn.setMinimumWidth(max(68, fm.horizontalAdvance(label) + 28))
             btn.setFlat(True)
+            btn.installEventFilter(self)
             btn.clicked.connect(lambda _c=False, k=key: self.set_current(k, emit=True))
             self._buttons[key] = btn
             self._order.append(key)
         self._apply_grid_layout(two_row=False)
         if self._order:
             self.set_current(self._order[0], emit=False)
+
+    def _get_hover_alpha(self) -> float:
+        return self._hover_alpha
+
+    def _set_hover_alpha(self, val: float) -> None:
+        self._hover_alpha = float(val)
+        self.update()
+
+    hoverAlpha = QtCore.Property(float, _get_hover_alpha, _set_hover_alpha)
+
+    def eventFilter(self, watched: QtCore.QObject, event: QtCore.QEvent) -> bool:
+        if isinstance(watched, QtWidgets.QPushButton):
+            et = event.type()
+            if et == QtCore.QEvent.Type.Enter:
+                for k, b in self._buttons.items():
+                    if b is watched and k != self._current_key:
+                        self._hover_key = k
+                        self._animate_hover(1.0)
+                        break
+            elif et == QtCore.QEvent.Type.Leave and self._buttons.get(self._hover_key) is watched:
+                self._animate_hover(0.0)
+        return super().eventFilter(watched, event)
+
+    def _animate_hover(self, target: float) -> None:
+        dur = self._motion.duration(135)
+        if dur <= 0:
+            self._hover_anim.stop()
+            self._hover_alpha = target
+            if target <= 0.01:
+                self._hover_key = ""
+            self.update()
+            return
+        self._hover_anim.stop()
+        self._hover_anim.setDuration(dur)
+        self._hover_anim.setStartValue(self._hover_alpha)
+        self._hover_anim.setEndValue(target)
+        self._hover_anim.start()
 
     def set_orientation(self, orientation: str) -> None:
         want = "vertical" if orientation == "vertical" else "horizontal"
@@ -779,7 +1201,7 @@ class SegmentedControl(QtWidgets.QFrame):
         return self._current_key
 
     def _refresh_button_colors(self) -> None:
-        pad = "2px 8px" if self._compact else "2px 10px"
+        pad = "2px 8px" if self._compact else ("2px 14px" if self._fit_content else "2px 10px")
         align = (
             "text-align: left; padding: 2px 10px;"
             if self._orientation == "vertical"
@@ -827,7 +1249,7 @@ class SegmentedControl(QtWidgets.QFrame):
 
     def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
         super().resizeEvent(event)
-        if self._orientation == "horizontal" and not self._compact:
+        if self._orientation == "horizontal" and not self._compact and not self._fit_content:
             want_two = len(self._order) > 3 and event.size().width() < 410
             if want_two != self._two_row:
                 self._apply_grid_layout(two_row=want_two)
@@ -850,20 +1272,64 @@ class SegmentedControl(QtWidgets.QFrame):
 
     def paintEvent(self, event: QtGui.QPaintEvent) -> None:
         super().paintEvent(event)
-        btn = self._buttons.get(self._current_key)
-        if btn is None:
-            return
-        x = self._thumb_x if self._thumb_x > 0 else float(btn.x())
-        y = self._thumb_y if self._thumb_y > 0 else float(btn.y())
-        w = self._thumb_w if self._thumb_w > 0 else float(max(24, btn.width()))
-        h = self._thumb_h if self._thumb_h > 0 else float(max(22, btn.height()))
         painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
         painter.setPen(QtCore.Qt.PenStyle.NoPen)
-        painter.setBrush(parse_qcolor(self._tokens.accent, QtGui))
-        rect = QtCore.QRectF(x, y, w, h)
-        painter.drawRoundedRect(rect, 7.0, 7.0)
+        if self._hover_key and self._hover_key != self._current_key and self._hover_alpha > 0.01:
+            hbtn = self._buttons.get(self._hover_key)
+            if hbtn is not None:
+                hcol = parse_qcolor(self._tokens.surface_2, QtGui)
+                hcol.setAlphaF(min(1.0, 0.85 * self._hover_alpha))
+                painter.setBrush(hcol)
+                painter.drawRoundedRect(
+                    QtCore.QRectF(hbtn.x(), hbtn.y(), max(20, hbtn.width()), max(20, hbtn.height())),
+                    7.0,
+                    7.0,
+                )
+        btn = self._buttons.get(self._current_key)
+        if btn is not None:
+            x = self._thumb_x if self._thumb_x > 0 else float(btn.x())
+            y = self._thumb_y if self._thumb_y > 0 else float(btn.y())
+            w = self._thumb_w if self._thumb_w > 0 else float(max(24, btn.width()))
+            h = self._thumb_h if self._thumb_h > 0 else float(max(22, btn.height()))
+            painter.setBrush(parse_qcolor(self._tokens.accent, QtGui))
+            painter.drawRoundedRect(QtCore.QRectF(x, y, w, h), 7.0, 7.0)
         painter.end()
+
+
+class SegmentedTabsAdapter:
+    """QTabWidget-compatible adapter over SegmentedControl + AnimatedStackedWidget."""
+
+    def __init__(
+        self,
+        seg: SegmentedControl,
+        stack: AnimatedStackedWidget,
+        keys: list[str],
+        labels: list[str],
+    ) -> None:
+        self._seg = seg
+        self._stack = stack
+        self._keys = keys
+        self._labels = labels
+
+    def count(self) -> int:
+        return self._stack.count()
+
+    def tabText(self, index: int) -> str:
+        if 0 <= index < len(self._labels):
+            return self._labels[index]
+        return ""
+
+    def currentIndex(self) -> int:
+        return self._stack.currentIndex()
+
+    def setCurrentIndex(self, index: int) -> None:
+        if 0 <= index < len(self._keys):
+            self._seg.set_current(self._keys[index], emit=False)
+            self._stack.setCurrentIndexAnimated(index)
+
+    def widget(self, index: int) -> QtWidgets.QWidget | None:
+        return self._stack.widget(index)
 
 
 def confirm_danger(

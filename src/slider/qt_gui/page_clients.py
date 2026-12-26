@@ -1,11 +1,11 @@
-"""Clients & Trust Workbench with empty states, virtualized table, inspector drawer & MAC trust manager."""
+"""Clients & Trust Workbench with modern client cards, inspector drawer & MAC trust manager."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from typing import Any
 
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 
 from .._search import normalize_search_mode
 from .animations import CollapsibleDrawer, MotionConfig
@@ -17,10 +17,10 @@ from .widgets import (
     CardFrame,
     EmptyStateWidget,
     FlowContainer,
+    PillBadge,
     SegmentedControl,
     StyledComboBox,
     cap_field,
-    configure_table_headers,
     confirm_danger,
 )
 
@@ -51,6 +51,173 @@ SEARCH_MODE_TOGGLE: tuple[tuple[str, str], ...] = (
 )
 
 
+class _StatusDot(QtWidgets.QWidget):
+    """Crisp 10px online/offline status dot for client cards."""
+
+    def __init__(self, color_hex: str, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._color = QtGui.QColor(color_hex)
+        self.setFixedSize(12, 12)
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        painter.setPen(QtCore.Qt.PenStyle.NoPen)
+        painter.setBrush(self._color)
+        painter.drawEllipse(QtCore.QRectF(2.0, 2.0, 8.0, 8.0))
+        painter.end()
+
+
+class ClientCardWidget(QtWidgets.QFrame):
+    """Modern interactive client card with role accent stripe, status badges, and inline quick actions."""
+
+    selected = QtCore.Signal(dict)
+    quickMute = QtCore.Signal(dict)
+    quickBan = QtCore.Signal(dict)
+
+    def __init__(
+        self,
+        client: dict[str, Any],
+        tokens: ThemeTokens,
+        *,
+        is_selected: bool = False,
+        parent: QtWidgets.QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._client = dict(client)
+        self._tokens = tokens
+        self.setObjectName("ClientCard")
+        self.setProperty("selected", is_selected)
+        self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+
+        role = str(client.get("role") or "presenter").lower()
+        is_admin = bool(client.get("is_admin")) or role == "admin"
+        is_banned = bool(client.get("banned"))
+        is_muted = bool(client.get("muted"))
+        is_online = bool(client.get("online"))
+        is_trusted = bool(client.get("trusted"))
+
+        if is_banned:
+            stripe_color = tokens.err
+        elif is_admin:
+            stripe_color = tokens.accent
+        elif role == "moderator":
+            stripe_color = "#a855f7"
+        elif role == "viewer":
+            stripe_color = tokens.info
+        else:
+            stripe_color = tokens.ok
+
+        outer = QtWidgets.QHBoxLayout(self)
+        outer.setContentsMargins(10, 10, 12, 10)
+        outer.setSpacing(10)
+
+        stripe = QtWidgets.QFrame(self)
+        stripe.setFixedWidth(4)
+        stripe.setStyleSheet(f"background: {stripe_color}; border-radius: 2px; border: none;")
+        outer.addWidget(stripe)
+
+        body = QtWidgets.QVBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(6)
+
+        # Row 1: dot + name + IP + rounded badges
+        top = QtWidgets.QHBoxLayout()
+        top.setSpacing(7)
+        top.addWidget(_StatusDot(tokens.ok if is_online else tokens.muted, self))
+
+        name = str(client.get("display_name") or client.get("ip") or "Client")
+        ip = str(client.get("ip") or "")
+        name_lbl = QtWidgets.QLabel(name, self)
+        name_lbl.setObjectName("CardTitle")
+        top.addWidget(name_lbl)
+
+        if ip and ip != name:
+            ip_lbl = QtWidgets.QLabel(ip, self)
+            ip_lbl.setObjectName("MonoLabel")
+            top.addWidget(ip_lbl)
+
+        role_lbl = "Admin" if is_admin else role.capitalize()
+        role_tone = "accent" if is_admin else ("info" if role in ("moderator", "viewer") else "ok")
+        top.addWidget(PillBadge(role_lbl, tokens, tone=role_tone, parent=self))
+
+        transport = str(client.get("transport") or ("WS" if is_online else "Offline")).upper()
+        top.addWidget(
+            PillBadge(
+                transport if is_online else "Offline",
+                tokens,
+                tone="ok" if is_online else "neutral",
+                parent=self,
+            )
+        )
+        if is_trusted:
+            top.addWidget(PillBadge("Trusted", tokens, tone="ok", parent=self))
+        if is_muted:
+            top.addWidget(PillBadge("Muted", tokens, tone="warn", parent=self))
+        if is_banned:
+            top.addWidget(PillBadge("Banned", tokens, tone="err", parent=self))
+        top.addStretch(1)
+        body.addLayout(top)
+
+        # Row 2: metadata + inline quick actions
+        bot = QtWidgets.QHBoxLayout()
+        bot.setSpacing(8)
+        mac = str(client.get("mac") or "unavailable")
+        vendor = str(client.get("mac_vendor") or "")
+        mac_str = f"{mac} ({vendor})" if vendor and mac.lower() != "unavailable" else mac
+        req_min = int(client.get("requests_per_min") or 0)
+        strokes = int(client.get("stroke_count") or 0)
+        last_act = str(client.get("last_action") or "idle")
+        meta = QtWidgets.QLabel(
+            f"MAC: {mac_str}  ·  {req_min} req/m  ·  {strokes} strokes  ·  Last: {last_act}",
+            self,
+        )
+        meta.setObjectName("MutedLabel")
+        meta.setWordWrap(True)
+        bot.addWidget(meta, 1)
+
+        mute_btn = QtWidgets.QPushButton("Unmute" if is_muted else "Mute", self)
+        mute_btn.setObjectName("ChipBtn")
+        mute_btn.setFixedHeight(28)
+        mute_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        mute_btn.clicked.connect(lambda _c=False: self.quickMute.emit(self._client))
+
+        ban_btn = QtWidgets.QPushButton("Unban" if is_banned else "Ban", self)
+        ban_btn.setObjectName("ChipBtn" if is_banned else "DangerBtn")
+        ban_btn.setFixedHeight(28)
+        ban_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        ban_btn.clicked.connect(lambda _c=False: self.quickBan.emit(self._client))
+
+        inspect_btn = QtWidgets.QPushButton("Inspect", self)
+        inspect_btn.setObjectName("GhostBtn")
+        inspect_btn.setFixedHeight(28)
+        inspect_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        inspect_btn.clicked.connect(lambda _c=False: self.selected.emit(self._client))
+
+        bot.addWidget(mute_btn)
+        bot.addWidget(ban_btn)
+        bot.addWidget(inspect_btn)
+        body.addLayout(bot)
+
+        outer.addLayout(body, 1)
+
+    @property
+    def client_ip(self) -> str:
+        return str(self._client.get("ip") or "")
+
+    def set_selected(self, flag: bool) -> None:
+        if bool(self.property("selected")) != flag:
+            self.setProperty("selected", flag)
+            self.style().unpolish(self)
+            self.style().polish(self)
+            self.update()
+
+    def mouseReleaseEvent(self, event: QtGui.QMouseEvent) -> None:
+        if event.button() == QtCore.Qt.MouseButton.LeftButton:
+            self.selected.emit(self._client)
+        super().mouseReleaseEvent(event)
+
+
 class ClientsTrustPage(QtWidgets.QWidget):
     """Manage LAN clients, roles, mutes/bans, paint wipes, admin transfers & trusted MACs."""
 
@@ -75,6 +242,7 @@ class ClientsTrustPage(QtWidgets.QWidget):
         self._all_muted = False
         self._active_filters: set[str] = {"all"}
         self._filter_buttons: dict[str, QtWidgets.QPushButton] = {}
+        self.client_cards: list[ClientCardWidget] = []
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -138,7 +306,7 @@ class ClientsTrustPage(QtWidgets.QWidget):
             self._filter_buttons[key] = chip
         root.addWidget(self.filter_bar_widget)
 
-        # Table / Empty State + slide-out inspector drawer
+        # Card List / Empty State + slide-out inspector drawer
         mid = QtWidgets.QHBoxLayout()
         mid.setSpacing(12)
 
@@ -146,6 +314,10 @@ class ClientsTrustPage(QtWidgets.QWidget):
         self.proxy = ClientsFilterProxyModel(self)
         self.proxy.setSourceModel(self.model)
         self.search_edit.textChanged.connect(self.proxy.set_search)
+        self.proxy.modelReset.connect(self._rebuild_client_cards)
+        self.proxy.rowsInserted.connect(self._rebuild_client_cards)
+        self.proxy.rowsRemoved.connect(self._rebuild_client_cards)
+        self.proxy.layoutChanged.connect(self._rebuild_client_cards)
 
         self.clients_stack = QtWidgets.QStackedWidget(self)
         self.clients_empty = EmptyStateWidget(
@@ -157,22 +329,18 @@ class ClientsTrustPage(QtWidgets.QWidget):
             on_action=self._copy_remote_url,
             parent=self.clients_stack,
         )
-        self.table = QtWidgets.QTableView(self.clients_stack)
-        self.table.setModel(self.proxy)
-        self.table.setAlternatingRowColors(True)
-        self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
-        self.table.setSortingEnabled(True)
-        self.table.verticalHeader().setVisible(False)
-        configure_table_headers(
-            self.table.horizontalHeader(),
-            stretch_col=7,
-            initial_widths={0: 130, 1: 150, 2: 96, 3: 118, 4: 175, 5: 68, 6: 72},
-        )
-        self.table.selectionModel().selectionChanged.connect(self._on_selection_changed)
+        self.cards_scroll = QtWidgets.QScrollArea(self.clients_stack)
+        self.cards_scroll.setWidgetResizable(True)
+        self.cards_scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        self._cards_body = QtWidgets.QWidget(self.cards_scroll)
+        self._cards_lay = QtWidgets.QVBoxLayout(self._cards_body)
+        self._cards_lay.setContentsMargins(0, 2, 4, 8)
+        self._cards_lay.setSpacing(8)
+        self._cards_lay.addStretch(1)
+        self.cards_scroll.setWidget(self._cards_body)
 
         self.clients_stack.addWidget(self.clients_empty)
-        self.clients_stack.addWidget(self.table)
+        self.clients_stack.addWidget(self.cards_scroll)
         mid.addWidget(self.clients_stack, 1)
 
         self.drawer = CollapsibleDrawer(self._motion, expanded_width=310, parent=self)
@@ -332,6 +500,7 @@ class ClientsTrustPage(QtWidgets.QWidget):
         self.search_mode_seg.set_theme(tokens)
         self.clients_empty.set_theme(tokens)
         self.trust_client_btn.setIcon(get_icon("shield", color=tokens.ok))
+        self._rebuild_client_cards()
 
     def _copy_remote_url(self) -> None:
         url = self._get_backend().remote_url
@@ -349,7 +518,7 @@ class ClientsTrustPage(QtWidgets.QWidget):
         clients = [c for c in (snapshot.get("clients") or []) if isinstance(c, dict)]
         prev_ip = str(self._selected_client.get("ip") or "") if self._selected_client else ""
         self.model.set_clients(clients)
-        self.clients_stack.setCurrentWidget(self.table if clients else self.clients_empty)
+        self._rebuild_client_cards()
 
         prev_pick = self.connected_mac_combo.currentData()
         self.connected_mac_combo.blockSignals(True)
@@ -388,15 +557,67 @@ class ClientsTrustPage(QtWidgets.QWidget):
             if match is not None:
                 self._populate_inspector(match)
 
-    def _on_selection_changed(self) -> None:
-        idxs = self.table.selectionModel().selectedRows()
-        if not idxs:
+    def _rebuild_client_cards(self) -> None:
+        while self._cards_lay.count():
+            item = self._cards_lay.takeAt(0)
+            w = item.widget() if item is not None else None
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        self.client_cards.clear()
+
+        total_clients = self.model.rowCount()
+        if total_clients <= 0:
+            self._cards_lay.addStretch(1)
+            self.clients_stack.setCurrentWidget(self.clients_empty)
             return
-        src = self.proxy.mapToSource(idxs[0])
-        client = self.model.client_at(src.row())
-        if client is not None:
-            self._populate_inspector(client)
-            self.drawer.set_open(True)
+
+        selected_ip = str(self._selected_client.get("ip") or "") if self._selected_client else ""
+        visible_count = self.proxy.rowCount()
+        if visible_count <= 0:
+            no_match = QtWidgets.QLabel(
+                "No clients match the current search query or filter tags.", self._cards_body
+            )
+            no_match.setObjectName("MutedLabel")
+            no_match.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+            no_match.setContentsMargins(0, 28, 0, 28)
+            self._cards_lay.addWidget(no_match)
+        else:
+            for row in range(visible_count):
+                src = self.proxy.mapToSource(self.proxy.index(row, 0))
+                client = self.model.client_at(src.row())
+                if client is None:
+                    continue
+                ip = str(client.get("ip") or "")
+                card = ClientCardWidget(
+                    client,
+                    self._tokens,
+                    is_selected=bool(selected_ip and ip == selected_ip),
+                    parent=self._cards_body,
+                )
+                card.selected.connect(self._on_card_selected)
+                card.quickMute.connect(self._on_quick_mute)
+                card.quickBan.connect(self._on_quick_ban)
+                self.client_cards.append(card)
+                self._cards_lay.addWidget(card)
+        self._cards_lay.addStretch(1)
+        self.clients_stack.setCurrentWidget(self.cards_scroll)
+
+    def _on_card_selected(self, client: dict[str, Any]) -> None:
+        self._populate_inspector(client)
+        sel_ip = str(client.get("ip") or "")
+        for card in self.client_cards:
+            card.set_selected(card.client_ip == sel_ip)
+        self.drawer.set_open(True)
+
+    def _on_quick_mute(self, client: dict[str, Any]) -> None:
+        self._selected_client = client
+        self._toggle_mute(None)
+
+    def _on_quick_ban(self, client: dict[str, Any]) -> None:
+        self._selected_client = client
+        self._toggle_ban()
 
     def _populate_inspector(self, c: dict[str, Any]) -> None:
         self._selected_client = c

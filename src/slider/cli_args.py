@@ -133,10 +133,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enable live audience Q&A inbox (allows even muted audience phones to submit & upvote questions).",
     )
     parser.add_argument(
+        "--mdns",
+        action="store_true",
+        default=None,
+        help="Enable built-in mDNS (slider.local) LAN discovery responder (off by default).",
+    )
+    parser.add_argument(
         "--no-mdns",
         action="store_true",
         default=None,
-        help="Disable built-in mDNS (slider.local) LAN discovery responder.",
+        help="Explicitly disable built-in mDNS (slider.local) LAN discovery responder.",
     )
     parser.add_argument(
         "--mdns-name",

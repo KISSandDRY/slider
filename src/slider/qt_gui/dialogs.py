@@ -211,6 +211,9 @@ class HelpDialog(QtWidgets.QDialog):
         self,
         tokens: ThemeTokens,
         motion: MotionConfig,
+        *,
+        on_open_github_docs: Callable[[], None] | None = None,
+        on_open_local_docs: Callable[[], None] | None = None,
         parent: QtWidgets.QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -252,6 +255,19 @@ class HelpDialog(QtWidgets.QDialog):
         lay.addWidget(guide, 1)
 
         btns = QtWidgets.QHBoxLayout()
+        btns.setSpacing(8)
+        if on_open_local_docs is not None:
+            local_btn = QtWidgets.QPushButton("Local HTML Docs", container)
+            local_btn.setObjectName("ChipBtn")
+            local_btn.setIcon(get_icon("open", color=tokens.text))
+            local_btn.clicked.connect(on_open_local_docs)
+            btns.addWidget(local_btn)
+        if on_open_github_docs is not None:
+            gh_btn = QtWidgets.QPushButton("GitHub Docs", container)
+            gh_btn.setObjectName("ChipBtn")
+            gh_btn.setIcon(get_icon("open", color=tokens.accent_text))
+            gh_btn.clicked.connect(on_open_github_docs)
+            btns.addWidget(gh_btn)
         btns.addStretch(1)
         close_btn = QtWidgets.QPushButton("Close", container)
         close_btn.setObjectName("PrimaryBtn")

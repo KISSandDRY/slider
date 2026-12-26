@@ -27,6 +27,7 @@ from .widgets import (
     CardFrame,
     ElidedLabel,
     MetricTile,
+    PillBadge,
     SegmentedControl,
     StyledComboBox,
     TogglePillButton,
@@ -63,42 +64,104 @@ POLICY_SEGMENTS: tuple[tuple[str, str], ...] = (
 )
 
 
-def _format_mode_status(
+def _format_stage_tile(
     mode: str,
     snapshot: dict[str, Any],
     *,
     is_standby: bool,
     selected_monitor: str,
 ) -> tuple[str, str]:
-    """Build a friendly, mode-aware status headline + detail for the Home KPI tile."""
+    """Build unique Active Stage headline + subtitle (no duplication with Header or Status Bar)."""
     if is_standby:
         return "Standby", "LAN listener paused"
     pres = as_dict(snapshot.get("presentation"))
     deck_title = str(pres.get("title") or pres.get("deck_name") or "").strip()
-    win = as_dict(snapshot.get("window"))
-    app_name = str(win.get("app") or win.get("title") or "").strip()
-    backend = str(snapshot.get("backend") or "ready")
+    phase = str(pres.get("presentation_phase") or pres.get("phase") or "idle")
     slide_cur = pres.get("current_slide")
     slide_tot = pres.get("total_slides")
 
     if mode == "presentation":
+        phase_lbl = (
+            "Presenting" if phase == "presenting" else ("Editor" if phase == "deck_open" else "Idle")
+        )
         if isinstance(slide_cur, int) and isinstance(slide_tot, int) and slide_tot > 0:
             headline = (
                 deck_title[:22] + ("…" if len(deck_title) > 22 else "")
                 if deck_title
                 else "Slides Active"
             )
-            return headline, f"Slide {slide_cur} / {slide_tot}"
+            return headline, f"Slide {slide_cur} / {slide_tot} · {phase_lbl}"
         if deck_title:
-            return deck_title[:22] + ("…" if len(deck_title) > 22 else ""), "Deck loaded"
-        return "Slides Ready", f"Input: {backend}"
+            return deck_title[:22] + ("…" if len(deck_title) > 22 else ""), f"Deck loaded · {phase_lbl}"
+        return "Slides Ready", "No active slideshow"
     if mode == "remote":
         mon_lbl = "Auto" if selected_monitor == "auto" else selected_monitor.title()
-        return "Desktop Ready", f"Monitor: {mon_lbl} · {backend}"
+        return "Desktop Ready", f"Monitor: {mon_lbl}"
     if mode == "media":
-        sub = app_name[:28] + ("…" if len(app_name) > 28 else "") if app_name else "Playback ready"
-        return "Media Ready", sub
-    return "Host Ready", f"Input: {backend}"
+        return "Media Ready", "Playback controls armed"
+    return "Stage Ready", "Direct input armed"
+
+
+def _format_latency_tile(snapshot: dict[str, Any], *, is_standby: bool) -> tuple[str, str]:
+    """Build unique LAN Latency & Stream KPI values from live telemetry."""
+    if is_standby:
+        return "--", "Server paused"
+    tel = as_dict(snapshot.get("telemetry"))
+    rtt = as_dict(tel.get("rtt_ms"))
+    enc = as_dict(tel.get("encode_ms"))
+    p50 = rtt.get("p50")
+    p95 = rtt.get("p95")
+    fps = enc.get("fps")
+    drops = int(tel.get("backpressure_events") or 0)
+    if isinstance(p50, (int, float)) and p50 > 0:
+        parts: list[str] = []
+        if isinstance(p95, (int, float)) and p95 > 0:
+            parts.append(f"p95 {round(p95)}ms")
+        if isinstance(fps, (int, float)) and fps > 0:
+            parts.append(f"{fps:.1f} FPS")
+        elif drops > 0:
+            parts.append(f"{drops} drops")
+        else:
+            parts.append("0 drops")
+        return f"{round(p50)} ms", " · ".join(parts)
+    if isinstance(fps, (int, float)) and fps > 0:
+        return f"{fps:.1f} FPS", f"Stream active · {drops} drops"
+    return "Idle", "WebSocket ready · 0 drops"
+
+
+def _format_audience_tile(snapshot: dict[str, Any], *, is_standby: bool) -> tuple[str, str]:
+    """Build unique Audience, Rehearsal & Overlay activity KPI values."""
+    if is_standby:
+        return "Paused", "Features idle in Standby"
+    qa = as_dict(snapshot.get("qa"))
+    reh = as_dict(snapshot.get("rehearsal"))
+    ov = as_dict(snapshot.get("overlay"))
+    qa_on = bool(qa.get("enabled"))
+    qa_open = int(qa.get("open_count") or 0)
+    reh_on = bool(reh.get("enabled"))
+    reh_elapsed = int(float(reh.get("elapsed_s") or reh.get("elapsed_seconds") or 0.0))
+    ov_avail = bool(ov.get("available", True)) and not bool(ov.get("failed"))
+    ov_enabled = bool(ov.get("enabled", True))
+    paint_on = bool(snapshot.get("client_paint_enabled"))
+
+    if reh_on:
+        mins, secs = divmod(reh_elapsed, 60)
+        headline = f"Reh {mins:02d}:{secs:02d}"
+    elif qa_on:
+        headline = f"Q&A: {qa_open} open"
+    elif ov_enabled and ov_avail:
+        headline = "Overlay Ready"
+    elif ov_enabled:
+        headline = "Browser Ink"
+    else:
+        headline = "Overlay Off"
+
+    sub_parts = [
+        f"Q&A {qa_open}" if qa_on else "Q&A Off",
+        "Reh On" if reh_on else "Reh Off",
+        "Paint On" if paint_on else "Paint Off",
+    ]
+    return headline, " · ".join(sub_parts)
 
 
 class SessionHomePage(QtWidgets.QWidget):
@@ -133,7 +196,7 @@ class SessionHomePage(QtWidgets.QWidget):
         self._urls: dict[str, Any] = {}
         self._one_use_url = ""
         self._last_qr_url = ""
-        self._qr_px = 312
+        self._qr_px = 256
         self._layout_mode = "wide"
         self._syncing = False
         self._lock_ip_active = True
@@ -155,14 +218,19 @@ class SessionHomePage(QtWidgets.QWidget):
         root.setContentsMargins(16, 14, 16, 16)
         root.setSpacing(14)
 
-        # Responsive metric grid (1x4 on wide/tiled, 2x2 on compact)
+        # Responsive metric grid (1x4 on wide/tiled, 2x2 on compact) — zero duplication with Header/StatusBar
         self._metrics_grid = QtWidgets.QGridLayout()
         self._metrics_grid.setSpacing(10)
-        self.tile_mode = MetricTile("Active Mode", "presentation")
-        self.tile_clients = MetricTile("Connected", "0")
-        self.tile_security = MetricTile("Security", "HTTP · Single-Client")
-        self.tile_status = MetricTile("Session Status", "Slides Ready")
-        self._tiles = (self.tile_mode, self.tile_clients, self.tile_security, self.tile_status)
+        self.tile_clients = MetricTile("Connected Devices", "0 online")
+        self.tile_stage = MetricTile("Active Stage", "Slides Ready")
+        self.tile_latency = MetricTile("LAN Latency", "Idle")
+        self.tile_audience = MetricTile("Audience & Overlay", "Overlay Ready")
+        self._tiles = (
+            self.tile_clients,
+            self.tile_stage,
+            self.tile_latency,
+            self.tile_audience,
+        )
         for i, tile in enumerate(self._tiles):
             self._metrics_grid.addWidget(tile, 0, i)
         root.addLayout(self._metrics_grid)
@@ -200,45 +268,129 @@ class SessionHomePage(QtWidgets.QWidget):
             self._main_grid.addWidget(self._setup_widget, 1, 0)
             self._main_grid.setColumnStretch(0, 1)
             self._main_grid.setColumnStretch(1, 0)
-            self._set_qr_role_orientation("horizontal")
             self._reflow_action_grid(compact=True)
-            self._set_qr_size(224)
+            self._set_qr_size(216)
         elif mode == "tiled":
             self._main_grid.addWidget(self._qr_widget, 0, 0)
             self._main_grid.addWidget(self._setup_widget, 0, 1)
-            self._main_grid.setColumnStretch(0, 11)
-            self._main_grid.setColumnStretch(1, 10)
-            self._set_qr_role_orientation("vertical")
+            self._main_grid.setColumnStretch(0, 10)
+            self._main_grid.setColumnStretch(1, 11)
             self._reflow_action_grid(compact=True)
-            self._set_qr_size(264)
+            self._set_qr_size(236)
         else:
             self._main_grid.addWidget(self._qr_widget, 0, 0)
             self._main_grid.addWidget(self._setup_widget, 0, 1)
-            self._main_grid.setColumnStretch(0, 11)
-            self._main_grid.setColumnStretch(1, 10)
-            self._set_qr_role_orientation("vertical")
+            self._main_grid.setColumnStretch(0, 10)
+            self._main_grid.setColumnStretch(1, 11)
             self._reflow_action_grid(compact=False)
-            self._set_qr_size(312)
+            self._set_qr_size(256)
 
-    def _set_qr_role_orientation(self, orientation: str) -> None:
-        self._qr_split_grid.removeWidget(self.role_seg)
-        self._qr_split_grid.removeWidget(self._qr_holder)
-        self.role_seg.set_orientation(orientation)
-        if orientation == "vertical":
-            self._qr_split_grid.addWidget(
-                self.role_seg,
-                0,
-                0,
-                QtCore.Qt.AlignmentFlag.AlignTop | QtCore.Qt.AlignmentFlag.AlignLeft,
-            )
-            self._qr_split_grid.addWidget(self._qr_holder, 0, 1, QtCore.Qt.AlignmentFlag.AlignCenter)
-            self._qr_split_grid.setColumnStretch(0, 0)
-            self._qr_split_grid.setColumnStretch(1, 1)
-        else:
-            self._qr_split_grid.addWidget(self.role_seg, 0, 0)
-            self._qr_split_grid.addWidget(self._qr_holder, 1, 0, QtCore.Qt.AlignmentFlag.AlignHCenter)
-            self._qr_split_grid.setColumnStretch(0, 1)
-            self._qr_split_grid.setColumnStretch(1, 0)
+    def _build_qr_card(self) -> QtWidgets.QWidget:
+        self.qr_card = CardFrame(
+            "Scan to Connect",
+            "Pick a role to generate an instant QR link for your phone or tablet.",
+        )
+
+        # Compact horizontal role bar centered above the QR (wraps cleanly on narrow tiles)
+        self.role_seg = SegmentedControl(
+            QR_ROLES,
+            self._motion,
+            self._tokens,
+            self.qr_card,
+            orientation="horizontal",
+        )
+        self.role_seg.selectionChanged.connect(self._on_role_selected)
+        self.qr_card.body_layout.addWidget(self.role_seg)
+
+        self._qr_holder = QtWidgets.QFrame(self.qr_card)
+        self._qr_holder.setObjectName("QrCard")
+        qh_lay = QtWidgets.QVBoxLayout(self._qr_holder)
+        qh_lay.setContentsMargins(14, 14, 14, 14)
+        qh_lay.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.qr_image = QtWidgets.QLabel("Generating QR…", self._qr_holder)
+        self.qr_image.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.qr_image.setFixedSize(self._qr_px, self._qr_px)
+        self.qr_image.setStyleSheet("color: #0f172a; background: #ffffff;")
+        qh_lay.addWidget(self.qr_image)
+
+        qr_center = QtWidgets.QHBoxLayout()
+        qr_center.addStretch(1)
+        qr_center.addWidget(self._qr_holder)
+        qr_center.addStretch(1)
+        self.qr_card.body_layout.addLayout(qr_center)
+
+        self.qr_role_hint = QtWidgets.QLabel("Primary phone/tablet remote control URL", self.qr_card)
+        self.qr_role_hint.setObjectName("MutedLabel")
+        self.qr_role_hint.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.qr_card.body_layout.addWidget(self.qr_role_hint)
+
+        # Aligned URL / mDNS / TLS block directly below QR
+        info_box = QtWidgets.QFrame(self.qr_card)
+        info_box.setObjectName("SubCard")
+        info_lay = QtWidgets.QVBoxLayout(info_box)
+        info_lay.setContentsMargins(12, 10, 12, 10)
+        info_lay.setSpacing(8)
+
+        url_row = QtWidgets.QHBoxLayout()
+        url_row.setSpacing(6)
+        self.url_label = ElidedLabel("http://127.0.0.1:41458/…", parent=info_box)
+        self.url_label.setObjectName("MonoLabel")
+        self.copy_url_btn = QtWidgets.QPushButton("Copy", info_box)
+        self.copy_url_btn.setObjectName("ChipBtn")
+        self.copy_url_btn.setFixedHeight(32)
+        self.copy_url_btn.setIcon(get_icon("copy", color=self._tokens.text))
+        self.copy_url_btn.clicked.connect(self._copy_active_url)
+        self.open_url_btn = QtWidgets.QPushButton("Open", info_box)
+        self.open_url_btn.setObjectName("ChipBtn")
+        self.open_url_btn.setFixedHeight(32)
+        self.open_url_btn.setIcon(get_icon("open", color=self._tokens.text))
+        self.open_url_btn.clicked.connect(self._open_active_url)
+        self.mint_btn = QtWidgets.QPushButton("New 1-Use", info_box)
+        self.mint_btn.setObjectName("ChipBtn")
+        self.mint_btn.setFixedHeight(32)
+        self.mint_btn.setVisible(False)
+        self.mint_btn.clicked.connect(self._mint_one_use)
+        for w in (self.url_label, self.copy_url_btn, self.open_url_btn, self.mint_btn):
+            url_row.addWidget(w, 1 if w is self.url_label else 0)
+        info_lay.addLayout(url_row)
+
+        mdns_row = QtWidgets.QHBoxLayout()
+        mdns_row.setSpacing(6)
+        self.mdns_label = ElidedLabel("mDNS: inactive", parent=info_box)
+        self.mdns_label.setObjectName("MutedLabel")
+        self.copy_mdns_btn = QtWidgets.QPushButton("Copy .local", info_box)
+        self.copy_mdns_btn.setObjectName("ChipBtn")
+        self.copy_mdns_btn.setFixedHeight(32)
+        self.copy_mdns_btn.setIcon(get_icon("copy", color=self._tokens.text))
+        self.copy_mdns_btn.clicked.connect(self._copy_mdns_url)
+        mdns_row.addWidget(self.mdns_label, 1)
+        mdns_row.addWidget(self.copy_mdns_btn)
+        info_lay.addLayout(mdns_row)
+
+        tls_row = QtWidgets.QHBoxLayout()
+        tls_row.setSpacing(8)
+        self.tls_badge = PillBadge("HTTP", self._tokens, tone="warn", parent=info_box)
+        self.tls_fp_label = ElidedLabel("Unencrypted LAN session", parent=info_box)
+        self.tls_fp_label.setObjectName("MutedLabel")
+        self.enable_tls_btn = QtWidgets.QPushButton("Enable TLS", info_box)
+        self.enable_tls_btn.setObjectName("ChipBtn")
+        self.enable_tls_btn.setFixedHeight(32)
+        self.enable_tls_btn.setIcon(get_icon("shield", color=self._tokens.accent_text))
+        self.enable_tls_btn.clicked.connect(lambda: self._on_quick_tls_toggled(True))
+        self.copy_tls_btn = QtWidgets.QPushButton("Copy SHA-256", info_box)
+        self.copy_tls_btn.setObjectName("ChipBtn")
+        self.copy_tls_btn.setFixedHeight(32)
+        self.copy_tls_btn.setVisible(False)
+        self.copy_tls_btn.clicked.connect(self._copy_tls_fp)
+        tls_row.addWidget(self.tls_badge, 0)
+        tls_row.addWidget(self.tls_fp_label, 1)
+        tls_row.addWidget(self.enable_tls_btn, 0)
+        tls_row.addWidget(self.copy_tls_btn, 0)
+        info_lay.addLayout(tls_row)
+
+        self.qr_card.body_layout.addWidget(info_box)
+        self.qr_card.body_layout.addStretch(1)
+        return self.qr_card
 
     def _reflow_action_grid(self, *, compact: bool) -> None:
         for btn in self._sec_buttons:
@@ -257,99 +409,6 @@ class SessionHomePage(QtWidgets.QWidget):
         self.qr_image.setFixedSize(px, px)
         self._last_qr_url = ""
         self._update_active_qr(force_animate=False)
-
-    def _build_qr_card(self) -> QtWidgets.QWidget:
-        self.qr_card = CardFrame(
-            "Scan to Connect",
-            "Pick a role to generate an instant QR link for your phone or tablet.",
-        )
-
-        # Vertical role selector on the left + large QR frame on the right
-        self._qr_split_grid = QtWidgets.QGridLayout()
-        self._qr_split_grid.setHorizontalSpacing(14)
-        self._qr_split_grid.setVerticalSpacing(10)
-
-        self.role_seg = SegmentedControl(
-            QR_ROLES,
-            self._motion,
-            self._tokens,
-            self.qr_card,
-            orientation="vertical",
-        )
-        self.role_seg.selectionChanged.connect(self._on_role_selected)
-
-        self._qr_holder = QtWidgets.QFrame(self.qr_card)
-        self._qr_holder.setObjectName("QrCard")
-        qh_lay = QtWidgets.QVBoxLayout(self._qr_holder)
-        qh_lay.setContentsMargins(14, 14, 14, 14)
-        qh_lay.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        self.qr_image = QtWidgets.QLabel("Generating QR…", self._qr_holder)
-        self.qr_image.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        self.qr_image.setFixedSize(self._qr_px, self._qr_px)
-        self.qr_image.setStyleSheet("color: #0f172a; background: #ffffff;")
-        qh_lay.addWidget(self.qr_image)
-
-        self._set_qr_role_orientation("vertical")
-        self.qr_card.body_layout.addLayout(self._qr_split_grid)
-
-        self.qr_role_hint = QtWidgets.QLabel("Primary phone/tablet remote control URL", self.qr_card)
-        self.qr_role_hint.setObjectName("MutedLabel")
-        self.qr_role_hint.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        self.qr_card.body_layout.addWidget(self.qr_role_hint)
-
-        # Compact URL / mDNS / TLS block directly below QR
-        info_box = QtWidgets.QFrame(self.qr_card)
-        info_box.setObjectName("SubCard")
-        info_lay = QtWidgets.QVBoxLayout(info_box)
-        info_lay.setContentsMargins(12, 10, 12, 10)
-        info_lay.setSpacing(6)
-
-        url_row = QtWidgets.QHBoxLayout()
-        url_row.setSpacing(6)
-        self.url_label = ElidedLabel("http://127.0.0.1:41458/…", parent=info_box)
-        self.url_label.setObjectName("MonoLabel")
-        self.copy_url_btn = QtWidgets.QPushButton("Copy", info_box)
-        self.copy_url_btn.setObjectName("ChipBtn")
-        self.copy_url_btn.setIcon(get_icon("copy", color=self._tokens.text))
-        self.copy_url_btn.clicked.connect(self._copy_active_url)
-        self.open_url_btn = QtWidgets.QPushButton("Open", info_box)
-        self.open_url_btn.setObjectName("ChipBtn")
-        self.open_url_btn.setIcon(get_icon("open", color=self._tokens.text))
-        self.open_url_btn.clicked.connect(self._open_active_url)
-        self.mint_btn = QtWidgets.QPushButton("New 1-Use", info_box)
-        self.mint_btn.setObjectName("ChipBtn")
-        self.mint_btn.setVisible(False)
-        self.mint_btn.clicked.connect(self._mint_one_use)
-        for w in (self.url_label, self.copy_url_btn, self.open_url_btn, self.mint_btn):
-            url_row.addWidget(w, 1 if w is self.url_label else 0)
-        info_lay.addLayout(url_row)
-
-        mdns_row = QtWidgets.QHBoxLayout()
-        mdns_row.setSpacing(6)
-        self.mdns_label = ElidedLabel("mDNS: inactive", parent=info_box)
-        self.mdns_label.setObjectName("MutedLabel")
-        self.copy_mdns_btn = QtWidgets.QPushButton("Copy .local", info_box)
-        self.copy_mdns_btn.setObjectName("ChipBtn")
-        self.copy_mdns_btn.clicked.connect(self._copy_mdns_url)
-        mdns_row.addWidget(self.mdns_label, 1)
-        mdns_row.addWidget(self.copy_mdns_btn)
-        info_lay.addLayout(mdns_row)
-
-        tls_row = QtWidgets.QHBoxLayout()
-        tls_row.setSpacing(6)
-        self.tls_fp_label = ElidedLabel("TLS: HTTP (enable HTTPS / TLS below)", parent=info_box)
-        self.tls_fp_label.setObjectName("MutedLabel")
-        self.copy_tls_btn = QtWidgets.QPushButton("Copy SHA-256", info_box)
-        self.copy_tls_btn.setObjectName("ChipBtn")
-        self.copy_tls_btn.setVisible(False)
-        self.copy_tls_btn.clicked.connect(self._copy_tls_fp)
-        tls_row.addWidget(self.tls_fp_label, 1)
-        tls_row.addWidget(self.copy_tls_btn)
-        info_lay.addLayout(tls_row)
-
-        self.qr_card.body_layout.addWidget(info_box)
-        self.qr_card.body_layout.addStretch(1)
-        return self.qr_card
 
     def _build_setup_card(self) -> QtWidgets.QWidget:
         self.controls_card = CardFrame(
@@ -522,8 +581,11 @@ class SessionHomePage(QtWidgets.QWidget):
         self._tokens = tokens
         for seg in (self.role_seg, self.mode_seg, self.room_mode_seg, self.policy_seg):
             seg.set_theme(tokens)
+        self.tls_badge.set_theme(tokens)
         self.copy_url_btn.setIcon(get_icon("copy", color=tokens.text))
+        self.copy_mdns_btn.setIcon(get_icon("copy", color=tokens.text))
         self.open_url_btn.setIcon(get_icon("open", color=tokens.text))
+        self.enable_tls_btn.setIcon(get_icon("shield", color=tokens.accent_text))
         self.full_settings_btn.setIcon(get_icon("settings", color=tokens.text))
         self.rotate_btn.setIcon(get_icon("refresh", color=tokens.text))
         self.pin_btn.setIcon(
@@ -576,8 +638,28 @@ class SessionHomePage(QtWidgets.QWidget):
             online = (
                 0 if is_standby else sum(1 for c in clients if isinstance(c, dict) and c.get("online"))
             )
-            self.tile_mode.set_value(mode, str(snapshot.get("backend") or ""))
-            self.tile_clients.set_value(f"{online}", f"{len(clients)} total seen")
+            ws_cnt = int(snapshot.get("ws_clients") or 0)
+            sse_cnt = int(snapshot.get("sse_subscribers") or 0)
+            if online > 0:
+                self.tile_clients.set_value(
+                    f"{online} online", f"{ws_cnt} WS · {sse_cnt} SSE · {len(clients)} total"
+                )
+            else:
+                self.tile_clients.set_value(
+                    "0 online",
+                    f"{len(clients)} seen earlier" if clients else "Waiting for scan",
+                )
+
+            stage_val, stage_sub = _format_stage_tile(
+                mode, snapshot, is_standby=is_standby, selected_monitor=sel_mon
+            )
+            self.tile_stage.set_value(stage_val, stage_sub)
+
+            lat_val, lat_sub = _format_latency_tile(snapshot, is_standby=is_standby)
+            self.tile_latency.set_value(lat_val, lat_sub)
+
+            aud_val, aud_sub = _format_audience_tile(snapshot, is_standby=is_standby)
+            self.tile_audience.set_value(aud_val, aud_sub)
 
             sec = as_dict(snapshot.get("security"))
             pin_info = as_dict(sec.get("pin"))
@@ -586,11 +668,6 @@ class SessionHomePage(QtWidgets.QWidget):
             pin_val = str(pin_info.get("pin") or sec.get("join_pin") or "")
             self._pin_enabled = pin_on
             self._current_pin = pin_val
-            room_lbl = "Single-Client" if lock_ip_on else f"Multi ({policy})"
-            self.tile_security.set_value(
-                "HTTPS" if is_tls else "HTTP",
-                f"PIN {pin_val}" if (pin_on and pin_val) else room_lbl,
-            )
             if pin_on and pin_val:
                 self.pin_btn.setText(f"Join PIN: {pin_val}")
             elif pin_on:
@@ -600,11 +677,6 @@ class SessionHomePage(QtWidgets.QWidget):
             self.pin_btn.setIcon(
                 get_icon("key", color=self._tokens.accent_text if pin_on else self._tokens.text)
             )
-
-            status_val, status_sub = _format_mode_status(
-                mode, snapshot, is_standby=is_standby, selected_monitor=sel_mon
-            )
-            self.tile_status.set_value(status_val, status_sub)
 
             self.quick_tls_chk.setChecked(is_tls)
             mdns_obj = as_dict(snapshot.get("mdns"))
@@ -619,11 +691,17 @@ class SessionHomePage(QtWidgets.QWidget):
             self.copy_mdns_btn.setVisible(bool(mdns_url))
 
             fp = str(urls.get("tls_sha256") or "")
-            if fp:
-                self.tls_fp_label.setText(f"TLS SHA-256: {fp}")
-                self.copy_tls_btn.setVisible(True)
+            if is_tls:
+                self.tls_badge.setText("HTTPS · TLS")
+                self.tls_badge.apply_tone("ok", self._tokens)
+                self.tls_fp_label.setText(f"SHA-256: {fp}" if fp else "Encrypted LAN transport")
+                self.enable_tls_btn.setVisible(False)
+                self.copy_tls_btn.setVisible(bool(fp))
             else:
-                self.tls_fp_label.setText("TLS: HTTP (enable HTTPS / TLS to encrypt LAN traffic)")
+                self.tls_badge.setText("HTTP")
+                self.tls_badge.apply_tone("warn", self._tokens)
+                self.tls_fp_label.setText("Unencrypted LAN session")
+                self.enable_tls_btn.setVisible(True)
                 self.copy_tls_btn.setVisible(False)
 
             self._update_active_qr()

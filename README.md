@@ -35,7 +35,7 @@ A lightweight, secure, cross-platform Wi-Fi remote control that turns your phone
 - **Optional Desktop Tray & QR Control Window (`--tray`):**
   - Launch with `--tray` (and optional `pip install "slider[tray]"`) to display a cross-platform `pystray` system-tray icon (`Show QR Code`, `Open Admin Console`, `Open Remote UI`, `Copy Remote URL`, `Quit`) and a clickable Tkinter QR popup window on Linux and Windows — while keeping terminal logs, interactive TTY commands (`qr`, `status`, `quit`), and `Ctrl+C` active.
 - **Zero-Dependency mDNS (`slider.local`) Discovery:**
-  - Automatically advertises `slider.local` (customizable via `--mdns-name`, opt out with `--no-mdns`) via a pure-Python RFC 6762 responder on LAN sessions without leaking the secret URL token, shown alongside the direct LAN IP QR URL in the terminal banner, TUI Info card, and Admin Invite modal.
+  - Optional RFC 6762 mDNS responder (`--mdns`, off by default; customizable via `--mdns-name`) advertises `slider.local` on LAN sessions without leaking the secret URL token, shown alongside the direct LAN IP QR URL in the terminal banner, TUI Info card, and Admin Invite modal.
 - **Terminal QR Code (Windows & Linux out of the box):**
   - Built-in pure-Python QR encoder ([qr.py](src/slider/qr.py)) works immediately on Windows PowerShell, Windows CMD (with automatic ASCII fallback for non-UTF-8 codepages), and Linux without extra packages — or uses optional `qrcode` / `qrencode` if installed.
 
@@ -133,8 +133,8 @@ python main.py --trace-events -v
 # Presentation rehearsal with 15-minute pacing target + live audience Q&A (muted phones can still ask questions)
 python main.py --rehearsal --target-minutes 15 --qa --no-ip-lock --join-policy muted
 
-# Customize or disable mDNS (slider.local) discovery, or disable native host paint overlay
-python main.py --mdns-name lecture-hall
+# Opt in to mDNS (slider.local) discovery, or disable native host paint overlay
+python main.py --mdns --mdns-name lecture-hall
 python main.py --no-mdns --no-overlay
 
 # Optional custom LAN port or randomized port
@@ -174,7 +174,7 @@ python main.py stop                       # Gracefully stop the background serve
 
 | Category | Flags |
 | --- | --- |
-| **Network & TLS** | `--host`, `--port`, `--random-port`, `--token`, `--tls`, `--tls-cert`, `--tls-key`, `--trust-proxy`, `--no-mdns`, `--mdns-name`, `--no-firewall-check` |
+| **Network & TLS** | `--host`, `--port`, `--random-port`, `--token`, `--tls`, `--tls-cert`, `--tls-key`, `--trust-proxy`, `--mdns`, `--no-mdns`, `--mdns-name`, `--no-firewall-check` |
 | **Mode & Presentation** | `-m`/`--mode`, `-c`/`--config`, `--title`, `--deck`, `--slide`, `--monitor`, `--jump-mode`, `--scroll-mode`, `--no-preview`, `--no-overlay`, `--rehearsal`, `--target-minutes`, `--qa` |
 | **Access & Admin** | `--no-ip-lock`, `--admin-mode first\|password`, `--admin-password`, `--join-pin`, `--require-pin`, `--join-policy allow\|viewer\|muted\|reject`, `--transfer-password`, `--transfer-timeout`, `--trust-store`, `--no-trust-store`, `--retention-minutes`, `--purge-on-exit`, `--ephemeral`/`--zero-trace` |
 | **Interface & Daemon** | `--gui` (PySide6 Qt 6 Desktop GUI + Qt tray; auto-starts when launched outside a terminal), `--no-gui`, `--tui`, `--plain`/`--no-tui`, `--view info\|logs\|clients`, `--tray`, `-d`/`--background`, `--no-qr`, `--version` |

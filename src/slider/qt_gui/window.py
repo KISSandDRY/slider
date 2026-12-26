@@ -5,9 +5,12 @@ from __future__ import annotations
 import contextlib
 from functools import partial
 import os
+from pathlib import Path
 import queue
+import sys
 import threading
 from typing import Any
+import webbrowser
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
@@ -18,6 +21,7 @@ from .animations import (
     AnimatedStackedWidget,
     MotionConfig,
     PulseStatusDot,
+    SmoothHoverFilter,
     ToastManager,
 )
 from .bridge import CockpitBackend, DaemonBackend, InProcessBackend, as_dict, create_task_runner
@@ -51,6 +55,24 @@ NAV_ITEMS: tuple[tuple[str, str, str], ...] = (
     ("config", "Settings", "config"),
     ("dev", "Dev", "dev"),
 )
+
+
+GITHUB_DOCS_URL = "https://github.com/KISSandDRY/slider/tree/main/docs"
+
+
+def find_local_html_docs() -> Path | None:
+    """Locate locally built Sphinx HTML documentation if available."""
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "docs" / "_build" / "html" / "index.html")
+    repo_root = Path(__file__).resolve().parents[3]
+    candidates.append(repo_root / "docs" / "_build" / "html" / "index.html")
+    candidates.append(Path.cwd() / "docs" / "_build" / "html" / "index.html")
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
 
 
 def _format_uptime(seconds: float) -> str:
@@ -101,6 +123,8 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         self.setMinimumSize(580, 480)
 
         self._toast = ToastManager(self, self._motion, self._tokens)
+        self._hover_filter = SmoothHoverFilter(self._motion, self._tokens, self)
+        self._app.installEventFilter(self._hover_filter)
         self._build_ui()
         self._build_status_bar()
         self._build_menu_bar()
@@ -143,8 +167,11 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         m_session.addAction(qt_text("Stop & Quit"), self.request_stop_and_quit)
 
         m_view = mb.addMenu(qt_text("View"))
+        self._view_dev_action: QtGui.QAction | None = None
         for key, label, _ic in NAV_ITEMS:
-            m_view.addAction(qt_text(label), partial(self.navigate_to, key))
+            act = m_view.addAction(qt_text(label), partial(self.navigate_to, key))
+            if key == "dev":
+                self._view_dev_action = act
         m_view.addSeparator()
         m_view.addAction(qt_text("Toggle Sidebar (Ctrl+B)"), self.toggle_sidebar)
         m_theme = m_view.addMenu(qt_text("Appearance Theme"))
@@ -170,21 +197,32 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         m_tools.addAction(qt_text("Panic Clear Screen Overlay"), self.page_home._panic_clear)
         m_tools.addAction(qt_text("Purge Session Data…"), self.page_home._purge_session)
 
-        m_diag = mb.addMenu(qt_text("Diagnostics"))
-        m_diag.addAction(qt_text("Open Host Diagnostics Workbench"), self._open_dev_diagnostics)
-        m_diag.addAction(qt_text("Copy Sanitized Debug JSON"), self.page_home._copy_debug)
-        m_diag.addAction(
+        self._diag_menu = mb.addMenu(qt_text("Diagnostics"))
+        self._diag_menu.addAction(qt_text("Open Host Diagnostics Workbench"), self._open_dev_diagnostics)
+        self._diag_menu.addAction(qt_text("Copy Sanitized Debug JSON"), self.page_home._copy_debug)
+        self._diag_menu.addAction(
             qt_text("Export Diagnostics Bundle (.zip)…"), self.page_home._export_debug_bundle
         )
 
-        m_upd = mb.addMenu(qt_text("Update"))
-        m_upd.addAction(qt_text("Check GitHub Releases…"), self.open_updater)
-
         m_help = mb.addMenu(qt_text("Help"))
-        m_help.addAction(qt_text("Host Guide & Keyboard Shortcuts"), self.open_help)
+        m_help.addAction(qt_text("Local HTML Docs"), self.open_local_docs)
+        m_help.addAction(qt_text("GitHub Documentation"), self.open_github_docs)
 
         m_about = mb.addMenu(qt_text("About"))
         m_about.addAction(qt_text("About Slider"), self.open_about)
+        m_about.addSeparator()
+        m_about.addAction(qt_text("Check for Updates…"), self.open_updater)
+
+        self._sync_dev_mode_visibility(self._prefs.dev_mode)
+
+    def _sync_dev_mode_visibility(self, enabled: bool) -> None:
+        if hasattr(self, "nav_rail"):
+            self.nav_rail.set_item_visible("dev", bool(enabled))
+        if hasattr(self, "_diag_menu"):
+            self._diag_menu.menuAction().setVisible(bool(enabled))
+        if getattr(self, "_view_dev_action", None) is not None:
+            assert self._view_dev_action is not None
+            self._view_dev_action.setVisible(bool(enabled))
 
     def _build_ui(self) -> None:
         central = QtWidgets.QWidget(self)
@@ -224,8 +262,8 @@ class SliderMainWindow(QtWidgets.QMainWindow):
 
         self.sidebar_btn = QtWidgets.QPushButton("", bar)
         self.sidebar_btn.setObjectName("GhostBtn")
-        self.sidebar_btn.setFixedSize(36, 36)
-        self.sidebar_btn.setIconSize(QtCore.QSize(20, 20))
+        self.sidebar_btn.setFixedSize(38, 38)
+        self.sidebar_btn.setIconSize(QtCore.QSize(22, 22))
         self.sidebar_btn.setToolTip("Toggle Sidebar (Ctrl+B)")
         self.sidebar_btn.setIcon(get_icon("sidebar", color=self._tokens.text))
         self.sidebar_btn.clicked.connect(self.toggle_sidebar)
@@ -240,7 +278,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         self.hdr_mode = PillBadge("Presentation", self._tokens, tone="neutral", parent=bar)
         self.hdr_status = PillBadge("", self._tokens, tone="warn", parent=bar)
         self.hdr_status.setVisible(False)
-        self.hdr_clients = PillBadge("0 online / 0", self._tokens, tone="neutral", parent=bar)
+        self.hdr_access = PillBadge("Single-Client", self._tokens, tone="neutral", parent=bar)
 
         row.addWidget(self.sidebar_btn)
         row.addWidget(self.status_dot)
@@ -248,18 +286,19 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         row.addWidget(self.hdr_ver)
         row.addWidget(self.hdr_mode)
         row.addWidget(self.hdr_status)
-        row.addWidget(self.hdr_clients)
+        row.addWidget(self.hdr_access)
         row.addStretch(1)
 
         self.palette_btn = QtWidgets.QPushButton("Command Palette  Ctrl+K", bar)
         self.palette_btn.setObjectName("ChipBtn")
+        self.palette_btn.setIconSize(QtCore.QSize(17, 17))
         self.palette_btn.setIcon(get_icon("command", color=self._tokens.muted))
         self.palette_btn.clicked.connect(self.open_command_palette)
 
         self.theme_btn = QtWidgets.QPushButton("", bar)
         self.theme_btn.setObjectName("GhostBtn")
-        self.theme_btn.setFixedSize(36, 36)
-        self.theme_btn.setIconSize(QtCore.QSize(20, 20))
+        self.theme_btn.setFixedSize(38, 38)
+        self.theme_btn.setIconSize(QtCore.QSize(22, 22))
         self.theme_btn.setToolTip("Cycle Theme (Dark / Light / High Contrast)")
         self.theme_btn.setIcon(
             get_icon("sun" if self._tokens.is_dark else "moon", color=self._tokens.text)
@@ -268,14 +307,15 @@ class SliderMainWindow(QtWidgets.QMainWindow):
 
         self.settings_btn = QtWidgets.QPushButton("", bar)
         self.settings_btn.setObjectName("GhostBtn")
-        self.settings_btn.setFixedSize(36, 36)
-        self.settings_btn.setIconSize(QtCore.QSize(20, 20))
+        self.settings_btn.setFixedSize(38, 38)
+        self.settings_btn.setIconSize(QtCore.QSize(22, 22))
         self.settings_btn.setToolTip("Settings")
         self.settings_btn.setIcon(get_icon("settings", color=self._tokens.text))
         self.settings_btn.clicked.connect(self.open_settings)
 
         self.stop_btn = QtWidgets.QPushButton("Stop Server" if self._owned_server else "Detach GUI", bar)
         self.stop_btn.setObjectName("DangerBtn" if self._owned_server else "ChipBtn")
+        self.stop_btn.setIconSize(QtCore.QSize(17, 17))
         self.stop_btn.setIcon(
             get_icon(
                 "stop" if self._owned_server else "close",
@@ -294,19 +334,24 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         sb = self.statusBar()
         sb.setSizeGripEnabled(False)
 
-        self.sb_deck = QtWidgets.QLabel("No active deck", sb)
+        self.sb_deck = QtWidgets.QLabel("No active window", sb)
         self.sb_deck.setObjectName("StatusBarStrong")
         sb.addWidget(self.sb_deck, 1)
 
+        self._sb_sep0 = QtWidgets.QLabel("·", sb)
+        self._sb_sep0.setObjectName("StatusBarSep")
+        self.sb_health = QtWidgets.QLabel("CPU -- · RAM --", sb)
+        self.sb_health.setObjectName("StatusBarItem")
+
         self._sb_sep1 = QtWidgets.QLabel("·", sb)
         self._sb_sep1.setObjectName("StatusBarSep")
-        self.sb_uptime = QtWidgets.QLabel("Up 0s", sb)
-        self.sb_uptime.setObjectName("StatusBarItem")
+        self.sb_backend = QtWidgets.QLabel("backend", sb)
+        self.sb_backend.setObjectName("StatusBarItem")
 
         self._sb_sep2 = QtWidgets.QLabel("·", sb)
         self._sb_sep2.setObjectName("StatusBarSep")
-        self.sb_security = QtWidgets.QLabel("HTTP · Single-Client", sb)
-        self.sb_security.setObjectName("StatusBarItem")
+        self.sb_uptime = QtWidgets.QLabel("Up 0s", sb)
+        self.sb_uptime.setObjectName("StatusBarItem")
 
         self._sb_sep3 = QtWidgets.QLabel("·", sb)
         self._sb_sep3.setObjectName("StatusBarSep")
@@ -314,10 +359,12 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         self.sb_endpoint.setObjectName("StatusBarItem")
 
         for w in (
+            self._sb_sep0,
+            self.sb_health,
             self._sb_sep1,
-            self.sb_uptime,
+            self.sb_backend,
             self._sb_sep2,
-            self.sb_security,
+            self.sb_uptime,
             self._sb_sep3,
             self.sb_endpoint,
         ):
@@ -332,40 +379,43 @@ class SliderMainWindow(QtWidgets.QMainWindow):
     ) -> None:
         from urllib.parse import urlsplit
 
-        pres = as_dict(snap.get("presentation"))
         win = as_dict(snap.get("window"))
-        deck_title = str(pres.get("title") or pres.get("deck_name") or "").strip()
-        cur = pres.get("current_slide")
-        tot = pres.get("total_slides")
-        if deck_title and isinstance(cur, int) and isinstance(tot, int) and tot > 0:
-            self.sb_deck.setText(f"{deck_title}  ·  Slide {cur}/{tot}")
-        elif deck_title:
-            self.sb_deck.setText(deck_title)
-        elif win.get("app") or win.get("title"):
-            app_lbl = str(win.get("app") or "").strip()
-            win_title = str(win.get("title") or "").strip()
+        app_lbl = str(win.get("app_id") or win.get("app") or "").strip()
+        win_title = str(win.get("title") or "").strip()
+        if is_standby:
+            self.sb_deck.setText("Standby — server paused")
+        elif app_lbl or win_title:
             combo = (
                 f"{app_lbl}: {win_title}"
-                if (app_lbl and win_title and app_lbl not in win_title)
+                if (app_lbl and win_title and app_lbl.lower() not in win_title.lower())
                 else (win_title or app_lbl)
             )
             self.sb_deck.setText(combo[:64] + ("…" if len(combo) > 64 else ""))
+            self.sb_deck.setToolTip(combo)
         else:
-            self.sb_deck.setText("Standby" if is_standby else "Ready — no active presentation")
+            self.sb_deck.setText("Host ready")
+
+        health = as_dict(snap.get("host_health"))
+        cpu = health.get("cpu_pct")
+        ram_used = health.get("ram_used_gb")
+        ram_tot = health.get("ram_total_gb")
+        ram_pct = health.get("ram_pct")
+        h_parts: list[str] = []
+        if isinstance(cpu, (int, float)):
+            h_parts.append(f"CPU {cpu:.0f}%")
+        if isinstance(ram_used, (int, float)) and isinstance(ram_tot, (int, float)):
+            h_parts.append(f"RAM {ram_used:.1f}/{ram_tot:.0f} GB")
+        elif isinstance(ram_pct, (int, float)):
+            h_parts.append(f"RAM {ram_pct:.0f}%")
+        self.sb_health.setText(" · ".join(h_parts) if h_parts else "Host OK")
+        self.sb_health.setVisible(bool(h_parts))
+        self._sb_sep0.setVisible(bool(h_parts))
+
+        backend_name = str(snap.get("backend") or "auto")
+        self.sb_backend.setText(f"Input: {backend_name}")
 
         uptime_s = snap.get("uptime_s")
         self.sb_uptime.setText("Paused" if is_standby else _format_uptime(float(uptime_s or 0.0)))
-
-        sec = as_dict(snap.get("security"))
-        pin_info = as_dict(sec.get("pin"))
-        is_tls = bool(snap.get("is_tls") or snap.get("tls_sha256") or sec.get("tls"))
-        pin_on = bool(pin_info.get("enabled", sec.get("pin_enabled", False)))
-        lock_ip = bool(snap.get("lock_ip", True))
-        parts = ["HTTPS" if is_tls else "HTTP"]
-        if pin_on:
-            parts.append("PIN")
-        parts.append("Single" if lock_ip else f"Multi ({snap.get('join_policy') or 'allow'})")
-        self.sb_security.setText(" · ".join(parts))
 
         mdns_url = str(urls.get("mdns") or "").strip()
         remote_url = str(urls.get("remote") or "").strip()
@@ -634,7 +684,21 @@ class SliderMainWindow(QtWidgets.QMainWindow):
 
         clients = snap.get("clients") or []
         online = 0 if is_standby else sum(1 for c in clients if isinstance(c, dict) and c.get("online"))
-        self.hdr_clients.setText(f"{online} online / {len(clients)}")
+        sec = as_dict(snap.get("security"))
+        pin_info = as_dict(sec.get("pin"))
+        pin_on = bool(pin_info.get("enabled", sec.get("pin_enabled", False)))
+        pin_val = str(pin_info.get("pin") or sec.get("join_pin") or "")
+        lock_ip = bool(snap.get("lock_ip", True))
+        if pin_on and pin_val:
+            self.hdr_access.setText(f"PIN: {pin_val}")
+            self.hdr_access.apply_tone("info", self._tokens)
+        elif lock_ip:
+            self.hdr_access.setText("Single-Client")
+            self.hdr_access.apply_tone("neutral", self._tokens)
+        else:
+            pol = str(snap.get("join_policy") or "allow").title()
+            self.hdr_access.setText(f"Multi · {pol}")
+            self.hdr_access.apply_tone("neutral", self._tokens)
         self._update_status_bar(snap, urls, is_standby=is_standby)
         self._tray.update_status(
             client_count=online,
@@ -701,7 +765,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             self.nav_rail.set_collapsed(True)
             self.hdr_ver.setVisible(False)
             self.hdr_mode.setVisible(False)
-            self.hdr_clients.setVisible(False)
+            self.hdr_access.setVisible(False)
             self.palette_btn.setText("")
             self.palette_btn.setToolTip("Command Palette (Ctrl+K)")
             self.stop_btn.setText(short_stop)
@@ -713,7 +777,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
                 self.nav_rail.set_collapsed(False)
             self.hdr_ver.setVisible(True)
             self.hdr_mode.setVisible(True)
-            self.hdr_clients.setVisible(True)
+            self.hdr_access.setVisible(True)
             self.palette_btn.setText("Ctrl+K")
             self.palette_btn.setToolTip("Command Palette (Ctrl+K)")
             self.stop_btn.setText(short_stop)
@@ -725,7 +789,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
                 self.nav_rail.set_collapsed(False)
             self.hdr_ver.setVisible(True)
             self.hdr_mode.setVisible(True)
-            self.hdr_clients.setVisible(True)
+            self.hdr_access.setVisible(True)
             self.palette_btn.setText("Command Palette  Ctrl+K")
             self.stop_btn.setText(full_stop)
             self._sb_sep3.setVisible(True)
@@ -761,8 +825,30 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             parent=self,
         ).exec()
 
+    def open_github_docs(self) -> None:
+        webbrowser.open(GITHUB_DOCS_URL)
+        self.show_toast("Opened GitHub documentation in browser.", "info")
+
+    def open_local_docs(self) -> None:
+        local_idx = find_local_html_docs()
+        if local_idx is not None:
+            webbrowser.open(local_idx.as_uri())
+            self.show_toast("Opened local Sphinx HTML documentation.", "ok")
+            return
+        webbrowser.open(GITHUB_DOCS_URL)
+        self.show_toast(
+            "Local HTML docs not built (sphinx-build docs docs/_build/html) — opened GitHub Docs.",
+            "info",
+        )
+
     def open_help(self) -> None:
-        HelpDialog(self._tokens, self._motion, parent=self).exec()
+        HelpDialog(
+            self._tokens,
+            self._motion,
+            on_open_github_docs=self.open_github_docs,
+            on_open_local_docs=self.open_local_docs,
+            parent=self,
+        ).exec()
 
     def open_command_palette(self) -> None:
         actions: list[PaletteAction] = [
@@ -845,9 +931,12 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         self._prefs = prefs
         save_gui_preferences(prefs, ephemeral=self._backend.is_ephemeral)
         self._motion.reduce_motion = prefs.reduce_motion
+        app = QtWidgets.QApplication.instance()
+        if app is not None:
+            app.setProperty("slider_reduce_motion", bool(prefs.reduce_motion))
         self.status_dot.refresh_motion()
         self._poll_timer.setInterval(prefs.telemetry_interval_ms)
-        self.nav_rail.set_item_visible("dev", prefs.dev_mode)
+        self._sync_dev_mode_visibility(prefs.dev_mode)
         if not prefs.dev_mode and self.stack.currentIndex() == self._page_indices["dev"]:
             self.navigate_to("home")
         self._apply_theme_tokens(prefs.theme)
@@ -914,8 +1003,9 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         self.hdr_ver.set_theme(self._tokens)
         self.hdr_mode.set_theme(self._tokens)
         self.hdr_status.set_theme(self._tokens)
-        self.hdr_clients.set_theme(self._tokens)
+        self.hdr_access.set_theme(self._tokens)
 
+        self._hover_filter.set_theme(self._tokens)
         self._toast.set_theme(self._tokens)
         self.page_home.set_theme(self._tokens)
         self.page_room.set_theme(self._tokens)
@@ -945,6 +1035,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         self._force_quit = True
         self._poll_timer.stop()
         self._unsubscribe_event_bus()
+        self._app.removeEventFilter(self._hover_filter)
         self._tray.hide()
         self.close()
         self._app.quit()
@@ -1002,6 +1093,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         with contextlib.suppress(Exception):
             self.status_dot._anim.stop()
         self._unsubscribe_event_bus()
+        self._app.removeEventFilter(self._hover_filter)
         self._tray.hide()
         if self._owned_server:
             with contextlib.suppress(Exception):
@@ -1029,6 +1121,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         self._force_quit = True
         self._poll_timer.stop()
         self._unsubscribe_event_bus()
+        self._app.removeEventFilter(self._hover_filter)
         self._tray.hide()
         if not is_standby:
             with contextlib.suppress(Exception):
@@ -1045,6 +1138,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         if not self._owned_server:
             self._poll_timer.stop()
             self._unsubscribe_event_bus()
+            self._app.removeEventFilter(self._hover_filter)
             self._tray.hide()
             event.accept()
             return
@@ -1057,6 +1151,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             return
         self._poll_timer.stop()
         self._unsubscribe_event_bus()
+        self._app.removeEventFilter(self._hover_filter)
         self._tray.hide()
         if not self._force_quit:
             with contextlib.suppress(Exception):

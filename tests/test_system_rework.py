@@ -330,7 +330,7 @@ class SystemReworkQtCockpitTests(unittest.TestCase):
                 [k for k, _l, _i in NAV_ITEMS], ["home", "room", "clients", "config", "dev"]
             )
             self.assertFalse(win.nav_rail._buttons["dev"].isVisible())
-            self.assertEqual(win.page_dev.tabs.count(), 5)
+            self.assertEqual(win.page_dev.tabs.count(), 4)
             self.assertGreaterEqual(win.page_reports.tabs.count(), 5)
 
             # Home has animated segmented controls for Mode & Room Access and larger vertical-rail QR

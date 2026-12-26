@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -39,7 +40,7 @@ class AnimatedNavRail(QtWidgets.QFrame):
         super().__init__(parent)
         self.setObjectName("NavRail")
         self._expanded_width = 206
-        self._collapsed_width = 58
+        self._collapsed_width = 64
         self._collapsed = False
         self.setFixedWidth(self._expanded_width)
         self._motion = motion
@@ -122,7 +123,8 @@ class AnimatedNavRail(QtWidgets.QFrame):
         btn = QtWidgets.QPushButton("" if self._collapsed else qt_text(label), self)
         btn.setObjectName("NavItemBtn")
         btn.setIcon(icon)
-        btn.setIconSize(QtCore.QSize(18, 18))
+        btn.setIconSize(QtCore.QSize(22, 22))
+        btn.setMinimumHeight(40)
         btn.setToolTip(label)
         btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         btn.setProperty("active", False)
@@ -596,6 +598,229 @@ def fade_in_staggered(widgets: list[QtWidgets.QWidget], motion: MotionConfig) ->
         group.finished.connect(lambda w=widget: _clear_effect(w))
         group.start()
         widget._slider_stagger_anim = group  # type: ignore[attr-defined]
+
+
+def _lerp_color(a: QtGui.QColor, b: QtGui.QColor, t: float) -> str:
+    clamped = max(0.0, min(1.0, float(t)))
+    r = round(a.red() + (b.red() - a.red()) * clamped)
+    g = round(a.green() + (b.green() - a.green()) * clamped)
+    bl = round(a.blue() + (b.blue() - a.blue()) * clamped)
+    al = round(a.alpha() + (b.alpha() - a.alpha()) * clamped)
+    return f"rgba({r}, {g}, {bl}, {al})"
+
+
+def _hover_palette_for_button(
+    btn: QtWidgets.QPushButton, tokens: ThemeTokens
+) -> tuple[QtGui.QColor, QtGui.QColor, QtGui.QColor, QtGui.QColor, QtGui.QColor, QtGui.QColor] | None:
+    """Return (bg0, bg1, bd0, bd1, fg0, fg1) rest->hover colors for *btn*."""
+    name = btn.objectName() or ""
+    p = lambda c: parse_qcolor(c, QtGui)  # noqa: E731
+    trans = QtGui.QColor(0, 0, 0, 0)
+    if name == "DangerBtn":
+        return (
+            p(tokens.err_bg),
+            p(tokens.err),
+            p(tokens.err_border),
+            p(tokens.err),
+            p(tokens.err_text),
+            QtGui.QColor("#ffffff"),
+        )
+    if name == "WarnBtn":
+        return (
+            p(tokens.warn_bg),
+            p(tokens.warn),
+            p(tokens.warn_border),
+            p(tokens.warn),
+            p(tokens.warn_text),
+            QtGui.QColor("#000000"),
+        )
+    if name == "PrimaryBtn":
+        return (
+            p(tokens.accent),
+            p(tokens.accent_hover),
+            p(tokens.accent_hover),
+            p(tokens.accent_hover),
+            p(tokens.text_on_accent),
+            p(tokens.text_on_accent),
+        )
+    if name == "TogglePillBtn":
+        if btn.isChecked():
+            return (
+                p(tokens.accent),
+                p(tokens.accent_hover),
+                p(tokens.accent_hover),
+                p(tokens.accent_hover),
+                p(tokens.text_on_accent),
+                p(tokens.text_on_accent),
+            )
+        return (
+            p(tokens.surface_2),
+            p(tokens.accent_soft),
+            p(tokens.border),
+            p(tokens.accent_border),
+            p(tokens.muted),
+            p(tokens.text),
+        )
+    if name == "FilterChip":
+        if btn.isChecked():
+            return (
+                p(tokens.accent_soft),
+                p(tokens.nav_pill),
+                p(tokens.accent_border),
+                p(tokens.accent),
+                p(tokens.accent_text),
+                p(tokens.text),
+            )
+        return (
+            p(tokens.surface_well),
+            p(tokens.surface_2),
+            p(tokens.border),
+            p(tokens.accent_border),
+            p(tokens.muted),
+            p(tokens.text),
+        )
+    if name == "GhostBtn":
+        return (trans, p(tokens.surface_2), trans, p(tokens.border), p(tokens.text), p(tokens.text))
+    if name == "NavItemBtn":
+        if bool(btn.property("active")):
+            return None
+        return (trans, p(tokens.surface_2), trans, trans, p(tokens.muted), p(tokens.text))
+    if name == "ChipBtn":
+        return (
+            p(tokens.surface_2),
+            p(tokens.accent_soft),
+            p(tokens.border),
+            p(tokens.accent_border),
+            p(tokens.text),
+            p(tokens.accent_text),
+        )
+    if name == "ToastCloseBtn":
+        return (trans, p(tokens.surface_2), trans, trans, p(tokens.muted), p(tokens.text))
+    return (
+        p(tokens.surface_2),
+        p(tokens.accent_soft),
+        p(tokens.border),
+        p(tokens.accent_border),
+        p(tokens.text),
+        p(tokens.text),
+    )
+
+
+class SmoothHoverFilter(QtCore.QObject):
+    """Application-wide 60fps hover color easing for QPushButtons (fixes abrupt QSS hover snaps)."""
+
+    def __init__(
+        self,
+        motion: MotionConfig,
+        tokens: ThemeTokens,
+        parent: QtCore.QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._motion = motion
+        self._tokens = tokens
+        self._anims: dict[int, QtCore.QVariantAnimation] = {}
+        self._progress: dict[int, float] = {}
+        self._buttons: dict[int, QtWidgets.QPushButton] = {}
+
+    def set_theme(self, tokens: ThemeTokens) -> None:
+        self._tokens = tokens
+        for key in list(self._anims):
+            self._cancel(key)
+
+    def _cancel(self, key: int) -> None:
+        anim = self._anims.pop(key, None)
+        if anim is not None:
+            anim.stop()
+            anim.deleteLater()
+        self._progress.pop(key, None)
+        btn = self._buttons.pop(key, None)
+        if btn is not None:
+            with contextlib.suppress(RuntimeError):
+                btn.setStyleSheet("")
+
+    def _apply_step(self, key: int, btn: QtWidgets.QPushButton, val: float) -> None:
+        self._progress[key] = val
+        try:
+            if val <= 0.002 or not btn.isEnabled():
+                btn.setStyleSheet("")
+                return
+            pal = _hover_palette_for_button(btn, self._tokens)
+            if pal is None:
+                btn.setStyleSheet("")
+                return
+            bg0, bg1, bd0, bd1, fg0, fg1 = pal
+            bg = _lerp_color(bg0, bg1, val)
+            bd = _lerp_color(bd0, bd1, val)
+            fg = _lerp_color(fg0, fg1, val)
+            bw = self._tokens.border_width
+            name = btn.objectName() or ""
+            border_rule = (
+                "border: none;"
+                if name in ("NavItemBtn", "ToastCloseBtn")
+                else f"border: {bw}px solid {bd};"
+            )
+            radius_rule = " border-radius: 10px;" if name == "FilterChip" else ""
+            btn.setStyleSheet(
+                f"QPushButton {{ background: {bg}; {border_rule}{radius_rule} color: {fg}; }}"
+            )
+        except RuntimeError:
+            self._cancel(key)
+
+    def _start_hover(self, btn: QtWidgets.QPushButton, *, entering: bool) -> None:
+        if bool(btn.property("noHoverAnim")) or not btn.isEnabled():
+            return
+        dur = self._motion.duration(150 if entering else 185)
+        if dur <= 0:
+            return
+        pal = _hover_palette_for_button(btn, self._tokens)
+        if pal is None:
+            return
+        key = id(btn)
+        old = self._anims.pop(key, None)
+        if old is not None:
+            old.stop()
+            old.deleteLater()
+        start_v = self._progress.get(key, 0.0 if entering else 1.0)
+        end_v = 1.0 if entering else 0.0
+        if abs(start_v - end_v) < 0.01:
+            if not entering:
+                self._cancel(key)
+            return
+        self._buttons[key] = btn
+        anim = QtCore.QVariantAnimation(self)
+        anim.setDuration(dur)
+        anim.setStartValue(float(start_v))
+        anim.setEndValue(float(end_v))
+        anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+        anim.valueChanged.connect(lambda v, k=key, b=btn: self._apply_step(k, b, float(v)))
+
+        def _done(k: int = key, is_enter: bool = entering) -> None:
+            if not is_enter:
+                self._cancel(k)
+            else:
+                self._anims.pop(k, None)
+
+        anim.finished.connect(_done)
+        self._anims[key] = anim
+        anim.start()
+
+    def eventFilter(self, watched: QtCore.QObject, event: QtCore.QEvent) -> bool:
+        if isinstance(watched, QtWidgets.QPushButton):
+            et = event.type()
+            if et == QtCore.QEvent.Type.Enter:
+                self._start_hover(watched, entering=True)
+            elif et == QtCore.QEvent.Type.Leave:
+                self._start_hover(watched, entering=False)
+            elif et in (
+                QtCore.QEvent.Type.Hide,
+                QtCore.QEvent.Type.EnabledChange,
+                QtCore.QEvent.Type.MouseButtonRelease,
+                QtCore.QEvent.Type.Destroy,
+            ):
+                key = id(watched)
+                if key in self._buttons or key in self._anims:
+                    self._cancel(key)
+        return False
 
 
 def apply_primary_glow(

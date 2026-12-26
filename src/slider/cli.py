@@ -356,7 +356,7 @@ def _build_runtime_config(args: argparse.Namespace) -> RemoteConfig:
         rehearsal_mode=True if args.rehearsal else None,
         target_minutes=args.target_minutes,
         qa_enabled=True if args.qa else None,
-        enable_mdns=False if args.no_mdns else None,
+        enable_mdns=(False if args.no_mdns else (True if getattr(args, "mdns", None) else None)),
         mdns_name=args.mdns_name,
         join_policy=args.join_policy,
         trust_store_path=args.trust_store,
@@ -832,6 +832,10 @@ class _LiveRuntimeController:
                     cfg.auto_ydotoold = not bool(opts["no_ydotoold"])
                 if opts.get("mdns_name"):
                     cfg.mdns_name = str(opts["mdns_name"]).strip() or "slider"
+                if "no_mdns" in opts:
+                    cfg.enable_mdns = not bool(opts["no_mdns"])
+                elif "enable_mdns" in opts:
+                    cfg.enable_mdns = bool(opts["enable_mdns"])
                 return {
                     "ok": True,
                     "applied": applied,
@@ -841,17 +845,31 @@ class _LiveRuntimeController:
                 }
             self._swap_backend_if_needed(state, opts, applied)
             rebound = self._rebind_listener_if_needed(state, opts, applied)
+            want_mdns_enabled = (
+                not bool(opts["no_mdns"])
+                if "no_mdns" in opts
+                else bool(opts.get("enable_mdns", self.config.enable_mdns))
+            )
             want_mdns = str(opts.get("mdns_name") or self.config.mdns_name).strip() or "slider"
-            if want_mdns != self.config.mdns_name or rebound:
+            if (
+                want_mdns != self.config.mdns_name
+                or want_mdns_enabled != self.config.enable_mdns
+                or rebound
+            ):
                 self.config.mdns_name = want_mdns
+                self.config.enable_mdns = want_mdns_enabled
                 if self.mdns_session is not None:
                     with contextlib.suppress(Exception):
                         self.mdns_session.stop()
+                    self.mdns_session = None
+                state.mdns_url = ""
                 scheme_now = "https" if self.server.is_tls else "http"
                 self.mdns_session = _setup_optional_mdns(
                     self.config, self.server, self.display_ip, self.actual_port, scheme_now
                 )
-                applied.append("mdns_name")
+                if self.mdns_session is None:
+                    state.set_mdns_responder(None)
+                applied.append("mdns")
             state.notify_state_changed(invalidate_preview=False)
             return {
                 "ok": True,

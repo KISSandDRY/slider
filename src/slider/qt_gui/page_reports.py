@@ -18,41 +18,10 @@ from .widgets import (
     CardFrame,
     EmptyStateWidget,
     SegmentedControl,
+    SegmentedTabsAdapter,
     StyledComboBox,
     configure_table_headers,
 )
-
-
-class _StageTabsAdapter:
-    """QTabWidget-compatible adapter over our animated SegmentedControl + AnimatedStackedWidget."""
-
-    def __init__(
-        self,
-        seg: SegmentedControl,
-        stack: AnimatedStackedWidget,
-        keys: list[str],
-        labels: list[str],
-    ) -> None:
-        self._seg = seg
-        self._stack = stack
-        self._keys = keys
-        self._labels = labels
-
-    def count(self) -> int:
-        return self._stack.count()
-
-    def tabText(self, index: int) -> str:
-        if 0 <= index < len(self._labels):
-            return self._labels[index]
-        return ""
-
-    def currentIndex(self) -> int:
-        return self._stack.currentIndex()
-
-    def setCurrentIndex(self, index: int) -> None:
-        if 0 <= index < len(self._keys):
-            self._seg.set_current(self._keys[index], emit=False)
-            self._stack.setCurrentIndexAnimated(index)
 
 
 class ReportsQaPage(QtWidgets.QWidget):
@@ -108,17 +77,19 @@ class ReportsQaPage(QtWidgets.QWidget):
         self._rebuild_tab_bar(active_idx=0)
 
     def _rebuild_tab_bar(self, *, active_idx: int = 0) -> None:
-        old = getattr(self, "stage_seg", None)
-        if old is not None:
-            self._seg_host.removeWidget(old)
-            old.hide()
-            old.setParent(None)
-            old.deleteLater()
+        while self._seg_host.count():
+            item = self._seg_host.takeAt(0)
+            w = item.widget() if item is not None else None
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
         items = list(zip(self._tab_keys, self._tab_labels, strict=True))
-        self.stage_seg = SegmentedControl(items, self._motion, self._tokens, self)
+        self.stage_seg = SegmentedControl(items, self._motion, self._tokens, self, fit_content=True)
         self.stage_seg.selectionChanged.connect(self._on_stage_tab_selected)
-        self._seg_host.addWidget(self.stage_seg, 1)
-        self.tabs = _StageTabsAdapter(
+        self._seg_host.addWidget(self.stage_seg, 0)
+        self._seg_host.addStretch(1)
+        self.tabs = SegmentedTabsAdapter(
             self.stage_seg, self._pages_stack, self._tab_keys, self._tab_labels
         )
         if 0 <= active_idx < len(self._tab_keys):

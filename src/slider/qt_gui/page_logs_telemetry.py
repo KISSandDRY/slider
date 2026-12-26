@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import logging
 from pathlib import Path
 import time
 from typing import Any
@@ -168,6 +169,11 @@ class LogsTelemetryPage(QtWidgets.QWidget):
         self.wrap_chk.toggled.connect(self._on_wrap_toggled)
         self.lock_chk = AnimatedCheckBox("Lock Latest", motion=self._motion)
         self.lock_chk.setChecked(True)
+        self.trace_chk = AnimatedCheckBox("Trace SSE / WS", motion=self._motion)
+        trace_logger = logging.getLogger("slider.trace")
+        self.trace_chk.setChecked(trace_logger.level <= logging.INFO)
+        self.trace_chk.setToolTip("Log live WebSocket and Server-Sent Events frames into Logs")
+        self.trace_chk.toggled.connect(self._toggle_trace)
 
         clear_btn = QtWidgets.QPushButton("Clear Logs")
         clear_btn.setObjectName("DangerBtn")
@@ -184,6 +190,7 @@ class LogsTelemetryPage(QtWidgets.QWidget):
             self.log_search_mode_seg,
             self.wrap_chk,
             self.lock_chk,
+            self.trace_chk,
         ):
             bar.addWidget(item)
         bar.addStretch(1)
@@ -312,6 +319,10 @@ class LogsTelemetryPage(QtWidgets.QWidget):
         self.logs_stack.setCurrentWidget(self.logs_view if has_rows else self.logs_empty)
         if self.lock_chk.isChecked() and has_rows:
             self.logs_view.scrollToBottom()
+
+    def _toggle_trace(self, enabled: bool) -> None:
+        logging.getLogger("slider.trace").setLevel(logging.INFO if enabled else logging.WARNING)
+        self._notify(f"SSE / WebSocket event tracing {'enabled' if enabled else 'disabled'}.", "info")
 
     def _on_wrap_toggled(self, wrap: bool) -> None:
         top_idx = self.logs_view.indexAt(QtCore.QPoint(4, 4))

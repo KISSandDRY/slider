@@ -445,6 +445,7 @@ QPushButton {{
     padding: 7px 14px;
     font-weight: 600;
     min-height: 18px;
+    qproperty-iconSize: 17px 17px;
 }}
 QPushButton:hover {{
     background: {tokens.accent_soft};
@@ -477,6 +478,7 @@ QPushButton#ChipBtn {{
     font-size: {muted_fs}px;
     font-weight: 600;
     min-height: 20px;
+    qproperty-iconSize: 16px 16px;
 }}
 QPushButton#ChipBtn:hover {{
     background: {tokens.accent_soft};
@@ -692,6 +694,11 @@ QTableView, QListView, QTreeView {{
     selection-color: {tokens.text};
     outline: none;
 }}
+QHeaderView {{
+    background: transparent;
+    border-top-left-radius: 9px;
+    border-top-right-radius: 9px;
+}}
 QHeaderView::section {{
     background: {tokens.surface};
     color: {tokens.muted};
@@ -702,8 +709,12 @@ QHeaderView::section {{
     font-size: {eyebrow_fs}px;
     font-weight: 700;
 }}
+QHeaderView::section:first {{
+    border-top-left-radius: 9px;
+}}
 QHeaderView::section:last {{
     border-right: none;
+    border-top-right-radius: 9px;
 }}
 QHeaderView::section:hover {{
     background: {tokens.surface_2};
@@ -835,11 +846,11 @@ QPushButton#FilterChip {{
     background: {tokens.surface_well};
     color: {tokens.muted};
     border: {bw}px solid {tokens.border};
-    border-radius: 13px;
-    padding: 3px 11px;
+    border-radius: 10px;
+    padding: 4px 12px;
     font-size: {pill_fs}px;
     font-weight: 600;
-    min-height: 16px;
+    min-height: 22px;
 }}
 QPushButton#FilterChip:hover {{
     background: {tokens.surface_2};
@@ -850,6 +861,19 @@ QPushButton#FilterChip:checked {{
     background: {tokens.accent_soft};
     border-color: {tokens.accent_border};
     color: {tokens.accent_text};
+}}
+QFrame#ClientCard {{
+    background: {tokens.surface};
+    border: {bw}px solid {tokens.border};
+    border-radius: 12px;
+}}
+QFrame#ClientCard:hover {{
+    background: {tokens.surface_2};
+    border-color: {tokens.border_strong};
+}}
+QFrame#ClientCard[selected="true"] {{
+    background: {tokens.accent_soft};
+    border: {bw}px solid {tokens.accent_border};
 }}
 QFrame#SettingsOutline {{
     background: {tokens.surface};

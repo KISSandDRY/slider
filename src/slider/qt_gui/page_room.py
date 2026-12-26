@@ -1,4 +1,4 @@
-"""Room & Stage Tools page — active deck/window state, rehearsal pacing, overlay & room guardrails."""
+"""Stage & Rehearsal Review page — Live Preview with composited ink strokes & rehearsal pacing."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from typing import Any
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from .animations import AnimatedProgressBar, MotionConfig, pulse_card_feedback
+from .animations import AnimatedProgressBar, MotionConfig
 from .bridge import CockpitBackend, as_dict
 from .charts import RehearsalPacingChart
 from .icons import get_icon
@@ -15,15 +15,157 @@ from .theme import ThemeTokens
 from .widgets import (
     CardFrame,
     ElidedLabel,
-    EmptyStateWidget,
+    MetricTile,
     PillBadge,
     StyledDoubleSpinBox,
+    TogglePillButton,
     cap_field,
 )
 
 
+class SlideInkPreviewCanvas(QtWidgets.QFrame):
+    """Read-only slide preview canvas that composites per-slide ink strokes over the thumbnail."""
+
+    def __init__(self, tokens: ThemeTokens, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._tokens = tokens
+        self._pixmap: QtGui.QPixmap | None = None
+        self._strokes: list[dict[str, Any]] = []
+        self._slide_num = 1
+        self._slide_title = ""
+        self.setObjectName("SubCard")
+        self.setMinimumHeight(210)
+        self.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding
+        )
+
+    def set_theme(self, tokens: ThemeTokens) -> None:
+        self._tokens = tokens
+        self.update()
+
+    def set_content(
+        self,
+        *,
+        slide_num: int,
+        title: str,
+        thumbnail: bytes | None,
+        strokes: list[dict[str, Any]],
+    ) -> None:
+        self._slide_num = max(1, int(slide_num))
+        self._slide_title = title
+        self._strokes = list(strokes)
+        if thumbnail:
+            pix = QtGui.QPixmap()
+            self._pixmap = pix if pix.loadFromData(thumbnail) else None
+        else:
+            self._pixmap = None
+        self.update()
+
+    def _compute_stage_rect(self) -> QtCore.QRectF:
+        pad = 10.0
+        avail = QtCore.QRectF(
+            pad, pad, max(40.0, self.width() - pad * 2), max(40.0, self.height() - pad * 2)
+        )
+        if self._pixmap is not None and not self._pixmap.isNull():
+            pw = float(self._pixmap.width())
+            ph = float(self._pixmap.height())
+            aspect = pw / max(1.0, ph)
+        else:
+            aspect = 16.0 / 9.0
+        w = avail.width()
+        h = w / aspect
+        if h > avail.height():
+            h = avail.height()
+            w = h * aspect
+        x = avail.left() + (avail.width() - w) / 2.0
+        y = avail.top() + (avail.height() - h) / 2.0
+        return QtCore.QRectF(x, y, w, h)
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        super().paintEvent(event)
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
+
+        stage = self._compute_stage_rect()
+        clip = QtGui.QPainterPath()
+        clip.addRoundedRect(stage, 8.0, 8.0)
+        painter.save()
+        painter.setClipPath(clip)
+
+        if self._pixmap is not None and not self._pixmap.isNull():
+            painter.drawPixmap(stage.toRect(), self._pixmap)
+        else:
+            bg = QtGui.QColor(self._tokens.surface_well)
+            painter.fillRect(stage, bg)
+            painter.setPen(QtGui.QColor(self._tokens.muted))
+            caption = (
+                f"Slide {self._slide_num}" + (f" · {self._slide_title}" if self._slide_title else "")
+                if self._strokes
+                else "Open a .pptx, .odp, or .pdf deck to inspect slides and ink annotations here."
+            )
+            painter.drawText(
+                stage.adjusted(16, 12, -16, -12),
+                int(QtCore.Qt.AlignmentFlag.AlignCenter | QtCore.Qt.TextFlag.TextWordWrap),
+                caption,
+            )
+
+        # Composite pen & highlighter strokes drawn on this slide
+        for stroke in self._strokes:
+            pts = stroke.get("points") or []
+            if not pts:
+                continue
+            tool = str(stroke.get("tool") or "pen")
+            col = QtGui.QColor(str(stroke.get("color") or "#ef4444"))
+            if tool == "highlighter":
+                col.setAlphaF(0.36)
+            width_norm = float(stroke.get("width") or (0.028 if tool == "highlighter" else 0.005))
+            pen_w = max(1.6, width_norm * stage.height())
+            pen = QtGui.QPen(col, pen_w)
+            pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(QtCore.Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+
+            mapped = [
+                QtCore.QPointF(
+                    stage.left() + float(pt[0]) * stage.width(),
+                    stage.top() + float(pt[1]) * stage.height(),
+                )
+                for pt in pts
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2
+            ]
+            if len(mapped) == 1:
+                painter.drawPoint(mapped[0])
+            elif len(mapped) >= 2:
+                painter.drawPolyline(QtGui.QPolygonF(mapped))
+
+        painter.restore()
+
+        # Crisp border around slide frame
+        bd = QtGui.QColor(self._tokens.border_strong)
+        painter.setPen(QtGui.QPen(bd, 1.0))
+        painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(stage, 8.0, 8.0)
+
+        # Subtle top-right stroke badge if strokes are present
+        if self._strokes:
+            tag = f"{len(self._strokes)} stroke{'s' if len(self._strokes) != 1 else ''}"
+            fm = QtGui.QFontMetrics(self.font())
+            tw = fm.horizontalAdvance(tag) + 18
+            pill = QtCore.QRectF(stage.right() - tw - 8, stage.top() + 8, float(tw), 22.0)
+            pill_bg = QtGui.QColor(self._tokens.bg)
+            pill_bg.setAlpha(205)
+            painter.setPen(QtGui.QPen(QtGui.QColor(self._tokens.accent_border), 1.0))
+            painter.setBrush(pill_bg)
+            painter.drawRoundedRect(pill, 11.0, 11.0)
+            painter.setPen(QtGui.QColor(self._tokens.accent_text))
+            painter.drawText(pill, int(QtCore.Qt.AlignmentFlag.AlignCenter), tag)
+
+        painter.end()
+
+
 class RoomToolsPage(QtWidgets.QWidget):
-    """Host room monitor: active deck/window, guarded black screen, rehearsal pacing & room flags."""
+    """Post-presentation & rehearsal review: Live Slide Preview + composited ink + pacing analytics."""
 
     def __init__(
         self,
@@ -43,10 +185,14 @@ class RoomToolsPage(QtWidgets.QWidget):
         self._notify = notify
         self._on_mutated = on_state_mutated
         self._syncing = False
-        self._last_thumb_slide = -1
         self._layout_mode = "wide"
         self._rehearsal_running = False
         self._rehearsal_paused = False
+        self._follow_live = True
+        self._review_slide = 1
+        self._live_slide = 1
+        self._total_slides = 1
+        self._last_snapshot: dict[str, Any] = {}
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -93,8 +239,8 @@ class RoomToolsPage(QtWidgets.QWidget):
 
     def _build_stage_card(self) -> QtWidgets.QWidget:
         card = CardFrame(
-            "Active Presentation & Deck",
-            "Live slideshow vs editor detection, slide preview, and guarded Black Screen.",
+            "Live Preview & Slide Ink Review",
+            "Read-only review of live slides, drawn annotations, timing, and audience activity per slide.",
         )
         status_row = QtWidgets.QHBoxLayout()
         self.phase_badge = PillBadge("Idle", self._tokens, tone="neutral", parent=card)
@@ -111,49 +257,51 @@ class RoomToolsPage(QtWidgets.QWidget):
         card.body_layout.addWidget(self.window_lbl)
         card.body_layout.addWidget(self.deck_lbl)
 
-        self.thumb_stack = QtWidgets.QStackedWidget(card)
-        self.thumb_stack.setMinimumHeight(172)
-        self.thumb_stack.setMaximumHeight(228)
-        self.thumb_empty = EmptyStateWidget(
-            "room",
-            "No Slide Thumbnail Yet",
-            "Open a .pptx, .odp, or .pdf presentation — or load a deck in Settings & Config — to preview slides here.",
-            self._tokens,
-            parent=self.thumb_stack,
-        )
-        self.thumb_lbl = QtWidgets.QLabel("", self.thumb_stack)
-        self.thumb_lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        self.thumb_lbl.setObjectName("SubCard")
-        self.thumb_stack.addWidget(self.thumb_empty)
-        self.thumb_stack.addWidget(self.thumb_lbl)
-        card.body_layout.addWidget(self.thumb_stack)
+        self.preview_canvas = SlideInkPreviewCanvas(self._tokens, card)
+        card.body_layout.addWidget(self.preview_canvas, 1)
 
-        ov_row = QtWidgets.QHBoxLayout()
-        ov_row.setSpacing(8)
-        self.overlay_badge = PillBadge("Overlay: Ready", self._tokens, tone="ok", parent=card)
-        self.overlay_hint = ElidedLabel("Native click-through laser & paint active.", parent=card)
-        self.overlay_hint.setObjectName("MutedLabel")
-        self.black_btn = QtWidgets.QPushButton("Black Screen", card)
-        self.black_btn.setObjectName("ChipBtn")
-        self.black_btn.setMinimumHeight(34)
-        self.black_btn.setCheckable(True)
-        self.black_btn.clicked.connect(self._toggle_black)
-        self.panic_btn = QtWidgets.QPushButton("Panic Clear Overlay", card)
-        self.panic_btn.setObjectName("WarnBtn")
-        self.panic_btn.setMinimumHeight(34)
-        self.panic_btn.setIcon(get_icon("eraser", color=self._tokens.warn_text))
-        self.panic_btn.clicked.connect(self._panic_clear)
-        ov_row.addWidget(self.overlay_badge)
-        ov_row.addWidget(self.overlay_hint, 1)
-        ov_row.addWidget(self.black_btn)
-        ov_row.addWidget(self.panic_btn)
-        card.body_layout.addLayout(ov_row)
+        # Read-only slide review scrubber (never sends OS keys)
+        scrub = QtWidgets.QHBoxLayout()
+        scrub.setSpacing(8)
+        self.prev_review_btn = QtWidgets.QPushButton("◀ Prev", card)
+        self.prev_review_btn.setObjectName("ChipBtn")
+        self.prev_review_btn.setFixedHeight(32)
+        self.prev_review_btn.setToolTip("Inspect previous slide and its ink drawings (read-only)")
+        self.prev_review_btn.clicked.connect(lambda: self._step_review_slide(-1))
+
+        self.scrubber_lbl = QtWidgets.QLabel("Slide 1 / ?", card)
+        self.scrubber_lbl.setObjectName("MonoLabel")
+        self.scrubber_lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+
+        self.next_review_btn = QtWidgets.QPushButton("Next ▶", card)
+        self.next_review_btn.setObjectName("ChipBtn")
+        self.next_review_btn.setFixedHeight(32)
+        self.next_review_btn.setToolTip("Inspect next slide and its ink drawings (read-only)")
+        self.next_review_btn.clicked.connect(lambda: self._step_review_slide(1))
+
+        self.follow_live_btn = TogglePillButton("Follow Live", card)
+        self.follow_live_btn.setChecked(True)
+        self.follow_live_btn.setFixedHeight(32)
+        self.follow_live_btn.setToolTip("Automatically follow the presenter's current live slide")
+        self.follow_live_btn.toggled.connect(self._on_follow_live_toggled)
+
+        scrub.addWidget(self.prev_review_btn)
+        scrub.addWidget(self.scrubber_lbl, 1)
+        scrub.addWidget(self.next_review_btn)
+        scrub.addWidget(self.follow_live_btn)
+        card.body_layout.addLayout(scrub)
+
+        self.slide_activity_lbl = ElidedLabel("Slide 1 · Time: 00:00 · 0 strokes · 0 Q&A", parent=card)
+        self.slide_activity_lbl.setObjectName("MutedLabel")
+        card.body_layout.addWidget(self.slide_activity_lbl)
+
         self.toggles_card = card
         return card
 
     def _build_rehearsal_card(self) -> QtWidgets.QWidget:
         card = CardFrame(
-            "Rehearsal Pacing & Timer", "Track time per slide against your target duration."
+            "Rehearsal Pacing & Activity Summary",
+            "Track per-slide pacing, overtime warnings, and session drawing/Q&A activity.",
         )
         self.rehearsal_status = QtWidgets.QLabel("Rehearsal Stopped · 00:00", card)
         self.rehearsal_status.setObjectName("MonoLabel")
@@ -186,9 +334,38 @@ class RoomToolsPage(QtWidgets.QWidget):
         row.addStretch(1)
         card.body_layout.addLayout(row)
 
+        kpi_grid = QtWidgets.QGridLayout()
+        kpi_grid.setSpacing(8)
+        self.kpi_visited = MetricTile("Slides Visited", "0", card)
+        self.kpi_strokes = MetricTile("Annotated Slides", "0", card)
+        self.kpi_overtime = MetricTile("Pace Status", "On Track", card)
+        self.kpi_qa = MetricTile("Q&A Questions", "0", card)
+        kpi_grid.addWidget(self.kpi_visited, 0, 0)
+        kpi_grid.addWidget(self.kpi_strokes, 0, 1)
+        kpi_grid.addWidget(self.kpi_overtime, 1, 0)
+        kpi_grid.addWidget(self.kpi_qa, 1, 1)
+        card.body_layout.addLayout(kpi_grid)
+
         self.pacing_chart = RehearsalPacingChart(self._tokens, card)
         card.body_layout.addWidget(self.pacing_chart)
         return card
+
+    def _step_review_slide(self, delta: int) -> None:
+        max_slide = max(1, self._total_slides, self._live_slide)
+        target = max(1, min(max_slide, self._review_slide + delta))
+        self._review_slide = target
+        if self._follow_live:
+            self._follow_live = False
+            self.follow_live_btn.blockSignals(True)
+            self.follow_live_btn.setChecked(False)
+            self.follow_live_btn.blockSignals(False)
+        self._refresh_review_canvas(self._last_snapshot)
+
+    def _on_follow_live_toggled(self, checked: bool) -> None:
+        self._follow_live = bool(checked)
+        if self._follow_live:
+            self._review_slide = self._live_slide
+        self._refresh_review_canvas(self._last_snapshot)
 
     def _sync_rehearsal_toggle_btn(self) -> None:
         if self._rehearsal_running:
@@ -213,14 +390,67 @@ class RoomToolsPage(QtWidgets.QWidget):
         self._tokens = tokens
         self.phase_badge.set_theme(tokens)
         self.diff_badge.set_theme(tokens)
-        self.overlay_badge.set_theme(tokens)
-        self.thumb_empty.set_theme(tokens)
+        self.preview_canvas.set_theme(tokens)
         self.pacing_chart.set_theme(tokens)
-        self.panic_btn.setIcon(get_icon("eraser", color=tokens.warn_text))
         self._sync_rehearsal_toggle_btn()
+
+    def _refresh_review_canvas(self, snapshot: dict[str, Any]) -> None:
+        data = self._get_backend().slide_review_data(self._review_slide)
+        slide_num = int(data.get("slide") or self._review_slide)
+        total = int(data.get("total_slides") or self._total_slides or 0)
+        strokes = list(data.get("strokes") or [])
+        title = str(data.get("title") or "")
+        thumb = data.get("thumbnail")
+        thumb_bytes = thumb if isinstance(thumb, (bytes, bytearray)) else None
+
+        self.preview_canvas.set_content(
+            slide_num=slide_num,
+            title=title,
+            thumbnail=bytes(thumb_bytes) if thumb_bytes else None,
+            strokes=strokes,
+        )
+
+        total_label = str(total) if total > 0 else "?"
+        mode_tag = "Live" if (self._follow_live and slide_num == self._live_slide) else "Review"
+        self.scrubber_lbl.setText(f"Slide {slide_num} / {total_label} ({mode_tag})")
+        self.prev_review_btn.setEnabled(slide_num > 1)
+        upper = max(total, self._live_slide, 1)
+        self.next_review_btn.setEnabled(slide_num < upper)
+
+        # Per-slide rehearsal time, visits, drawers & Q&A count
+        reh = as_dict(snapshot.get("rehearsal"))
+        slides_stats = [s for s in (reh.get("slides") or []) if isinstance(s, dict)]
+        stat = next((s for s in slides_stats if int(s.get("slide") or 0) == slide_num), None)
+        sec = float(stat.get("seconds") or 0.0) if stat else 0.0
+        visits = int(stat.get("visits") or 0) if stat else 0
+        sm, ss = divmod(int(sec), 60)
+
+        drawers = sorted(
+            {
+                str(s.get("client_name") or s.get("client_id") or "").strip()
+                for s in strokes
+                if s.get("client_name") or s.get("client_id")
+            }
+        )
+        drawer_note = f" ({', '.join(drawers[:2])})" if drawers else ""
+
+        qa = as_dict(snapshot.get("qa"))
+        qa_items = [q for q in (qa.get("questions") or []) if isinstance(q, dict)]
+        slide_qa = sum(1 for q in qa_items if int(q.get("slide") or 0) == slide_num)
+
+        title_prefix = f"{title} · " if title else ""
+        self.slide_activity_lbl.setText(
+            f"{title_prefix}Time {sm:02d}:{ss:02d} · Visits: {visits} · "
+            f"{len(strokes)} stroke(s){drawer_note} · {slide_qa} Q&A"
+        )
+        self.kpi_strokes.set_value(
+            str(int(data.get("annotated_slides") or 0)),
+            f"{len(strokes)} on slide {slide_num}",
+        )
 
     def refresh(self, snapshot: dict[str, Any]) -> None:
         self._syncing = True
+        self._last_snapshot = dict(snapshot)
         try:
             pres = as_dict(snapshot.get("presentation"))
             win_info = as_dict(snapshot.get("window"))
@@ -244,11 +474,17 @@ class RoomToolsPage(QtWidgets.QWidget):
             self.window_lbl.setText(
                 f"Active window: {win_title}" + (f" ({app_name})" if app_name else "")
             )
-            slide = int(pres.get("current_slide") or 1)
-            total = pres.get("total_slides")
+            slide = max(1, int(pres.get("current_slide") or 1))
+            total = int(pres.get("total_slides") or 0)
+            self._live_slide = slide
+            if total > 0:
+                self._total_slides = total
+            if self._follow_live:
+                self._review_slide = slide
+
             deck_obj = as_dict(pres.get("deck"))
             deck_name = str(deck_obj.get("title") or pres.get("deck_name") or "No deck loaded")
-            self.deck_lbl.setText(f"Deck: {deck_name} · Slide {slide}/{total or '?'}")
+            self.deck_lbl.setText(f"Deck: {deck_name} · Live Slide {slide}/{total or '?'}")
 
             diff_changed = pres.get("changed_slides") or []
             if diff_changed:
@@ -258,37 +494,7 @@ class RoomToolsPage(QtWidgets.QWidget):
             else:
                 self.diff_badge.setVisible(False)
 
-            in_show = bool(
-                pres.get("in_slideshow") or pres.get("is_presenting") or pres.get("is_in_slideshow")
-            )
-            self.black_btn.setEnabled(in_show)
-            self.black_btn.setChecked(bool(pres.get("is_blacked")))
-            self.black_btn.setToolTip(
-                "Toggle black screen during active slideshow"
-                if in_show
-                else "Black screen is guarded when not in fullscreen slideshow mode"
-            )
-
-            if slide != self._last_thumb_slide:
-                self._last_thumb_slide = slide
-                thumb = self._get_backend().current_slide_thumbnail()
-                if thumb:
-                    pix = QtGui.QPixmap()
-                    if pix.loadFromData(thumb):
-                        scaled = pix.scaled(
-                            320,
-                            185,
-                            QtCore.Qt.AspectRatioMode.KeepAspectRatio,
-                            QtCore.Qt.TransformationMode.SmoothTransformation,
-                        )
-                        self.thumb_lbl.setPixmap(scaled)
-                        self.thumb_stack.setCurrentWidget(self.thumb_lbl)
-                    else:
-                        self.thumb_stack.setCurrentWidget(self.thumb_empty)
-                else:
-                    self.thumb_stack.setCurrentWidget(self.thumb_empty)
-
-            reh = snapshot.get("rehearsal") or {}
+            reh = as_dict(snapshot.get("rehearsal"))
             elapsed = float(reh.get("elapsed_s") or reh.get("elapsed_seconds") or 0.0)
             target_m = reh.get("target_minutes")
             mins, secs = divmod(int(elapsed), 60)
@@ -305,38 +511,24 @@ class RoomToolsPage(QtWidgets.QWidget):
             if isinstance(target_m, (int, float)) and target_m > 0:
                 pct = min(100, int((elapsed / (target_m * 60.0)) * 100.0))
                 self.pacing_bar.setValueAnimated(pct)
+                over = elapsed > (target_m * 60.0)
+                self.kpi_overtime.set_value("Overtime" if over else f"{pct}%", f"Target {target_m:.0f}m")
             else:
                 self.pacing_bar.setValueAnimated(0)
-            self.pacing_chart.update_slides(list(reh.get("slides") or []))
+                self.kpi_overtime.set_value("No Target", "Set target above")
 
-            ov = snapshot.get("overlay") or {}
-            ov_ok = bool(ov.get("available", True))
-            if ov_ok:
-                self.overlay_badge.setText(f"Overlay: {ov.get('backend') or 'Active'}")
-                self.overlay_badge.apply_tone("ok", self._tokens)
-                self.overlay_hint.setText("Native click-through laser & paint active.")
-            else:
-                self.overlay_badge.setText("Overlay Unavailable")
-                self.overlay_badge.apply_tone("warn", self._tokens)
-                self.overlay_hint.setText(
-                    "Fallback to browser ink active (compositor rejected native overlay)."
-                )
+            reh_slides = [s for s in (reh.get("slides") or []) if isinstance(s, dict)]
+            self.kpi_visited.set_value(str(len(reh_slides)), f"Live slide {slide}")
+            self.pacing_chart.update_slides(reh_slides)
+
+            qa = as_dict(snapshot.get("qa"))
+            qa_items = [q for q in (qa.get("questions") or []) if isinstance(q, dict)]
+            pending = sum(1 for q in qa_items if str(q.get("status") or "") == "pending")
+            self.kpi_qa.set_value(str(len(qa_items)), f"{pending} pending" if pending else "all triaged")
+
+            self._refresh_review_canvas(snapshot)
         finally:
             self._syncing = False
-
-    def _toggle_black(self, checked: bool) -> None:
-        if self._syncing:
-            return
-
-        def _done(_r: Any) -> None:
-            self._on_mutated()
-            self._notify("Black screen ON." if checked else "Black screen OFF.", "info")
-
-        self._runner.submit(
-            lambda: self._get_backend().set_black_screen(checked),
-            on_done=_done,
-            on_error=lambda e: self._notify(e, "err"),
-        )
 
     def _rehearsal_cmd(self, action: str) -> None:
         target = self.target_spin.value()
@@ -352,30 +544,3 @@ class RoomToolsPage(QtWidgets.QWidget):
             on_done=_done,
             on_error=lambda e: self._notify(e, "err"),
         )
-
-    def _panic_clear(self) -> None:
-        def _done(c: Any) -> None:
-            pulse_card_feedback(self.toggles_card, self._motion)
-            self._on_mutated()
-            self._notify(f"Cleared overlay & {c} stroke(s).", "warn")
-
-        self._runner.submit(
-            lambda: self._get_backend().panic_clear_overlay(),
-            on_done=_done,
-            on_error=lambda e: self._notify(e, "err"),
-        )
-
-    def _on_flag_toggled(self, key: str, checked: bool) -> None:
-        if self._syncing:
-            return
-        fn = (
-            (lambda: self._get_backend().set_qa_enabled(checked))
-            if key == "qa"
-            else (lambda: self._get_backend().set_feature_flag(key, checked))
-        )
-
-        def _done(_r: Any) -> None:
-            self._on_mutated()
-            self._notify(f"Updated {key}: {'ON' if checked else 'OFF'}.", "info")
-
-        self._runner.submit(fn, on_done=_done, on_error=lambda e: self._notify(e, "err"))

@@ -507,7 +507,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self.enable_mdns_chk = AnimatedCheckBox(
             "Enable mDNS (.local) LAN discovery", card, motion=self._motion
         )
-        self.enable_mdns_chk.setChecked(True)
+        self.enable_mdns_chk.setChecked(False)
         self.no_firewall_chk = AnimatedCheckBox(
             "Skip automatic firewall rule check", card, motion=self._motion
         )

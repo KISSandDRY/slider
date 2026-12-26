@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 
 from .. import __version__, format_version
 from .._security import mask_token_in_text
+from ..annotations import make_slide_key
 from ..config import RemoteConfig, build_config
 from ..ctl import ControlError, LoopbackControlClient, read_active_session
 from ..presentation import load_deck
@@ -94,6 +95,7 @@ class CockpitBackend(Protocol):
         self, *, scope: str, fmt: str, redact: bool, dest: Path | None = None
     ) -> tuple[str, Path | None]: ...
     def current_slide_thumbnail(self) -> bytes | None: ...
+    def slide_review_data(self, slide_num: int | None = None) -> dict[str, Any]: ...
     def stop_server(self) -> None: ...
 
 
@@ -396,6 +398,34 @@ class InProcessBackend:
         thumb = pres.deck.get_thumbnail_bytes(slide_num)
         return bytes(thumb) if thumb else None
 
+    def slide_review_data(self, slide_num: int | None = None) -> dict[str, Any]:
+        pres = self.state.presentation
+        target_slide = max(1, int(slide_num or pres.current_slide or 1))
+        deck = pres.deck
+        thumb: bytes | None = None
+        title = ""
+        total_slides = int(pres.total_slides or 0)
+        if deck is not None:
+            total_slides = max(total_slides, int(deck.total_slides or 0))
+            if 1 <= target_slide <= deck.total_slides:
+                raw_thumb = deck.get_thumbnail_bytes(target_slide)
+                if raw_thumb:
+                    thumb = bytes(raw_thumb)
+                slides_meta = getattr(deck, "slides", None) or ()
+                if target_slide - 1 < len(slides_meta):
+                    title = str(getattr(slides_meta[target_slide - 1], "title", "") or "")
+        deck_id = int(getattr(pres, "deck_id", 0) or 0)
+        slide_key = make_slide_key(deck_id, target_slide)
+        ann = self.state.annotations.snapshot(slide_key)
+        return {
+            "slide": target_slide,
+            "total_slides": total_slides,
+            "title": title,
+            "thumbnail": thumb,
+            "strokes": list(ann.get("strokes") or []),
+            "annotated_slides": int(ann.get("annotated_slides") or 0),
+        }
+
     def stop_server(self) -> None:
         self.state.request_shutdown()
 
@@ -646,6 +676,16 @@ class DaemonBackend:
 
     def current_slide_thumbnail(self) -> bytes | None:
         return None
+
+    def slide_review_data(self, slide_num: int | None = None) -> dict[str, Any]:
+        return {
+            "slide": max(1, int(slide_num or 1)),
+            "total_slides": 0,
+            "title": "",
+            "thumbnail": None,
+            "strokes": [],
+            "annotated_slides": 0,
+        }
 
     def stop_server(self) -> None:
         self.client._request_json("POST", "api/admin/shutdown", body={})

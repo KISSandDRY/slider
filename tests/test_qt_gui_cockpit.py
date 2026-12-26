@@ -750,15 +750,36 @@ class QtGuiOffscreenCockpitTests(unittest.TestCase):
             win._apply_responsive_layout(1080)
             self.assertEqual(win._layout_mode, "tiled")
             self.assertFalse(win.nav_rail.is_collapsed)
-            self.assertEqual(win.page_home.role_seg._orientation, "vertical")
+            self.assertEqual(win.page_home.role_seg._orientation, "horizontal")
             win._apply_responsive_layout(1360)
             self.assertEqual(win._layout_mode, "wide")
             self.assertFalse(win.hdr_status.isVisible())  # No redundant Online pill
             self.assertIn("Up ", win.sb_uptime.text())
+            self.assertIn("Input:", win.sb_backend.text())
+            self.assertFalse(win.page_home.enable_tls_btn.isHidden())
+            self.assertEqual(win.page_home.tls_badge.text(), "HTTP")
+            self.assertTrue(win.page_reports.stage_seg._fit_content)
+            self.assertTrue(win.page_dev.dev_seg._fit_content)
             win.toggle_sidebar()
             self.assertTrue(win.nav_rail.is_collapsed)
             win.toggle_sidebar()
             self.assertFalse(win.nav_rail.is_collapsed)
+
+            # 3b. SmoothHoverFilter animates DangerBtn smoothly and resets cleanly on theme change
+            win._hover_filter._start_hover(win.stop_btn, entering=True)
+            win._hover_filter._apply_step(id(win.stop_btn), win.stop_btn, 0.5)
+            self.assertIn("rgba(", win.stop_btn.styleSheet())
+            win._hover_filter.set_theme(win._tokens)
+            self.assertEqual(win.stop_btn.styleSheet(), "")
+
+            # 3c. Help menu opens GitHub Docs or Local HTML Docs cleanly
+            opened_urls: list[str] = []
+            with patch(
+                "slider.qt_gui.window.webbrowser.open", side_effect=lambda u: opened_urls.append(u)
+            ):
+                win.open_github_docs()
+                win.open_local_docs()
+            self.assertTrue(any("github.com/KISSandDRY/slider" in u for u in opened_urls))
 
             # 4. Integrated Settings auto-applies theme & default search mode without save buttons!
             win.open_settings()
@@ -1003,11 +1024,11 @@ class QtGuiOffscreenCockpitTests(unittest.TestCase):
         seg.resize(340, 80)
         seg._apply_grid_layout(two_row=True)
         self.assertTrue(seg._two_row)
-        self.assertEqual(seg.height(), 75)
+        self.assertEqual(seg.height(), 79)
         seg.resize(520, 44)
         seg._apply_grid_layout(two_row=False)
         self.assertFalse(seg._two_row)
-        self.assertEqual(seg.height(), 40)
+        self.assertEqual(seg.height(), 42)
         seg.set_orientation("vertical")
         self.assertEqual(seg._orientation, "vertical")
         self.assertGreater(seg.height(), 180)
@@ -1029,6 +1050,152 @@ class QtGuiOffscreenCockpitTests(unittest.TestCase):
             self.assertGreaterEqual(pal.height(), 440)
             pal.close()
             QtWidgets.QApplication.processEvents()
+        finally:
+            win._force_quit = True
+            win._poll_timer.stop()
+            win._unsubscribe_event_bus()
+            win._tray.hide()
+            win.close()
+
+    def test_v8_mdns_default_dropdown_cards_stage_review_dev_logs_and_menus(self) -> None:
+        """Verify mDNS default off, animated dropdown, Clients cards, Stage ink review, Dev Logs & Menus."""
+        from PySide6 import QtWidgets
+
+        from slider.cli_args import build_parser
+        from slider.config import RemoteConfig, build_config
+        from slider.qt_gui.bridge import InProcessBackend
+        from slider.qt_gui.page_clients import ClientCardWidget
+        from slider.qt_gui.page_room import SlideInkPreviewCanvas
+        from slider.qt_gui.widgets import StyledComboBox
+        from slider.qt_gui.window import SliderMainWindow
+
+        # 1. mDNS is off by default; --mdns opts in cleanly
+        self.assertFalse(RemoteConfig().enable_mdns)
+        self.assertFalse(build_config().enable_mdns)
+        parser = build_parser()
+        self.assertTrue(parser.parse_args(["--mdns"]).mdns)
+        self.assertTrue(parser.parse_args(["--no-mdns"]).no_mdns)
+
+        # 2. Animated floating StyledComboBox popup opens, selects, and closes cleanly
+        combo = StyledComboBox()
+        combo.addItems(["auto", "primary", "HDMI-A-1"])
+        combo.show()
+        combo.showPopup()
+        self._app.processEvents()  # type: ignore[attr-defined]
+        self.assertTrue(combo.isPopupVisible())
+        assert combo._popup is not None
+        combo._popup._select_and_close(2)
+        self._app.processEvents()  # type: ignore[attr-defined]
+        self.assertEqual(combo.currentIndex(), 2)
+        self.assertEqual(combo.currentText(), "HDMI-A-1")
+        combo.close()
+
+        # 3. Seed clients & ink strokes for Clients cards + Stage review verification
+        self.srv.state.set_lock_ip(False)
+        self.srv.state.set_join_policy("allow")
+        self.srv.state.verify_join_pin("198.51.100.42", "5678")
+        self.assertTrue(self.srv.state.authorize(self.srv.state.config.token, "198.51.100.42"))
+        self.srv.state.annotations.begin_stroke(
+            slide_key="0:1",
+            tool="pen",
+            color="#ef4444",
+            width=0.006,
+            points=[[0.1, 0.2], [0.5, 0.6]],
+            client_id="198.51.100.42",
+            client_name="Swift-Fox",
+        )
+        self.srv.state.presentation.update_bounds(total_slides=4)
+        self.srv.state.presentation.current_slide = 1
+
+        backend = InProcessBackend(self.srv, remote_url=self.url)
+        win = SliderMainWindow(backend, app=self._app)  # type: ignore[arg-type]
+        try:
+            win.resize(1320, 820)
+            snap = backend.snapshot()
+            win.page_clients.refresh(snap)
+            win.page_room.refresh(snap)
+            QtWidgets.QApplication.processEvents()
+
+            # Menu bar: Diagnostics & View->Dev hidden when Dev Mode is off, Update menu gone,
+            # Check for Updates moved to About, Keyboard Shortcuts removed from Help
+            menu_titles = [a.text().replace("&&", "&") for a in win.menuBar().actions()]
+            self.assertNotIn("Update", menu_titles)
+            self.assertFalse(win._diag_menu.menuAction().isVisible())
+            assert win._view_dev_action is not None
+            self.assertFalse(win._view_dev_action.isVisible())
+
+            help_menu = next(
+                a.menu() for a in win.menuBar().actions() if a.text().replace("&&", "&") == "Help"
+            )
+            assert help_menu is not None
+            help_items = [a.text() for a in help_menu.actions() if not a.isSeparator()]
+            self.assertNotIn("Keyboard Shortcuts", help_items)
+            self.assertIn("Local HTML Docs", help_items)
+            self.assertIn("GitHub Documentation", help_items)
+
+            about_menu = next(
+                a.menu() for a in win.menuBar().actions() if a.text().replace("&&", "&") == "About"
+            )
+            assert about_menu is not None
+            about_items = [a.text() for a in about_menu.actions() if not a.isSeparator()]
+            self.assertIn("Check for Updates…", about_items)
+
+            # Toggling Dev Mode reveals Diagnostics menu and View->Dev dynamically
+            win._prefs.dev_mode = True
+            win._apply_preferences(win._prefs)
+            self.assertTrue(win._diag_menu.menuAction().isVisible())
+            self.assertTrue(win._view_dev_action.isVisible())
+
+            # Dev Workbench: 4 unified tabs (Logs merges Spooled Logs + Event Trace),
+            # trace_chk in Logs toolbar, Host Diagnostics parses python/os dicts without raw dict repr,
+            # and has no Refresh Diagnostics / Export Debug Bundle buttons
+            self.assertEqual(
+                win.page_dev._tab_labels,
+                ["Live Telemetry", "Logs", "Host Diagnostics", "Live Session State"],
+            )
+            self.assertIs(win.page_dev.trace_chk, win.page_logs.trace_chk)
+            win.page_dev._populate_doctor_cards(
+                {
+                    "python": {"version": "3.14.2", "executable": "/usr/bin/python"},
+                    "os": {"system": "Linux", "release": "6.12.0", "platform": "linux"},
+                    "lan_ip": "192.168.1.50",
+                    "auto_backend": "ydotool",
+                    "mdns": {"default_hostname": "slider.local"},
+                    "window_tracker": {"source": "sway", "app_id": "libreoffice"},
+                    "preview": {"grim": True, "import": False},
+                    "firewall": {"manager": "ufw", "state": "active"},
+                    "tls": {"openssl": "/usr/bin/openssl", "cryptography": True},
+                    "overlay": {"backend": "linux_wayland", "ready": True, "detail": "GTK3 ready"},
+                }
+            )
+            runtime_txt = win.page_dev._diag_details["runtime"].text()
+            self.assertNotIn("{'version'", runtime_txt)
+            self.assertIn("Linux 6.12.0", runtime_txt)
+            dev_btns = [b.text() for b in win.page_dev.findChildren(QtWidgets.QPushButton)]
+            self.assertNotIn("Refresh Diagnostics", dev_btns)
+            self.assertNotIn("Export Debug Bundle .zip", dev_btns)
+
+            # Clients view uses modern ClientCardWidget cards with rounded FilterChip CSS
+            self.assertGreaterEqual(len(win.page_clients.client_cards), 1)
+            self.assertIsInstance(win.page_clients.client_cards[0], ClientCardWidget)
+            self.assertFalse(hasattr(win.page_clients, "table"))
+            qss = build_stylesheet(get_theme("dark"), font_size=15)
+            self.assertIn("QPushButton#FilterChip", qss)
+            self.assertIn("border-radius: 10px;", qss)
+            self.assertIn("QHeaderView::section:first", qss)
+
+            # Stage view: no Black Screen / Panic Clear Overlay; has SlideInkPreviewCanvas & read-only scrubber
+            self.assertFalse(hasattr(win.page_room, "black_btn"))
+            self.assertFalse(hasattr(win.page_room, "panic_btn"))
+            self.assertIsInstance(win.page_room.preview_canvas, SlideInkPreviewCanvas)
+            self.assertEqual(len(win.page_room.preview_canvas._strokes), 1)
+            keys_before = len(self.srv.state.backend.history)  # type: ignore[attr-defined]
+            win.page_room.next_review_btn.click()
+            self.assertEqual(win.page_room._review_slide, 2)
+            self.assertFalse(win.page_room._follow_live)
+            self.assertEqual(len(self.srv.state.backend.history), keys_before)  # type: ignore[attr-defined]
+            win.page_room.follow_live_btn.setChecked(True)
+            self.assertEqual(win.page_room._review_slide, 1)
         finally:
             win._force_quit = True
             win._poll_timer.stop()

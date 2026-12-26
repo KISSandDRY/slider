@@ -248,7 +248,7 @@ class RemoteConfig:
     clipboard_enabled: bool = False
     trusted_proxies: tuple[str, ...] = ()
     target_monitor: str = "auto"
-    enable_mdns: bool = True
+    enable_mdns: bool = False
     mdns_name: str = DEFAULT_MDNS_NAME
     join_policy: str = "allow"
     trust_store_path: str | None = None
@@ -679,7 +679,7 @@ def build_config(
         clipboard_enabled=bool(raw.get("clipboard_enabled", False)),
         trusted_proxies=resolved_proxies,
         target_monitor=resolved_monitor,
-        enable_mdns=(enable_mdns if enable_mdns is not None else bool(raw.get("enable_mdns", True))),
+        enable_mdns=(enable_mdns if enable_mdns is not None else bool(raw.get("enable_mdns", False))),
         mdns_name=(mdns_name if mdns_name is not None else str(raw.get("mdns_name", DEFAULT_MDNS_NAME))),
         join_policy=(join_policy if join_policy is not None else str(raw.get("join_policy", "allow"))),
         trust_store_path=(
