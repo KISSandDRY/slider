@@ -43,7 +43,8 @@ class SingleInstanceLock:
         if self._acquired:
             return os.getpid()
         try:
-            with self.path.open("rb") as fh:
+            # Unbuffered 32-byte read avoids crossing Windows's mandatory byte lock at offset 1024.
+            with self.path.open("rb", buffering=0) as fh:
                 raw = fh.read(32).split(b"\x00", 1)[0].decode("ascii", errors="ignore").strip()
             return int(raw) if raw.isdigit() else None
         except (OSError, ValueError):
