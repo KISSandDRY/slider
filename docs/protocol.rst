@@ -27,7 +27,7 @@ Role-Based Access Control (RBAC)
 +-------------------+-------+-----------+-----------+--------+
 | Moderate Q&A      | Yes   | Yes       | No        | No     |
 +-------------------+-------+-----------+-----------+--------+
-| Wipe Client Paint | Yes   | Yes       | No        | No     |
+| Wipe Client Paint | Yes   | No        | No        | No     |
 +-------------------+-------+-----------+-----------+--------+
 | Stage / Slides    | Yes   | No        | Yes       | No     |
 +-------------------+-------+-----------+-----------+--------+
@@ -35,6 +35,9 @@ Role-Based Access Control (RBAC)
 +-------------------+-------+-----------+-----------+--------+
 | Q&A Submit/Vote   | Yes   | Yes       | Yes       | Yes    |
 +-------------------+-------+-----------+-----------+--------+
+
+* ``GET /<token>/api/tls/ca.crt`` — opt-in download of Slider's persistent Local LAN CA public certificate (when local CA TLS is active and ``--zero-trace`` is off).
+* Host callers (local CLI, TUI, Qt GUI, loopback Web Admin) hold **host supremacy** and can mute, kick, ban, demote, or block drawing on any remote client, including the active remote Admin. Muted clients receive ``423`` on Q&A submissions, upvotes, and reactions.
 
 PIN Gating & First-Join Admin
 -----------------------------

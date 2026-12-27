@@ -496,7 +496,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--minimal",
         action="store_true",
-        help="Skip bundling optional tray/Pillow/qrcode extras even if installed.",
+        help="Skip bundling optional GUI/Pillow/qrcode/TLS extras even if installed.",
     )
     parser.add_argument(
         "--dry-run",
@@ -520,7 +520,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not args.dry_run and importlib.util.find_spec("PyInstaller") is None:
         print(
             "PyInstaller is not installed in the current environment.\n"
-            'Install build tools + optional extras with:\n  pip install -e ".[qr,preview,tray]" --group build',
+            'Install build tools + optional extras with:\n  pip install -e ".[qr,preview,tls,gui]" --group build',
             file=sys.stderr,
         )
         return 2
@@ -530,7 +530,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         for pkg, mod in (
             ("qrcode", "qrcode"),
             ("pillow", "PIL"),
-            ("pystray", "pystray"),
             ("cryptography", "cryptography"),
             ("PySide6", "PySide6"),
             ("pyqtgraph", "pyqtgraph"),
@@ -545,7 +544,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if missing_optional:
         print(
             f"[BUILD] Note: optional packages not installed ({', '.join(missing_optional)}). "
-            'Run `pip install -e ".[qr,preview,tray,tls,gui]" --group build` to bundle them too.',
+            'Run `pip install -e ".[qr,preview,tls,gui]" --group build` to bundle them too.',
             flush=True,
         )
 

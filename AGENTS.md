@@ -16,6 +16,7 @@ scripts/
 ├── build_exe.py                # Cross-platform PyInstaller builder (Qt6 plugin lock + smoke-test)
 ├── check_cli_docs.py           # CI check verifying cli_args.py flags stay synced with README.md
 ├── generate_sbom.py            # Zero-dep CycloneDX 1.5 JSON SBOM generator
+├── install_completions.sh      # Shell completion installer for bash/zsh/fish
 └── lint_js.mjs                 # Zero-dep JS syntax, XSS/hygiene & asset-registration linter
 src/slider/
 ├── _priv.py                    # Shared privilege-elevation helpers (root/Admin/Polkit/pkexec/sudo)
@@ -24,8 +25,8 @@ src/slider/
 ├── admin_routes.py             # /api/admin/* HTTP GET/POST route handlers (incl. Q&A, reports, debug-bundle)
 ├── annotations.py              # Thread-safe per-slide ink strokes & transient visual laser state
 ├── cli.py                      # Lifecycle server runner, signal handling, clean error boundary & subcommands
-├── cli_args.py                 # Argparse CLI option definitions (--doctor, --gui/--no-gui, --ephemeral, etc.)
-├── cli_completions.py          # Shell completion script generator (bash, zsh, fish, PowerShell)
+├── cli_args.py                 # Argparse CLI option definitions (--doctor, --gui/--no-gui, --zero-trace, --no-tls, etc.)
+├── cli_completions.py          # Shell completion script generator & installer (bash, zsh, fish, PowerShell)
 ├── cli_doctor.py               # --doctor [--json] diagnostics & sanitized debug-bundle ZIP export
 ├── client_access.py            # Client admission, roaming cookies, RBAC, ban/mute, join policies & trust
 ├── client_info.py              # Bounded LRU cache for IP -> hostname, MAC, display name & User-Agent
@@ -38,9 +39,9 @@ src/slider/
 ├── errors.py                   # Clean user-facing error formatting, SchemaVersionError & recovery steps
 ├── events.py                   # Thread-safe EventBus pub/sub with idle subscriber signaling & trace hook
 ├── firewall.py                 # Cross-distro Linux, Windows & macOS firewall advisor
-├── gui_qt.py                   # Lazy public facade for optional PySide6 (Qt 6) Desktop Cockpit
+├── gui_qt.py                   # Lazy public facade for optional PySide6 (Qt 6) Desktop GUI
 ├── instance_lock.py            # Cross-platform OS exclusive host lock (fcntl/msvcrt) preventing duplicate servers
-├── qt_gui/                     # Modular Qt 6 Cockpit (theme/QSS, qtawesome icons, 60fps animations, pyqtgraph charts, bridge, models, pages, VS Code palette, Standby Start/Stop, Auto-Apply, updater, tray)
+├── qt_gui/                     # Modular Qt 6 GUI & native tray (theme/QSS, qtawesome icons, zero-flicker animations, pyqtgraph charts, bridge, models, pages, i18n, VS Code palette, Standby Start/Stop, Auto-Apply, updater, tray)
 ├── join_security.py            # Join PIN + per-IP backoff, token rotation grace window & 1-use QR invites
 ├── launch_mode.py              # Smart terminal vs desktop-launcher detection for CLI vs Qt GUI startup
 ├── local_api.py                # Strict HMAC-SHA256 loopback Local REST automation API (/api/v1/local/*)
@@ -67,10 +68,7 @@ src/slider/
 ├── stage_handoff.py            # Co-presenter "Request Control" / "Pass Control" queue & Next Speaker cue
 ├── state.py                    # Thread-safe ServerState coordinator composing focused collaborators
 ├── telemetry.py                # Per-client RTT/jitter, encoder/diff histograms, backpressure & rate-limit telemetry
-├── tls.py                      # Custom PEM & ephemeral openssl/cryptography self-signed LAN TLS helpers
-├── tray.py                     # Optional pystray + Pillow desktop tray coordinator & TTY commands
-├── tray_appindicator.py        # Hardened standalone Linux AppIndicator bridge launched with python -I
-├── tray_qr.py                  # Tkinter QR popup card, tray icon renderer & clipboard helper
+├── tls.py                      # Custom PEM & persistent Local LAN CA / leaf self-signed TLS helpers
 ├── trust_store.py              # Schema-guarded atomic XDG/AppData JSON persistence for trusted MACs
 ├── tui.py                      # Zero-dep cross-platform Interactive Terminal UI controller
 ├── tui_console.py              # ANSI display-cell helpers, card drawing & raw POSIX/Win32 console I/O

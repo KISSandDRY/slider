@@ -12,17 +12,17 @@ A lightweight, secure, cross-platform Wi-Fi remote control that turns your phone
 - **Rich Presentation Mode (`presentation` mode):**
   - Displays the active presentation window title, mini app icon, **event-driven live slide preview** (`Preview` toggle + `↻` refresh when presenting; captured on slide/window changes via SSE + `ETag` caching using `grim` on Wayland, `import` on X11, built-in `BitBlt` on Windows, or `screencapture` on macOS, plus synced Black Screen state), and a dynamic slide counter (`Slide X` or `Slide X / Y` auto-discovered from LibreOffice, OnlyOffice, PowerPoint COM, PDF viewers, or browser titles). **Black Screen (`B`)** is intended for active fullscreen slideshows (PowerPoint, LibreOffice Impress, Keynote, Google Slides); when an editor window (`Deck Open`) is focused instead of a fullscreen slideshow, Slider automatically guards the button and suppresses `b` so it never types into your slides.
   - Swipe up (or tap **All Slides** / **Notes**) to open the unified **All Slides & Speaker Notes** drawer (automatically enlarged on tablets), swipe left/right between the 960px HD thumbnail grid and private `.pptx`/`.odp` speaker notes, swipe down on mobile touch devices to open the full-height visual-only **Laser Pointer** pad, or tap **`✎ Draw`** on any phone, tablet, or desktop to open fullscreen **Slide Paint** (live glowing on-screen Laser, Pen, and translucent Highlighter with visual size dots, swipe-down close handle, per-slide ink persistence, Undo, Clear Slide, and Clear All rendered through a click-through host screen overlay on Linux Wayland/X11 via GTK3/Cairo and Windows via native Win32/GDI+; pass `--no-overlay` to keep drawing browser-only).
-  - **Opt-In Rehearsal Pacing & Live Audience Q&A:** Enable `--rehearsal` (with optional `--target-minutes N`) or toggle it live in Admin Console to track per-slide timing, real-time pace (`on_track`/`ahead`/`behind`), and export CSV/JSON analytics; enable `--qa` (or toggle in Admin Console) so audience devices — including **muted/view-only** phones — can submit and upvote questions while presenters Star, Mark Answered, or Dismiss them live.
+  - **Opt-In Rehearsal Pacing & Live Audience Q&A:** Enable `--rehearsal` (with optional `--target-minutes N`) or toggle it live in Admin Console to track per-slide timing, real-time pace (`on_track`/`ahead`/`behind`), and export CSV/JSON analytics; enable `--qa` (or toggle in Admin Console) so audience devices — including unmuted `viewer` phones — can submit and upvote questions while presenters/moderators Star, Approve, Mark Answered, or Dismiss them live (muted clients are blocked from Q&A and reactions).
   - **Automatic Tablet / Landscape Presenter Stage:** On wide/tablet screens (`>= 768×520`), `presentation` mode automatically switches to a 3-pane cockpit showing **Current Slide**, **Next Slide**, and scrollable **Speaker Notes** side-by-side without affecting mobile layouts.
   - **Content-Addressed Deck Cache & Live Hot-Reload:** Rendered `.pptx`/`.odp`/`.pdf` 960px thumbnails and visual sync signatures are cached in a bounded LRU folder (`~/.cache/slider/decks` / `%LOCALAPPDATA%\slider\Cache\decks`) keyed by file path, mtime, size, and SHA-256 content digest. Editing and saving the same presentation file on disk (adding/removing/changing slides) automatically invalidates the cache and hot-reloads slides across all connected clients without restarting Slider, while the background watcher sleeps with zero wakeups when idle.
 - **Desktop Remote Mode (`remote` mode, alias `touchpad`):**
   - Turn your phone or tablet into a full wireless desktop remote with a multi-touch touchpad (low-latency WebSocket + direct kernel `/dev/uinput` mouse/touchpad streaming on Linux, **full-display HD live desktop preview with live mouse cursor** across Wayland `grim -c`, X11 `root`, Windows full-monitor `BitBlt` + `DrawIconEx`, and macOS `screencapture -C`, automatic **side-by-side Tablet Remote cockpit** at `>= 768×520`, cursor movement, tap-to-click, **double-tap-and-drag + 1-tap Drag lock button**, **2-finger omnidirectional scrolling**, **native optical pinch-to-zoom** via Linux `/dev/uinput` precision touchpad & Windows `InjectTouchInput`, 2-finger tap right-click, **Natural / Regular scroll toggle**, persisted cursor speed, toggleable physical mouse buttons via **Buttons**, and a **pop-out mobile keyboard** `⌨ Keys` for multilingual typing & shortcut chips like `Ctrl+C`/`Alt+Tab`).
 - **Admin Console & Live Telemetry (`/<token>/admin`):**
-  - Seamless in-page SPA switching between the Remote UI and Admin Console preserves fullscreen mode across routes, displays client IP, hostname (non-blocking DNS + DHCP lease lookup), MAC address (ARP/neighbor table), live online/left presence, and device/browser hint, plus a filterable/searchable server log stream with one-tap search clear (`✕`), confirmed Clear Logs dialog, `.log` export, and a **Share QR** invite card.
-  - **Two Admin Modes:** **Automatic first-join (default)** grants Admin Console access (`🛡` button → `/<token>/admin`) only to the host (`127.0.0.1`) and the first connected device; or set `--admin-password <secret>` so every participant uses the main QR link while admins unlock `/<token>/admin` separately.
-  - **Live Moderation & Trust Controls:** Switch modes live (`presentation`, `remote`, `media`, `navigation`, `simple`), toggle Rehearsal / Live Q&A, Mute/Unmute individual or all clients, Ban/Unban IPs, set a **Default Join Policy** (`--join-policy allow|muted|reject`), auto-allow returning devices via a persistent MAC trust store (`--trust-store` / `--no-trust-store`) with both a **connected-devices quick-pick dropdown** and manual MAC entry, transfer Admin rights with a timed confirmation modal (`--transfer-password` / `--transfer-timeout`), or release the IP lock.
-- **Optional LAN HTTPS/WSS (`--tls` / `--tls-cert` / `--tls-key`):**
-  - Pass `--tls` for an automatic per-session self-signed ECDSA certificate via `openssl` (encrypts LAN HTTP/WebSockets and unlocks mobile `wakeLock`), or pass `--tls-cert` & `--tls-key` to use an existing Let's Encrypt, `mkcert`, or custom CA certificate cleanly.
+  - Seamless in-page SPA switching between the Remote UI and Admin Console preserves fullscreen mode across routes, organized into five tabs: **Status** (Pending Q&A, Server Overview, live System Health & Telemetry charts), **Config** (mode-contextual Remote/Presentation tools, Room Access, Join Policy, Monitor, Live Preview Quality slider, Join Gate & Invites, Token Rotation, Reports), **Clients** (sortable cards with device icons, short random animal names, MAC/OUI vendor + help popover, Host moderation of Admin when viewing from host), **Logs** (unified filterable/searchable server logs with fuzzy search), and **About**.
+  - **Two Admin Modes:** **Automatic first-join (default)** grants Admin Console access (Admin sliders button → `/<token>/admin`) only to the host (`127.0.0.1`) and the first connected device; or set `--admin-password <secret>` so every participant uses the main QR link while admins unlock `/<token>/admin` separately.
+  - **Live Moderation & Trust Controls:** Switch modes live (`presentation`, `remote`, `media`, `navigation`, `simple`), toggle Rehearsal / Live Q&A / Host Audio Streaming (auto-enables client playback when toggled on), Mute/Unmute (blocks muted clients from Q&A, upvotes, and reactions too), Kick, or Ban IPs, set a **Default Join Policy** (`--join-policy allow|viewer|muted|reject`), auto-allow returning devices via a persistent MAC trust store (`--trust-store` / `--no-trust-store`) with both a **connected-devices quick-pick dropdown** and manual MAC entry, transfer Admin rights with a timed confirmation modal (`--transfer-password` / `--transfer-timeout`), or switch between Single-Client / Multi-Client Room Access.
+- **LAN HTTPS/WSS On by Default (`--tls` / `--no-tls` / `--tls-cert` / `--tls-key`):**
+  - HTTPS/WSS is **enabled by default** using a persistent user-local LAN CA (`~/.config/slider/tls/ca.pem` / `%APPDATA%\slider\tls\ca.pem`, `0o600`, skipped in `--zero-trace`) and cached 30-day leaf certificate so LAN traffic is encrypted out of the box without modifying your OS trust store. Optionally download the Local CA via `GET /<token>/api/tls/ca.crt` or inspect the certificate SHA-256 fingerprint via the GUI **TLS Lock** dialog; pass `--no-tls` for plain HTTP/WS, or pass `--tls-cert` & `--tls-key` for Let's Encrypt / `mkcert` certificates.
 - **General & Customizable:**
   - Built-in modes: `presentation` (default), `remote` (alias `touchpad`), `simple`, `media`, and `navigation`.
   - Custom `.toml` or `.json` layouts with custom buttons, colors, icons, sizes, and key combinations (e.g. `["ctrl", "f5"]`).
@@ -30,13 +30,11 @@ A lightweight, secure, cross-platform Wi-Fi remote control that turns your phone
   - Responsive touch buttons, manual topbar Enter/Exit fullscreen toggle preserved across `/` ↔ `/admin` navigation, swipe left/right/up/down gestures, haptic vibration, connection status indicator, and screen wake lock.
 - **Security & Privacy:**
   - Random per-session URL token verified with constant-time comparison (`secrets.compare_digest`), automatic first-device IP lock (optional `--no-ip-lock`), Origin-checked WebSockets, optional `--tls` HTTPS/WSS, and session-scoped firewall rules — see [SECURITY.md](SECURITY.md) for the full LAN threat model.
-- **PySide6 (Qt 6) Host Desktop Cockpit (`--gui`, `pip install "slider[gui]"`):**
-  - Launches directly into the **Home Cockpit** with horizontal role-specific QR codes (`Remote`, `Admin`, `Co-Presenter`, `Moderator`, `Viewer`, `1-Use QR`), TLS status chip with direct **Enable TLS**, live mode/access/policy/monitor controls, deduplicated KPI tiles, and one-click **Attach to Running Server**.
-  - Includes **Stage** (read-only **Live Preview & Slide Ink Review** with composited pen/highlighter strokes + **Rehearsal Pacing & Activity Summary**, Live Q&A, Analytics, Moderation, and Scoped Reports), modern **Clients** cards with multi-tag & fuzzy search + Inspector drawer, single-page auto-saving **Settings**, Dev-gated **Dev Workbench** (`pyqtgraph` + `numpy` live telemetry charts, unified **Logs** with `Trace SSE / WS`, auto-refreshing 8-card **Host Diagnostics**, redacted **Live Session State** & Raw JSON drawer), **`Ctrl+K` Command Palette**, **Dark Slate / Light / High Contrast** themes with smooth 60fps animations & animated floating dropdowns, native Qt system tray, and opt-in **GitHub Releases Updater** with SHA-256 verification.
+- **PySide6 (Qt 6) Host Desktop GUI & Native System Tray (`--gui`, `pip install "slider[gui]"`):**
+  - Launches directly into **Home** with horizontal role-specific QR codes (`Remote`, `Admin`, `Co-Presenter`, `Moderator`, `Viewer`, `1-Use QR`), clickable **TLS Lock** certificate inspector & direct **Enable TLS** action, live mode/access/policy/monitor controls, deduplicated KPI tiles, **Detach** & **Stop Server** controls when attached to a background daemon, and one-click **Attach to Running Server**.
+  - Includes **Stage** (read-only **Live Preview & Slide Ink Review** with variable-pressure pen/highlighter strokes + **Rehearsal Pacing & Activity Summary**, Live Q&A, Analytics, Moderation, and Scoped Reports), expandable in-place **Clients** cards with multi-tag, sort, fuzzy search, and Host moderation of Admin, single-page auto-saving **Settings** with 7-locale i18n (including RTL) & smooth scrolling, Dev-gated **Dev Workbench** (`pyqtgraph` + `numpy` live telemetry charts, unified **Logs** with `Trace SSE / WS`, auto-refreshing 8-card **Host Diagnostics**, redacted **Live Session State** & Raw JSON drawer), **`Ctrl+K` Command Palette**, **Dark Slate / Light / High Contrast** themes with zero-flicker animations & animated floating dropdowns, consolidated native Qt system tray (`QSystemTrayIcon`), and opt-in **GitHub Releases Updater** with SHA-256 verification.
 - **Signed Local REST, Webhook & Plugin API (`/api/v1/local/*`, `--webhook`, `--webhook-secret`):**
   - Loopback-only (`127.0.0.1` / `::1`) strict HMAC-SHA256 authenticated automation endpoints (`status`, `action`, `webhooks`) plus a non-blocking signed outgoing webhook dispatcher (`on_slide_change`, `on_qa_approved`, `on_black_screen`, `on_mode_change`, `on_client_join`, `on_client_leave`, `on_rehearsal_overtime`) for Stream Deck, Home Assistant, OBS, and local scripts — see [docs/protocol.rst](docs/protocol.rst).
-- **Optional Desktop Tray & QR Control Window (`--tray`):**
-  - Launch with `--tray` (and optional `pip install "slider[tray]"`) to display a cross-platform `pystray` system-tray icon (`Show QR Code`, `Open Admin Console`, `Open Remote UI`, `Copy Remote URL`, `Quit`) and a clickable Tkinter QR popup window on Linux and Windows — while keeping terminal logs, interactive TTY commands (`qr`, `status`, `quit`), and `Ctrl+C` active.
 - **Zero-Dependency mDNS (`slider.local`) Discovery:**
   - Optional RFC 6762 mDNS responder (`--mdns`, off by default; customizable via `--mdns-name`) advertises `slider.local` on LAN sessions without leaking the secret URL token, shown alongside the direct LAN IP QR URL in the terminal banner, TUI Info card, and Admin Invite modal.
 - **Terminal QR Code (Windows & Linux out of the box):**
@@ -53,11 +51,11 @@ A lightweight, secure, cross-platform Wi-Fi remote control that turns your phone
 
 ### 1. Standalone Executables (No Python Required)
 
-Download the pre-built single-file binaries from **GitHub Releases** (`slider-v*-windows-x86_64.exe` for Windows, `slider-v*-linux-x86_64` for Linux — bundled with `[qr,preview,tray]`), or build one locally on your OS with [build_exe.py](scripts/build_exe.py):
+Download the pre-built single-file binaries from **GitHub Releases** (`slider-v*-windows-x86_64.exe` for Windows, `slider-v*-linux-x86_64` for Linux — bundled with `[qr,preview,tls,gui]`), or build one locally on your OS with [build_exe.py](scripts/build_exe.py):
 
 ```bash
-# Install package + optional QR/Pillow/tray extras + PyInstaller build group
-pip install -e ".[qr,preview,tray]" --group build
+# Install package + optional QR/Pillow/TLS/GUI extras + PyInstaller build group
+pip install -e ".[qr,preview,tls,gui]" --group build
 
 # Build a single-file executable into dist/
 python scripts/build_exe.py
@@ -65,7 +63,7 @@ python scripts/build_exe.py
 
 ### 2. Running with Python 3.11+ (`pip` & `pyproject.toml`)
 
-This project uses modern `pyproject.toml` packaging (PEP 621 + PEP 735 `[dependency-groups]`). Core CLI runtime stays lightweight (zero mandatory third-party packages on Linux/macOS; Windows includes `cryptography` and `pillow` so `--tls` and fast previews work out of the box), with optional feature extras for GUI, tray, TLS, and previews.
+This project uses modern `pyproject.toml` packaging (PEP 621 + PEP 735 `[dependency-groups]`). Core CLI runtime stays lightweight (zero mandatory third-party packages on Linux/macOS; Windows includes `cryptography` and `pillow` so default HTTPS/TLS and fast previews work out of the box), with optional feature extras for GUI/tray, TLS, and previews.
 
 ```bash
 # Direct checkout run (zero extra installs)
@@ -79,22 +77,22 @@ source .venv/bin/activate   # Windows PowerShell: .venv\Scripts\Activate.ps1
 pip install -e .
 
 # Optional user feature extras:
-pip install -e ".[gui]"              # PySide6 Qt 6 Desktop Cockpit, pyqtgraph+numpy charts, qtawesome icons, httpx updater
+pip install -e ".[gui]"              # PySide6 Qt 6 Desktop GUI + native Qt tray, pyqtgraph+numpy charts, qtawesome icons, httpx updater
 pip install -e ".[preview]"          # Pillow C-speed JPEG encode/decode in preview.py
-pip install -e ".[tray]"             # pystray + Pillow desktop system-tray icon (--tray)
-pip install -e ".[full]"             # All optional desktop, tray, GUI, and TLS features
+pip install -e ".[tls]"              # cryptography in-process Local LAN CA TLS when openssl is unavailable
+pip install -e ".[full]"             # All optional desktop GUI, tray, preview, QR, and TLS features
 
 # Developer & build dependency groups (PEP 735; requires pip >= 25.1 or uv):
 pip install -e . --group dev                       # ruff, mypy, pytest, coverage
-pip install -e ".[qr,preview,tray]" --group build  # pyinstaller standalone exe builder
+pip install -e ".[qr,preview,tls,gui]" --group build  # pyinstaller standalone exe builder
 # Or with uv:
-uv sync --extra qr --extra preview --extra tray --group dev
+uv sync --extra qr --extra preview --extra tls --extra gui --group dev
 ```
 
-#### How `pillow`, `pystray`, and `pyproject.toml` Work Together
+#### How `pillow`, `PySide6`, and `pyproject.toml` Work Together
 
 - **`preview` (`pillow`):** In [preview.py](src/slider/preview.py), `_load_pil_image()` checks for `PIL.Image` lazily. When present, slide visual matching decodes & resizes JPEGs in-process at C speed instead of spawning `djpeg`/`ffmpeg` subprocesses per frame, and Windows `StretchBlt` captures compress directly to JPEG instead of raw BMP.
-- **`tray` (`pystray` + `pillow`):** In [tray.py](src/slider/tray.py), `--tray` uses Pillow's `ImageDraw` to render the split blue/green chevron tray badge matching `favicon.svg`, `pystray` to register the OS tray icon/menu (`Win32` on Windows; `AppIndicator`/`GTK`/`Xorg` on Linux), and Python's stdlib `tkinter` for the clickable QR popup window — while leaving terminal logs, interactive TTY commands (`qr`, `open`, `admin`, `status`, `quit`), and `Ctrl+C` active.
+- **`gui` (`PySide6` + `qtawesome` + `pyqtgraph` + `pillow`):** Provides both the Desktop Control GUI (`--gui`, auto-launched when opened from a file manager or app shortcut) and the consolidated native OS system tray (`QSystemTrayIcon` in [qt_gui/tray.py](src/slider/qt_gui/tray.py)).
 - **`[dependency-groups]` (`dev`, `build`):** Unlike `[project].dependencies` or `[project.optional-dependencies]`, `dev` (`ruff`, `mypy`, `pytest`, `coverage`) and `build` (`pyinstaller`) are strictly development/packaging tools and are never installed on normal end-user `pip install slider` runs.
 
 ## Usage Examples
@@ -143,11 +141,12 @@ python main.py --no-mdns --no-overlay
 # Optional custom LAN port or randomized port
 python main.py --random-port
 
-# Desktop Remote (touchpad + pop-out phone keyboard + volume/media controls; alias: touchpad)
-python main.py --mode remote --scroll-mode regular
+# Desktop Remote (touchpad + desktop keyboard + pop-out phone keyboard + volume/media controls; alias: touchpad)
+python main.py --mode remote
 
-# Multi-user remote with password-protected Admin Console, join policy & HTTPS
-python main.py --no-ip-lock --admin-password mysecret --join-policy muted --tls
+# Multi-user remote with password-protected Admin Console & join policy (HTTPS/TLS is on by default; pass --no-tls for HTTP)
+python main.py --no-ip-lock --admin-password mysecret --join-policy muted
+python main.py --no-tls
 
 # Use an existing Let's Encrypt or mkcert PEM certificate chain
 python main.py --tls-cert fullchain.pem --tls-key privkey.pem
@@ -155,11 +154,12 @@ python main.py --tls-cert fullchain.pem --tls-key privkey.pem
 # Write detailed debug logs to a file
 python main.py --log-level debug --log-file slider.log
 
-# Show a desktop tray icon + clickable QR window (terminal TUI/logs & commands remain active)
-python main.py --tray
+# Start background daemon quietly and attach the Qt 6 Desktop GUI + native Qt system tray
+python main.py --gui -d
 
-# Interactive TUI options (auto-enabled on interactive terminals; navigate with ←/→ Arrows, Tab, or Vim h/j/k/l/g/G + '/' log filter)
-python main.py --view logs                # Start directly on Logs tab (or --plain / --no-tui for classic stream)
+# Inspect effective configuration or install shell completions
+python main.py config show
+python main.py completions install
 
 # Show version and Git commit hash
 python main.py --version
@@ -168,8 +168,8 @@ python main.py --version
 python main.py -d --mode presentation     # Start in background, print URL + QR, return to shell
 python main.py status                     # Inspect mode, URL, IP lock, and active clients
 python main.py logs -f --level INFO       # Follow live server logs from any terminal
-python main.py mode remote                # Switch mode live (or mute/unmute/ban/policy/unlock)
-python main.py attach                     # Re-attach the Interactive TUI (press 'd' to detach)
+python main.py mode remote                # Switch mode live (or mute/unmute/kick/ban/policy/unlock)
+python main.py attach                     # Re-attach the Interactive TUI (press 'd' to detach, 'S' to stop daemon)
 python main.py stop                       # Gracefully stop the background server
 ```
 
@@ -177,11 +177,11 @@ python main.py stop                       # Gracefully stop the background serve
 
 | Category | Flags |
 | --- | --- |
-| **Network & TLS** | `--host`, `--port`, `--random-port`, `--token`, `--tls`, `--tls-cert`, `--tls-key`, `--trust-proxy`, `--mdns`, `--no-mdns`, `--mdns-name`, `--webhook`, `--webhook-secret`, `--no-firewall-check` |
-| **Mode & Presentation** | `-m`/`--mode`, `-c`/`--config`, `--title`, `--deck`, `--slide`, `--monitor`, `--jump-mode`, `--scroll-mode`, `--no-preview`, `--no-overlay`, `--rehearsal`, `--target-minutes`, `--qa` |
-| **Access & Admin** | `--no-ip-lock`, `--admin-mode first\|password`, `--admin-password`, `--join-pin`, `--require-pin`, `--join-policy allow\|viewer\|muted\|reject`, `--transfer-password`, `--transfer-timeout`, `--trust-store`, `--no-trust-store`, `--retention-minutes`, `--purge-on-exit`, `--ephemeral`/`--zero-trace` |
-| **Interface & Daemon** | `--gui` (PySide6 Qt 6 Desktop GUI + Qt tray; auto-starts when launched outside a terminal), `--no-gui`, `--tui`, `--plain`/`--no-tui`, `--view info\|logs\|clients`, `--tray`, `-d`/`--background`, `--no-qr`, `--version` |
-| **Backend & Diagnostics** | `--backend`, `--no-ydotoold`, `--doctor`, `--json` |
+| **Network & TLS** | `--host`, `--port`, `--random-port`, `--token`, `--tls`, `--no-tls`, `--tls-cert`, `--tls-key`, `--trust-proxy`, `--mdns`, `--no-mdns`, `--mdns-name`, `--webhook`, `--webhook-secret`, `--no-firewall-check` |
+| **Mode & Presentation** | `-m`/`--mode`, `-c`/`--config`, `--title`, `--deck`, `--slide`, `--monitor`, `--jump-mode`, `--no-preview`, `--no-overlay`, `--rehearsal`, `--target-minutes`, `--qa` |
+| **Access & Admin** | `--no-ip-lock`, `--admin-mode first\|password`, `--admin-password`, `--join-pin`, `--require-pin`, `--join-policy allow\|viewer\|muted\|reject`, `--transfer-password`, `--transfer-timeout`, `--trust-store`, `--no-trust-store`, `--purge-on-exit`, `--zero-trace` |
+| **Interface & Daemon** | `--gui` (PySide6 Qt 6 Desktop GUI + Qt tray; auto-starts when launched outside a terminal), `--no-gui`, `--tui`, `-d`/`--background`, `--no-qr`, `--version` |
+| **Backend & Diagnostics** | `--backend`, `--no-auto-daemon`, `--doctor`, `--json` |
 | **Logging & Debug** | `-v`/`--verbose`, `--log-level`, `--log-file`, `--trace-events`, `debug-bundle` |
 
 ## Configuration Files (`remote.toml` / `remote.json`)
@@ -189,6 +189,7 @@ python main.py stop                       # Gracefully stop the background serve
 Load a reusable session preset with `slider -c remote.toml` (CLI flags always override config file values). Validate or migrate legacy presets with:
 
 ```bash
+slider config show
 slider config lint remote.toml
 slider config migrate remote.toml
 ```
@@ -213,9 +214,8 @@ qa_enabled = true
 qa_moderation = true
 rehearsal_mode = true
 target_minutes = 15.0
-retention_minutes = 0.0
 purge_on_exit = false
-ephemeral = false
+zero_trace = false
 swipe_left_action = "next"
 swipe_right_action = "prev"
 
@@ -330,8 +330,9 @@ slider/
 │   ├── admin_policy.py         # Admin auth cookies, brute-force lockouts & role transfers
 │   ├── admin_routes.py         # /api/admin/* GET/POST route handlers (incl. Q&A & rehearsal)
 │   ├── annotations.py          # Thread-safe per-slide ink strokes & live visual laser state
-│   ├── cli.py                  # Lifecycle runner, signal handling, --background & --tray routing
+│   ├── cli.py                  # Lifecycle runner, signal handling, --background & --gui routing
 │   ├── cli_args.py             # CLI argument parser definitions
+│   ├── cli_completions.py      # Shell completion generator & installer (bash/zsh/fish/PowerShell)
 │   ├── cli_doctor.py           # --doctor [--json] diagnostics & sanitized debug-bundle ZIP export
 │   ├── client_access.py        # Client admission, roaming cookies, ban/mute, join policy & trust
 │   ├── client_info.py          # Bounded IP -> hostname, MAC, and User-Agent resolver
@@ -342,8 +343,8 @@ slider/
 │   ├── desktop_watcher.py      # Zero-idle desktop watcher, adaptive pointer stream & slide sync
 │   ├── events.py               # Thread-safe EventBus pub/sub with idle wakeup signaling
 │   ├── firewall.py             # Cross-distro Linux, Windows & macOS firewall advisor
-│   ├── gui_qt.py               # Lazy public facade for optional PySide6 (Qt 6) Desktop Cockpit
-│   ├── qt_gui/                 # Modular Qt 6 Cockpit (cards, charts, animated dropdowns, Dev Workbench)
+│   ├── gui_qt.py               # Lazy public facade for optional PySide6 (Qt 6) Desktop GUI
+│   ├── qt_gui/                 # Modular Qt 6 GUI & native Qt tray (cards, charts, i18n, Dev Workbench)
 │   ├── local_api.py            # Strict HMAC-SHA256 loopback Local REST automation API (/api/v1/local/*)
 │   ├── log_buffer.py           # Rotating disk-spooled paged log buffer with token redaction
 │   ├── mdns.py                 # Zero-dep dual-stack IPv4/IPv6 + Avahi mDNS (slider.local) responder
@@ -355,16 +356,13 @@ slider/
 │   ├── presence.py             # WS/SSE/HTTP presence hub & per-client async preview queues
 │   ├── presentation.py         # PresentationState HUD, visual slide matching & live deck hot-reload
 │   ├── preview.py              # Event-driven live window & full-display+cursor preview capture
-│   ├── qa.py                   # Opt-in rate-limited audience Q&A inbox (works for muted phones)
+│   ├── qa.py                   # Opt-in rate-limited audience Q&A inbox (works for unmuted viewers)
 │   ├── qr.py                   # Built-in pure-Python QR code encoder
 │   ├── rehearsal.py            # Opt-in per-slide rehearsal timing, pacing gauge & CSV/JSON export
 │   ├── server.py               # ThreadingHTTPServer (HTTP/HTTPS), routing & shutdown hardening
 │   ├── session_file.py         # Atomic 0o600 local session metadata & OS PID supervision
 │   ├── state.py                # Thread-safe ServerState coordinator
-│   ├── tls.py                  # Custom PEM & automatic ephemeral LAN HTTPS certificate helpers
-│   ├── tray.py                 # Optional pystray + Pillow tray coordinator & TTY commands
-│   ├── tray_appindicator.py    # Hardened Linux AppIndicator bridge launched via python -I
-│   ├── tray_qr.py              # Tkinter QR card, tray icon renderer & clipboard helper
+│   ├── tls.py                  # Custom PEM & persistent Local LAN CA / leaf certificate helpers
 │   ├── trust_store.py          # Atomic XDG/AppData JSON persistence for trusted MAC addresses
 │   ├── tui.py                  # Zero-dep cross-platform Interactive Terminal UI controller
 │   ├── tui_console.py          # ANSI cell layout, box drawing & cross-platform raw console I/O

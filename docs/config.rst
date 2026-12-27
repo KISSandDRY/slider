@@ -9,10 +9,9 @@ Validate & Migrate Presets
 
 .. code-block:: bash
 
-   # Line-level linting with security warnings and typo checks
+   # Inspect effective config, lint for warnings, or migrate legacy v1 keys
+   slider config show
    slider config lint remote.toml
-
-   # Automatic migration of deprecated v1 keys with a .bak backup
    slider config migrate remote.toml
 
 Annotated ``remote.toml`` Example
@@ -40,7 +39,6 @@ Annotated ``remote.toml`` Example
    title = "Conference Talk"
    target_monitor = "auto"        # auto | primary | monitor name/index
    jump_mode = "digits_enter"     # digits_enter | relative_steps
-   scroll_mode = "natural"        # natural | regular
    enable_preview = true
    enable_overlay = true
    rehearsal_mode = true
@@ -60,10 +58,9 @@ Annotated ``remote.toml`` Example
    qa_moderation = true
    use_trust_store = true
 
-   # Retention & Ephemeral Public-PC Privacy
-   retention_minutes = 0.0
+   # Auto-Purge & Zero-Trace Public-PC Privacy
    purge_on_exit = false
-   ephemeral = false
+   zero_trace = false
 
    # Optional custom action buttons (overrides built-in mode buttons when present)
    # swipe_left_action = "next"
@@ -84,4 +81,4 @@ Supported Key Aliases & Deprecations
 * ``admin_pass`` → ``admin_password``
 * ``mdns`` → ``enable_mdns``
 * ``preview_enabled`` / ``overlay_enabled`` / ``rehearsal_enabled`` / ``trust_store_enabled`` / ``trusted_devices_path`` are accepted transparently as aliases for ``enable_preview`` / ``enable_overlay`` / ``rehearsal_mode`` / ``use_trust_store`` / ``trust_store_path``.
-* ``total_slides`` is deprecated (slide counts are auto-detected from active decks/windows).
+* ``total_slides``, ``retention_minutes``, ``scroll_mode``, ``ephemeral``, and ``auto_start_ydotoold`` emit non-fatal deprecation warnings (``ephemeral`` maps to ``zero_trace``, ``auto_start_ydotoold`` maps to ``auto_start_daemon``).
