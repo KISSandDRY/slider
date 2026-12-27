@@ -330,12 +330,14 @@ class V23QtGuiTests(unittest.TestCase):
             self.assertTrue(pal.eventFilter(pal.query_edit, ev))
             self.assertFalse(pal.isVisible())
 
-            # 4. Settings Room Access uses Single-Client | Multi-Client SegmentedControl + Auto Tab Title
+            # 4. Settings Room Access uses Single-Client | Multi-Client + Auto Tab Title dropdown
             self.assertEqual(win.page_config.room_mode_seg.current_key(), "single")
-            self.assertEqual(win.page_config.auto_title_seg.current_key(), "off")
+            self.assertEqual(win.page_config.auto_title_combo.currentData(), "off")
             win.page_config.room_mode_seg.set_current("multi", emit=True)
             self.assertFalse(srv.state.config.lock_ip)
-            win.page_config.auto_title_seg.set_current("slide", emit=True)
+            slide_idx = win.page_config.auto_title_combo.findData("slide")
+            self.assertGreaterEqual(slide_idx, 0)
+            win.page_config.auto_title_combo.setCurrentIndex(slide_idx)
             self.assertEqual(srv.state.config.auto_title_mode, "slide")
 
             # 5. Clients tab: no Set Role button, separate Sort label, Mute dropdown, OS pill on card
@@ -390,10 +392,38 @@ class V23QtGuiTests(unittest.TestCase):
             toast.dismissRequested.emit(toast, 1)
             self.assertEqual(len(tm._toasts), 0)
 
-            # 8. SmoothScrollFilter handles touchpad scaling & overscroll bounce cleanly
+            # 8. SmoothScrollFilter preserves strong kinetic fling even with lift-off brake tail
             ssf = SmoothScrollFilter(MotionConfig(reduce_motion=False), enabled=True, parent=win)
             self.assertGreater(abs(ssf._touchpad_delta_y(4, 0)), 4.0)
             self.assertGreater(abs(ssf._touchpad_delta_y(0, 30)), 10.0)
+            fling_samples = [
+                (100.0, 20.0),
+                (108.0, 26.0),
+                (116.0, 30.0),
+                (124.0, 24.0),
+                (134.0, 2.0),  # libinput lift-off tail
+                (142.0, 1.0),  # libinput lift-off tail
+            ]
+            fling_vel = ssf._compute_fling_velocity(fling_samples, 146.0)
+            self.assertGreater(fling_vel, 35.0)
+
+            # 9. Smooth QPainter chart streams continuously to the left on new timestamped samples
+            chart = win.page_logs.rtt_chart
+            chart.update_history(
+                [
+                    {"ts": 1000, "rtt_ms": 10.0, "jitter_ms": 1.0},
+                    {"ts": 2000, "rtt_ms": 12.0, "jitter_ms": 1.2},
+                ]
+            )
+            self.assertEqual(chart.canvas._scroll_offset, 0.0)
+            chart.update_history(
+                [
+                    {"ts": 1000, "rtt_ms": 10.0, "jitter_ms": 1.0},
+                    {"ts": 2000, "rtt_ms": 12.0, "jitter_ms": 1.2},
+                    {"ts": 3000, "rtt_ms": 14.0, "jitter_ms": 1.5},
+                ]
+            )
+            self.assertGreater(chart.canvas._scroll_offset, 0.5)
         finally:
             win._force_quit = True
             win._poll_timer.stop()

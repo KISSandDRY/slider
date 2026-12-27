@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import time
 from typing import Any, cast
 
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -80,7 +81,9 @@ def _nice_ceiling(peak: float, min_floor: float) -> float:
 
 
 class _SmoothSplineCanvas(QtWidgets.QWidget):
-    """Anti-aliased QPainter cubic-spline chart with animated draw-in, morphing, and hover pill."""
+    """Anti-aliased 60fps QPainter cubic-spline chart with continuous smooth left-scroll streaming."""
+
+    _VISIBLE_SLOTS = 30
 
     def __init__(
         self,
@@ -98,9 +101,16 @@ class _SmoothSplineCanvas(QtWidgets.QWidget):
         self._y_unit = y_unit
         self._min_max_y = min_max_y
         self._motion = motion or MotionConfig()
-        self._prev_values: list[list[float]] = [[] for _ in series]
-        self._target_values: list[list[float]] = [[] for _ in series]
-        self._morph_t = 1.0
+        self._visible_data: list[list[float]] = [[] for _ in series]
+        self._render_data: list[list[float]] = [[] for _ in series]
+        self._raw_last: list[list[float]] = [[] for _ in series]
+        self._last_ts: int | None = None
+        self._last_shift_mono: float = 0.0
+        self._scroll_offset: float = 0.0
+        self._scroll_start: float = 0.0
+        self._start_max_y: float = min_max_y
+        self._target_max_y: float = min_max_y
+        self._display_max_y: float = min_max_y
         self._reveal_t = 0.0
         self._has_revealed = False
         self._hover_x: float | None = None
@@ -111,8 +121,8 @@ class _SmoothSplineCanvas(QtWidgets.QWidget):
         self._reveal_anim = QtCore.QPropertyAnimation(self, b"revealProgress", self)
         self._reveal_anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
 
-        self._morph_anim = QtCore.QPropertyAnimation(self, b"morphProgress", self)
-        self._morph_anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+        self._scroll_anim = QtCore.QPropertyAnimation(self, b"scrollOffset", self)
+        self._scroll_anim.setEasingCurve(QtCore.QEasingCurve.Type.Linear)
 
     def _get_reveal(self) -> float:
         return self._reveal_t
@@ -123,21 +133,26 @@ class _SmoothSplineCanvas(QtWidgets.QWidget):
 
     revealProgress = QtCore.Property(float, _get_reveal, _set_reveal)
 
-    def _get_morph(self) -> float:
-        return self._morph_t
+    def _get_scroll_offset(self) -> float:
+        return self._scroll_offset
 
-    def _set_morph(self, val: float) -> None:
-        self._morph_t = max(0.0, min(1.0, float(val)))
+    def _set_scroll_offset(self, val: float) -> None:
+        self._scroll_offset = max(0.0, float(val))
+        if self._scroll_start > 1e-4:
+            u = 1.0 - min(1.0, self._scroll_offset / self._scroll_start)
+            self._display_max_y = self._start_max_y + (self._target_max_y - self._start_max_y) * u
+        else:
+            self._display_max_y = self._target_max_y
         self.update()
 
-    morphProgress = QtCore.Property(float, _get_morph, _set_morph)
+    scrollOffset = QtCore.Property(float, _get_scroll_offset, _set_scroll_offset)
 
     def set_theme(self, tokens: ThemeTokens) -> None:
         self._tokens = tokens
         self.update()
 
     def trigger_entrance(self) -> None:
-        if not any(self._target_values):
+        if not any(self._render_data):
             return
         dur = self._motion.duration(420)
         self._reveal_anim.stop()
@@ -151,50 +166,109 @@ class _SmoothSplineCanvas(QtWidgets.QWidget):
         self._reveal_anim.setEndValue(1.0)
         self._reveal_anim.start()
 
-    def set_series_data(self, values_by_series: list[list[float]]) -> None:
+    @staticmethod
+    def _infer_shift(prev_seq: list[float], cur_seq: list[float]) -> int:
+        if not prev_seq or not cur_seq:
+            return 0
+        if len(cur_seq) > len(prev_seq):
+            diff = len(cur_seq) - len(prev_seq)
+            if cur_seq[: len(prev_seq)] == prev_seq:
+                return min(6, diff)
+        if len(cur_seq) == len(prev_seq) and len(cur_seq) >= 2:
+            for k in range(1, min(6, len(cur_seq))):
+                if prev_seq[k:] == cur_seq[:-k]:
+                    return k
+        return 0
+
+    def _detect_sample_shift(self, cleaned: list[list[float]], timestamps: list[int] | None) -> int:
+        if timestamps:
+            valid_ts = [int(t) for t in timestamps if int(t) > 0]
+            if valid_ts:
+                latest_ts = valid_ts[-1]
+                prev_ts = self._last_ts
+                self._last_ts = latest_ts
+                if prev_ts is not None and latest_ts > prev_ts:
+                    newer = sum(1 for t in valid_ts if t > prev_ts)
+                    return max(1, min(6, newer))
+                return 0
+        if cleaned and self._raw_last:
+            return self._infer_shift(self._raw_last[0], cleaned[0])
+        return 0
+
+    def set_series_data(
+        self,
+        values_by_series: list[list[float]],
+        *,
+        timestamps: list[int] | None = None,
+    ) -> None:
         cleaned = [
             [max(0.0, float(v)) for v in seq if math.isfinite(float(v))] for seq in values_by_series
         ]
-        if cleaned == self._target_values:
+        if cleaned == self._raw_last and not (
+            timestamps and self._last_ts is not None and timestamps[-1] > self._last_ts
+        ):
             return
-        self._prev_values = [list(seq) for seq in self._interpolated_series()]
-        self._target_values = cleaned
-        has_data = any(len(seq) > 0 for seq in cleaned)
+
+        shift = self._detect_sample_shift(cleaned, timestamps)
+        prev_visible = [list(seq) for seq in self._visible_data]
+        self._raw_last = [list(seq) for seq in cleaned]
+
+        slots = self._VISIBLE_SLOTS
+        next_visible: list[list[float]] = []
+        next_render: list[list[float]] = []
+        for idx, seq in enumerate(cleaned):
+            vis = seq[-slots:] if len(seq) > slots else list(seq)
+            next_visible.append(vis)
+            prefix: list[float] = []
+            if shift > 0:
+                if len(seq) > slots:
+                    start = max(0, len(seq) - slots - shift)
+                    prefix = seq[start : len(seq) - slots]
+                elif idx < len(prev_visible) and len(prev_visible[idx]) >= slots:
+                    prefix = prev_visible[idx][:shift]
+            next_render.append(prefix + vis)
+
+        self._visible_data = next_visible
+        self._render_data = next_render
+
+        all_vals = [v for seq in next_visible for v in seq]
+        next_max_y = _nice_ceiling(max(all_vals) if all_vals else 0.0, self._min_max_y)
+        self._start_max_y = self._display_max_y if self._has_revealed else next_max_y
+        self._target_max_y = next_max_y
+
+        has_data = any(len(seq) > 0 for seq in next_render)
+        now_mono = time.monotonic()
         if has_data and not self._has_revealed:
             self._has_revealed = True
-            self._morph_t = 1.0
+            self._last_shift_mono = now_mono
+            self._scroll_offset = 0.0
+            self._scroll_start = 0.0
+            self._display_max_y = next_max_y
             self.trigger_entrance()
             return
-        dur = self._motion.duration(220)
-        self._morph_anim.stop()
-        if dur <= 0 or not has_data:
-            self._morph_t = 1.0
-            self.update()
-            return
-        self._morph_t = 0.0
-        self._morph_anim.setDuration(dur)
-        self._morph_anim.setStartValue(0.0)
-        self._morph_anim.setEndValue(1.0)
-        self._morph_anim.start()
 
-    def _interpolated_series(self) -> list[list[float]]:
-        t = self._morph_t
-        out: list[list[float]] = []
-        for idx, target in enumerate(self._target_values):
-            prev = self._prev_values[idx] if idx < len(self._prev_values) else []
-            if t >= 0.999 or not prev or not target:
-                out.append(list(target))
-                continue
-            n = len(target)
-            pn = len(prev)
-            blended: list[float] = []
-            for i in range(n):
-                # Align right-most samples cleanly for rolling time-series windows
-                p_idx = pn - n + i
-                p_val = prev[max(0, min(pn - 1, p_idx))]
-                blended.append(p_val + (target[i] - p_val) * t)
-            out.append(blended)
-        return out
+        if shift > 0 and has_data and not self._motion.reduce_motion:
+            elapsed_ms = (
+                int((now_mono - self._last_shift_mono) * 1000.0) if self._last_shift_mono > 0.0 else 980
+            )
+            self._last_shift_mono = now_mono
+            dur = self._motion.duration(max(420, min(2100, elapsed_ms)))
+            self._scroll_anim.stop()
+            if dur > 0:
+                start_off = min(6.0, float(shift) + self._scroll_offset)
+                self._scroll_start = start_off
+                self._scroll_offset = start_off
+                self._scroll_anim.setDuration(dur)
+                self._scroll_anim.setStartValue(start_off)
+                self._scroll_anim.setEndValue(0.0)
+                self._scroll_anim.start()
+                return
+
+        self._scroll_anim.stop()
+        self._scroll_offset = 0.0
+        self._scroll_start = 0.0
+        self._display_max_y = next_max_y
+        self.update()
 
     def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
         self._hover_x = float(event.position().x())
@@ -208,7 +282,7 @@ class _SmoothSplineCanvas(QtWidgets.QWidget):
 
     def showEvent(self, event: QtGui.QShowEvent) -> None:
         super().showEvent(event)
-        if any(self._target_values) and self._reveal_t < 0.99:
+        if any(self._render_data) and self._reveal_t < 0.99:
             self.trigger_entrance()
 
     def _color_for(self, attr: str) -> QtGui.QColor:
@@ -225,6 +299,21 @@ class _SmoothSplineCanvas(QtWidgets.QWidget):
         for c1, c2, end in compute_monotone_cubic_points(coords):
             path.cubicTo(c1[0], c1[1], c2[0], c2[1], end[0], end[1])
         return path
+
+    @staticmethod
+    def _y_at_edge(coords: list[tuple[float, float]], edge_x: float) -> tuple[float, float]:
+        """Return ``(x, y)`` where the plotted polyline meets *edge_x* for a smooth live dot."""
+        if not coords:
+            return edge_x, 0.0
+        if len(coords) == 1 or coords[-1][0] <= edge_x:
+            return coords[-1]
+        for i in range(len(coords) - 2, -1, -1):
+            x0, y0 = coords[i]
+            x1, y1 = coords[i + 1]
+            if x0 <= edge_x <= x1 and (x1 - x0) > 1e-4:
+                t = (edge_x - x0) / (x1 - x0)
+                return edge_x, y0 + (y1 - y0) * t
+        return coords[-1]
 
     def paintEvent(self, event: QtGui.QPaintEvent) -> None:
         p = QtGui.QPainter(self)
@@ -250,10 +339,7 @@ class _SmoothSplineCanvas(QtWidgets.QWidget):
         p.setBrush(bg_col)
         p.drawRoundedRect(plot_rect.adjusted(-4, -4, 4, 4), 8.0, 8.0)
 
-        series_vals = self._interpolated_series()
-        all_vals = [v for seq in series_vals for v in seq]
-        peak = max(all_vals) if all_vals else 0.0
-        max_y = _nice_ceiling(peak, self._min_max_y)
+        max_y = max(self._min_max_y, self._display_max_y)
 
         # Gridlines & Y-axis ticks (0%, 50%, 100%)
         grid_col = parse_qcolor(self._tokens.border, QtGui)
@@ -276,28 +362,32 @@ class _SmoothSplineCanvas(QtWidgets.QWidget):
                 lbl,
             )
 
-        max_len = max((len(seq) for seq in series_vals), default=0)
-        if max_len == 0:
+        max_vis = max((len(seq) for seq in self._visible_data), default=0)
+        if max_vis == 0:
             p.setPen(muted_col)
             p.drawText(plot_rect, QtCore.Qt.AlignmentFlag.AlignCenter, "Waiting for live samples…")
             p.end()
             return
 
-        # Clip to animated reveal width (left-to-right smooth entrance)
-        reveal_w = max(2.0, (plot_w + 8.0) * max(0.02, self._reveal_t))
+        step_x = plot_w / float(max(1, self._VISIBLE_SLOTS - 1))
+        right_edge = pad_l + plot_w
+        reveal_w = max(2.0, plot_w * max(0.02, self._reveal_t))
+
         p.save()
-        p.setClipRect(QtCore.QRectF(pad_l - 2.0, pad_t - 6.0, reveal_w, plot_h + 12.0))
+        p.setClipRect(QtCore.QRectF(pad_l, pad_t - 6.0, reveal_w, plot_h + 12.0))
 
         series_coords: list[list[tuple[float, float]]] = []
+        primary_dots: list[tuple[QtGui.QColor, float, float]] = []
         for idx, spec in enumerate(self._series):
-            seq = series_vals[idx] if idx < len(series_vals) else []
+            seq = self._render_data[idx] if idx < len(self._render_data) else []
             if not seq:
                 series_coords.append([])
                 continue
             n = len(seq)
             coords: list[tuple[float, float]] = []
             for i, val in enumerate(seq):
-                x = pad_l + (plot_w if n == 1 else (i / float(n - 1)) * plot_w)
+                slot_from_right = float(n - 1 - i)
+                x = right_edge - (slot_from_right - self._scroll_offset) * step_x
                 clamped = max(0.0, min(max_y, val))
                 y = pad_t + plot_h - (clamped / max_y) * plot_h
                 coords.append((x, y))
@@ -329,9 +419,15 @@ class _SmoothSplineCanvas(QtWidgets.QWidget):
             p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
             p.drawPath(line_path)
 
-            # Live endpoint glow dot on primary series
             if not spec.dashed and coords:
-                lx, ly = coords[-1]
+                dx_edge, dy_edge = self._y_at_edge(coords, right_edge)
+                primary_dots.append((col, dx_edge, dy_edge))
+
+        p.restore()
+
+        # Draw crisp live endpoint glow dot outside clip so halo never clips at right edge
+        if self._reveal_t >= 0.96:
+            for col, lx, ly in primary_dots:
                 halo = QtGui.QColor(col)
                 halo.setAlpha(70)
                 p.setPen(QtCore.Qt.PenStyle.NoPen)
@@ -340,13 +436,14 @@ class _SmoothSplineCanvas(QtWidgets.QWidget):
                 p.setBrush(col)
                 p.drawEllipse(QtCore.QPointF(lx, ly), 3.3, 3.3)
 
-        p.restore()
-
         # Interactive hover hairline + crisp value pill
-        if self._hover_x is not None and pad_l <= self._hover_x <= (pad_l + plot_w) and max_len >= 1:
-            frac = (self._hover_x - pad_l) / plot_w
-            sample_idx = min(max_len - 1, max(0, round(frac * (max_len - 1)))) if max_len > 1 else 0
-            hx = pad_l + (plot_w if max_len == 1 else (sample_idx / float(max_len - 1)) * plot_w)
+        hover_x = self._hover_x
+        if hover_x is not None and pad_l <= hover_x <= right_edge and series_coords and series_coords[0]:
+            best_i = min(
+                range(len(series_coords[0])),
+                key=lambda i: abs(series_coords[0][i][0] - hover_x),
+            )
+            hx = max(pad_l, min(right_edge, series_coords[0][best_i][0]))
             hair = parse_qcolor(self._tokens.accent_border, QtGui)
             hair.setAlpha(170)
             p.setPen(QtGui.QPen(hair, 1.0, QtCore.Qt.PenStyle.DashLine))
@@ -354,12 +451,12 @@ class _SmoothSplineCanvas(QtWidgets.QWidget):
 
             parts: list[str] = []
             for idx, spec in enumerate(self._series):
-                seq = series_vals[idx] if idx < len(series_vals) else []
+                seq = self._render_data[idx] if idx < len(self._render_data) else []
                 coords = series_coords[idx] if idx < len(series_coords) else []
-                if sample_idx < len(seq):
-                    parts.append(f"{spec.label}: {seq[sample_idx]:.1f}{spec.unit}")
-                    if sample_idx < len(coords):
-                        px, py = coords[sample_idx]
+                if best_i < len(seq):
+                    parts.append(f"{spec.label}: {seq[best_i]:.1f}{spec.unit}")
+                    if best_i < len(coords) and pad_l <= coords[best_i][0] <= right_edge:
+                        px, py = coords[best_i]
                         p.setPen(QtGui.QPen(parse_qcolor(self._tokens.surface, QtGui), 1.6))
                         p.setBrush(self._color_for(spec.color_attr))
                         p.drawEllipse(QtCore.QPointF(px, py), 4.0, 4.0)
@@ -372,7 +469,7 @@ class _SmoothSplineCanvas(QtWidgets.QWidget):
                 fm = QtGui.QFontMetrics(tip_font)
                 tw = fm.horizontalAdvance(tip_txt) + 16
                 th = 22
-                tx = max(pad_l + 4, min(pad_l + plot_w - tw - 4, hx - tw / 2.0))
+                tx = max(pad_l + 4, min(right_edge - tw - 4, hx - tw / 2.0))
                 ty = pad_t + 4
                 pill_rect = QtCore.QRectF(tx, ty, tw, th)
                 p.setPen(QtGui.QPen(parse_qcolor(self._tokens.border, QtGui), 1.0))
@@ -387,7 +484,7 @@ class _SmoothSplineCanvas(QtWidgets.QWidget):
         p.drawText(
             QtCore.QRectF(pad_l, h - pad_b + 2, plot_w, 16.0),
             QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter,
-            f"Last {max_len} sample{'s' if max_len != 1 else ''}",
+            f"Live · {max_vis}s window",
         )
         p.end()
 
@@ -476,11 +573,12 @@ class RttJitterChart(_ChartCardBase):
     def update_history(self, history: list[dict[str, Any]]) -> None:
         rtts = [float(h.get("rtt_ms") or 0.0) for h in history]
         jitters = [float(h.get("jitter_ms") or 0.0) for h in history]
+        ts = [int(h.get("ts") or 0) for h in history]
         if rtts:
             self._readout_lbl.setText(f"{rtts[-1]:.1f} ms  ·  ±{jitters[-1]:.1f} ms")
         else:
             self._readout_lbl.setText("—")
-        self.canvas.set_series_data([rtts, jitters])
+        self.canvas.set_series_data([rtts, jitters], timestamps=ts)
 
 
 class FpsBandwidthChart(_ChartCardBase):
@@ -514,11 +612,12 @@ class FpsBandwidthChart(_ChartCardBase):
         fps_vals = [float(h.get("fps") or 0.0) for h in history]
         kbps_raw = [float(h.get("kbps") or 0.0) for h in history]
         kbps_scaled = [v / 10.0 for v in kbps_raw]
+        ts = [int(h.get("ts") or 0) for h in history]
         if fps_vals:
             self._readout_lbl.setText(f"{fps_vals[-1]:.1f} FPS  ·  {kbps_raw[-1]:.0f} KB/s")
         else:
             self._readout_lbl.setText("—")
-        self.canvas.set_series_data([fps_vals, kbps_scaled])
+        self.canvas.set_series_data([fps_vals, kbps_scaled], timestamps=ts)
 
 
 class _SmoothBarCanvas(QtWidgets.QWidget):

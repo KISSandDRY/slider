@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import time
 from typing import Any, cast
 
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -1098,10 +1099,11 @@ class _InertialBarState:
     vbar: QtWidgets.QScrollBar
     velocity: float = 0.0
     remainder: float = 0.0
-    ema_touch_vel: float = 0.0
+    touch_rem: float = 0.0
+    samples: list[tuple[float, float]] = field(default_factory=list)
     decay: float = 0.90
     gesture_active: bool = False
-    last_event_ms: int = 0
+    last_event_ms: float = 0.0
     overscroll: float = 0.0
     overscroll_vel: float = 0.0
     applied_shift: int = 0
@@ -1110,7 +1112,9 @@ class _InertialBarState:
 class SmoothScrollFilter(QtCore.QObject):
     """60fps inertial wheel & touchpad scrolling with Telegram-style elastic overscroll bounce."""
 
-    _MAX_OVERSCROLL_PX = 46.0
+    _MAX_OVERSCROLL_PX = 52.0
+    _VELOCITY_WINDOW_MS = 125.0
+    _IDLE_FLING_MS = 38.0
 
     def __init__(
         self,
@@ -1136,8 +1140,8 @@ class SmoothScrollFilter(QtCore.QObject):
             self._timer.stop()
 
     @staticmethod
-    def _now_ms() -> int:
-        return int(QtCore.QTime.currentTime().msecsSinceStartOfDay())
+    def _now_ms() -> float:
+        return time.monotonic() * 1000.0
 
     @staticmethod
     def _apply_overscroll_shift(st: _InertialBarState, offset_f: float) -> None:
@@ -1172,12 +1176,72 @@ class SmoothScrollFilter(QtCore.QObject):
     def _absorb_boundary_overscroll(self, st: _InertialBarState, excess_dy: float) -> None:
         if not isinstance(st.area, QtWidgets.QScrollArea):
             return
-        resist = 1.0 / (1.0 + abs(st.overscroll) / 26.0)
+        resist = 1.0 / (1.0 + abs(st.overscroll) / 28.0)
         st.overscroll = max(
             -self._MAX_OVERSCROLL_PX,
             min(self._MAX_OVERSCROLL_PX, st.overscroll + excess_dy * resist * 0.65),
         )
         self._apply_overscroll_shift(st, st.overscroll)
+
+    @classmethod
+    def _compute_fling_velocity(cls, samples: list[tuple[float, float]], now_ms: float) -> float:
+        """Compute frame-normalized (px / 16ms) kinetic launch velocity immune to lift-off tail."""
+        recent = [(t, dy) for t, dy in samples if (now_ms - t) <= cls._VELOCITY_WINDOW_MS]
+        if not recent:
+            return 0.0
+        total_dy = sum(dy for _, dy in recent)
+        if abs(total_dy) < 1.5:
+            return 0.0
+        direction = 1.0 if total_dy > 0 else -1.0
+        same_dir = [(t, dy) for t, dy in recent if (dy * direction) > 0]
+        if not same_dir:
+            return 0.0
+        # Drop trailing lift-off brake samples (last 18ms) when we have a solid gesture core
+        last_t = same_dir[-1][0]
+        core = [(t, dy) for t, dy in same_dir if (last_t - t) >= 14.0]
+        active = core if len(core) >= 2 else same_dir
+
+        span_ms = max(16.0, active[-1][0] - active[0][0])
+        avg_vel = (sum(dy for _, dy in active) / span_ms) * 16.0
+
+        # Peak sliding ~32ms sub-window velocity preserves crisp fast flicks on 120Hz+ touchpads
+        peak_vel = avg_vel
+        for idx, (t0, _) in enumerate(active):
+            acc = 0.0
+            t_end = t0
+            for t1, dy1 in active[idx:]:
+                if (t1 - t0) > 36.0 and acc != 0.0:
+                    break
+                acc += dy1
+                t_end = t1
+            sub_span = max(14.0, t_end - t0)
+            cand = (acc / sub_span) * 16.0
+            if abs(cand) > abs(peak_vel):
+                peak_vel = cand
+
+        launch = (avg_vel * 0.42 + peak_vel * 0.58) * 1.45
+        if abs(launch) < 1.2:
+            return 0.0
+        return max(-125.0, min(125.0, launch))
+
+    def _launch_touchpad_fling(self, st: _InertialBarState, now_ms: float) -> None:
+        st.gesture_active = False
+        vel = self._compute_fling_velocity(st.samples, now_ms)
+        st.samples.clear()
+        st.touch_rem = 0.0
+        if abs(vel) < 1.2:
+            st.velocity = 0.0
+            return
+        st.decay = 0.942
+        st.velocity = vel
+        with contextlib.suppress(RuntimeError):
+            cur = st.vbar.value()
+            lo = st.vbar.minimum()
+            hi = st.vbar.maximum()
+            if (cur <= lo and vel < 0) or (cur >= hi and vel > 0):
+                self._absorb_boundary_overscroll(st, vel * 0.85)
+                st.overscroll_vel += vel * 0.22
+                st.velocity *= 0.35
 
     def _tick(self) -> None:
         now_ms = self._now_ms()
@@ -1192,18 +1256,15 @@ class SmoothScrollFilter(QtCore.QObject):
                 dead.append(key)
                 continue
 
-            # If a Wayland touchpad omits ScrollEnd, hand off tracked EMA velocity after 65ms idle
+            # If a Wayland/X11 touchpad omits ScrollEnd, hand off kinetic velocity after 38ms idle
             if st.gesture_active:
-                if (now_ms - st.last_event_ms) >= 65:
-                    st.gesture_active = False
-                    st.decay = 0.91
-                    st.velocity = max(-72.0, min(72.0, st.ema_touch_vel * 1.25))
-                    st.ema_touch_vel = 0.0
+                if (now_ms - st.last_event_ms) >= self._IDLE_FLING_MS:
+                    self._launch_touchpad_fling(st, now_ms)
                 else:
                     continue
 
             # Step 1: Inertial scroll movement + boundary impact transfer into elastic bounce
-            if abs(st.velocity) >= 0.35:
+            if abs(st.velocity) >= 0.3:
                 step_f = st.velocity + st.remainder
                 step_i = int(step_f)
                 st.remainder = step_f - step_i
@@ -1214,16 +1275,15 @@ class SmoothScrollFilter(QtCore.QObject):
                         vbar.setValue(nxt)
                     overflow = raw_nxt - nxt
                     if overflow != 0:
-                        # Convert boundary impact momentum smoothly into elastic overscroll bounce
                         self._absorb_boundary_overscroll(st, float(overflow) * 0.9)
-                        st.overscroll_vel += float(overflow) * 0.14
-                        st.velocity *= 0.42
+                        st.overscroll_vel += float(overflow) * 0.16
+                        st.velocity *= 0.40
                 st.velocity *= st.decay
-                if abs(st.velocity) < 0.35:
+                if abs(st.velocity) < 0.3:
                     st.velocity = 0.0
                     st.remainder = 0.0
 
-            # Step 2: Critically/lightly damped spring return for elastic overscroll
+            # Step 2: Damped spring return for elastic overscroll
             if abs(st.overscroll) > 0.25 or abs(st.overscroll_vel) > 0.25:
                 spring_force = -0.22 * st.overscroll
                 st.overscroll_vel = (st.overscroll_vel + spring_force) * 0.72
@@ -1239,7 +1299,7 @@ class SmoothScrollFilter(QtCore.QObject):
 
             if (
                 not st.gesture_active
-                and abs(st.velocity) < 0.35
+                and abs(st.velocity) < 0.3
                 and abs(st.overscroll) <= 0.25
                 and abs(st.overscroll_vel) <= 0.25
             ):
@@ -1254,13 +1314,29 @@ class SmoothScrollFilter(QtCore.QObject):
     @staticmethod
     def _touchpad_delta_y(px_y: int, ang_y: int) -> float:
         if px_y != 0:
-            # Wayland libinput often sends small high-frequency pixel deltas (1..6px); boost gently
             mag = abs(px_y)
-            gain = 1.85 if mag <= 8 else (1.45 if mag <= 20 else 1.2)
+            gain = 1.65 if mag <= 8 else (1.40 if mag <= 24 else 1.25)
             return float(-px_y) * gain
         if ang_y != 0:
-            return (-ang_y / 120.0) * 68.0
+            return (-ang_y / 120.0) * 78.0
         return 0.0
+
+    @staticmethod
+    def _is_touchpad_event(
+        wheel: QtGui.QWheelEvent, phase: QtCore.Qt.ScrollPhase, px_y: int, ang_y: int
+    ) -> bool:
+        if phase != QtCore.Qt.ScrollPhase.NoScrollPhase:
+            return True
+        dev_fn = getattr(wheel, "device", None)
+        if callable(dev_fn):
+            with contextlib.suppress(Exception):
+                dev = dev_fn()
+                tp_type = getattr(QtGui.QInputDevice.DeviceType, "TouchPad", None)
+                if dev is not None and tp_type is not None and dev.type() == tp_type:
+                    return True
+        return (px_y != 0 and (ang_y == 0 or abs(ang_y) < 120)) or (
+            ang_y != 0 and (abs(ang_y) % 120) != 0 and abs(ang_y) < 120
+        )
 
     def _handle_touchpad_wheel(
         self,
@@ -1269,43 +1345,57 @@ class SmoothScrollFilter(QtCore.QObject):
         phase: QtCore.Qt.ScrollPhase,
         px_y: int,
         ang_y: int,
-        now_ms: int,
+        now_ms: float,
     ) -> None:
         key = id(vbar)
         st = self._states.get(key)
         if st is None:
-            st = _InertialBarState(area=area, vbar=vbar, decay=0.91, last_event_ms=now_ms)
+            st = _InertialBarState(area=area, vbar=vbar, decay=0.942, last_event_ms=now_ms)
             self._states[key] = st
-        st.last_event_ms = now_ms
         if phase == QtCore.Qt.ScrollPhase.ScrollBegin:
             st.gesture_active = True
             st.velocity = 0.0
             st.remainder = 0.0
-            st.ema_touch_vel = 0.0
+            st.touch_rem = 0.0
+            st.samples.clear()
+            st.last_event_ms = now_ms
             return
         if phase == QtCore.Qt.ScrollPhase.ScrollEnd:
-            st.gesture_active = False
-            st.decay = 0.91
-            st.velocity = max(-72.0, min(72.0, st.ema_touch_vel * 1.25))
-            st.ema_touch_vel = 0.0
+            self._launch_touchpad_fling(st, now_ms)
             if not self._timer.isActive():
                 self._timer.start()
             return
         if phase == QtCore.Qt.ScrollPhase.ScrollMomentum:
-            dy = self._touchpad_delta_y(px_y, ang_y) * 0.65
+            dy = self._touchpad_delta_y(px_y, ang_y) * 0.7
             if dy != 0.0:
                 st.gesture_active = False
-                st.decay = 0.91
-                st.velocity = max(-72.0, min(72.0, (st.velocity * 0.6) + dy * 0.55))
+                st.decay = 0.942
+                st.last_event_ms = now_ms
+                # Avoid fighting an already-stronger local kinetic fling in the same direction
+                if abs(st.velocity) < abs(dy) or (st.velocity * dy) < 0:
+                    st.velocity = max(-125.0, min(125.0, (st.velocity * 0.5) + dy * 0.65))
                 if not self._timer.isActive():
                     self._timer.start()
             return
+
         dy = self._touchpad_delta_y(px_y, ang_y)
-        if dy != 0.0:
-            st.gesture_active = True
-            st.velocity = 0.0
-            st.ema_touch_vel = (st.ema_touch_vel * 0.45) + (dy * 0.55)
-            raw_nxt = vbar.value() + round(dy)
+        if dy == 0.0:
+            return
+        if (now_ms - st.last_event_ms) > self._VELOCITY_WINDOW_MS:
+            st.samples.clear()
+        st.last_event_ms = now_ms
+        st.gesture_active = True
+        st.velocity = 0.0
+        st.samples.append((now_ms, dy))
+        cutoff = now_ms - self._VELOCITY_WINDOW_MS
+        if len(st.samples) > 32 or (st.samples and st.samples[0][0] < cutoff):
+            st.samples = [(t, d) for t, d in st.samples if t >= cutoff][-32:]
+
+        step_f = dy + st.touch_rem
+        step_i = int(step_f)
+        st.touch_rem = step_f - step_i
+        if step_i != 0:
+            raw_nxt = vbar.value() + step_i
             nxt = max(vbar.minimum(), min(vbar.maximum(), raw_nxt))
             if nxt != vbar.value():
                 if st.overscroll != 0.0:
@@ -1315,8 +1405,8 @@ class SmoothScrollFilter(QtCore.QObject):
             overflow = raw_nxt - nxt
             if overflow != 0:
                 self._absorb_boundary_overscroll(st, float(overflow))
-            if not self._timer.isActive():
-                self._timer.start()
+        if not self._timer.isActive():
+            self._timer.start()
 
     def eventFilter(self, watched: QtCore.QObject, event: QtCore.QEvent) -> bool:
         if not self._enabled or self._motion.reduce_motion:
@@ -1335,12 +1425,7 @@ class SmoothScrollFilter(QtCore.QObject):
         ang_y = int(wheel.angleDelta().y())
         now_ms = self._now_ms()
 
-        is_phased = phase != QtCore.Qt.ScrollPhase.NoScrollPhase
-        is_touchpad_unphased = (not is_phased) and (
-            (px_y != 0 and (ang_y == 0 or abs(ang_y) < 120))
-            or (ang_y != 0 and (abs(ang_y) % 120) != 0 and abs(ang_y) < 120)
-        )
-        if is_phased or is_touchpad_unphased:
+        if self._is_touchpad_event(wheel, phase, px_y, ang_y):
             self._handle_touchpad_wheel(area, vbar, phase, px_y, ang_y, now_ms)
             wheel.accept()
             return True

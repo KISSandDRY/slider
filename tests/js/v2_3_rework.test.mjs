@@ -118,17 +118,27 @@ describe("v2.3 Web rework: tab meta, phone minimap clamping, smooth charts, delt
     const host = doc.createElement("div");
     const sample = {
       history: [
-        { fps: 12, rtt_ms: 8, jitter_ms: 1.2, encode_ms: 4.5, kbps: 120 },
-        { fps: 18, rtt_ms: 7, jitter_ms: 1.0, encode_ms: 3.8, kbps: 160 },
-        { fps: 22, rtt_ms: 6, jitter_ms: 0.9, encode_ms: 3.2, kbps: 190 },
+        { ts: 1000, fps: 12, rtt_ms: 8, jitter_ms: 1.2, encode_ms: 4.5, kbps: 120 },
+        { ts: 2000, fps: 18, rtt_ms: 7, jitter_ms: 1.0, encode_ms: 3.8, kbps: 160 },
+        { ts: 3000, fps: 22, rtt_ms: 6, jitter_ms: 0.9, encode_ms: 3.2, kbps: 190 },
       ],
       rtt_ms: { last: 6, p50: 7, p95: 8, jitter: 0.9 },
       encode_ms: { last: 3.2, avg: 3.8, p50: 3.8, p95: 4.5, fps: 22, kbps: 190, buckets: { lt_5ms: 3 } },
     };
     renderAdminHealthCharts(host, sample);
     assert.equal(host.classList.contains("is-charts-entering"), true);
-    renderAdminHealthCharts(host, sample);
+    const firstTracks = host.querySelectorAll(".health-chart-stream-track");
+    assert.equal(firstTracks.length, 3);
+    renderAdminHealthCharts(host, {
+      ...sample,
+      history: [
+        ...sample.history,
+        { ts: 4000, fps: 24, rtt_ms: 5, jitter_ms: 0.8, encode_ms: 3.0, kbps: 200 },
+      ],
+    });
     assert.equal(host.classList.contains("is-charts-entering"), false);
+    const secondTracks = host.querySelectorAll(".health-chart-stream-track");
+    assert.equal(secondTracks[0], firstTracks[0], "Expected in-place SVG stream track reuse");
   });
 
   it("presenter_annotate applies incremental deltas and draws 10% opacity tail past line limit", () => {

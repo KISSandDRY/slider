@@ -64,9 +64,9 @@ ROOM_ACCESS_OPTIONS: tuple[tuple[str, str], ...] = (
 
 AUTO_TITLE_OPTIONS: tuple[tuple[str, str], ...] = (
     ("off", "Off"),
-    ("deck", "Deck"),
-    ("slide", "Slide"),
-    ("auto", "Auto"),
+    ("deck", "Deck Title"),
+    ("slide", "Slide Title"),
+    ("auto", "Auto (Deck / Slide)"),
 )
 
 POLICY_OPTIONS: tuple[tuple[str, str], ...] = (
@@ -395,8 +395,9 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self.title_edit = QtWidgets.QLineEdit(card)
         self.title_edit.setPlaceholderText("Optional custom remote header title")
         cap_field(self.title_edit, 360)
-        self.auto_title_seg = self._make_segmented(AUTO_TITLE_OPTIONS, card)
-        cap_field(self.auto_title_seg, 380)
+        self.auto_title_combo = StyledComboBox(card, min_width=190, max_width=250)
+        for key, label in AUTO_TITLE_OPTIONS:
+            self.auto_title_combo.addItem(label, key)
         self.target_min_spin = StyledDoubleSpinBox(card)
         self.target_min_spin.setRange(0.0, 360.0)
         self.target_min_spin.setSingleStep(1.0)
@@ -406,7 +407,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
 
         self._add_form_row(form, "Remote Mode:", self.mode_seg, card)
         self._add_form_row(form, "Session Title:", self.title_edit, card)
-        self._add_form_row(form, "Auto Tab Title:", self.auto_title_seg, card)
+        self._add_form_row(form, "Auto Tab Title:", self.auto_title_combo, card)
         card.body_layout.addLayout(form)
 
         chk_row = QtWidgets.QHBoxLayout()
@@ -911,12 +912,12 @@ class ConfigStudioPage(QtWidgets.QWidget):
         # Live server controls apply immediately (segmented / combos / switches) or debounced (text / spin)
         for seg in (
             self.mode_seg,
-            self.auto_title_seg,
             self.jump_mode_seg,
             self.room_mode_seg,
         ):
             seg.selectionChanged.connect(lambda _k: self._schedule_auto_apply(immediate=True))
         for combo in (
+            self.auto_title_combo,
             self.monitor_combo,
             self.backend_combo,
             self.join_policy_combo,
@@ -1072,7 +1073,9 @@ class ConfigStudioPage(QtWidgets.QWidget):
             backend = self._get_backend()
             snap = backend.snapshot()
             self.mode_seg.set_current(str(snap.get("mode") or "presentation"), emit=False)
-            self.auto_title_seg.set_current(str(snap.get("auto_title_mode") or "off"), emit=False)
+            at_idx = self.auto_title_combo.findData(str(snap.get("auto_title_mode") or "off"))
+            if at_idx >= 0:
+                self.auto_title_combo.setCurrentIndex(at_idx)
             self.room_mode_seg.set_current(
                 "single" if bool(snap.get("lock_ip", True)) else "multi", emit=False
             )
@@ -1091,7 +1094,9 @@ class ConfigStudioPage(QtWidgets.QWidget):
             if isinstance(backend, InProcessBackend):
                 cfg = backend.state.config
                 self.title_edit.setText(cfg.title or "")
-                self.auto_title_seg.set_current(cfg.auto_title_mode or "off", emit=False)
+                at_cfg_idx = self.auto_title_combo.findData(cfg.auto_title_mode or "off")
+                if at_cfg_idx >= 0:
+                    self.auto_title_combo.setCurrentIndex(at_cfg_idx)
                 self.deck_edit.setText(cfg.deck_path or "")
                 self.slide_spin.setValue(int(cfg.initial_slide))
                 self.monitor_combo.setCurrentText(cfg.target_monitor or "auto")
@@ -1133,7 +1138,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
             "config_path": self.config_file_edit.text().strip() or None,
             "mode": self.mode_seg.current_key() or "presentation",
             "title": self.title_edit.text().strip() or None,
-            "auto_title_mode": self.auto_title_seg.current_key() or "off",
+            "auto_title_mode": str(self.auto_title_combo.currentData() or "off"),
             "deck_path": self.deck_edit.text().strip() or None,
             "slide": self.slide_spin.value(),
             "monitor": self.monitor_combo.currentText().strip() or "auto",
