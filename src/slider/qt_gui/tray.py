@@ -8,6 +8,7 @@ from functools import partial
 from PySide6 import QtWidgets
 
 from ..config import MODES
+from .i18n import tr
 from .icons import build_qt_tray_icon
 
 
@@ -28,25 +29,26 @@ class QtTrayController:
         self._window = window
         self._tray: QtWidgets.QSystemTrayIcon | None = None
         self._last_badge: tuple[int, bool] = (-1, True)
+        self._actions: dict[str, QtWidgets.QWidget | object] = {}
         if not QtWidgets.QSystemTrayIcon.isSystemTrayAvailable():
             return
 
         tray = QtWidgets.QSystemTrayIcon(build_qt_tray_icon(64, client_count=0, is_online=True), window)
-        tray.setToolTip("Slider Host Cockpit")
+        tray.setToolTip("Slider")
         menu = QtWidgets.QMenu(window)
-        menu.addAction("Show / Hide Cockpit", on_toggle_window)
+        self._act_toggle = menu.addAction(tr("tray_show_hide", "Show / Hide Slider"), on_toggle_window)
         menu.addSeparator()
-        menu.addAction("Copy Remote URL", on_copy_remote)
-        menu.addAction("Copy Admin URL", on_copy_admin)
+        self._act_copy_remote = menu.addAction(tr("tray_copy_remote", "Copy Remote URL"), on_copy_remote)
+        self._act_copy_admin = menu.addAction(tr("tray_copy_admin", "Copy Admin URL"), on_copy_admin)
 
-        mode_menu = menu.addMenu("Switch Mode")
+        self._mode_menu = menu.addMenu(tr("tray_switch_mode", "Switch Mode"))
         for mode_name in sorted(MODES):
-            mode_menu.addAction(mode_name.capitalize(), partial(on_switch_mode, mode_name))
+            self._mode_menu.addAction(mode_name.capitalize(), partial(on_switch_mode, mode_name))
 
         menu.addSeparator()
-        menu.addAction("Panic Clear Overlay", on_panic_clear)
+        self._act_panic = menu.addAction(tr("tray_panic_clear", "Panic Clear Overlay"), on_panic_clear)
         menu.addSeparator()
-        menu.addAction("Stop Server & Quit", on_quit)
+        self._act_quit = menu.addAction(tr("tray_quit", "Stop Server & Quit"), on_quit)
 
         tray.setContextMenu(menu)
         tray.activated.connect(
@@ -62,6 +64,16 @@ class QtTrayController:
     @property
     def available(self) -> bool:
         return self._tray is not None
+
+    def retranslate_ui(self) -> None:
+        if self._tray is None:
+            return
+        self._act_toggle.setText(tr("tray_show_hide", "Show / Hide Slider"))
+        self._act_copy_remote.setText(tr("tray_copy_remote", "Copy Remote URL"))
+        self._act_copy_admin.setText(tr("tray_copy_admin", "Copy Admin URL"))
+        self._mode_menu.setTitle(tr("tray_switch_mode", "Switch Mode"))
+        self._act_panic.setText(tr("tray_panic_clear", "Panic Clear Overlay"))
+        self._act_quit.setText(tr("tray_quit", "Stop Server & Quit"))
 
     def update_status(self, *, client_count: int, mode: str, is_online: bool = True) -> None:
         if self._tray is None:

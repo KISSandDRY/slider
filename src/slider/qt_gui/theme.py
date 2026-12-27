@@ -12,6 +12,7 @@ from typing import Any
 from .._search import normalize_search_mode
 from .._security import atomic_write_private_json
 from ..retention import default_prefs_path
+from .i18n import normalize_language
 
 logger = logging.getLogger(__name__)
 
@@ -203,35 +204,42 @@ DEFAULT_UI_FONT_SIZE = 15
 
 @dataclass(slots=True)
 class GuiPreferences:
-    """Persistent host GUI settings (never written in ``--ephemeral`` mode)."""
+    """Persistent host GUI settings (never written in ``--zero-trace`` mode)."""
 
     theme: str = "dark"
     ui_font_size: int = DEFAULT_UI_FONT_SIZE
     reduce_motion: bool = False
+    smooth_scrolling: bool = True
     dev_mode: bool = False
     close_to_tray: bool = True
+    tray_hint_shown: bool = False
     check_updates_opt_in: bool = False
     include_prerelease: bool = False
     telemetry_interval_ms: int = 750
     auto_apply_settings: bool = True
     default_search_mode: str = "regular"
+    language: str = "en"
 
     def normalized(self) -> GuiPreferences:
         theme = self.theme if self.theme in VALID_THEMES else "dark"
         font_size = max(11, min(18, int(self.ui_font_size)))
         interval = max(250, min(5000, int(self.telemetry_interval_ms)))
         search_mode = normalize_search_mode(self.default_search_mode)
+        lang = normalize_language(self.language)
         return GuiPreferences(
             theme=theme,
             ui_font_size=font_size,
             reduce_motion=bool(self.reduce_motion),
+            smooth_scrolling=bool(self.smooth_scrolling),
             dev_mode=bool(self.dev_mode),
             close_to_tray=bool(self.close_to_tray),
+            tray_hint_shown=bool(self.tray_hint_shown),
             check_updates_opt_in=bool(self.check_updates_opt_in),
             include_prerelease=bool(self.include_prerelease),
             telemetry_interval_ms=interval,
             auto_apply_settings=bool(self.auto_apply_settings),
             default_search_mode=search_mode,
+            language=lang,
         )
 
 
@@ -250,13 +258,16 @@ def load_gui_preferences(*, ephemeral: bool = False, path: Path | None = None) -
         theme=str(raw.get("theme") or "dark"),
         ui_font_size=int(raw.get("ui_font_size", DEFAULT_UI_FONT_SIZE)),
         reduce_motion=bool(raw.get("reduce_motion", False)),
+        smooth_scrolling=bool(raw.get("smooth_scrolling", True)),
         dev_mode=bool(raw.get("dev_mode", False)),
         close_to_tray=bool(raw.get("close_to_tray", True)),
+        tray_hint_shown=bool(raw.get("tray_hint_shown", False)),
         check_updates_opt_in=bool(raw.get("check_updates_opt_in", False)),
         include_prerelease=bool(raw.get("include_prerelease", False)),
         telemetry_interval_ms=int(raw.get("telemetry_interval_ms", 750)),
         auto_apply_settings=bool(raw.get("auto_apply_settings", True)),
         default_search_mode=normalize_search_mode(str(raw.get("default_search_mode") or "regular")),
+        language=normalize_language(str(raw.get("language") or "en")),
     ).normalized()
 
 
@@ -447,10 +458,6 @@ QPushButton {{
     min-height: 18px;
     qproperty-iconSize: 17px 17px;
 }}
-QPushButton:hover {{
-    background: {tokens.accent_soft};
-    border-color: {tokens.accent_border};
-}}
 QPushButton:pressed {{
     background: {tokens.nav_pill};
 }}
@@ -466,9 +473,6 @@ QPushButton#ToastCloseBtn {{
     min-height: 0px;
     min-width: 0px;
 }}
-QPushButton#ToastCloseBtn:hover {{
-    background: {tokens.surface_2};
-}}
 QPushButton#ChipBtn {{
     background: {tokens.surface_2};
     color: {tokens.text};
@@ -480,11 +484,6 @@ QPushButton#ChipBtn {{
     min-height: 20px;
     qproperty-iconSize: 16px 16px;
 }}
-QPushButton#ChipBtn:hover {{
-    background: {tokens.accent_soft};
-    border-color: {tokens.accent_border};
-    color: {tokens.accent_text};
-}}
 QPushButton#TogglePillBtn {{
     background: {tokens.surface_2};
     color: {tokens.muted};
@@ -495,19 +494,11 @@ QPushButton#TogglePillBtn {{
     font-weight: 600;
     min-height: 20px;
 }}
-QPushButton#TogglePillBtn:hover {{
-    background: {tokens.accent_soft};
-    border-color: {tokens.accent_border};
-    color: {tokens.text};
-}}
 QPushButton#TogglePillBtn:checked {{
     background: {tokens.accent};
     color: {tokens.text_on_accent};
     border-color: {tokens.accent_hover};
     font-weight: 700;
-}}
-QPushButton#TogglePillBtn:checked:hover {{
-    background: {tokens.accent_hover};
 }}
 QPushButton:disabled {{
     color: {tokens.muted};
@@ -519,9 +510,6 @@ QPushButton#PrimaryBtn {{
     color: {tokens.text_on_accent};
     border: {bw}px solid {tokens.accent_hover};
 }}
-QPushButton#PrimaryBtn:hover {{
-    background: {tokens.accent_hover};
-}}
 QPushButton#PrimaryBtn:disabled {{
     background: {tokens.surface_2};
     color: {tokens.muted};
@@ -532,27 +520,15 @@ QPushButton#DangerBtn {{
     color: {tokens.err_text};
     border: {bw}px solid {tokens.err_border};
 }}
-QPushButton#DangerBtn:hover {{
-    background: {tokens.err};
-    color: #ffffff;
-}}
 QPushButton#WarnBtn {{
     background: {tokens.warn_bg};
     color: {tokens.warn_text};
     border: {bw}px solid {tokens.warn_border};
 }}
-QPushButton#WarnBtn:hover {{
-    background: {tokens.warn};
-    color: #000000;
-}}
 QPushButton#GhostBtn {{
     background: transparent;
     border: {bw}px solid transparent;
     padding: 6px 10px;
-}}
-QPushButton#GhostBtn:hover {{
-    background: {tokens.surface_2};
-    border-color: {tokens.border};
 }}
 QPushButton#NavItemBtn {{
     background: transparent;
@@ -566,10 +542,6 @@ QPushButton#NavItemBtn {{
 QPushButton#NavItemBtn[collapsed="true"] {{
     padding: 9px 0px;
     text-align: center;
-}}
-QPushButton#NavItemBtn:hover {{
-    background: {tokens.surface_2};
-    color: {tokens.text};
 }}
 QPushButton#NavItemBtn[active="true"] {{
     background: transparent;

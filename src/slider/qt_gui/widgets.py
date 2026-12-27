@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 import time
+from typing import Any
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
@@ -96,6 +97,110 @@ def _paint_spinbox_arrows(widget: QtWidgets.QAbstractSpinBox, hovered: bool) -> 
             )
         )
     painter.end()
+
+
+class AnimatedMenu(QtWidgets.QMenu):
+    """QMenu with a crisp 5px visual gap below top QMenuBar and smooth Wayland-safe entrance."""
+
+    def __init__(self, title: str = "", parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(title, parent)
+        self._anim: QtCore.QPropertyAnimation | None = None
+        self._gap_applied = False
+
+    def showEvent(self, event: QtGui.QShowEvent) -> None:
+        super().showEvent(event)
+        # Offset top-level dropdown menus by +5px below the menu bar so they float cleanly
+        if isinstance(self.parentWidget(), QtWidgets.QMenuBar) and not self._gap_applied:
+            self._gap_applied = True
+            self.move(self.x(), self.y() + 5)
+        app = QtWidgets.QApplication.instance()
+        reduced = app is not None and bool(app.property("slider_reduce_motion"))
+        if reduced:
+            return
+        target_h = self.sizeHint().height()
+        if target_h <= 16:
+            return
+        self.setMaximumHeight(max(12, round(target_h * 0.55)))
+        anim = QtCore.QPropertyAnimation(self, b"maximumHeight", self)
+        anim.setDuration(125)
+        anim.setStartValue(max(12, round(target_h * 0.55)))
+        anim.setEndValue(target_h)
+        anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+        anim.finished.connect(lambda: self.setMaximumHeight(16777215))
+        self._anim = anim
+        anim.start()
+
+    def hideEvent(self, event: QtGui.QHideEvent) -> None:
+        self._gap_applied = False
+        self.setMaximumHeight(16777215)
+        super().hideEvent(event)
+
+
+class AnimatedMenuBar(QtWidgets.QMenuBar):
+    """Top QMenuBar with animated submenus and native window drag on empty bar space."""
+
+    def addMenu(self, *args: Any, **kwargs: Any) -> Any:
+        if len(args) == 1 and not kwargs and isinstance(args[0], str):
+            menu = AnimatedMenu(args[0], self)
+            super().addMenu(menu)
+            return menu
+        return super().addMenu(*args, **kwargs)
+
+    def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
+        if (
+            event.button() == QtCore.Qt.MouseButton.LeftButton
+            and self.actionAt(event.position().toPoint()) is None
+        ):
+            win = self.window()
+            if win is not None and win.windowHandle() is not None:
+                win.windowHandle().startSystemMove()
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QtGui.QMouseEvent) -> None:
+        if (
+            event.button() == QtCore.Qt.MouseButton.LeftButton
+            and self.actionAt(event.position().toPoint()) is None
+        ):
+            win = self.window()
+            if win is not None:
+                if win.isMaximized():
+                    win.showNormal()
+                else:
+                    win.showMaximized()
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
+
+
+class DraggableTopBar(QtWidgets.QFrame):
+    """Header bar supporting native Wayland/X11/Win32 window dragging on empty space."""
+
+    def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
+        if event.button() == QtCore.Qt.MouseButton.LeftButton:
+            child = self.childAt(event.position().toPoint())
+            if child is None or isinstance(child, QtWidgets.QLabel):
+                win = self.window()
+                if win is not None and win.windowHandle() is not None:
+                    win.windowHandle().startSystemMove()
+                    event.accept()
+                    return
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QtGui.QMouseEvent) -> None:
+        if event.button() == QtCore.Qt.MouseButton.LeftButton:
+            child = self.childAt(event.position().toPoint())
+            if child is None or isinstance(child, QtWidgets.QLabel):
+                win = self.window()
+                if win is not None:
+                    if win.isMaximized():
+                        win.showNormal()
+                    else:
+                        win.showMaximized()
+                    event.accept()
+                    return
+        super().mouseDoubleClickEvent(event)
 
 
 class StyledSpinBox(QtWidgets.QSpinBox):
@@ -506,6 +611,16 @@ class StyledComboBox(QtWidgets.QComboBox):
 
     def isPopupVisible(self) -> bool:
         return self._popup is not None and self._popup.isVisible()
+
+    def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
+        if event.button() == QtCore.Qt.MouseButton.LeftButton:
+            event.accept()
+            if self.isPopupVisible():
+                self.hidePopup()
+            else:
+                self.showPopup()
+            return
+        super().mousePressEvent(event)
 
     def showPopup(self) -> None:
         if self.count() <= 0:

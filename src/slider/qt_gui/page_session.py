@@ -181,6 +181,7 @@ class SessionHomePage(QtWidgets.QWidget):
         *,
         on_open_settings: Callable[[], None] | None = None,
         on_toggle_standby: Callable[[], None] | None = None,
+        on_inspect_tls: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self._get_backend = backend_getter
@@ -193,6 +194,7 @@ class SessionHomePage(QtWidgets.QWidget):
         self._on_attach_daemon = on_attach_daemon
         self._on_open_settings = on_open_settings
         self._on_toggle_standby = on_toggle_standby
+        self._on_inspect_tls = on_inspect_tls
         self._urls: dict[str, Any] = {}
         self._one_use_url = ""
         self._last_qr_url = ""
@@ -377,6 +379,14 @@ class SessionHomePage(QtWidgets.QWidget):
         self.enable_tls_btn.setFixedHeight(32)
         self.enable_tls_btn.setIcon(get_icon("shield", color=self._tokens.accent_text))
         self.enable_tls_btn.clicked.connect(lambda: self._on_quick_tls_toggled(True))
+        self.inspect_tls_btn = QtWidgets.QPushButton("Inspect Cert", info_box)
+        self.inspect_tls_btn.setObjectName("ChipBtn")
+        self.inspect_tls_btn.setFixedHeight(32)
+        self.inspect_tls_btn.setIcon(get_icon("lock", color=self._tokens.ok))
+        self.inspect_tls_btn.setVisible(False)
+        self.inspect_tls_btn.clicked.connect(
+            lambda _c=False: self._on_inspect_tls() if self._on_inspect_tls else None
+        )
         self.copy_tls_btn = QtWidgets.QPushButton("Copy SHA-256", info_box)
         self.copy_tls_btn.setObjectName("ChipBtn")
         self.copy_tls_btn.setFixedHeight(32)
@@ -385,6 +395,7 @@ class SessionHomePage(QtWidgets.QWidget):
         tls_row.addWidget(self.tls_badge, 0)
         tls_row.addWidget(self.tls_fp_label, 1)
         tls_row.addWidget(self.enable_tls_btn, 0)
+        tls_row.addWidget(self.inspect_tls_btn, 0)
         tls_row.addWidget(self.copy_tls_btn, 0)
         info_lay.addLayout(tls_row)
 
@@ -696,12 +707,14 @@ class SessionHomePage(QtWidgets.QWidget):
                 self.tls_badge.apply_tone("ok", self._tokens)
                 self.tls_fp_label.setText(f"SHA-256: {fp}" if fp else "Encrypted LAN transport")
                 self.enable_tls_btn.setVisible(False)
+                self.inspect_tls_btn.setVisible(True)
                 self.copy_tls_btn.setVisible(bool(fp))
             else:
                 self.tls_badge.setText("HTTP")
                 self.tls_badge.apply_tone("warn", self._tokens)
                 self.tls_fp_label.setText("Unencrypted LAN session")
                 self.enable_tls_btn.setVisible(True)
+                self.inspect_tls_btn.setVisible(False)
                 self.copy_tls_btn.setVisible(False)
 
             self._update_active_qr()

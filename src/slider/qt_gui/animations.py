@@ -152,6 +152,15 @@ class AnimatedNavRail(QtWidgets.QFrame):
         if btn is not None:
             btn.setIcon(icon)
 
+    def update_item_label(self, key: str, label: str) -> None:
+        if key not in self._buttons:
+            return
+        self._labels[key] = label
+        btn = self._buttons[key]
+        btn.setToolTip(label)
+        if not self._collapsed:
+            btn.setText(qt_text(label))
+
     def select(self, key: str, *, emit: bool = False) -> None:
         if key not in self._buttons:
             return
@@ -217,42 +226,119 @@ class AnimatedNavRail(QtWidgets.QFrame):
         painter.end()
 
 
-class AnimatedStackedWidget(QtWidgets.QStackedWidget):
-    """``QStackedWidget`` with compositor-friendly opacity crossfade on page change."""
+class _SlideTransitionOverlay(QtWidgets.QWidget):
+    """Pure QPainter pixmap slide overlay eliminating QGraphicsOpacityEffect ghosting."""
 
-    def __init__(self, motion: MotionConfig, parent: QtWidgets.QWidget | None = None) -> None:
+    def __init__(
+        self,
+        old_pix: QtGui.QPixmap,
+        new_pix: QtGui.QPixmap,
+        *,
+        axis: str = "vertical",
+        direction: int = 1,
+        parent: QtWidgets.QWidget,
+    ) -> None:
+        super().__init__(parent)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self._old_pix = old_pix
+        self._new_pix = new_pix
+        self._axis = axis
+        self._dir = 1 if direction >= 0 else -1
+        self._progress = 0.0
+        self.setGeometry(parent.rect())
+
+    def _get_progress(self) -> float:
+        return self._progress
+
+    def _set_progress(self, val: float) -> None:
+        self._progress = max(0.0, min(1.0, float(val)))
+        self.update()
+
+    progress = QtCore.Property(float, _get_progress, _set_progress)
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
+        t = self._progress
+        if self._axis == "horizontal":
+            travel = min(56.0, max(24.0, self.width() * 0.12))
+            old_dx = -self._dir * travel * t
+            new_dx = self._dir * travel * (1.0 - t)
+            p.setOpacity(max(0.0, 1.0 - t * 1.15))
+            p.drawPixmap(QtCore.QPointF(old_dx, 0.0), self._old_pix)
+            p.setOpacity(min(1.0, t))
+            p.drawPixmap(QtCore.QPointF(new_dx, 0.0), self._new_pix)
+        else:
+            travel = min(22.0, max(10.0, self.height() * 0.04))
+            old_dy = -self._dir * travel * t
+            new_dy = self._dir * travel * (1.0 - t)
+            p.setOpacity(max(0.0, 1.0 - t * 1.2))
+            p.drawPixmap(QtCore.QPointF(0.0, old_dy), self._old_pix)
+            p.setOpacity(min(1.0, t))
+            p.drawPixmap(QtCore.QPointF(0.0, new_dy), self._new_pix)
+        p.end()
+
+
+class AnimatedStackedWidget(QtWidgets.QStackedWidget):
+    """``QStackedWidget`` with crisp pure-QPainter slide transition (zero ghost silhouettes)."""
+
+    def __init__(
+        self,
+        motion: MotionConfig,
+        parent: QtWidgets.QWidget | None = None,
+        *,
+        axis: str = "vertical",
+    ) -> None:
         super().__init__(parent)
         self._motion = motion
+        self._axis = axis
         self._active_anim: QtCore.QAbstractAnimation | None = None
+        self._overlay: _SlideTransitionOverlay | None = None
 
-    def setCurrentIndexAnimated(self, index: int) -> None:
-        if index < 0 or index >= self.count() or index == self.currentIndex():
-            return
+    def _clear_overlay(self) -> None:
         if self._active_anim is not None:
             self._active_anim.stop()
             self._active_anim = None
+        if self._overlay is not None:
+            self._overlay.hide()
+            self._overlay.deleteLater()
+            self._overlay = None
+
+    def setCurrentIndexAnimated(self, index: int) -> None:
+        prev_idx = self.currentIndex()
+        if index < 0 or index >= self.count() or index == prev_idx:
+            return
+        self._clear_overlay()
+        dur = self._motion.duration(170)
+        if dur <= 0 or not self.isVisible() or self.width() < 20 or self.height() < 20:
+            super().setCurrentIndex(index)
+            return
+        prev_w = self.widget(prev_idx)
+        old_pix = prev_w.grab() if prev_w is not None else QtGui.QPixmap()
         super().setCurrentIndex(index)
-        dur = self._motion.duration(175)
-        if dur <= 0:
+        next_w = self.widget(index)
+        if old_pix.isNull() or next_w is None:
             return
-        target = self.widget(index)
-        if target is None:
+        new_pix = next_w.grab()
+        if new_pix.isNull():
             return
-        effect = QtWidgets.QGraphicsOpacityEffect(target)
-        effect.setOpacity(0.18)
-        target.setGraphicsEffect(effect)
-        anim = QtCore.QPropertyAnimation(effect, b"opacity", target)
+        overlay = _SlideTransitionOverlay(
+            old_pix,
+            new_pix,
+            axis=self._axis,
+            direction=1 if index > prev_idx else -1,
+            parent=self,
+        )
+        overlay.show()
+        overlay.raise_()
+        anim = QtCore.QPropertyAnimation(overlay, b"progress", overlay)
         anim.setDuration(dur)
-        anim.setStartValue(0.18)
+        anim.setStartValue(0.0)
         anim.setEndValue(1.0)
-        anim.setEasingCurve(QtCore.QEasingCurve.Type.OutQuart)
-
-        def _cleanup() -> None:
-            _clear_effect(target)
-            if self._active_anim is anim:
-                self._active_anim = None
-
-        anim.finished.connect(_cleanup)
+        anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+        anim.finished.connect(self._clear_overlay)
+        self._overlay = overlay
         self._active_anim = anim
         anim.start()
 
@@ -444,6 +530,13 @@ class ToastManager(QtCore.QObject):
 
         frame.adjustSize()
         frame.setFixedWidth(min(360, max(240, frame.sizeHint().width() + 12)))
+        frame.setProperty("_slider_toast_msg", message)
+        # Deduplicate identical active toasts and cap stack to 3 visible items
+        for existing in list(self._toasts):
+            if str(existing.property("_slider_toast_msg") or "") == message:
+                self._dismiss(existing)
+        while len(self._toasts) >= 3:
+            self._dismiss(self._toasts[0])
         self._toasts.append(frame)
         self._reposition()
         frame.show()
@@ -605,114 +698,99 @@ def fade_in_staggered(widgets: list[QtWidgets.QWidget], motion: MotionConfig) ->
         _attach_anim(widget, "_slider_stagger_anim", group)
 
 
-def _lerp_color(a: QtGui.QColor, b: QtGui.QColor, t: float) -> str:
-    clamped = max(0.0, min(1.0, float(t)))
-    r = round(a.red() + (b.red() - a.red()) * clamped)
-    g = round(a.green() + (b.green() - a.green()) * clamped)
-    bl = round(a.blue() + (b.blue() - a.blue()) * clamped)
-    al = round(a.alpha() + (b.alpha() - a.alpha()) * clamped)
-    return f"rgba({r}, {g}, {bl}, {al})"
-
-
-def _hover_palette_for_button(
-    btn: QtWidgets.QPushButton, tokens: ThemeTokens
-) -> tuple[QtGui.QColor, QtGui.QColor, QtGui.QColor, QtGui.QColor, QtGui.QColor, QtGui.QColor] | None:
-    """Return (bg0, bg1, bd0, bd1, fg0, fg1) rest->hover colors for *btn*."""
-    name = btn.objectName() or ""
+def _hover_tint_for_widget(
+    widget: QtWidgets.QWidget, tokens: ThemeTokens
+) -> tuple[QtGui.QColor, QtGui.QColor, float] | None:
+    """Return (fill_tint, border_tint, corner_radius) for smooth painted hover overlay."""
     p = lambda c: parse_qcolor(c, QtGui)  # noqa: E731
-    trans = QtGui.QColor(0, 0, 0, 0)
-    if name == "DangerBtn":
-        return (
-            p(tokens.err_bg),
-            p(tokens.err),
-            p(tokens.err_border),
-            p(tokens.err),
-            p(tokens.err_text),
-            QtGui.QColor("#ffffff"),
-        )
-    if name == "WarnBtn":
-        return (
-            p(tokens.warn_bg),
-            p(tokens.warn),
-            p(tokens.warn_border),
-            p(tokens.warn),
-            p(tokens.warn_text),
-            QtGui.QColor("#000000"),
-        )
-    if name == "PrimaryBtn":
-        return (
-            p(tokens.accent),
-            p(tokens.accent_hover),
-            p(tokens.accent_hover),
-            p(tokens.accent_hover),
-            p(tokens.text_on_accent),
-            p(tokens.text_on_accent),
-        )
-    if name == "TogglePillBtn":
-        if btn.isChecked():
-            return (
-                p(tokens.accent),
-                p(tokens.accent_hover),
-                p(tokens.accent_hover),
-                p(tokens.accent_hover),
-                p(tokens.text_on_accent),
-                p(tokens.text_on_accent),
-            )
-        return (
-            p(tokens.surface_2),
-            p(tokens.accent_soft),
-            p(tokens.border),
-            p(tokens.accent_border),
-            p(tokens.muted),
-            p(tokens.text),
-        )
-    if name == "FilterChip":
-        if btn.isChecked():
-            return (
-                p(tokens.accent_soft),
-                p(tokens.nav_pill),
-                p(tokens.accent_border),
-                p(tokens.accent),
-                p(tokens.accent_text),
-                p(tokens.text),
-            )
-        return (
-            p(tokens.surface_well),
-            p(tokens.surface_2),
-            p(tokens.border),
-            p(tokens.accent_border),
-            p(tokens.muted),
-            p(tokens.text),
-        )
-    if name == "GhostBtn":
-        return (trans, p(tokens.surface_2), trans, p(tokens.border), p(tokens.text), p(tokens.text))
-    if name == "NavItemBtn":
-        if bool(btn.property("active")):
+    if isinstance(widget, QtWidgets.QPushButton):
+        name = widget.objectName() or ""
+        if name == "NavItemBtn" and bool(widget.property("active")):
             return None
-        return (trans, p(tokens.surface_2), trans, trans, p(tokens.muted), p(tokens.text))
-    if name == "ChipBtn":
-        return (
-            p(tokens.surface_2),
-            p(tokens.accent_soft),
-            p(tokens.border),
-            p(tokens.accent_border),
-            p(tokens.text),
-            p(tokens.accent_text),
-        )
-    if name == "ToastCloseBtn":
-        return (trans, p(tokens.surface_2), trans, trans, p(tokens.muted), p(tokens.text))
-    return (
-        p(tokens.surface_2),
-        p(tokens.accent_soft),
-        p(tokens.border),
-        p(tokens.accent_border),
-        p(tokens.text),
-        p(tokens.text),
-    )
+        if name == "DangerBtn":
+            fill = p(tokens.err)
+            fill.setAlpha(64)
+            return fill, p(tokens.err), 9.0
+        if name == "WarnBtn":
+            fill = p(tokens.warn)
+            fill.setAlpha(60)
+            return fill, p(tokens.warn), 9.0
+        if name == "PrimaryBtn" or (name == "TogglePillBtn" and widget.isChecked()):
+            fill = QtGui.QColor("#ffffff")
+            fill.setAlpha(32)
+            return fill, p(tokens.accent_hover), 9.0
+        if name == "FilterChip":
+            fill = p(tokens.accent)
+            fill.setAlpha(36)
+            return fill, p(tokens.accent_border), 10.0
+        if name in ("GhostBtn", "NavItemBtn", "ToastCloseBtn"):
+            fill = p(tokens.text)
+            fill.setAlpha(20 if tokens.is_dark else 16)
+            bd = QtGui.QColor(fill)
+            bd.setAlpha(0)
+            return fill, bd, 10.0
+        fill = p(tokens.accent)
+        fill.setAlpha(32 if tokens.is_dark else 24)
+        return fill, p(tokens.accent_border), 9.0
+    if isinstance(
+        widget,
+        (QtWidgets.QLineEdit, QtWidgets.QComboBox, QtWidgets.QSpinBox, QtWidgets.QDoubleSpinBox),
+    ):
+        fill = p(tokens.accent)
+        fill.setAlpha(14 if tokens.is_dark else 10)
+        return fill, p(tokens.accent_border), 8.0
+    return None
+
+
+class _HoverTintOverlay(QtWidgets.QWidget):
+    """Mouse-transparent painted hover overlay (zero QSS thrashing, zero black flash)."""
+
+    def __init__(
+        self,
+        fill: QtGui.QColor,
+        border: QtGui.QColor,
+        radius: float,
+        parent: QtWidgets.QWidget,
+    ) -> None:
+        super().__init__(parent)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self._fill = QtGui.QColor(fill)
+        self._border = QtGui.QColor(border)
+        self._radius = radius
+        self._progress = 0.0
+        self.setGeometry(parent.rect())
+
+    def set_spec(self, fill: QtGui.QColor, border: QtGui.QColor, radius: float) -> None:
+        self._fill = QtGui.QColor(fill)
+        self._border = QtGui.QColor(border)
+        self._radius = radius
+
+    def set_progress(self, val: float) -> None:
+        self._progress = max(0.0, min(1.0, float(val)))
+        parent_w = self.parentWidget()
+        if parent_w is not None:
+            self.setGeometry(parent_w.rect())
+        self.update()
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        if self._progress <= 0.005:
+            return
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        fill = QtGui.QColor(self._fill)
+        fill.setAlpha(round(fill.alpha() * self._progress))
+        bd = QtGui.QColor(self._border)
+        bd.setAlpha(round(bd.alpha() * self._progress))
+        rect = QtCore.QRectF(0.5, 0.5, max(1.0, self.width() - 1.0), max(1.0, self.height() - 1.0))
+        p.setBrush(fill)
+        p.setPen(QtGui.QPen(bd, 1.0) if bd.alpha() > 0 else QtCore.Qt.PenStyle.NoPen)
+        p.drawRoundedRect(rect, self._radius, self._radius)
+        p.end()
 
 
 class SmoothHoverFilter(QtCore.QObject):
-    """Application-wide 60fps hover color easing for QPushButtons (fixes abrupt QSS hover snaps)."""
+    """Zero-flicker 60fps painted hover filter for buttons, inputs, combos, and spinboxes."""
 
     def __init__(
         self,
@@ -725,11 +803,11 @@ class SmoothHoverFilter(QtCore.QObject):
         self._tokens = tokens
         self._anims: dict[int, QtCore.QVariantAnimation] = {}
         self._progress: dict[int, float] = {}
-        self._buttons: dict[int, QtWidgets.QPushButton] = {}
+        self._overlays: dict[int, _HoverTintOverlay] = {}
 
     def set_theme(self, tokens: ThemeTokens) -> None:
         self._tokens = tokens
-        for key in list(self._anims):
+        for key in list(self._overlays):
             self._cancel(key)
 
     def _cancel(self, key: int) -> None:
@@ -738,49 +816,23 @@ class SmoothHoverFilter(QtCore.QObject):
             anim.stop()
             anim.deleteLater()
         self._progress.pop(key, None)
-        btn = self._buttons.pop(key, None)
-        if btn is not None:
+        ov = self._overlays.pop(key, None)
+        if ov is not None:
             with contextlib.suppress(RuntimeError):
-                btn.setStyleSheet("")
+                ov.hide()
+                ov.deleteLater()
 
-    def _apply_step(self, key: int, btn: QtWidgets.QPushButton, val: float) -> None:
-        self._progress[key] = val
-        try:
-            if val <= 0.002 or not btn.isEnabled():
-                btn.setStyleSheet("")
-                return
-            pal = _hover_palette_for_button(btn, self._tokens)
-            if pal is None:
-                btn.setStyleSheet("")
-                return
-            bg0, bg1, bd0, bd1, fg0, fg1 = pal
-            bg = _lerp_color(bg0, bg1, val)
-            bd = _lerp_color(bd0, bd1, val)
-            fg = _lerp_color(fg0, fg1, val)
-            bw = self._tokens.border_width
-            name = btn.objectName() or ""
-            border_rule = (
-                "border: none;"
-                if name in ("NavItemBtn", "ToastCloseBtn")
-                else f"border: {bw}px solid {bd};"
-            )
-            radius_rule = " border-radius: 10px;" if name == "FilterChip" else ""
-            btn.setStyleSheet(
-                f"QPushButton {{ background: {bg}; {border_rule}{radius_rule} color: {fg}; }}"
-            )
-        except RuntimeError:
-            self._cancel(key)
-
-    def _start_hover(self, btn: QtWidgets.QPushButton, *, entering: bool) -> None:
-        if bool(btn.property("noHoverAnim")) or not btn.isEnabled():
+    def _start_hover(self, widget: QtWidgets.QWidget, *, entering: bool) -> None:
+        if bool(widget.property("noHoverAnim")) or not widget.isEnabled():
             return
-        dur = self._motion.duration(150 if entering else 185)
+        dur = self._motion.duration(130 if entering else 170)
         if dur <= 0:
             return
-        pal = _hover_palette_for_button(btn, self._tokens)
-        if pal is None:
+        spec = _hover_tint_for_widget(widget, self._tokens)
+        if spec is None:
             return
-        key = id(btn)
+        fill, border, radius = spec
+        key = id(widget)
         old = self._anims.pop(key, None)
         if old is not None:
             old.stop()
@@ -791,13 +843,31 @@ class SmoothHoverFilter(QtCore.QObject):
             if not entering:
                 self._cancel(key)
             return
-        self._buttons[key] = btn
+        ov = self._overlays.get(key)
+        if ov is None:
+            ov = _HoverTintOverlay(fill, border, radius, widget)
+            ov.show()
+            ov.raise_()
+            self._overlays[key] = ov
+        else:
+            ov.set_spec(fill, border, radius)
+            ov.setGeometry(widget.rect())
+            ov.show()
+            ov.raise_()
+
         anim = QtCore.QVariantAnimation(self)
         anim.setDuration(dur)
         anim.setStartValue(float(start_v))
         anim.setEndValue(float(end_v))
         anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
-        anim.valueChanged.connect(lambda v, k=key, b=btn: self._apply_step(k, b, float(v)))
+
+        def _step(val: Any, k: int = key) -> None:
+            fv = float(val)
+            self._progress[k] = fv
+            cur = self._overlays.get(k)
+            if cur is not None:
+                with contextlib.suppress(RuntimeError):
+                    cur.set_progress(fv)
 
         def _done(k: int = key, is_enter: bool = entering) -> None:
             if not is_enter:
@@ -805,17 +875,32 @@ class SmoothHoverFilter(QtCore.QObject):
             else:
                 self._anims.pop(k, None)
 
+        anim.valueChanged.connect(_step)
         anim.finished.connect(_done)
         self._anims[key] = anim
         anim.start()
 
     def eventFilter(self, watched: QtCore.QObject, event: QtCore.QEvent) -> bool:
-        if isinstance(watched, QtWidgets.QPushButton):
+        if isinstance(
+            watched,
+            (
+                QtWidgets.QPushButton,
+                QtWidgets.QLineEdit,
+                QtWidgets.QComboBox,
+                QtWidgets.QSpinBox,
+                QtWidgets.QDoubleSpinBox,
+            ),
+        ):
             et = event.type()
             if et == QtCore.QEvent.Type.Enter:
                 self._start_hover(watched, entering=True)
             elif et == QtCore.QEvent.Type.Leave:
                 self._start_hover(watched, entering=False)
+            elif et == QtCore.QEvent.Type.Resize:
+                ov = self._overlays.get(id(watched))
+                if ov is not None:
+                    with contextlib.suppress(RuntimeError):
+                        ov.setGeometry(watched.rect())
             elif et in (
                 QtCore.QEvent.Type.Hide,
                 QtCore.QEvent.Type.EnabledChange,
@@ -823,9 +908,170 @@ class SmoothHoverFilter(QtCore.QObject):
                 QtCore.QEvent.Type.Destroy,
             ):
                 key = id(watched)
-                if key in self._buttons or key in self._anims:
+                if key in self._overlays or key in self._anims:
                     self._cancel(key)
         return False
+
+
+class SmoothScrollFilter(QtCore.QObject):
+    """Smooth OutCubic wheel scrolling for QScrollArea viewports (native trackpad passthrough)."""
+
+    def __init__(
+        self,
+        motion: MotionConfig,
+        *,
+        enabled: bool = True,
+        parent: QtCore.QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._motion = motion
+        self._enabled = bool(enabled)
+        self._anims: dict[int, QtCore.QPropertyAnimation] = {}
+        self._targets: dict[int, int] = {}
+
+    def set_enabled(self, enabled: bool) -> None:
+        self._enabled = bool(enabled)
+
+    def eventFilter(self, watched: QtCore.QObject, event: QtCore.QEvent) -> bool:
+        if not self._enabled or self._motion.reduce_motion:
+            return False
+        if event.type() != QtCore.QEvent.Type.Wheel:
+            return False
+        wheel = cast(QtGui.QWheelEvent, event)
+        # Pass native high-resolution trackpad pixel scrolling straight through
+        if not wheel.pixelDelta().isNull():
+            return False
+        delta_y = wheel.angleDelta().y()
+        if delta_y == 0:
+            return False
+        area = watched.parent() if isinstance(watched, QtWidgets.QWidget) else None
+        if not isinstance(area, QtWidgets.QAbstractScrollArea):
+            return False
+        vbar = area.verticalScrollBar()
+        if vbar is None or vbar.maximum() <= vbar.minimum():
+            return False
+        key = id(vbar)
+        step = -round((delta_y / 120.0) * max(48, vbar.singleStep() * 3))
+        base = self._targets.get(key, vbar.value()) if key in self._anims else vbar.value()
+        target = max(vbar.minimum(), min(vbar.maximum(), base + step))
+        self._targets[key] = target
+        old = self._anims.pop(key, None)
+        if old is not None:
+            old.stop()
+            old.deleteLater()
+        anim = QtCore.QPropertyAnimation(vbar, b"value", self)
+        anim.setDuration(self._motion.duration(150))
+        anim.setStartValue(vbar.value())
+        anim.setEndValue(target)
+        anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+        anim.finished.connect(lambda k=key: (self._anims.pop(k, None), self._targets.pop(k, None)))
+        self._anims[key] = anim
+        anim.start()
+        wheel.accept()
+        return True
+
+
+class BusySpinnerWidget(QtWidgets.QWidget):
+    """Lightweight 60fps circular arc loading indicator for async operations."""
+
+    def __init__(
+        self,
+        tokens: ThemeTokens,
+        *,
+        size: int = 18,
+        parent: QtWidgets.QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._tokens = tokens
+        self._angle = 0
+        self.setFixedSize(size, size)
+        self._timer = QtCore.QTimer(self)
+        self._timer.setInterval(16)
+        self._timer.timeout.connect(self._tick)
+        self.setVisible(False)
+
+    def set_theme(self, tokens: ThemeTokens) -> None:
+        self._tokens = tokens
+        self.update()
+
+    def start(self) -> None:
+        self.setVisible(True)
+        if not self._timer.isActive():
+            self._timer.start()
+
+    def stop(self) -> None:
+        self._timer.stop()
+        self.setVisible(False)
+
+    def _tick(self) -> None:
+        self._angle = (self._angle + 12) % 360
+        self.update()
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        pen = QtGui.QPen(parse_qcolor(self._tokens.accent, QtGui), 2.2)
+        pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        r = QtCore.QRectF(2.5, 2.5, self.width() - 5.0, self.height() - 5.0)
+        p.drawArc(r, -self._angle * 16, 250 * 16)
+        p.end()
+
+
+class ThemeCrossfadeOverlay(QtWidgets.QWidget):
+    """Smooth 240ms QPainter crossfade overlay when switching light/dark themes."""
+
+    def __init__(self, old_pix: QtGui.QPixmap, parent: QtWidgets.QWidget) -> None:
+        super().__init__(parent)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self._old_pix = old_pix
+        self._alpha = 1.0
+        self.setGeometry(parent.rect())
+
+    def _get_alpha(self) -> float:
+        return self._alpha
+
+    def _set_alpha(self, val: float) -> None:
+        self._alpha = max(0.0, min(1.0, float(val)))
+        self.update()
+
+    fadeAlpha = QtCore.Property(float, _get_alpha, _set_alpha)
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        if self._alpha <= 0.005 or self._old_pix.isNull():
+            return
+        p = QtGui.QPainter(self)
+        p.setOpacity(self._alpha)
+        p.drawPixmap(0, 0, self._old_pix)
+        p.end()
+
+
+def run_theme_crossfade(
+    window: QtWidgets.QWidget,
+    old_pix: QtGui.QPixmap,
+    motion: MotionConfig,
+) -> None:
+    """Fade out *old_pix* over the newly themed *window* cleanly."""
+    dur = motion.duration(240)
+    if dur <= 0 or old_pix.isNull() or not window.isVisible():
+        return
+    ov = ThemeCrossfadeOverlay(old_pix, window)
+    ov.show()
+    ov.raise_()
+    anim = QtCore.QPropertyAnimation(ov, b"fadeAlpha", ov)
+    anim.setDuration(dur)
+    anim.setStartValue(1.0)
+    anim.setEndValue(0.0)
+    anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+
+    def _cleanup() -> None:
+        ov.hide()
+        ov.deleteLater()
+
+    anim.finished.connect(_cleanup)
+    anim.start()
+    _attach_anim(ov, "_slider_theme_fade", anim)
 
 
 def apply_primary_glow(

@@ -13,6 +13,7 @@ from ..config import DEFAULT_HOST, DEFAULT_PORT, ConfigError
 from ..config_lint import lint_config_file, migrate_config_file
 from .animations import MotionConfig, apply_primary_glow
 from .bridge import CockpitBackend, InProcessBackend, build_config_from_gui_options
+from .i18n import LANGUAGE_LABELS
 from .icons import get_icon, qt_text
 from .theme import DEFAULT_UI_FONT_SIZE, GuiPreferences, ThemeTokens
 from .widgets import (
@@ -238,7 +239,12 @@ class ConfigStudioPage(QtWidgets.QWidget):
         for ms in (250, 500, 750, 1000, 2000):
             self.telemetry_combo.addItem(f"{ms} ms", ms)
 
+        self.language_combo = StyledComboBox(card, min_width=160, max_width=220)
+        for code, lbl in LANGUAGE_LABELS:
+            self.language_combo.addItem(lbl, code)
+
         form.addRow("Theme:", self.theme_seg)
+        form.addRow("Interface Language:", self.language_combo)
         form.addRow("UI Font Size:", self.font_size_combo)
         form.addRow("Refresh Interval:", self.telemetry_combo)
         card.body_layout.addLayout(form)
@@ -247,6 +253,9 @@ class ConfigStudioPage(QtWidgets.QWidget):
         toggles.setHorizontalSpacing(24)
         toggles.setVerticalSpacing(8)
         self.reduce_motion_chk = AnimatedCheckBox("Reduce UI animations", card, motion=self._motion)
+        self.smooth_scroll_chk = AnimatedCheckBox(
+            "Smooth mouse-wheel scrolling", card, motion=self._motion
+        )
         self.dev_mode_chk = AnimatedCheckBox("Enable Dev Mode workbench", card, motion=self._motion)
         self.close_tray_chk = AnimatedCheckBox(
             "Minimize to tray on window close", card, motion=self._motion
@@ -256,10 +265,11 @@ class ConfigStudioPage(QtWidgets.QWidget):
         )
         self.prerelease_chk = AnimatedCheckBox("Include pre-release builds", card, motion=self._motion)
         toggles.addWidget(self.reduce_motion_chk, 0, 0)
-        toggles.addWidget(self.dev_mode_chk, 0, 1)
-        toggles.addWidget(self.close_tray_chk, 1, 0)
-        toggles.addWidget(self.check_upd_chk, 1, 1)
-        toggles.addWidget(self.prerelease_chk, 2, 0)
+        toggles.addWidget(self.smooth_scroll_chk, 0, 1)
+        toggles.addWidget(self.dev_mode_chk, 1, 0)
+        toggles.addWidget(self.close_tray_chk, 1, 1)
+        toggles.addWidget(self.check_upd_chk, 2, 0)
+        toggles.addWidget(self.prerelease_chk, 2, 1)
         t_wrap = QtWidgets.QHBoxLayout()
         t_wrap.addLayout(toggles)
         t_wrap.addStretch(1)
@@ -714,8 +724,10 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self.search_mode_seg.selectionChanged.connect(lambda _k: self._apply_desktop_prefs())
         self.font_size_combo.currentIndexChanged.connect(lambda _i: self._apply_desktop_prefs())
         self.telemetry_combo.currentIndexChanged.connect(lambda _i: self._apply_desktop_prefs())
+        self.language_combo.currentIndexChanged.connect(lambda _i: self._apply_desktop_prefs())
         for p_chk in (
             self.reduce_motion_chk,
+            self.smooth_scroll_chk,
             self.dev_mode_chk,
             self.close_tray_chk,
             self.check_upd_chk,
@@ -805,7 +817,11 @@ class ConfigStudioPage(QtWidgets.QWidget):
             r_idx = self.telemetry_combo.findData(prefs.telemetry_interval_ms)
             if r_idx >= 0:
                 self.telemetry_combo.setCurrentIndex(r_idx)
+            l_idx = self.language_combo.findData(prefs.language)
+            if l_idx >= 0:
+                self.language_combo.setCurrentIndex(l_idx)
             self.reduce_motion_chk.setChecked(prefs.reduce_motion)
+            self.smooth_scroll_chk.setChecked(prefs.smooth_scrolling)
             self.dev_mode_chk.setChecked(prefs.dev_mode)
             self.close_tray_chk.setChecked(prefs.close_to_tray)
             self.check_upd_chk.setChecked(prefs.check_updates_opt_in)
@@ -820,17 +836,22 @@ class ConfigStudioPage(QtWidgets.QWidget):
         font_sz = int(self.font_size_combo.currentData() or DEFAULT_UI_FONT_SIZE)
         interval = int(self.telemetry_combo.currentData() or 750)
         search_mode = self.search_mode_seg.current_key() or "regular"
+        lang = str(self.language_combo.currentData() or "en")
+        cur_prefs = self._get_prefs() if self._get_prefs is not None else GuiPreferences()
         prefs = GuiPreferences(
             theme=theme,
             ui_font_size=font_sz,
             reduce_motion=self.reduce_motion_chk.isChecked(),
+            smooth_scrolling=self.smooth_scroll_chk.isChecked(),
             dev_mode=self.dev_mode_chk.isChecked(),
             close_to_tray=self.close_tray_chk.isChecked(),
+            tray_hint_shown=cur_prefs.tray_hint_shown,
             check_updates_opt_in=self.check_upd_chk.isChecked(),
             include_prerelease=self.prerelease_chk.isChecked(),
             telemetry_interval_ms=interval,
             auto_apply_settings=True,
             default_search_mode=search_mode,
+            language=lang,
         ).normalized()
         self._on_apply_prefs(prefs)
         self.save_status_badge.setText("Auto-saved")

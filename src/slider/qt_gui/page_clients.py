@@ -1,4 +1,4 @@
-"""Clients & Trust Workbench with modern client cards, inspector drawer & MAC trust manager."""
+"""Clients & Trust Workbench with in-place inline-expandable cards, sorting & Host RBAC parity."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from typing import Any
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from .._search import normalize_search_mode
-from .animations import CollapsibleDrawer, MotionConfig
+from .animations import MotionConfig
 from .bridge import CockpitBackend
 from .icons import get_icon
 from .models import ClientsFilterProxyModel, ClientsTableModel
@@ -50,6 +50,81 @@ SEARCH_MODE_TOGGLE: tuple[tuple[str, str], ...] = (
     ("fuzzy", "Fuzzy"),
 )
 
+SORT_CHOICES: tuple[tuple[str, str], ...] = (
+    ("last_active", "Sort: Last Active"),
+    ("requests", "Sort: Most Requests"),
+    ("rate", "Sort: Activity Rate"),
+    ("name", "Sort: Name"),
+    ("role", "Sort: Role"),
+)
+
+_ROLE_ORDER: dict[str, int] = {
+    "host": 0,
+    "admin": 1,
+    "moderator": 2,
+    "presenter": 3,
+    "client": 3,
+    "viewer": 4,
+}
+
+
+def format_duration_human(raw_seconds: Any) -> str:
+    """Format elapsed seconds into concise human durations (e.g. ``31m 40s ago``)."""
+    if raw_seconds is None:
+        return "—"
+    try:
+        sec = max(0, int(float(raw_seconds)))
+    except (TypeError, ValueError):
+        return "—"
+    if sec < 3:
+        return "Just now"
+    if sec < 60:
+        return f"{sec}s ago"
+    days, rem_d = divmod(sec, 86400)
+    hrs, rem_h = divmod(rem_d, 3600)
+    mins, s = divmod(rem_h, 60)
+    if days > 0:
+        return f"{days}d {hrs}h ago" if hrs else f"{days}d ago"
+    if hrs > 0:
+        return f"{hrs}h {mins}m ago" if mins else f"{hrs}h ago"
+    return f"{mins}m {s}s ago" if s else f"{mins}m ago"
+
+
+def _device_icon_name(client: dict[str, Any]) -> str:
+    dtype = str(client.get("device_type") or "").lower()
+    if dtype in ("mobile", "tablet"):
+        return "qr"
+    dev = str(client.get("device") or "").lower()
+    if any(k in dev for k in ("android", "iphone", "ipad", "ios", "mobile")):
+        return "qr"
+    return "monitor"
+
+
+def _client_vendor(client: dict[str, Any]) -> str:
+    return str(client.get("vendor") or client.get("mac_vendor") or "").strip()
+
+
+def _client_rate(client: dict[str, Any]) -> int:
+    val = client.get("action_rate")
+    if val is None:
+        val = client.get("requests_per_min", 0)
+    return int(val or 0)
+
+
+def _client_strokes(client: dict[str, Any]) -> int:
+    val = client.get("paint_strokes")
+    if val is None:
+        val = client.get("stroke_count", 0)
+    return int(val or 0)
+
+
+def _client_transport(client: dict[str, Any]) -> str:
+    if not client.get("online"):
+        return "Offline"
+    if "ws" in client:
+        return "WS" if client.get("ws") else "HTTP"
+    return str(client.get("transport") or "HTTP").upper()
+
 
 class _StatusDot(QtWidgets.QWidget):
     """Crisp 10px online/offline status dot for client cards."""
@@ -58,6 +133,12 @@ class _StatusDot(QtWidgets.QWidget):
         super().__init__(parent)
         self._color = QtGui.QColor(color_hex)
         self.setFixedSize(12, 12)
+
+    def set_color(self, color_hex: str) -> None:
+        col = QtGui.QColor(color_hex)
+        if col != self._color:
+            self._color = col
+            self.update()
 
     def paintEvent(self, event: QtGui.QPaintEvent) -> None:
         painter = QtGui.QPainter(self)
@@ -69,157 +150,393 @@ class _StatusDot(QtWidgets.QWidget):
 
 
 class ClientCardWidget(QtWidgets.QFrame):
-    """Modern interactive client card with role accent stripe, status badges, and inline quick actions."""
+    """In-place updatable client card with smooth inline animated expand tray & Host controls."""
 
-    selected = QtCore.Signal(dict)
-    quickMute = QtCore.Signal(dict)
-    quickBan = QtCore.Signal(dict)
+    toggledExpand = QtCore.Signal(str, bool)
+    roleChanged = QtCore.Signal(str, str)
+    muteRequested = QtCore.Signal(str, object)  # (ip, duration_s | None)
+    kickRequested = QtCore.Signal(str)
+    banRequested = QtCore.Signal(str, bool)
+    clearPaintsRequested = QtCore.Signal(str)
+    paintBlockRequested = QtCore.Signal(str, bool)
+    trustRequested = QtCore.Signal(str, str, bool)  # (mac, label, want_trust)
+    transferRequested = QtCore.Signal(str)
 
     def __init__(
         self,
         client: dict[str, Any],
         tokens: ThemeTokens,
+        motion: MotionConfig,
         *,
-        is_selected: bool = False,
+        expanded: bool = False,
         parent: QtWidgets.QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._client = dict(client)
         self._tokens = tokens
+        self._motion = motion
+        self._expanded = bool(expanded)
+        self._last_sig: tuple[Any, ...] = ()
         self.setObjectName("ClientCard")
-        self.setProperty("selected", is_selected)
-        self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.setProperty("selected", self._expanded)
 
-        role = str(client.get("role") or "presenter").lower()
-        is_admin = bool(client.get("is_admin")) or role == "admin"
-        is_banned = bool(client.get("banned"))
-        is_muted = bool(client.get("muted"))
-        is_online = bool(client.get("online"))
-        is_trusted = bool(client.get("trusted"))
+        root = QtWidgets.QVBoxLayout(self)
+        root.setContentsMargins(14, 11, 14, 11)
+        root.setSpacing(8)
 
-        if is_banned:
-            stripe_color = tokens.err
-        elif is_admin:
-            stripe_color = tokens.accent
-        elif role == "moderator":
-            stripe_color = "#a855f7"
-        elif role == "viewer":
-            stripe_color = tokens.info
-        else:
-            stripe_color = tokens.ok
+        # Header row (clickable to expand/collapse inline details)
+        self._header_wrap = QtWidgets.QWidget(self)
+        self._header_wrap.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        hdr = QtWidgets.QHBoxLayout(self._header_wrap)
+        hdr.setContentsMargins(0, 0, 0, 0)
+        hdr.setSpacing(8)
 
-        outer = QtWidgets.QHBoxLayout(self)
-        outer.setContentsMargins(10, 10, 12, 10)
-        outer.setSpacing(10)
+        self._dot = _StatusDot(tokens.ok, self._header_wrap)
+        self._dev_icon = QtWidgets.QLabel(self._header_wrap)
+        self._dev_icon.setFixedSize(20, 20)
+        self._name_lbl = QtWidgets.QLabel("", self._header_wrap)
+        self._name_lbl.setObjectName("CardTitle")
+        self._ip_lbl = QtWidgets.QLabel("", self._header_wrap)
+        self._ip_lbl.setObjectName("MonoLabel")
 
-        stripe = QtWidgets.QFrame(self)
-        stripe.setFixedWidth(4)
-        stripe.setStyleSheet(f"background: {stripe_color}; border-radius: 2px; border: none;")
-        outer.addWidget(stripe)
+        self._role_badge = PillBadge("Presenter", tokens, tone="ok", parent=self._header_wrap)
+        self._transport_badge = PillBadge("WS", tokens, tone="ok", parent=self._header_wrap)
+        self._trusted_badge = PillBadge("Trusted", tokens, tone="info", parent=self._header_wrap)
+        self._muted_badge = PillBadge("Muted", tokens, tone="warn", parent=self._header_wrap)
+        self._banned_badge = PillBadge("Banned", tokens, tone="err", parent=self._header_wrap)
+        self._paint_blk_badge = PillBadge("No Draw", tokens, tone="warn", parent=self._header_wrap)
 
-        body = QtWidgets.QVBoxLayout()
-        body.setContentsMargins(0, 0, 0, 0)
-        body.setSpacing(6)
+        self._expand_btn = QtWidgets.QPushButton("Details", self._header_wrap)
+        self._expand_btn.setObjectName("GhostBtn")
+        self._expand_btn.setFixedHeight(28)
+        self._expand_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self._expand_btn.clicked.connect(
+            lambda _c=False: self.set_expanded(not self._expanded, emit=True)
+        )
 
-        # Row 1: dot + name + IP + rounded badges
-        top = QtWidgets.QHBoxLayout()
-        top.setSpacing(7)
-        top.addWidget(_StatusDot(tokens.ok if is_online else tokens.muted, self))
+        hdr.addWidget(self._dot)
+        hdr.addWidget(self._dev_icon)
+        hdr.addWidget(self._name_lbl)
+        hdr.addWidget(self._ip_lbl)
+        hdr.addWidget(self._role_badge)
+        hdr.addWidget(self._transport_badge)
+        hdr.addWidget(self._trusted_badge)
+        hdr.addWidget(self._muted_badge)
+        hdr.addWidget(self._banned_badge)
+        hdr.addWidget(self._paint_blk_badge)
+        hdr.addStretch(1)
+        hdr.addWidget(self._expand_btn)
+        root.addWidget(self._header_wrap)
 
-        name = str(client.get("display_name") or client.get("ip") or "Client")
-        ip = str(client.get("ip") or "")
-        name_lbl = QtWidgets.QLabel(name, self)
-        name_lbl.setObjectName("CardTitle")
-        top.addWidget(name_lbl)
+        # Compact metadata summary row + MAC ? tooltip
+        meta_row = QtWidgets.QHBoxLayout()
+        meta_row.setContentsMargins(0, 0, 0, 0)
+        meta_row.setSpacing(6)
+        self._meta_lbl = QtWidgets.QLabel("", self)
+        self._meta_lbl.setObjectName("MutedLabel")
+        self._meta_lbl.setWordWrap(True)
+        self._mac_help_btn = QtWidgets.QPushButton("?", self)
+        self._mac_help_btn.setObjectName("GhostBtn")
+        self._mac_help_btn.setFixedSize(22, 22)
+        self._mac_help_btn.setToolTip(
+            "MAC addresses are only visible on the same Layer-2 LAN subnet; routers, VPNs, or OS privacy settings hide remote MACs."
+        )
+        meta_row.addWidget(self._meta_lbl, 1)
+        meta_row.addWidget(self._mac_help_btn)
+        root.addLayout(meta_row)
 
-        if ip and ip != name:
-            ip_lbl = QtWidgets.QLabel(ip, self)
-            ip_lbl.setObjectName("MonoLabel")
-            top.addWidget(ip_lbl)
+        # Animated inline expandable details & Host action tray
+        self._details_wrap = QtWidgets.QWidget(self)
+        self._details_wrap.setMaximumHeight(16777215 if self._expanded else 0)
+        det_lay = QtWidgets.QVBoxLayout(self._details_wrap)
+        det_lay.setContentsMargins(0, 6, 0, 2)
+        det_lay.setSpacing(8)
 
-        role_lbl = "Admin" if is_admin else role.capitalize()
-        role_tone = "accent" if is_admin else ("info" if role in ("moderator", "viewer") else "ok")
-        top.addWidget(PillBadge(role_lbl, tokens, tone=role_tone, parent=self))
+        sep = QtWidgets.QFrame(self._details_wrap)
+        sep.setFrameShape(QtWidgets.QFrame.Shape.HLine)
+        sep.setStyleSheet(f"background: {tokens.border}; max-height: 1px; border: none;")
+        self._sep = sep
+        det_lay.addWidget(sep)
 
-        transport = str(client.get("transport") or ("WS" if is_online else "Offline")).upper()
-        top.addWidget(
-            PillBadge(
-                transport if is_online else "Offline",
-                tokens,
-                tone="ok" if is_online else "neutral",
-                parent=self,
+        self._detail_info_lbl = QtWidgets.QLabel("", self._details_wrap)
+        self._detail_info_lbl.setObjectName("MutedLabel")
+        self._detail_info_lbl.setWordWrap(True)
+        self._detail_info_lbl.setTextInteractionFlags(
+            QtCore.Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        det_lay.addWidget(self._detail_info_lbl)
+
+        self._actions_wrap = QtWidgets.QWidget(self._details_wrap)
+        act_flow = FlowContainer(h_spacing=6, v_spacing=6, parent=self._actions_wrap)
+
+        self._role_combo = StyledComboBox(self._actions_wrap, min_width=112, max_width=145)
+        self._role_combo.addItems(["presenter", "moderator", "viewer"])
+        self._role_apply_btn = QtWidgets.QPushButton("Set Role", self._actions_wrap)
+        self._role_apply_btn.setObjectName("ChipBtn")
+        self._role_apply_btn.setFixedHeight(30)
+        self._role_apply_btn.clicked.connect(
+            lambda _c=False: self.roleChanged.emit(self.client_ip, self._role_combo.currentText())
+        )
+
+        self._mute_btn = QtWidgets.QPushButton("Mute", self._actions_wrap)
+        self._mute_btn.setObjectName("WarnBtn")
+        self._mute_btn.setFixedHeight(30)
+        self._mute_btn.clicked.connect(lambda _c=False: self.muteRequested.emit(self.client_ip, None))
+
+        self._mute_2m_btn = QtWidgets.QPushButton("Mute 2m", self._actions_wrap)
+        self._mute_2m_btn.setObjectName("ChipBtn")
+        self._mute_2m_btn.setFixedHeight(30)
+        self._mute_2m_btn.clicked.connect(
+            lambda _c=False: self.muteRequested.emit(self.client_ip, 120.0)
+        )
+
+        self._mute_5m_btn = QtWidgets.QPushButton("Mute 5m", self._actions_wrap)
+        self._mute_5m_btn.setObjectName("ChipBtn")
+        self._mute_5m_btn.setFixedHeight(30)
+        self._mute_5m_btn.clicked.connect(
+            lambda _c=False: self.muteRequested.emit(self.client_ip, 300.0)
+        )
+
+        self._kick_btn = QtWidgets.QPushButton("Kick", self._actions_wrap)
+        self._kick_btn.setObjectName("WarnBtn")
+        self._kick_btn.setFixedHeight(30)
+        self._kick_btn.clicked.connect(lambda _c=False: self.kickRequested.emit(self.client_ip))
+
+        self._ban_btn = QtWidgets.QPushButton("Ban", self._actions_wrap)
+        self._ban_btn.setObjectName("DangerBtn")
+        self._ban_btn.setFixedHeight(30)
+        self._ban_btn.clicked.connect(
+            lambda _c=False: self.banRequested.emit(self.client_ip, not bool(self._client.get("banned")))
+        )
+
+        self._clear_paints_btn = QtWidgets.QPushButton("Clear Paints", self._actions_wrap)
+        self._clear_paints_btn.setObjectName("ChipBtn")
+        self._clear_paints_btn.setFixedHeight(30)
+        self._clear_paints_btn.clicked.connect(
+            lambda _c=False: self.clearPaintsRequested.emit(self.client_ip)
+        )
+
+        self._block_draw_btn = QtWidgets.QPushButton("Block Drawing", self._actions_wrap)
+        self._block_draw_btn.setObjectName("ChipBtn")
+        self._block_draw_btn.setFixedHeight(30)
+        self._block_draw_btn.clicked.connect(
+            lambda _c=False: self.paintBlockRequested.emit(
+                self.client_ip, not bool(self._client.get("paint_blocked"))
             )
         )
-        if is_trusted:
-            top.addWidget(PillBadge("Trusted", tokens, tone="ok", parent=self))
-        if is_muted:
-            top.addWidget(PillBadge("Muted", tokens, tone="warn", parent=self))
-        if is_banned:
-            top.addWidget(PillBadge("Banned", tokens, tone="err", parent=self))
-        top.addStretch(1)
-        body.addLayout(top)
 
-        # Row 2: metadata + inline quick actions
-        bot = QtWidgets.QHBoxLayout()
-        bot.setSpacing(8)
-        mac = str(client.get("mac") or "unavailable")
-        vendor = str(client.get("mac_vendor") or "")
-        mac_str = f"{mac} ({vendor})" if vendor and mac.lower() != "unavailable" else mac
-        req_min = int(client.get("requests_per_min") or 0)
-        strokes = int(client.get("stroke_count") or 0)
-        last_act = str(client.get("last_action") or "idle")
-        meta = QtWidgets.QLabel(
-            f"MAC: {mac_str}  ·  {req_min} req/m  ·  {strokes} strokes  ·  Last: {last_act}",
-            self,
-        )
-        meta.setObjectName("MutedLabel")
-        meta.setWordWrap(True)
-        bot.addWidget(meta, 1)
+        self._trust_btn = QtWidgets.QPushButton("Trust MAC", self._actions_wrap)
+        self._trust_btn.setObjectName("ChipBtn")
+        self._trust_btn.setFixedHeight(30)
+        self._trust_btn.clicked.connect(self._emit_trust)
 
-        mute_btn = QtWidgets.QPushButton("Unmute" if is_muted else "Mute", self)
-        mute_btn.setObjectName("ChipBtn")
-        mute_btn.setFixedHeight(28)
-        mute_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        mute_btn.clicked.connect(lambda _c=False: self.quickMute.emit(self._client))
+        self._transfer_btn = QtWidgets.QPushButton("Make Admin", self._actions_wrap)
+        self._transfer_btn.setObjectName("ChipBtn")
+        self._transfer_btn.setFixedHeight(30)
+        self._transfer_btn.clicked.connect(lambda _c=False: self.transferRequested.emit(self.client_ip))
 
-        ban_btn = QtWidgets.QPushButton("Unban" if is_banned else "Ban", self)
-        ban_btn.setObjectName("ChipBtn" if is_banned else "DangerBtn")
-        ban_btn.setFixedHeight(28)
-        ban_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        ban_btn.clicked.connect(lambda _c=False: self.quickBan.emit(self._client))
+        for w in (
+            self._role_combo,
+            self._role_apply_btn,
+            self._mute_btn,
+            self._mute_2m_btn,
+            self._mute_5m_btn,
+            self._kick_btn,
+            self._ban_btn,
+            self._clear_paints_btn,
+            self._block_draw_btn,
+            self._trust_btn,
+            self._transfer_btn,
+        ):
+            act_flow.add_widget(w)
 
-        inspect_btn = QtWidgets.QPushButton("Inspect", self)
-        inspect_btn.setObjectName("GhostBtn")
-        inspect_btn.setFixedHeight(28)
-        inspect_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        inspect_btn.clicked.connect(lambda _c=False: self.selected.emit(self._client))
+        aw_lay = QtWidgets.QVBoxLayout(self._actions_wrap)
+        aw_lay.setContentsMargins(0, 0, 0, 0)
+        aw_lay.addWidget(act_flow)
+        det_lay.addWidget(self._actions_wrap)
+        root.addWidget(self._details_wrap)
 
-        bot.addWidget(mute_btn)
-        bot.addWidget(ban_btn)
-        bot.addWidget(inspect_btn)
-        body.addLayout(bot)
+        self._expand_anim = QtCore.QPropertyAnimation(self._details_wrap, b"maximumHeight", self)
+        self._expand_anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+        self._expand_anim.finished.connect(self._on_expand_anim_finished)
+        self.update_client(client, tokens)
 
-        outer.addLayout(body, 1)
+    def _on_expand_anim_finished(self) -> None:
+        if self._expanded:
+            self._details_wrap.setMaximumHeight(16777215)
+
+    def _emit_trust(self) -> None:
+        mac = str(self._client.get("mac") or "").strip()
+        if not mac or mac.lower() == "unavailable":
+            return
+        lbl = str(self._client.get("display_name") or "")
+        self.trustRequested.emit(mac, lbl, not bool(self._client.get("trusted")))
 
     @property
     def client_ip(self) -> str:
         return str(self._client.get("ip") or "")
 
-    def set_selected(self, flag: bool) -> None:
-        if bool(self.property("selected")) != flag:
-            self.setProperty("selected", flag)
-            self.style().unpolish(self)
-            self.style().polish(self)
-            self.update()
+    @property
+    def is_expanded(self) -> bool:
+        return self._expanded
+
+    def set_expanded(self, expanded: bool, *, emit: bool = False) -> None:
+        want = bool(expanded)
+        if want == self._expanded:
+            return
+        self._expanded = want
+        self.setProperty("selected", want)
+        self.style().unpolish(self)
+        self.style().polish(self)
+        self._expand_btn.setText("Hide" if want else "Details")
+        dur = self._motion.duration(170)
+        target_h = max(84, self._details_wrap.sizeHint().height()) if want else 0
+        self._expand_anim.stop()
+        if dur <= 0:
+            self._details_wrap.setMaximumHeight(16777215 if want else 0)
+        else:
+            start_h = self._details_wrap.height() if not want else 0
+            self._expand_anim.setDuration(dur)
+            self._expand_anim.setStartValue(start_h)
+            self._expand_anim.setEndValue(target_h)
+            self._expand_anim.start()
+        if emit:
+            self.toggledExpand.emit(self.client_ip, want)
+
+    def set_theme(self, tokens: ThemeTokens) -> None:
+        self._tokens = tokens
+        self._last_sig = ()
+        self._sep.setStyleSheet(f"background: {tokens.border}; max-height: 1px; border: none;")
+        self.update_client(self._client, tokens)
+
+    def update_client(self, client: dict[str, Any], tokens: ThemeTokens | None = None) -> None:
+        """Update labels and badges in-place without recreating widgets (zero hover flicker)."""
+        if tokens is not None:
+            self._tokens = tokens
+        self._client = dict(client)
+        tk = self._tokens
+        role = str(client.get("role") or "presenter").lower()
+        is_host = bool(client.get("is_host")) or role == "host"
+        is_admin = bool(client.get("is_admin")) or role == "admin"
+        is_banned = bool(client.get("banned"))
+        is_muted = bool(client.get("muted"))
+        is_online = bool(client.get("online"))
+        is_trusted = bool(client.get("trusted"))
+        is_paint_blk = bool(client.get("paint_blocked"))
+        mac = str(client.get("mac") or "").strip()
+        has_mac = bool(mac and mac.lower() != "unavailable")
+        vendor = _client_vendor(client)
+        rate = _client_rate(client)
+        reqs = int(client.get("requests") or 0)
+        strokes = _client_strokes(client)
+        transport = _client_transport(client)
+        last_seen = format_duration_human(client.get("last_seen_ago_s"))
+        last_act = str(client.get("last_action") or "No actions yet")
+        name = str(client.get("display_name") or client.get("ip") or "Client")
+        ip = str(client.get("ip") or "")
+
+        sig = (
+            name,
+            ip,
+            role,
+            is_host,
+            is_admin,
+            is_banned,
+            is_muted,
+            is_online,
+            is_trusted,
+            is_paint_blk,
+            mac,
+            vendor,
+            rate,
+            reqs,
+            strokes,
+            transport,
+            last_seen,
+            last_act,
+            str(client.get("device") or ""),
+            str(client.get("device_type") or ""),
+            tk.name,
+        )
+        if sig == self._last_sig:
+            return
+        self._last_sig = sig
+
+        self._dot.set_color(tk.ok if is_online else tk.muted)
+        self._dev_icon.setPixmap(
+            get_icon(_device_icon_name(client), color=tk.accent_text).pixmap(18, 18)
+        )
+        self._name_lbl.setText(name)
+        self._ip_lbl.setText(ip if ip and ip != name else "")
+        self._ip_lbl.setVisible(bool(ip and ip != name))
+
+        role_lbl = "Host" if is_host else ("Admin" if is_admin else role.capitalize())
+        role_tone = (
+            "accent" if (is_admin or is_host) else ("info" if role in ("moderator", "viewer") else "ok")
+        )
+        self._role_badge.setText(role_lbl)
+        self._role_badge.apply_tone(role_tone, tk)
+        self._transport_badge.setText(transport)
+        self._transport_badge.apply_tone("ok" if is_online else "neutral", tk)
+        self._trusted_badge.setVisible(is_trusted)
+        self._trusted_badge.apply_tone("info", tk)
+        self._muted_badge.setVisible(is_muted)
+        self._muted_badge.apply_tone("warn", tk)
+        self._banned_badge.setVisible(is_banned)
+        self._banned_badge.apply_tone("err", tk)
+        self._paint_blk_badge.setVisible(is_paint_blk)
+        self._paint_blk_badge.apply_tone("warn", tk)
+
+        mac_part = f"MAC: {mac}" + (f" ({vendor})" if vendor else "") if has_mac else "MAC: N/A"
+        self._mac_help_btn.setVisible(not has_mac)
+        if not has_mac and client.get("mac_unavailable_reason"):
+            self._mac_help_btn.setToolTip(str(client["mac_unavailable_reason"]))
+
+        meta_parts = [mac_part, f"{reqs} reqs"]
+        if rate > 0:
+            meta_parts.append(f"{rate}/min")
+        if strokes > 0:
+            meta_parts.append(f"{strokes} strokes")
+        meta_parts.append(last_seen)
+        self._meta_lbl.setText("  ·  ".join(meta_parts))
+
+        device_str = str(client.get("device") or "Browser")
+        host_str = str(client.get("hostname") or "—")
+        rand_note = " (Randomized)" if client.get("mac_randomized") else ""
+        self._detail_info_lbl.setText(
+            f"Device: {device_str}  ·  Hostname: {host_str}  ·  Last action: {last_act}{rand_note}"
+        )
+
+        self._actions_wrap.setVisible(not is_host)
+        if not is_host:
+            self._role_combo.blockSignals(True)
+            if role in ("presenter", "moderator", "viewer"):
+                self._role_combo.setCurrentText(role)
+            self._role_combo.blockSignals(False)
+            self._mute_btn.setText("Unmute" if is_muted else "Mute")
+            self._mute_2m_btn.setVisible(not is_muted)
+            self._mute_5m_btn.setVisible(not is_muted)
+            self._ban_btn.setText("Unban" if is_banned else "Ban")
+            self._clear_paints_btn.setVisible(strokes > 0)
+            self._clear_paints_btn.setText(f"Clear Paints ({strokes})")
+            self._block_draw_btn.setText("Allow Drawing" if is_paint_blk else "Block Drawing")
+            self._trust_btn.setEnabled(has_mac)
+            self._trust_btn.setText("Untrust MAC" if is_trusted else "Trust MAC")
+            self._transfer_btn.setVisible(not is_admin and not is_banned and role != "viewer")
+            self._transfer_btn.setEnabled(is_online)
 
     def mouseReleaseEvent(self, event: QtGui.QMouseEvent) -> None:
         if event.button() == QtCore.Qt.MouseButton.LeftButton:
-            self.selected.emit(self._client)
+            pos = event.position().toPoint()
+            if self._header_wrap.geometry().contains(pos):
+                child = self.childAt(pos)
+                if not isinstance(child, QtWidgets.QPushButton):
+                    self.set_expanded(not self._expanded, emit=True)
         super().mouseReleaseEvent(event)
 
 
 class ClientsTrustPage(QtWidgets.QWidget):
-    """Manage LAN clients, roles, mutes/bans, paint wipes, admin transfers & trusted MACs."""
+    """Manage LAN clients with inline expandable cards, sorting, filtering & Trusted MACs."""
 
     def __init__(
         self,
@@ -238,11 +555,14 @@ class ClientsTrustPage(QtWidgets.QWidget):
         self._runner = task_runner
         self._notify = notify
         self._on_mutated = on_state_mutated
-        self._selected_client: dict[str, Any] | None = None
         self._all_muted = False
         self._active_filters: set[str] = {"all"}
         self._filter_buttons: dict[str, QtWidgets.QPushButton] = {}
+        self._sort_by = "last_active"
+        self._expanded_ips: set[str] = set()
+        self._cards_by_ip: dict[str, ClientCardWidget] = {}
         self.client_cards: list[ClientCardWidget] = []
+        self._last_trusted_sig: str = ""
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -258,72 +578,80 @@ class ClientsTrustPage(QtWidgets.QWidget):
         reset_admin_btn = QtWidgets.QPushButton("Reset Admin")
         reset_admin_btn.setObjectName("DangerBtn")
         reset_admin_btn.setMinimumHeight(34)
-        reset_admin_btn.setToolTip(
-            "Release the current Admin claim so the next Admin QR scan can claim Admin rights."
-        )
         reset_admin_btn.clicked.connect(self._reset_admin_claim)
+
         self.mute_all_btn = QtWidgets.QPushButton("Mute All")
         self.mute_all_btn.setObjectName("WarnBtn")
         self.mute_all_btn.setMinimumHeight(34)
         self.mute_all_btn.clicked.connect(lambda: self._mute_all(not self._all_muted))
+
         hdr.addWidget(reset_admin_btn)
         hdr.addWidget(self.mute_all_btn)
         root.addLayout(hdr)
 
-        # Search row with Regular / Fuzzy toggle
-        f_row = QtWidgets.QHBoxLayout()
-        f_row.setSpacing(8)
-        self.search_edit = QtWidgets.QLineEdit()
-        self.search_edit.setPlaceholderText(
-            "Search client name, IP, hostname, MAC, vendor, or last action…"
-        )
-        self.search_edit.setClearButtonEnabled(True)
-        cap_field(self.search_edit, 500)
-        self.search_mode_seg = SegmentedControl(
-            SEARCH_MODE_TOGGLE,
-            self._motion,
-            self._tokens,
-            self,
-            compact=True,
-        )
-        self.search_mode_seg.setToolTip("Switch between exact substring and fuzzy search")
-        self.search_mode_seg.selectionChanged.connect(self._on_search_mode_changed)
-        f_row.addWidget(self.search_edit, 1)
-        f_row.addWidget(self.search_mode_seg)
-        f_row.addStretch(1)
-        root.addLayout(f_row)
+        # Pending Admin Transfer banner
+        self._transfer_bar = CardFrame("", parent=self)
+        self._transfer_bar.setVisible(False)
+        tb_row = QtWidgets.QHBoxLayout()
+        self._transfer_lbl = QtWidgets.QLabel("", self._transfer_bar)
+        self._transfer_cancel_btn = QtWidgets.QPushButton("Cancel Transfer", self._transfer_bar)
+        self._transfer_cancel_btn.setObjectName("DangerBtn")
+        self._transfer_cancel_btn.clicked.connect(self._cancel_transfer)
+        tb_row.addWidget(self._transfer_lbl, 1)
+        tb_row.addWidget(self._transfer_cancel_btn)
+        self._transfer_bar.body_layout.addLayout(tb_row)
+        root.addWidget(self._transfer_bar)
 
-        # Multi-select filter tag chips (matching Web Admin)
-        self.filter_bar_widget = FlowContainer(self, h_spacing=6, v_spacing=6)
+        # Toolbar: Search + Regular/Fuzzy + Sort
+        toolbar = QtWidgets.QHBoxLayout()
+        toolbar.setSpacing(8)
+        self.search_edit = QtWidgets.QLineEdit(self)
+        self.search_edit.setPlaceholderText("Search name, IP, hostname, MAC, vendor, or role…")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.setMinimumWidth(180)
+        self.search_edit.setMaximumWidth(420)
+        toolbar.addWidget(self.search_edit, 1)
+
+        self.search_mode_seg = SegmentedControl(
+            SEARCH_MODE_TOGGLE, self._motion, self._tokens, parent=self
+        )
+        self.search_mode_seg.set_current("regular", emit=False)
+        self.search_mode_seg.selectionChanged.connect(self._on_search_mode_changed)
+        toolbar.addWidget(self.search_mode_seg)
+
+        self.sort_combo = StyledComboBox(self, min_width=152, max_width=210)
+        for key, label in SORT_CHOICES:
+            self.sort_combo.addItem(label, key)
+        self.sort_combo.currentIndexChanged.connect(self._on_sort_changed)
+        toolbar.addWidget(self.sort_combo)
+        toolbar.addStretch(1)
+        root.addLayout(toolbar)
+
+        # Multi-select Filter Tag Chips
+        chips_host = FlowContainer(h_spacing=6, v_spacing=6, parent=self)
         for key, label in CLIENT_FILTER_TAGS:
-            chip = QtWidgets.QPushButton(label, self.filter_bar_widget)
+            chip = QtWidgets.QPushButton(label, chips_host)
             chip.setObjectName("FilterChip")
             chip.setCheckable(True)
             chip.setChecked(key == "all")
             chip.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-            chip.clicked.connect(lambda _c=False, k=key: self.toggle_filter_tag(k))
-            self.filter_bar_widget.add_widget(chip)
+            chip.clicked.connect(lambda _c=False, k=key: self._toggle_filter_tag(k))
             self._filter_buttons[key] = chip
-        root.addWidget(self.filter_bar_widget)
+            chips_host.add_widget(chip)
+        root.addWidget(chips_host)
 
-        # Card List / Empty State + slide-out inspector drawer
-        mid = QtWidgets.QHBoxLayout()
-        mid.setSpacing(12)
-
+        # Model + Proxy (kept for clean filtering & test compatibility)
         self.model = ClientsTableModel(self)
         self.proxy = ClientsFilterProxyModel(self)
         self.proxy.setSourceModel(self.model)
-        self.search_edit.textChanged.connect(self.proxy.set_search)
-        self.proxy.modelReset.connect(self._rebuild_client_cards)
-        self.proxy.rowsInserted.connect(self._rebuild_client_cards)
-        self.proxy.rowsRemoved.connect(self._rebuild_client_cards)
-        self.proxy.layoutChanged.connect(self._rebuild_client_cards)
+        self.search_edit.textChanged.connect(self._on_search_changed)
 
+        # Main Cards Stack (scroll area + empty state)
         self.clients_stack = QtWidgets.QStackedWidget(self)
         self.clients_empty = EmptyStateWidget(
             "clients",
-            "No Clients Connected Yet",
-            "Scan the QR code on the Home screen from a phone or tablet on the same Wi-Fi to see live clients here.",
+            "No devices connected yet",
+            "Scan the QR code on Home with your phone or tablet to connect.",
             self._tokens,
             action_label="Copy Remote URL",
             on_action=self._copy_remote_url,
@@ -334,179 +662,149 @@ class ClientsTrustPage(QtWidgets.QWidget):
         self.cards_scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
         self._cards_body = QtWidgets.QWidget(self.cards_scroll)
         self._cards_lay = QtWidgets.QVBoxLayout(self._cards_body)
-        self._cards_lay.setContentsMargins(0, 2, 4, 8)
+        self._cards_lay.setContentsMargins(0, 2, 4, 4)
         self._cards_lay.setSpacing(8)
-        self._cards_lay.addStretch(1)
+        self._cards_stretch = QtWidgets.QSpacerItem(
+            0, 0, QtWidgets.QSizePolicy.Policy.Minimum, QtWidgets.QSizePolicy.Policy.Expanding
+        )
+        self._cards_lay.addItem(self._cards_stretch)
+        self._no_match_lbl = QtWidgets.QLabel(
+            "No clients match the current search query or filter tags.", self._cards_body
+        )
+        self._no_match_lbl.setObjectName("MutedLabel")
+        self._no_match_lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self._no_match_lbl.setContentsMargins(0, 24, 0, 24)
+        self._no_match_lbl.setVisible(False)
+        self._cards_lay.insertWidget(0, self._no_match_lbl)
         self.cards_scroll.setWidget(self._cards_body)
 
         self.clients_stack.addWidget(self.clients_empty)
         self.clients_stack.addWidget(self.cards_scroll)
-        mid.addWidget(self.clients_stack, 1)
+        root.addWidget(self.clients_stack, 1)
 
-        self.drawer = CollapsibleDrawer(self._motion, expanded_width=310, parent=self)
-        self._build_inspector_drawer()
-        mid.addWidget(self.drawer)
-        root.addLayout(mid, 1)
-
-        root.addWidget(self._build_trusted_macs_card())
-
-    def _build_inspector_drawer(self) -> None:
-        lay = QtWidgets.QVBoxLayout(self.drawer)
-        lay.setContentsMargins(14, 12, 14, 12)
-        lay.setSpacing(8)
-
-        top = QtWidgets.QHBoxLayout()
-        self.insp_title = QtWidgets.QLabel("Client Inspector", self.drawer)
-        self.insp_title.setObjectName("CardTitle")
-        close_btn = QtWidgets.QPushButton("", self.drawer)
-        close_btn.setObjectName("ToastCloseBtn")
-        close_btn.setIcon(get_icon("close", color=self._tokens.muted))
-        close_btn.setFixedSize(26, 26)
-        close_btn.clicked.connect(lambda: self.drawer.set_open(False))
-        top.addWidget(self.insp_title, 1)
-        top.addWidget(close_btn)
-        lay.addLayout(top)
-
-        self.insp_meta = QtWidgets.QLabel("", self.drawer)
-        self.insp_meta.setObjectName("MutedLabel")
-        self.insp_meta.setWordWrap(True)
-        lay.addWidget(self.insp_meta)
-
-        role_row = QtWidgets.QHBoxLayout()
-        self.role_combo = StyledComboBox(self.drawer, min_width=120, max_width=175)
-        self.role_combo.addItems(["presenter", "moderator", "viewer"])
-        set_role_btn = QtWidgets.QPushButton("Set Role", self.drawer)
-        set_role_btn.setObjectName("ChipBtn")
-        set_role_btn.clicked.connect(self._apply_role)
-        role_row.addWidget(self.role_combo, 1)
-        role_row.addWidget(set_role_btn)
-        lay.addLayout(role_row)
-
-        mute_row = QtWidgets.QHBoxLayout()
-        self.mute_btn = QtWidgets.QPushButton("Mute", self.drawer)
-        self.mute_btn.setObjectName("ChipBtn")
-        self.mute_btn.clicked.connect(lambda: self._toggle_mute(None))
-        mute_5m = QtWidgets.QPushButton("Mute 5m", self.drawer)
-        mute_5m.setObjectName("ChipBtn")
-        mute_5m.clicked.connect(lambda: self._toggle_mute(300.0))
-        mute_row.addWidget(self.mute_btn, 1)
-        mute_row.addWidget(mute_5m, 1)
-        lay.addLayout(mute_row)
-
-        ban_row = QtWidgets.QHBoxLayout()
-        self.ban_btn = QtWidgets.QPushButton("Ban Client", self.drawer)
-        self.ban_btn.setObjectName("DangerBtn")
-        self.ban_btn.clicked.connect(self._toggle_ban)
-        clear_ink = QtWidgets.QPushButton("Clear Paints", self.drawer)
-        clear_ink.setObjectName("WarnBtn")
-        clear_ink.clicked.connect(self._clear_client_paints)
-        ban_row.addWidget(self.ban_btn, 1)
-        ban_row.addWidget(clear_ink, 1)
-        lay.addLayout(ban_row)
-
-        self.trust_client_btn = QtWidgets.QPushButton("Trust Client MAC", self.drawer)
-        self.trust_client_btn.setObjectName("ChipBtn")
-        self.trust_client_btn.setIcon(get_icon("shield", color=self._tokens.ok))
-        self.trust_client_btn.clicked.connect(self._trust_selected_mac)
-        lay.addWidget(self.trust_client_btn)
-
-        self.transfer_pass = QtWidgets.QLineEdit(self.drawer)
-        self.transfer_pass.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
-        self.transfer_pass.setPlaceholderText("Optional transfer password")
-        self.transfer_btn = QtWidgets.QPushButton("Transfer Admin Role", self.drawer)
-        self.transfer_btn.setObjectName("PrimaryBtn")
-        self.transfer_btn.clicked.connect(self._transfer_admin)
-        lay.addWidget(self.transfer_pass)
-        lay.addWidget(self.transfer_btn)
-        lay.addStretch(1)
-
-    def _build_trusted_macs_card(self) -> QtWidgets.QWidget:
-        card = CardFrame(
-            "Persistent Trusted MACs",
-            "Quick-add a connected device's MAC or enter a MAC manually (LAN segment visibility only).",
-        )
-        add_row = QtWidgets.QHBoxLayout()
-        add_row.setSpacing(8)
-        self.connected_mac_combo = StyledComboBox(min_width=175, max_width=240)
+        # Trusted MACs collapsible card at bottom
+        trusted_card = CardFrame("Trusted MACs (Bypass Join Policy on Reconnect)", parent=self)
+        t_row = QtWidgets.QHBoxLayout()
+        t_row.setSpacing(8)
+        self.connected_mac_combo = StyledComboBox(trusted_card, min_width=170, max_width=270)
+        self.connected_mac_combo.addItem("Pick connected device…", "")
         self.connected_mac_combo.currentIndexChanged.connect(self._on_pick_connected_mac)
 
-        self.manual_mac_edit = QtWidgets.QLineEdit()
-        self.manual_mac_edit.setPlaceholderText("AA:BB:CC:DD:EE:FF")
-        cap_field(self.manual_mac_edit, 200)
-        self.mac_label_edit = QtWidgets.QLineEdit()
-        self.mac_label_edit.setPlaceholderText("Optional device label")
-        cap_field(self.mac_label_edit, 220)
-        add_btn = QtWidgets.QPushButton("Trust MAC")
-        add_btn.setObjectName("PrimaryBtn")
-        add_btn.clicked.connect(self._trust_manual_mac)
-        for w in (self.connected_mac_combo, self.manual_mac_edit, self.mac_label_edit, add_btn):
-            add_row.addWidget(w)
-        add_row.addStretch(1)
-        card.body_layout.addLayout(add_row)
+        self.manual_mac_edit = QtWidgets.QLineEdit(trusted_card)
+        cap_field(self.manual_mac_edit, 185)
+        self.manual_mac_edit.setPlaceholderText("aa:bb:cc:dd:ee:ff")
+        self.mac_label_edit = QtWidgets.QLineEdit(trusted_card)
+        cap_field(self.mac_label_edit, 160)
+        self.mac_label_edit.setPlaceholderText("Label (optional)")
+        add_trust_btn = QtWidgets.QPushButton("Trust MAC", trusted_card)
+        add_trust_btn.setObjectName("PrimaryBtn")
+        add_trust_btn.clicked.connect(self._trust_manual_mac)
+        rm_trust_btn = QtWidgets.QPushButton("Untrust Selected", trusted_card)
+        rm_trust_btn.setObjectName("DangerBtn")
+        rm_trust_btn.clicked.connect(self._untrust_selected)
 
-        self.trusted_stack = QtWidgets.QStackedWidget(card)
-        self.trusted_stack.setMaximumHeight(92)
-        self.trusted_empty = QtWidgets.QLabel(
-            "No trusted MAC addresses saved yet. Returning trusted devices automatically bypass 'muted' join policy.",
+        t_row.addWidget(self.connected_mac_combo)
+        t_row.addWidget(self.manual_mac_edit)
+        t_row.addWidget(self.mac_label_edit)
+        t_row.addWidget(add_trust_btn)
+        t_row.addWidget(rm_trust_btn)
+        t_row.addStretch(1)
+        trusted_card.body_layout.addLayout(t_row)
+
+        self.trusted_stack = QtWidgets.QStackedWidget(trusted_card)
+        t_empty = QtWidgets.QLabel(
+            "No trusted MACs saved yet. Pick a connected device or enter a MAC address above.",
             self.trusted_stack,
         )
-        self.trusted_empty.setObjectName("MutedLabel")
-        self.trusted_empty.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        t_empty.setObjectName("MutedLabel")
+        self.trusted_list = QtWidgets.QListWidget(self.trusted_stack)
+        self.trusted_list.setMaximumHeight(88)
+        self.trusted_stack.addWidget(t_empty)
+        self.trusted_stack.addWidget(self.trusted_list)
+        trusted_card.body_layout.addWidget(self.trusted_stack)
+        root.addWidget(trusted_card)
 
-        list_wrap = QtWidgets.QWidget(self.trusted_stack)
-        list_row = QtWidgets.QHBoxLayout(list_wrap)
-        list_row.setContentsMargins(0, 0, 0, 0)
-        self.trusted_list = QtWidgets.QListWidget(list_wrap)
-        untrust_btn = QtWidgets.QPushButton("Remove Selected", list_wrap)
-        untrust_btn.setObjectName("DangerBtn")
-        untrust_btn.clicked.connect(self._untrust_selected)
-        list_row.addWidget(self.trusted_list, 1)
-        list_row.addWidget(untrust_btn, 0, QtCore.Qt.AlignmentFlag.AlignTop)
+    def _on_search_changed(self, text: str) -> None:
+        self.proxy.set_search(text)
+        self._sync_client_cards()
 
-        self.trusted_stack.addWidget(self.trusted_empty)
-        self.trusted_stack.addWidget(list_wrap)
-        card.body_layout.addWidget(self.trusted_stack)
-        return card
+    def _on_search_mode_changed(self, mode: str) -> None:
+        self.proxy.set_fuzzy(normalize_search_mode(mode) == "fuzzy")
+        self._sync_client_cards()
+
+    def _on_sort_changed(self, _idx: int) -> None:
+        self._sort_by = str(self.sort_combo.currentData() or "last_active")
+        self._sync_client_cards()
 
     def set_default_search_mode(self, mode: str) -> None:
         norm = normalize_search_mode(mode)
         self.search_mode_seg.set_current(norm, emit=False)
         self.proxy.set_fuzzy(norm == "fuzzy")
-
-    def _on_search_mode_changed(self, mode: str) -> None:
-        self.proxy.set_fuzzy(normalize_search_mode(mode) == "fuzzy")
+        self._sync_client_cards()
 
     def toggle_filter_tag(self, key: str) -> None:
-        norm = key.strip().lower()
-        if norm == "all":
+        self._toggle_filter_tag(key)
+
+    def _toggle_filter_tag(self, key: str) -> None:
+        if key == "all":
             self._active_filters = {"all"}
         else:
             self._active_filters.discard("all")
-            if norm in self._active_filters:
-                self._active_filters.discard(norm)
+            if key in self._active_filters:
+                self._active_filters.discard(key)
             else:
-                opposite = _EXCLUSIVE_PAIRS.get(norm)
-                if opposite:
-                    self._active_filters.discard(opposite)
-                self._active_filters.add(norm)
+                opp = _EXCLUSIVE_PAIRS.get(key)
+                if opp:
+                    self._active_filters.discard(opp)
+                self._active_filters.add(key)
             if not self._active_filters:
                 self._active_filters = {"all"}
-        for k, btn in self._filter_buttons.items():
-            btn.setChecked(k in self._active_filters)
+        for tag, btn in self._filter_buttons.items():
+            btn.setChecked(tag in self._active_filters)
         self.proxy.set_status_filters(self._active_filters)
+        self._sync_client_cards()
 
     def set_theme(self, tokens: ThemeTokens) -> None:
         self._tokens = tokens
         self.search_mode_seg.set_theme(tokens)
         self.clients_empty.set_theme(tokens)
-        self.trust_client_btn.setIcon(get_icon("shield", color=tokens.ok))
-        self._rebuild_client_cards()
+        for card in self._cards_by_ip.values():
+            card.set_theme(tokens)
 
     def _copy_remote_url(self) -> None:
         url = self._get_backend().remote_url
         if url:
             QtWidgets.QApplication.clipboard().setText(url)
             self._notify("Copied Remote URL to clipboard.", "ok")
+
+    def _sort_clients(self, clients: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if self._sort_by == "requests":
+            return sorted(
+                clients,
+                key=lambda c: (-int(c.get("requests") or 0), not bool(c.get("online"))),
+            )
+        if self._sort_by == "rate":
+            return sorted(
+                clients,
+                key=lambda c: (-_client_rate(c), not bool(c.get("online"))),
+            )
+        if self._sort_by == "name":
+            return sorted(
+                clients,
+                key=lambda c: str(c.get("display_name") or c.get("ip") or "").lower(),
+            )
+        if self._sort_by == "role":
+            return sorted(
+                clients,
+                key=lambda c: (
+                    _ROLE_ORDER.get(str(c.get("role") or "presenter").lower(), 5),
+                    not bool(c.get("online")),
+                ),
+            )
+        return sorted(
+            clients,
+            key=lambda c: (not bool(c.get("online")), float(c.get("last_seen_ago_s") or 0.0)),
+        )
 
     def refresh(self, snapshot: dict[str, Any]) -> None:
         self._all_muted = bool(snapshot.get("clients_muted"))
@@ -515,11 +813,20 @@ class ClientsTrustPage(QtWidgets.QWidget):
         self.mute_all_btn.style().unpolish(self.mute_all_btn)
         self.mute_all_btn.style().polish(self.mute_all_btn)
 
-        clients = [c for c in (snapshot.get("clients") or []) if isinstance(c, dict)]
-        prev_ip = str(self._selected_client.get("ip") or "") if self._selected_client else ""
-        self.model.set_clients(clients)
-        self._rebuild_client_cards()
+        pend = snapshot.get("pending_transfer")
+        if isinstance(pend, dict) and pend.get("target_ip"):
+            self._transfer_lbl.setText(
+                f"Pending Admin transfer to {pend['target_ip']} ({pend.get('expires_in_s', 0)}s remaining)…"
+            )
+            self._transfer_bar.setVisible(True)
+        else:
+            self._transfer_bar.setVisible(False)
 
+        clients = [c for c in (snapshot.get("clients") or []) if isinstance(c, dict)]
+        self.model.set_clients(clients)
+        self._sync_client_cards()
+
+        # Connected device picker (only update if options changed)
         prev_pick = self.connected_mac_combo.currentData()
         self.connected_mac_combo.blockSignals(True)
         self.connected_mac_combo.clear()
@@ -528,7 +835,7 @@ class ClientsTrustPage(QtWidgets.QWidget):
             mac = str(c.get("mac") or "").strip()
             if mac and mac.lower() != "unavailable":
                 name = str(c.get("display_name") or c.get("ip") or "")
-                vendor = str(c.get("mac_vendor") or "")
+                vendor = _client_vendor(c)
                 lbl = f"{name} · {mac}" + (f" ({vendor})" if vendor else "")
                 self.connected_mac_combo.addItem(lbl, mac)
         if prev_pick:
@@ -538,109 +845,102 @@ class ClientsTrustPage(QtWidgets.QWidget):
         self.connected_mac_combo.blockSignals(False)
 
         trusted = snapshot.get("trusted_devices") or snapshot.get("trusted_macs") or []
-        self.trusted_list.clear()
-        for item in trusted:
-            if isinstance(item, dict):
-                mac = str(item.get("mac") or "")
-                lbl = str(item.get("label") or "")
-                txt = f"{mac} — {lbl}" if lbl else mac
-            else:
-                mac = str(item)
-                txt = mac
-            lw_item = QtWidgets.QListWidgetItem(txt)
-            lw_item.setData(QtCore.Qt.ItemDataRole.UserRole, mac)
-            self.trusted_list.addItem(lw_item)
-        self.trusted_stack.setCurrentIndex(1 if trusted else 0)
+        t_sig = repr(trusted)
+        if t_sig != self._last_trusted_sig:
+            self._last_trusted_sig = t_sig
+            self.trusted_list.clear()
+            for item in trusted:
+                if isinstance(item, dict):
+                    mac = str(item.get("mac") or "")
+                    lbl = str(item.get("label") or "")
+                    txt = f"{mac} — {lbl}" if lbl else mac
+                else:
+                    mac = str(item)
+                    txt = mac
+                lw_item = QtWidgets.QListWidgetItem(txt)
+                lw_item.setData(QtCore.Qt.ItemDataRole.UserRole, mac)
+                self.trusted_list.addItem(lw_item)
+            self.trusted_stack.setCurrentIndex(1 if trusted else 0)
 
-        if prev_ip:
-            match = next((c for c in clients if str(c.get("ip") or "") == prev_ip), None)
-            if match is not None:
-                self._populate_inspector(match)
-
-    def _rebuild_client_cards(self) -> None:
-        while self._cards_lay.count():
-            item = self._cards_lay.takeAt(0)
-            w = item.widget() if item is not None else None
-            if w is not None:
-                w.hide()
-                w.setParent(None)
-                w.deleteLater()
-        self.client_cards.clear()
-
+    def _sync_client_cards(self) -> None:
+        """Update existing ClientCardWidgets in-place by IP to eliminate hover/focus glitches."""
         total_clients = self.model.rowCount()
         if total_clients <= 0:
-            self._cards_lay.addStretch(1)
+            for card in self._cards_by_ip.values():
+                card.setVisible(False)
+            self.client_cards.clear()
+            self._no_match_lbl.setVisible(False)
             self.clients_stack.setCurrentWidget(self.clients_empty)
             return
 
-        selected_ip = str(self._selected_client.get("ip") or "") if self._selected_client else ""
-        visible_count = self.proxy.rowCount()
-        if visible_count <= 0:
-            no_match = QtWidgets.QLabel(
-                "No clients match the current search query or filter tags.", self._cards_body
-            )
-            no_match.setObjectName("MutedLabel")
-            no_match.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-            no_match.setContentsMargins(0, 28, 0, 28)
-            self._cards_lay.addWidget(no_match)
-        else:
-            for row in range(visible_count):
-                src = self.proxy.mapToSource(self.proxy.index(row, 0))
-                client = self.model.client_at(src.row())
-                if client is None:
-                    continue
-                ip = str(client.get("ip") or "")
+        visible_clients: list[dict[str, Any]] = []
+        for row in range(self.proxy.rowCount()):
+            src = self.proxy.mapToSource(self.proxy.index(row, 0))
+            client = self.model.client_at(src.row())
+            if client is not None:
+                visible_clients.append(client)
+
+        ordered = self._sort_clients(visible_clients)
+        visible_ips = {str(c.get("ip") or "") for c in ordered}
+
+        # Remove cards whose IP disappeared from the full model
+        all_ips = {
+            str((self.model.client_at(r) or {}).get("ip") or "") for r in range(self.model.rowCount())
+        }
+        for stale_ip in [ip for ip in self._cards_by_ip if ip not in all_ips]:
+            stale_card = self._cards_by_ip.pop(stale_ip)
+            self._cards_lay.removeWidget(stale_card)
+            stale_card.hide()
+            stale_card.deleteLater()
+            self._expanded_ips.discard(stale_ip)
+
+        # Hide filtered-out cards without destroying them
+        for ip, card in self._cards_by_ip.items():
+            if ip not in visible_ips:
+                card.setVisible(False)
+
+        self._no_match_lbl.setVisible(len(ordered) == 0)
+        new_cards_list: list[ClientCardWidget] = []
+        for pos, client in enumerate(ordered):
+            ip = str(client.get("ip") or "")
+            existing = self._cards_by_ip.get(ip)
+            if existing is None:
                 card = ClientCardWidget(
                     client,
                     self._tokens,
-                    is_selected=bool(selected_ip and ip == selected_ip),
+                    self._motion,
+                    expanded=(ip in self._expanded_ips),
                     parent=self._cards_body,
                 )
-                card.selected.connect(self._on_card_selected)
-                card.quickMute.connect(self._on_quick_mute)
-                card.quickBan.connect(self._on_quick_ban)
-                self.client_cards.append(card)
-                self._cards_lay.addWidget(card)
-        self._cards_lay.addStretch(1)
+                card.toggledExpand.connect(self._on_card_expand_toggled)
+                card.roleChanged.connect(self._apply_role)
+                card.muteRequested.connect(self._toggle_mute)
+                card.kickRequested.connect(self._kick_client)
+                card.banRequested.connect(self._toggle_ban)
+                card.clearPaintsRequested.connect(self._clear_client_paints)
+                card.paintBlockRequested.connect(self._toggle_paint_block)
+                card.trustRequested.connect(self._set_mac_trust)
+                card.transferRequested.connect(self._transfer_admin)
+                self._cards_by_ip[ip] = card
+                self._cards_lay.insertWidget(pos + 1, card)
+            else:
+                card = existing
+                card.update_client(client, self._tokens)
+                cur_idx = self._cards_lay.indexOf(card)
+                if cur_idx != pos + 1:
+                    self._cards_lay.removeWidget(card)
+                    self._cards_lay.insertWidget(pos + 1, card)
+            card.setVisible(True)
+            new_cards_list.append(card)
+
+        self.client_cards = new_cards_list
         self.clients_stack.setCurrentWidget(self.cards_scroll)
 
-    def _on_card_selected(self, client: dict[str, Any]) -> None:
-        self._populate_inspector(client)
-        sel_ip = str(client.get("ip") or "")
-        for card in self.client_cards:
-            card.set_selected(card.client_ip == sel_ip)
-        self.drawer.set_open(True)
-
-    def _on_quick_mute(self, client: dict[str, Any]) -> None:
-        self._selected_client = client
-        self._toggle_mute(None)
-
-    def _on_quick_ban(self, client: dict[str, Any]) -> None:
-        self._selected_client = client
-        self._toggle_ban()
-
-    def _populate_inspector(self, c: dict[str, Any]) -> None:
-        self._selected_client = c
-        name = str(c.get("display_name") or c.get("ip") or "Client")
-        ip = str(c.get("ip") or "")
-        mac = str(c.get("mac") or "unavailable")
-        vendor = str(c.get("mac_vendor") or "Unknown vendor")
-        rand_note = " (Randomized MAC)" if c.get("mac_randomized") else ""
-        self.insp_title.setText(name)
-        self.insp_meta.setText(
-            f"IP: {ip}\nMAC: {mac}{rand_note}\nVendor: {vendor}\n"
-            f"Requests/min: {c.get('requests_per_min', 0)} · Strokes: {c.get('stroke_count', 0)}"
-        )
-        role = str(c.get("role") or "presenter").lower()
-        if role in ("presenter", "moderator", "viewer"):
-            self.role_combo.setCurrentText(role)
-        self.mute_btn.setText("Unmute" if c.get("muted") else "Mute")
-        self.ban_btn.setText("Unban Client" if c.get("banned") else "Ban Client")
-        can_trust = bool(mac and mac.lower() != "unavailable")
-        self.trust_client_btn.setEnabled(can_trust)
-        self.trust_client_btn.setText("Untrust MAC" if c.get("trusted") else "Trust Client MAC")
-        is_host = bool(c.get("is_host"))
-        self.transfer_btn.setEnabled(not is_host and not bool(c.get("is_admin")))
+    def _on_card_expand_toggled(self, ip: str, expanded: bool) -> None:
+        if expanded:
+            self._expanded_ips.add(ip)
+        else:
+            self._expanded_ips.discard(ip)
 
     def _on_pick_connected_mac(self, index: int) -> None:
         mac = str(self.connected_mac_combo.itemData(index) or "")
@@ -648,114 +948,113 @@ class ClientsTrustPage(QtWidgets.QWidget):
             self.manual_mac_edit.setText(mac)
 
     def _mute_all(self, muted: bool) -> None:
-        def _done(_r: Any) -> None:
-            self._on_mutated()
-            self._notify("Muted all clients." if muted else "Unmuted all clients.", "info")
-
         self._runner.submit(
             lambda: self._get_backend().mute_all(muted),
-            on_done=_done,
+            on_done=lambda _r: (
+                self._on_mutated(),
+                self._notify("Muted all clients." if muted else "Unmuted all clients.", "info"),
+            ),
             on_error=lambda e: self._notify(e, "err"),
         )
 
-    def _apply_role(self) -> None:
-        if not self._selected_client:
-            return
-        ip = str(self._selected_client.get("ip") or "")
-        role = self.role_combo.currentText()
-
-        def _done(_r: Any) -> None:
-            self._on_mutated()
-            self._notify(f"Set {ip} role to {role}.", "ok")
-
+    def _apply_role(self, ip: str, role: str) -> None:
         self._runner.submit(
             lambda: self._get_backend().set_client_role(ip, role),
-            on_done=_done,
+            on_done=lambda _r: (self._on_mutated(), self._notify(f"Set {ip} role to {role}.", "ok")),
             on_error=lambda e: self._notify(e, "err"),
         )
 
-    def _toggle_mute(self, duration_s: float | None) -> None:
-        if not self._selected_client:
-            return
-        ip = str(self._selected_client.get("ip") or "")
-        want = True if duration_s is not None else (not bool(self._selected_client.get("muted")))
-
-        def _done(_r: Any) -> None:
-            self._on_mutated()
-            self._notify(f"{'Muted' if want else 'Unmuted'} {ip}.", "info")
-
+    def _toggle_mute(self, ip: str, duration_s: Any) -> None:
+        card = self._cards_by_ip.get(ip)
+        cur_muted = bool(card._client.get("muted")) if card is not None else False
+        want = True if duration_s is not None else (not cur_muted)
         self._runner.submit(
             lambda: self._get_backend().mute_client(ip, want, duration_s=duration_s),
-            on_done=_done,
+            on_done=lambda _r: (
+                self._on_mutated(),
+                self._notify(f"{'Muted' if want else 'Unmuted'} {ip}.", "info"),
+            ),
             on_error=lambda e: self._notify(e, "err"),
         )
 
-    def _toggle_ban(self) -> None:
-        if not self._selected_client:
+    def _kick_client(self, ip: str) -> None:
+        if not confirm_danger(
+            self,
+            "Kick Client?",
+            f"Disconnect {ip} and revoke its session cookie?",
+            confirm_label="Kick",
+        ):
             return
-        ip = str(self._selected_client.get("ip") or "")
-        want = not bool(self._selected_client.get("banned"))
+        self._runner.submit(
+            lambda: self._get_backend().kick_client(ip),
+            on_done=lambda _r: (self._on_mutated(), self._notify(f"Kicked {ip}.", "warn")),
+            on_error=lambda e: self._notify(e, "err"),
+        )
+
+    def _toggle_ban(self, ip: str, want: bool) -> None:
         if want and not confirm_danger(
             self, "Ban Client?", f"Immediately block {ip} from this session?", confirm_label="Ban"
         ):
             return
-
-        def _done(_r: Any) -> None:
-            self._on_mutated()
-            self._notify(f"{'Banned' if want else 'Unbanned'} {ip}.", "warn")
-
         self._runner.submit(
             lambda: self._get_backend().ban_client(ip, want),
-            on_done=_done,
+            on_done=lambda _r: (
+                self._on_mutated(),
+                self._notify(f"{'Banned' if want else 'Unbanned'} {ip}.", "warn"),
+            ),
             on_error=lambda e: self._notify(e, "err"),
         )
 
-    def _clear_client_paints(self) -> None:
-        if not self._selected_client:
-            return
-        ip = str(self._selected_client.get("ip") or "")
-
-        def _done(n: Any) -> None:
-            self._on_mutated()
-            self._notify(f"Removed {n} stroke(s) from {ip}.", "ok")
-
+    def _clear_client_paints(self, ip: str) -> None:
         self._runner.submit(
             lambda: self._get_backend().clear_client_paints(ip),
-            on_done=_done,
+            on_done=lambda n: (
+                self._on_mutated(),
+                self._notify(f"Removed {n} stroke(s) from {ip}.", "ok"),
+            ),
             on_error=lambda e: self._notify(e, "err"),
         )
 
-    def _trust_selected_mac(self) -> None:
-        if not self._selected_client:
-            return
-        mac = str(self._selected_client.get("mac") or "")
-        label = str(self._selected_client.get("display_name") or "")
-        currently_trusted = bool(self._selected_client.get("trusted"))
-        fn = (
-            (lambda: self._get_backend().untrust_mac(mac))
-            if currently_trusted
-            else (lambda: self._get_backend().trust_mac(mac, label=label))
+    def _toggle_paint_block(self, ip: str, blocked: bool) -> None:
+        self._runner.submit(
+            lambda: self._get_backend().set_client_paint_blocked(ip, blocked),
+            on_done=lambda _r: (
+                self._on_mutated(),
+                self._notify(f"{'Blocked' if blocked else 'Allowed'} slide drawing for {ip}.", "info"),
+            ),
+            on_error=lambda e: self._notify(e, "err"),
         )
 
-        def _done(_r: Any) -> None:
-            self._on_mutated()
-            self._notify(f"Updated trust for {mac}.", "ok")
-
-        self._runner.submit(fn, on_done=_done, on_error=lambda e: self._notify(e, "err"))
-
-    def _transfer_admin(self) -> None:
-        if not self._selected_client:
-            return
-        ip = str(self._selected_client.get("ip") or "")
-        pw = self.transfer_pass.text().strip() or None
-
-        def _done(_r: Any) -> None:
-            self._on_mutated()
-            self._notify(f"Admin transfer sent to {ip}.", "ok")
-
+    def _set_mac_trust(self, mac: str, label: str, want_trust: bool) -> None:
+        fn = (
+            (lambda: self._get_backend().trust_mac(mac, label=label))
+            if want_trust
+            else (lambda: self._get_backend().untrust_mac(mac))
+        )
         self._runner.submit(
-            lambda: self._get_backend().transfer_admin(ip, password=pw),
-            on_done=_done,
+            fn,
+            on_done=lambda _r: (self._on_mutated(), self._notify(f"Updated trust for {mac}.", "ok")),
+            on_error=lambda e: self._notify(e, "err"),
+        )
+
+    def _transfer_admin(self, ip: str) -> None:
+        self._runner.submit(
+            lambda: self._get_backend().transfer_admin(ip),
+            on_done=lambda _r: (
+                self._on_mutated(),
+                self._notify(f"Admin transfer sent to {ip}.", "ok"),
+            ),
+            on_error=lambda e: self._notify(e, "err"),
+        )
+
+    def _cancel_transfer(self) -> None:
+        backend = self._get_backend()
+        cancel_fn = getattr(backend, "cancel_transfer", None)
+        if not callable(cancel_fn):
+            return
+        self._runner.submit(
+            cancel_fn,
+            on_done=lambda _r: (self._on_mutated(), self._notify("Admin transfer cancelled.", "info")),
             on_error=lambda e: self._notify(e, "err"),
         )
 
@@ -792,14 +1091,12 @@ class ClientsTrustPage(QtWidgets.QWidget):
             confirm_label="Remove",
         ):
             return
-
-        def _done(_r: Any) -> None:
-            self._on_mutated()
-            self._notify(f"Removed trusted MAC {mac}.", "info")
-
         self._runner.submit(
             lambda: self._get_backend().untrust_mac(mac),
-            on_done=_done,
+            on_done=lambda _r: (
+                self._on_mutated(),
+                self._notify(f"Removed trusted MAC {mac}.", "info"),
+            ),
             on_error=lambda e: self._notify(e, "err"),
         )
 

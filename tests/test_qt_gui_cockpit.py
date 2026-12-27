@@ -765,12 +765,12 @@ class QtGuiOffscreenCockpitTests(unittest.TestCase):
             win.toggle_sidebar()
             self.assertFalse(win.nav_rail.is_collapsed)
 
-            # 3b. SmoothHoverFilter animates DangerBtn smoothly and resets cleanly on theme change
+            # 3b. SmoothHoverFilter paints hover overlay cleanly (zero QSS thrashing) and clears on theme change
             win._hover_filter._start_hover(win.stop_btn, entering=True)
-            win._hover_filter._apply_step(id(win.stop_btn), win.stop_btn, 0.5)
-            self.assertIn("rgba(", win.stop_btn.styleSheet())
-            win._hover_filter.set_theme(win._tokens)
+            self.assertIn(id(win.stop_btn), win._hover_filter._overlays)
             self.assertEqual(win.stop_btn.styleSheet(), "")
+            win._hover_filter.set_theme(win._tokens)
+            self.assertNotIn(id(win.stop_btn), win._hover_filter._overlays)
 
             # 3c. Help menu opens GitHub Docs or Local HTML Docs cleanly
             opened_urls: list[str] = []
@@ -932,7 +932,9 @@ class QtGuiOffscreenCockpitTests(unittest.TestCase):
         d_backend.client.get_state.return_value = {"mode": "presentation", "clients": []}
         d_backend.client.get_invite.return_value = {"url": other_sess.invite_url, "role_urls": {}}
         win_att = SliderMainWindow(d_backend, app=self._app, owned_server=False)  # type: ignore[arg-type]
-        self.assertIn("Detach", win_att.stop_btn.text())
+        self.assertFalse(win_att.detach_btn.isHidden())
+        self.assertIn("Detach", win_att.detach_btn.text())
+        self.assertIn("Stop", win_att.stop_btn.text())
         win_att.close()
         d_backend.client.stop_server.assert_not_called()
 
@@ -1120,24 +1122,18 @@ class QtGuiOffscreenCockpitTests(unittest.TestCase):
             # Check for Updates moved to About, Keyboard Shortcuts removed from Help
             menu_titles = [a.text().replace("&&", "&") for a in win.menuBar().actions()]
             self.assertNotIn("Update", menu_titles)
+            self.assertNotIn("Help", menu_titles)
             self.assertFalse(win._diag_menu.menuAction().isVisible())
             assert win._view_dev_action is not None
             self.assertFalse(win._view_dev_action.isVisible())
-
-            help_menu = next(
-                a.menu() for a in win.menuBar().actions() if a.text().replace("&&", "&") == "Help"
-            )
-            assert help_menu is not None
-            help_items = [a.text() for a in help_menu.actions() if not a.isSeparator()]
-            self.assertNotIn("Keyboard Shortcuts", help_items)
-            self.assertIn("Local HTML Docs", help_items)
-            self.assertIn("GitHub Documentation", help_items)
 
             about_menu = next(
                 a.menu() for a in win.menuBar().actions() if a.text().replace("&&", "&") == "About"
             )
             assert about_menu is not None
             about_items = [a.text() for a in about_menu.actions() if not a.isSeparator()]
+            self.assertIn("Local HTML Docs", about_items)
+            self.assertIn("GitHub Documentation", about_items)
             self.assertIn("Check for Updates…", about_items)
 
             # Toggling Dev Mode reveals Diagnostics menu and View->Dev dynamically
@@ -1196,6 +1192,126 @@ class QtGuiOffscreenCockpitTests(unittest.TestCase):
             self.assertEqual(len(self.srv.state.backend.history), keys_before)  # type: ignore[attr-defined]
             win.page_room.follow_live_btn.setChecked(True)
             self.assertEqual(win.page_room._review_slide, 1)
+        finally:
+            win._force_quit = True
+            win._poll_timer.stop()
+            win._unsubscribe_event_bus()
+            win._tray.hide()
+            win.close()
+
+    def test_qt_gui_motion_inline_clients_tls_dialog_i18n_and_disconnect_recovery(self) -> None:
+        from unittest.mock import MagicMock
+
+        from PySide6 import QtCore, QtWidgets
+
+        from slider.qt_gui.dialogs import TlsCertDialog
+        from slider.qt_gui.i18n import VALID_LANGUAGES, is_rtl_language, tr
+        from slider.qt_gui.window import SliderMainWindow
+
+        # 1. All 7 locales exist & Arabic/Hebrew flip RTL cleanly
+        self.assertEqual(len(VALID_LANGUAGES), 7)
+        self.assertTrue(is_rtl_language("ar"))
+        self.assertTrue(is_rtl_language("he"))
+        self.assertFalse(is_rtl_language("en"))
+        self.assertNotEqual(tr("nav_home", lang="uk"), tr("nav_home", lang="en"))
+
+        backend = InProcessBackend(self.srv, remote_url=self.url)
+        win = SliderMainWindow(backend, app=self._app)  # type: ignore[arg-type]
+        try:
+            # 2. No "Cockpit" in window title, no "Toggle Reduce Motion" in View menu, Tools->Settings renamed
+            self.assertNotIn("Cockpit", win.windowTitle())
+            view_menu = next(a.menu() for a in win.menuBar().actions() if a.text() == "View")
+            assert view_menu is not None
+            view_items = [a.text() for a in view_menu.actions() if not a.isSeparator()]
+            self.assertNotIn("Toggle Reduce Motion", view_items)
+            tools_menu = next(a.menu() for a in win.menuBar().actions() if a.text() == "Tools")
+            assert tools_menu is not None
+            tools_items = [a.text() for a in tools_menu.actions() if not a.isSeparator()]
+            self.assertIn("Settings", tools_items)
+            self.assertNotIn("Settings && Preferences", tools_items)
+
+            # 3. Clients cards update IN-PLACE by IP (same widget instance preserved across polls!)
+            snap_1 = {
+                "clients": [
+                    {
+                        "ip": "10.0.0.50",
+                        "display_name": "Otter",
+                        "role": "admin",
+                        "online": True,
+                        "ws": True,
+                        "vendor": "Apple",
+                        "mac": "aa:bb:cc:dd:ee:01",
+                        "action_rate": 6,
+                        "requests": 14,
+                        "paint_strokes": 2,
+                        "last_seen_ago_s": 5,
+                    }
+                ]
+            }
+            win.page_clients.refresh(snap_1)
+            self.assertEqual(len(win.page_clients.client_cards), 1)
+            card_1 = win.page_clients.client_cards[0]
+            card_1.set_expanded(True, emit=True)
+            self.assertTrue(card_1.is_expanded)
+
+            snap_2 = {
+                "clients": [
+                    {
+                        **snap_1["clients"][0],
+                        "requests": 19,
+                        "last_seen_ago_s": 120,
+                    }
+                ]
+            }
+            win.page_clients.refresh(snap_2)
+            self.assertIs(win.page_clients.client_cards[0], card_1)
+            self.assertTrue(card_1.is_expanded)
+            self.assertIn("19 reqs", card_1._meta_lbl.text())
+            self.assertIn("2m ago", card_1._meta_lbl.text())
+
+            # 4. Live GUI i18n switch + RTL flip
+            win._prefs.language = "ar"
+            win._apply_preferences(win._prefs)
+            self.assertEqual(win.layoutDirection(), QtCore.Qt.LayoutDirection.RightToLeft)
+            win._prefs.language = "en"
+            win._apply_preferences(win._prefs)
+            self.assertEqual(win.layoutDirection(), QtCore.Qt.LayoutDirection.LeftToRight)
+
+            # 5. TlsCertDialog builds cleanly with metadata + SHA-256
+            dlg = TlsCertDialog(
+                {
+                    "subject": "CN=slider.local",
+                    "issuer": "CN=Slider Local LAN CA",
+                    "sans": ["IP:192.168.1.5", "DNS:slider.local"],
+                    "key_algorithm": "RSA",
+                    "key_size": 2048,
+                    "not_before": "2026-01-01T00:00:00Z",
+                    "not_after": "2027-01-01T00:00:00Z",
+                    "sha256": "AA:BB:CC:DD",
+                    "is_local_ca": True,
+                },
+                win._tokens,
+                win._motion,
+                ca_download_url="https://192.168.1.5:41458/tok/api/tls/ca.crt",
+                parent=win,
+            )
+            dlg.close()
+
+            # 6. Attached daemon disconnect emits ONLY ONE toast & pauses polling cleanly
+            bad_backend = MagicMock()
+            bad_backend.is_ephemeral = True
+            bad_backend.is_daemon = True
+            bad_backend.snapshot.side_effect = OSError("connection refused")
+            win._backend = bad_backend
+            win._owned_server = False
+            with patch.object(win, "show_toast") as mock_toast:
+                win.refresh_now()
+                win.refresh_now()
+                win.refresh_now()
+            self.assertEqual(mock_toast.call_count, 1)
+            self.assertTrue(win._backend_offline)
+            self.assertFalse(win._poll_timer.isActive())
+            QtWidgets.QApplication.processEvents()
         finally:
             win._force_quit = True
             win._poll_timer.stop()

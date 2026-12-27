@@ -107,16 +107,22 @@ class ClientsTableModel(QtCore.QAbstractTableModel):
             return str(c.get("ip") or "")
         if col == 4:
             mac = str(c.get("mac") or "unavailable")
-            vendor = str(c.get("mac_vendor") or "")
+            vendor = str(c.get("vendor") or c.get("mac_vendor") or "")
             rand = " [Rand]" if c.get("mac_randomized") else ""
             trusted = " [Trusted]" if c.get("trusted") else ""
             if vendor and mac != "unavailable":
                 return f"{mac} ({vendor}){rand}{trusted}"
             return f"{mac}{rand}{trusted}"
         if col == 5:
-            return f"{int(c.get('requests_per_min') or 0)}/m"
+            raw_rate = c.get("action_rate")
+            if raw_rate is None:
+                raw_rate = c.get("requests_per_min") or 0
+            return f"{int(raw_rate)}/m"
         if col == 6:
-            return str(int(c.get("stroke_count") or 0))
+            raw_strokes = c.get("paint_strokes")
+            if raw_strokes is None:
+                raw_strokes = c.get("stroke_count") or 0
+            return str(int(raw_strokes))
         if col == 7:
             return str(c.get("last_action") or "-")
         return ""
@@ -186,7 +192,17 @@ class ClientsFilterProxyModel(QtCore.QSortFilterProxyModel):
     def _client_haystack(self, c: dict[str, Any]) -> str:
         return " ".join(
             str(c.get(k) or "")
-            for k in ("ip", "display_name", "hostname", "mac", "mac_vendor", "role", "last_action")
+            for k in (
+                "ip",
+                "display_name",
+                "hostname",
+                "mac",
+                "vendor",
+                "mac_vendor",
+                "device",
+                "role",
+                "last_action",
+            )
         )
 
     def filterAcceptsRow(

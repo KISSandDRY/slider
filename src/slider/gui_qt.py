@@ -41,6 +41,32 @@ __all__ = [
 ]
 
 
+_QT_MSG_HANDLER_INSTALLED = False
+
+
+def _install_qt_wayland_log_filter(qt_core: Any) -> None:
+    """Silence QtWayland's benign popup mouse-grab warning while forwarding all real Qt logs."""
+    global _QT_MSG_HANDLER_INSTALLED
+    if _QT_MSG_HANDLER_INSTALLED or not hasattr(qt_core, "qInstallMessageHandler"):
+        return
+    _QT_MSG_HANDLER_INSTALLED = True
+
+    def _handler(msg_type: Any, _context: Any, message: str) -> None:
+        text = str(message or "")
+        if "supports grabbing the mouse only for popup windows" in text:
+            return
+        if "does not support setting window opacity" in text:
+            return
+        try:
+            sys.stderr.write(text + "\n")
+            sys.stderr.flush()
+        except OSError:
+            pass
+
+    with contextlib.suppress(Exception):
+        qt_core.qInstallMessageHandler(_handler)
+
+
 def _exec_qt_with_clean_signals(
     app: Any,
     *,
@@ -118,6 +144,7 @@ def run_attached_qt_gui(session: Any, *, start_minimized: bool = False) -> bool:
         is_real_module = False
 
     if is_real_module:
+        _install_qt_wayland_log_filter(qt_core)
         cap = detect_qt_capability()
         if not cap.can_launch:
             logger.info("PySide6 Qt GUI unavailable: %s", cap.reason)
@@ -195,6 +222,7 @@ def run_server_with_qt_gui(
         is_real_module = False
 
     if is_real_module:
+        _install_qt_wayland_log_filter(qt_core)
         cap = detect_qt_capability()
         if not cap.can_launch:
             logger.info("PySide6 Qt GUI unavailable: %s", cap.reason)

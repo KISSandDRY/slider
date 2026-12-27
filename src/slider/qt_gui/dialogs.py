@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import UTC, datetime
 import secrets
+from typing import Any
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
@@ -12,6 +14,126 @@ from . import detect_qt_capability
 from .animations import MotionConfig, animate_dialog_entrance
 from .icons import build_qt_tray_icon, get_icon, qt_text
 from .theme import ThemeTokens
+
+
+class TlsCertDialog(QtWidgets.QDialog):
+    """Certificate inspector dialog opened from the clickable TLS Lock badge."""
+
+    def __init__(
+        self,
+        cert_info: dict[str, Any],
+        tokens: ThemeTokens,
+        motion: MotionConfig,
+        *,
+        ca_download_url: str = "",
+        parent: QtWidgets.QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("TLS Certificate Details")
+        self.setModal(True)
+        self.setMinimumWidth(470)
+        self._motion = motion
+
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        container = QtWidgets.QWidget(self)
+        outer.addWidget(container)
+
+        lay = QtWidgets.QVBoxLayout(container)
+        lay.setContentsMargins(20, 18, 20, 16)
+        lay.setSpacing(12)
+
+        hdr = QtWidgets.QHBoxLayout()
+        hdr.setSpacing(10)
+        ic = QtWidgets.QLabel(container)
+        ic.setPixmap(get_icon("lock", color=tokens.ok).pixmap(26, 26))
+        hdr.addWidget(ic)
+        title_col = QtWidgets.QVBoxLayout()
+        title_col.setSpacing(2)
+        title = QtWidgets.QLabel("LAN HTTPS / WSS Certificate", container)
+        title.setObjectName("CardTitle")
+        is_ca = bool(cert_info.get("is_local_ca"))
+        sub_txt = (
+            "Signed by Slider Local LAN CA (persistent across restarts)."
+            if is_ca
+            else "Self-signed or custom PEM TLS certificate."
+        )
+        sub = QtWidgets.QLabel(sub_txt, container)
+        sub.setObjectName("MutedLabel")
+        title_col.addWidget(title)
+        title_col.addWidget(sub)
+        hdr.addLayout(title_col, 1)
+        lay.addLayout(hdr)
+
+        form = QtWidgets.QFormLayout()
+        form.setSpacing(8)
+        sans = cert_info.get("sans") or []
+        sans_txt = ", ".join(str(s) for s in sans) if isinstance(sans, list) and sans else "—"
+        key_txt = (
+            f"{cert_info.get('key_algorithm') or 'RSA'} {cert_info.get('key_size') or ''} bit".strip()
+        )
+        not_after = str(cert_info.get("not_after") or "—")
+        expiry_note = not_after
+        if not_after and not_after != "—":
+            try:
+                dt = datetime.fromisoformat(not_after.replace("Z", "+00:00"))
+                days_left = max(0, (dt - datetime.now(UTC)).days)
+                expiry_note = f"{not_after}  ({days_left}d remaining)"
+            except ValueError:
+                pass
+
+        for label, val in (
+            ("Subject:", str(cert_info.get("subject") or "—")),
+            ("Issuer:", str(cert_info.get("issuer") or "—")),
+            ("SANs:", sans_txt),
+            ("Key:", key_txt),
+            ("Valid From:", str(cert_info.get("not_before") or "—")),
+            ("Expires:", expiry_note),
+            ("Serial:", str(cert_info.get("serial") or "—")),
+        ):
+            v_lbl = QtWidgets.QLabel(val, container)
+            v_lbl.setWordWrap(True)
+            v_lbl.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
+            form.addRow(label, v_lbl)
+
+        sha = str(cert_info.get("sha256") or "—")
+        sha_row = QtWidgets.QHBoxLayout()
+        sha_lbl = QtWidgets.QLabel(sha, container)
+        sha_lbl.setObjectName("MonoLabel")
+        sha_lbl.setWordWrap(True)
+        sha_lbl.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
+        copy_sha = QtWidgets.QPushButton("Copy", container)
+        copy_sha.setObjectName("ChipBtn")
+        copy_sha.clicked.connect(lambda _c=False: QtWidgets.QApplication.clipboard().setText(sha))
+        sha_row.addWidget(sha_lbl, 1)
+        sha_row.addWidget(copy_sha)
+        form.addRow("SHA-256:", sha_row)
+        lay.addLayout(form)
+
+        if ca_download_url:
+            tip = QtWidgets.QLabel(
+                "Optional: to remove browser warnings on your own phone/tablet, download Slider's "
+                f"Local CA at {ca_download_url} and install it explicitly. Slider never modifies "
+                "your OS trust store automatically.",
+                container,
+            )
+            tip.setObjectName("MutedLabel")
+            tip.setWordWrap(True)
+            tip.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
+            lay.addWidget(tip)
+
+        btns = QtWidgets.QHBoxLayout()
+        btns.addStretch(1)
+        close_btn = QtWidgets.QPushButton("Close", container)
+        close_btn.setObjectName("PrimaryBtn")
+        close_btn.clicked.connect(self.accept)
+        btns.addWidget(close_btn)
+        lay.addLayout(btns)
+        center_on_parent(self, parent)
+
+    def showEvent(self, event: QtGui.QShowEvent) -> None:
+        super().showEvent(event)
+        animate_dialog_entrance(self, self._motion)
 
 
 def center_on_parent(dialog: QtWidgets.QDialog, parent: QtWidgets.QWidget | None) -> None:
@@ -147,7 +269,7 @@ class AboutDialog(QtWidgets.QDialog):
         t = QtWidgets.QLabel(f"Slider {format_version()}", container)
         t.setObjectName("PageTitle")
         sub = QtWidgets.QLabel(
-            "Cross-platform Wi-Fi presentation remote, desktop touchpad, and host cockpit.",
+            "Cross-platform Wi-Fi presentation remote, desktop touchpad, and host controller.",
             container,
         )
         sub.setObjectName("MutedLabel")
