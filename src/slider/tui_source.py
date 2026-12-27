@@ -161,13 +161,24 @@ class DirectStateSource:
         if cleaned.lower() == "all":
             self._server.state.set_all_clients_muted(muted)
             return f"All clients {'muted' if muted else 'unmuted'}"
-        self._server.state.set_client_muted(cleaned, muted)
+        self._server.state.set_client_muted(cleaned, muted, caller_is_host=True)
         return f"{cleaned} {'muted' if muted else 'unmuted'}"
 
     def set_client_banned(self, ip: str, banned: bool) -> str:
         cleaned = ip.strip()
-        self._server.state.set_client_banned(cleaned, banned)
+        self._server.state.set_client_banned(cleaned, banned, caller_is_host=True)
         return f"{cleaned} {'banned' if banned else 'unbanned'}"
+
+    def kick_client(self, ip: str) -> str:
+        cleaned = ip.strip()
+        self._server.state.kick_client(cleaned, caller_is_host=True)
+        return f"{cleaned} kicked"
+
+    def set_lock_ip(self, locked: bool) -> bool:
+        return self._server.state.set_lock_ip(bool(locked))
+
+    def reset_admin_claim(self) -> str | None:
+        return self._server.state.reset_admin_claim()
 
     def release_ip_lock(self) -> str | None:
         return self._server.state.release_ip_lock()
@@ -230,7 +241,7 @@ class DirectStateSource:
 
     def set_client_role(self, ip: str, role: str) -> str:
         clean_role = role.strip().lower()
-        self._server.state.set_client_role(ip.strip(), clean_role)
+        self._server.state.set_client_role(ip.strip(), clean_role, caller_is_host=True)
         return f"{ip.strip()} role set to {clean_role}"
 
     def set_trusted_mac(self, mac: str, trusted: bool, label: str = "") -> str:

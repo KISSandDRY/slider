@@ -98,6 +98,8 @@ class SliderTUI:
         self._last_bottom_anchor_seq: int = 0
         self._pending_wrap_anchor_seq: int = 0
         self.show_help_overlay: bool = False
+        self.help_scroll_offset: int = 0
+        self._search_prev_query: str = ""
         self.selected_client_idx = 0
         self.selected_control_idx = 0
         self._last_snapshot: dict[str, Any] = {}
@@ -427,13 +429,49 @@ class SliderTUI:
             return str(trust_fn(args[0], cmd == "trust", label))
         return None
 
+    def _dispatch_room_access_command(self, cmd: str, args: list[str]) -> str | None:
+        if cmd in ("mute", "unmute"):
+            return (
+                self.source.set_client_muted(args[0], cmd == "mute")
+                if args
+                else f"Usage: {cmd} <ip|all>"
+            )
+        if cmd in ("ban", "unban"):
+            return self.source.set_client_banned(args[0], cmd == "ban") if args else f"Usage: {cmd} <ip>"
+        if cmd == "kick":
+            kick_fn = getattr(self.source, "kick_client", None)
+            return str(kick_fn(args[0])) if (callable(kick_fn) and args) else "Usage: kick <ip>"
+        if cmd in ("single", "multi", "ip-lock"):
+            lock_fn = getattr(self.source, "set_lock_ip", None)
+            if not callable(lock_fn):
+                return "Room access control unavailable."
+            want = (
+                True
+                if cmd == "single"
+                else False
+                if cmd == "multi"
+                else ((args[0].lower() in ("on", "true", "1", "single")) if args else True)
+            )
+            applied = bool(lock_fn(want))
+            return f"Room access set to {'Single-Client (IP lock ON)' if applied else 'Multi-Client (IP lock OFF)'}."
+        if cmd in ("reset-admin", "reset_admin"):
+            reset_fn = getattr(self.source, "reset_admin_claim", None)
+            if not callable(reset_fn):
+                return "Reset Admin unavailable."
+            return f"Admin role claim reset (previous: {reset_fn() or 'none'})."
+        if cmd == "unlock":
+            return f"Released IP lock ({self.source.release_ip_lock() or 'none'})."
+        return None
+
     def _dispatch_control_command(self, cmd: str, args: list[str]) -> str | None:
-        sec_res = self._dispatch_security_command(cmd, args)
-        if sec_res is not None:
-            return sec_res
-        feat_res = self._dispatch_feature_command(cmd, args)
-        if feat_res is not None:
-            return feat_res
+        for handler in (
+            self._dispatch_security_command,
+            self._dispatch_feature_command,
+            self._dispatch_room_access_command,
+        ):
+            res = handler(cmd, args)
+            if res is not None:
+                return res
         if cmd == "status":
             snap = self.source.get_snapshot()
             clients = [c for c in snap.get("clients", []) if c.get("online") and c.get("role") != "host"]
@@ -450,16 +488,6 @@ class SliderTUI:
             if not args:
                 return "Usage: policy <allow|viewer|muted|reject>"
             return f"Join policy set to '{self.source.set_join_policy(args[0])}'."
-        if cmd in ("mute", "unmute"):
-            return (
-                self.source.set_client_muted(args[0], cmd == "mute")
-                if args
-                else f"Usage: {cmd} <ip|all>"
-            )
-        if cmd in ("ban", "unban"):
-            return self.source.set_client_banned(args[0], cmd == "ban") if args else f"Usage: {cmd} <ip>"
-        if cmd == "unlock":
-            return f"Released IP lock ({self.source.release_ip_lock() or 'none'})."
         if cmd in ("open", "remote"):
             self._browser_opener(self.source.remote_url)
             return f"Opened {self.source.remote_url}"
@@ -634,8 +662,26 @@ class SliderTUI:
             return True
         return False
 
+    def _sync_live_search(self) -> None:
+        query = self.command_buf.strip()
+        if self.view == "clients":
+            self.client_query = query
+            self.selected_client_idx = 0
+        else:
+            self.log_query = query
+            self.log_scroll_offset = 0
+            self._log_nav_request = "live"
+
     def _handle_input_key(self, key: str) -> bool:
         if key == "ESC":
+            if self.search_active:
+                if self.view == "clients":
+                    self.client_query = self._search_prev_query
+                    self.selected_client_idx = 0
+                else:
+                    self.log_query = self._search_prev_query
+                    self.log_scroll_offset = 0
+                    self._log_nav_request = "live"
             self.command_active = False
             self.search_active = False
             self.command_buf = ""
@@ -672,9 +718,13 @@ class SliderTUI:
             return True
         if key == "BACKSPACE":
             self.command_buf = self.command_buf[:-1]
+            if self.search_active:
+                self._sync_live_search()
             return True
         if len(key) == 1 and key.isprintable():
             self.command_buf += key
+            if self.search_active:
+                self._sync_live_search()
             return True
         return False
 
@@ -760,27 +810,45 @@ class SliderTUI:
         if not selected_client or not selected_client.get("ip"):
             return False
         ip = str(selected_client["ip"])
+        role = str(selected_client.get("role") or "presenter").lower()
+        if role == "host":
+            return False
         if key in ("m", "M"):
             cmd_name = "unmute" if selected_client.get("muted") else "mute"
             self.set_toast(self.execute_command(f"{cmd_name} {shlex.quote(ip)}"))
             return True
+        if key == "K":
+            safe_ip = sanitize_terminal_text(ip)
+            extra = " (releases active Admin role)" if role == "admin" else ""
+            return self._ask_confirm(
+                title="Confirm Kick",
+                message=f"Kick client {safe_ip}{extra} and drop its active connections?",
+                confirm_label="Kick client",
+                action=lambda: self.execute_command(f"kick {shlex.quote(ip)}"),
+            )
         if key in ("x", "X"):
             if not selected_client.get("banned"):
                 safe_ip = sanitize_terminal_text(ip)
+                extra = " (releases active Admin role)" if role == "admin" else ""
                 return self._ask_confirm(
                     title="Confirm Ban",
-                    message=f"Ban client {safe_ip} and drop its active connections?",
+                    message=f"Ban client {safe_ip}{extra} and drop its active connections?",
                     confirm_label="Ban IP",
                     action=lambda: self.execute_command(f"ban {shlex.quote(ip)}"),
                 )
             self.set_toast(self.execute_command(f"unban {shlex.quote(ip)}"))
             return True
-        if key in ("r", "R") and selected_client.get("role") not in ("admin", "host"):
+        if key in ("r", "R"):
             roles = ("presenter", "moderator", "viewer")
-            cur_role = str(selected_client.get("role") or "presenter").lower()
-            next_role = (
-                roles[(roles.index(cur_role) + 1) % len(roles)] if cur_role in roles else "presenter"
-            )
+            next_role = roles[(roles.index(role) + 1) % len(roles)] if role in roles else "presenter"
+            if role == "admin":
+                safe_ip = sanitize_terminal_text(ip)
+                return self._ask_confirm(
+                    title="Demote Active Admin",
+                    message=f"Demote Admin {safe_ip} to {next_role} and release Admin claim?",
+                    confirm_label="Demote",
+                    action=lambda: self.execute_command(f"role {shlex.quote(ip)} {next_role}"),
+                )
             self.set_toast(self.execute_command(f"role {shlex.quote(ip)} {next_role}"))
             return True
         if key in ("t", "T") and selected_client.get("mac"):
@@ -799,6 +867,10 @@ class SliderTUI:
             cur = str(snap.get("mode") or "presentation")
             nxt = modes[(modes.index(cur) + 1) % len(modes)] if cur in modes else modes[0]
             self.set_toast(self.execute_command(f"mode {nxt}"))
+            return True
+        if item_id == "room_access":
+            cur_lock = bool(snap.get("lock_ip", True))
+            self.set_toast(self.execute_command("multi" if cur_lock else "single"))
             return True
         if item_id == "policy":
             policies = ("allow", "viewer", "muted", "reject")
@@ -836,6 +908,15 @@ class SliderTUI:
             return True
         if item_id == "unlock":
             return self._queue_destructive_confirm("unlock", [])
+        if item_id == "reset_admin":
+            return self._ask_confirm(
+                title="Confirm Reset Admin",
+                message="Release the current Admin role claim so the next Admin scan can claim it?",
+                confirm_label="Reset Admin",
+                action=lambda: self.execute_command("reset-admin"),
+            )
+        if item_id == "stop_server":
+            return self._queue_destructive_confirm("stop", [])
         if item_id == "clear_ink":
             return self._ask_confirm(
                 title="Confirm Clear Paints",
@@ -853,7 +934,7 @@ class SliderTUI:
             return self._queue_destructive_confirm("purge", [])
         setter = getattr(self.source, "set_feature", None)
         if callable(setter):
-            rows = {r.item_id: r.active for r in build_control_rows(snap)}
+            rows = {r.item_id: r.active for r in build_control_rows(snap, include_all=True)}
             next_val = not bool(rows.get(item_id, False))
             setter(item_id, next_val)
             self.set_toast(f"{item_id.replace('_', ' ').title()}: {'ON' if next_val else 'OFF'}")
@@ -862,7 +943,7 @@ class SliderTUI:
 
     def _handle_controls_key(self, key: str) -> bool:
         snap = self._last_snapshot or self.source.get_snapshot()
-        rows = build_control_rows(snap)
+        rows = build_control_rows(snap, supports_detach=self.source.supports_detach)
         if not rows:
             return False
         if key in ("UP", "k"):
@@ -896,14 +977,34 @@ class SliderTUI:
         if self.pending_confirm is not None:
             return self._handle_confirm_key(key)
         if self.show_help_overlay:
+            if key in ("UP", "k"):
+                self.help_scroll_offset = max(0, self.help_scroll_offset - 1)
+                return True
+            if key in ("DOWN", "j"):
+                self.help_scroll_offset += 1
+                return True
+            if key == "PGUP":
+                self.help_scroll_offset = max(0, self.help_scroll_offset - 8)
+                return True
+            if key == "PGDN":
+                self.help_scroll_offset += 8
+                return True
+            if key in ("HOME", "g"):
+                self.help_scroll_offset = 0
+                return True
+            if key in ("END", "G"):
+                self.help_scroll_offset = 10**6
+                return True
             if key in ("ESC", "ENTER", "q", "Q", "?", "h", "H", " "):
                 self.show_help_overlay = False
+                self.help_scroll_offset = 0
                 return True
             return False
         if self.command_active or self.search_active:
             return self._handle_input_key(key)
         if key == "?":
             self.show_help_overlay = True
+            self.help_scroll_offset = 0
             return True
         if key == ":":
             self.command_active = True
@@ -913,7 +1014,11 @@ class SliderTUI:
         if key == "/":
             self.search_active = True
             self.command_active = False
-            self.command_buf = self.client_query if self.view == "clients" else self.log_query
+            if self.view not in ("clients", "logs"):
+                self.view = "logs"
+                self._reset_log_scroll()
+            self._search_prev_query = self.client_query if self.view == "clients" else self.log_query
+            self.command_buf = self._search_prev_query
             return True
         return None
 
@@ -965,6 +1070,8 @@ class SliderTUI:
             self._detached = True
             self._should_exit = True
             return True
+        if key == "S" and self.source.supports_detach:
+            return self._queue_destructive_confirm("stop", [])
 
         if self.view == "info":
             return self._handle_info_key(key)
@@ -1021,8 +1128,9 @@ class SliderTUI:
             )
             return [header, f"{_DIM}{empty_msg}{_RESET}"]
 
+        max_mod_w = max(8, min(24, width // 5))
         mod_col_w = min(
-            28, max((_display_width(str(e.get("logger") or "-")) for e in filtered), default=10)
+            max_mod_w, max((_display_width(str(e.get("logger") or "-")) for e in filtered), default=10)
         )
         self._last_log_mod_w = mod_col_w
         visual_lines: list[str] = []
@@ -1068,7 +1176,7 @@ class SliderTUI:
         logs: list[dict[str, Any]],
     ) -> str:
         """Render one complete ANSI screen frame sized to *width* x *height*."""
-        draw_w = max(36, width - 2)
+        draw_w = min(width, max(36, width - 2))
         h = "─" if self._unicode else "-"
         clients = [c for c in snap.get("clients", []) if isinstance(c, dict)]
         online_remote = sum(1 for c in clients if c.get("online") and c.get("role") != "host")
@@ -1084,29 +1192,52 @@ class SliderTUI:
 
         mode_name = str(snap.get("mode", "?")).upper()
         backend_name = str(snap.get("backend", "?"))
-        conn_badge = (
-            f"{_BG_BADGE_GREEN}{_BOLD} * {online_remote} ONLINE (WS {ws_count}) {_RESET}"
-            if online_remote
-            else f"{_DIM}o Waiting (0 online){_RESET}"
-        )
-        top_title = (
-            f"{_BG_ACCENT}{_BOLD} Slider v{format_version()} {_RESET} "
-            f"{_CYAN}{_BOLD}[{mode_name}]{_RESET} {_DIM}|{_RESET} {backend_name}  {conn_badge}"
-        )
+        if draw_w >= 76:
+            conn_badge = (
+                f"{_BG_BADGE_GREEN}{_BOLD} * {online_remote} ONLINE (WS {ws_count}) {_RESET}"
+                if online_remote
+                else f"{_DIM}o Waiting (0 online){_RESET}"
+            )
+            top_title = (
+                f"{_BG_ACCENT}{_BOLD} Slider v{format_version()} {_RESET} "
+                f"{_CYAN}{_BOLD}[{mode_name}]{_RESET} {_DIM}|{_RESET} {backend_name}  {conn_badge}"
+            )
+        else:
+            short_ver = format_version().split()[0]
+            conn_short = (
+                f"{_BG_BADGE_GREEN}{_BOLD} {online_remote} ON {_RESET}"
+                if online_remote
+                else f"{_DIM}0 on{_RESET}"
+            )
+            top_title = (
+                f"{_BG_ACCENT}{_BOLD} Slider {short_ver} {_RESET} "
+                f"{_CYAN}[{mode_name[:6]}]{_RESET} {conn_short}"
+            )
 
         remote_clients = [c for c in clients if c.get("role") != "host"]
         self._last_snapshot = snap
         log_count = snap.get("log_count", len(logs))
-        tab_labels = {
-            "info": "1 Info" if draw_w < 84 else "1 Info/QR",
-            "logs": f"2 Logs({log_count})"
-            if draw_w < 84
-            else (f"2 Logs ({log_count})" if not self.log_query else f"2 Logs ({log_count}|/)"),
-            "clients": f"3 Clients({len(remote_clients)})"
-            if draw_w < 84
-            else f"3 Clients ({len(remote_clients)})",
-            "controls": "4 Ctrl" if draw_w < 84 else "4 Controls",
-        }
+        if draw_w < 60:
+            tab_labels = {
+                "info": "1 Info",
+                "logs": f"2 Log({log_count})",
+                "clients": f"3 Cl({len(remote_clients)})",
+                "controls": "4 Ctrl",
+            }
+        elif draw_w < 86:
+            tab_labels = {
+                "info": "1 Info",
+                "logs": f"2 Logs({log_count})",
+                "clients": f"3 Clients({len(remote_clients)})",
+                "controls": "4 Ctrl",
+            }
+        else:
+            tab_labels = {
+                "info": "1 Info/QR",
+                "logs": f"2 Logs ({log_count})" if not self.log_query else f"2 Logs ({log_count}|/)",
+                "clients": f"3 Clients ({len(remote_clients)})",
+                "controls": "4 Controls",
+            }
         tabs_left = " ".join(
             (
                 f"{_BG_ACCENT}{_BOLD} {tab_labels[spec.tab_id]} {_RESET}"
@@ -1115,9 +1246,13 @@ class SliderTUI:
             )
             for spec in _TABS
         )
-        tab_cue = f"{_DIM}< h/Left  Tabs  l/Right >{_RESET}"
+        tab_cue = f"{_DIM}< h/l >{_RESET}" if draw_w >= 72 else ""
         gap = draw_w - _ansi_len(tabs_left) - _ansi_len(tab_cue)
-        tabs_line = tabs_left + (" " * gap) + tab_cue if gap >= 2 else _clip_line(tabs_left, draw_w)
+        tabs_line = (
+            tabs_left + (" " * gap) + tab_cue
+            if (tab_cue and gap >= 2)
+            else _clip_line(tabs_left, draw_w)
+        )
         lines: list[str] = [_clip_line(top_title, draw_w), tabs_line, _DIM + (h * draw_w) + _RESET]
 
         now = time.monotonic()
@@ -1149,6 +1284,7 @@ class SliderTUI:
                 snap=snap,
                 selected_idx=self.selected_control_idx,
                 unicode_box=self._unicode,
+                supports_detach=self.source.supports_detach,
             )
         else:
             filtered_clients = self._filter_clients(clients)
@@ -1170,7 +1306,13 @@ class SliderTUI:
                 body_lines, draw_w, self.pending_confirm, unicode_box=self._unicode
             )
         elif self.show_help_overlay:
-            body_lines = overlay_help_dialog(body_lines, draw_w, unicode_box=self._unicode)
+            body_lines, self.help_scroll_offset = overlay_help_dialog(
+                body_lines,
+                draw_w,
+                unicode_box=self._unicode,
+                scroll_offset=self.help_scroll_offset,
+                supports_detach=self.source.supports_detach,
+            )
         lines.extend(body_lines)
         lines.append(_DIM + (h * draw_w) + _RESET)
         if active_toast:

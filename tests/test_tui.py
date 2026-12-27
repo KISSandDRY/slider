@@ -39,6 +39,9 @@ class _FakeSource:
         self.policy = "allow"
         self.muted_calls: list[tuple[str, bool]] = []
         self.banned_calls: list[tuple[str, bool]] = []
+        self.kicked_calls: list[str] = []
+        self.lock_ip_calls: list[bool] = []
+        self.reset_admin_called = False
         self.unlocked = False
         self.shutdown_called = False
         self.fail_snapshot = False
@@ -161,7 +164,7 @@ class _FakeSource:
         return mode
 
     def set_join_policy(self, policy: str) -> str:
-        if policy not in ("allow", "muted", "reject"):
+        if policy not in ("allow", "viewer", "muted", "reject"):
             raise ValueError(f"Invalid policy {policy}")
         self.policy = policy
         self.snap["join_policy"] = policy
@@ -174,6 +177,19 @@ class _FakeSource:
     def set_client_banned(self, ip: str, banned: bool) -> str:
         self.banned_calls.append((ip, banned))
         return f"{ip} {'banned' if banned else 'unbanned'}"
+
+    def kick_client(self, ip: str) -> str:
+        self.kicked_calls.append(ip)
+        return f"{ip} kicked"
+
+    def set_lock_ip(self, locked: bool) -> bool:
+        self.lock_ip_calls.append(locked)
+        self.snap["lock_ip"] = locked
+        return locked
+
+    def reset_admin_claim(self) -> str | None:
+        self.reset_admin_called = True
+        return "192.168.1.20"
 
     def release_ip_lock(self) -> str | None:
         self.unlocked = True
@@ -537,7 +553,8 @@ class TuiWidgetAndLoopTests(unittest.TestCase):
             )
         plain = _strip_ansi(body.replace("\x1b[K", ""))
         self.assertIn(":help", plain)
-        self.assertIn("< h/Left  Tabs  l/Right >", plain)
+        self.assertIn("< h/l >", plain)
+        self.assertNotIn("Switch Tabs", plain)
 
     def test_logs_full_module_name_wrap_and_horizontal_pan(self) -> None:
         src = _FakeSource()
@@ -757,6 +774,113 @@ class TuiWidgetAndLoopTests(unittest.TestCase):
             self.assertFalse(tui.log_has_newer)
         finally:
             srv.server_close()
+
+    def test_room_access_mode_contextual_controls_and_adaptive_layout(self) -> None:
+        from slider.tui_views import build_control_rows
+
+        src = _FakeSource(supports_detach=True)
+        # Single-Client hides New Joiners Policy; Presentation shows presentation tools & hides remote audio/clipboard
+        src.snap["lock_ip"] = True
+        src.snap["mode"] = "presentation"
+        pres_keys = [r.item_id for r in build_control_rows(src.snap, supports_detach=True)]
+        self.assertIn("room_access", pres_keys)
+        self.assertNotIn("policy", pres_keys)
+        self.assertIn("qa", pres_keys)
+        self.assertIn("paint", pres_keys)
+        self.assertNotIn("audio", pres_keys)
+        self.assertNotIn("clipboard", pres_keys)
+        self.assertIn("stop_server", pres_keys)
+
+        # Multi-Client reveals New Joiners Policy; Remote mode shows Audio/Clipboard and hides Presentation tools
+        src.snap["lock_ip"] = False
+        src.snap["mode"] = "remote"
+        remote_keys = [r.item_id for r in build_control_rows(src.snap, supports_detach=True)]
+        self.assertIn("policy", remote_keys)
+        self.assertIn("audio", remote_keys)
+        self.assertIn("clipboard", remote_keys)
+        self.assertNotIn("qa", remote_keys)
+        self.assertNotIn("paint", remote_keys)
+
+        # Media mode hides both Presentation and Remote-only tools
+        src.snap["mode"] = "media"
+        media_keys = [r.item_id for r in build_control_rows(src.snap, supports_detach=False)]
+        self.assertNotIn("qa", media_keys)
+        self.assertNotIn("audio", media_keys)
+        self.assertNotIn("stop_server", media_keys)
+
+        # :single and :multi commands update Room Access cleanly
+        tui = SliderTUI(src, unicode_blocks=True)
+        for ch in [*":single", "ENTER"]:
+            tui.handle_key(ch)
+        self.assertEqual(src.lock_ip_calls[-1], True)
+        for ch in [*":multi", "ENTER"]:
+            tui.handle_key(ch)
+        self.assertEqual(src.lock_ip_calls[-1], False)
+
+        # Adaptive width rendering across compact (50), medium (80), and wide (120) on all 4 views
+        for width, height in ((50, 22), (80, 24), (120, 32)):
+            for view in ("info", "logs", "clients", "controls"):
+                tui.view = view
+                rendered = tui.render_frame(width=width, height=height, snap=src.snap, logs=src.logs)
+                body = rendered.removeprefix("\x1b[H").removesuffix("\x1b[J")
+                for raw_line in body.split("\n"):
+                    vis = _strip_ansi(raw_line.removesuffix("\x1b[K"))
+                    self.assertLessEqual(
+                        _display_width(vis),
+                        width - 2,
+                        f"Overflow in view={view} at {width}x{height}: {vis!r}",
+                    )
+
+    def test_live_search_scrollable_help_kick_and_stop_daemon_hotkey(self) -> None:
+        src = _FakeSource(supports_detach=True)
+        tui = SliderTUI(src, unicode_blocks=True)
+
+        # Pressing '/' from Info switches to Logs and updates log_query on EVERY character live
+        tui.view = "info"
+        self.assertTrue(tui.handle_key("/"))
+        self.assertEqual(tui.view, "logs")
+        self.assertTrue(tui.search_active)
+        tui.handle_key("W")
+        self.assertEqual(tui.log_query, "W")
+        tui.handle_key("a")
+        self.assertEqual(tui.log_query, "Wa")
+        tui.handle_key("BACKSPACE")
+        self.assertEqual(tui.log_query, "W")
+        # ESC reverts to previous query ("") cleanly
+        tui.handle_key("ESC")
+        self.assertFalse(tui.search_active)
+        self.assertEqual(tui.log_query, "")
+
+        # Scrollable wide Help modal stays within bounds and scrolls with j/k/PGDN/HOME/END
+        self.assertTrue(tui.handle_key("?"))
+        self.assertTrue(tui.show_help_overlay)
+        rendered = tui.render_frame(width=90, height=20, snap=src.snap, logs=src.logs)
+        body = rendered.removeprefix("\x1b[H").removesuffix("\x1b[J")
+        for raw_line in body.split("\n"):
+            self.assertLessEqual(_display_width(_strip_ansi(raw_line.removesuffix("\x1b[K"))), 88)
+        self.assertTrue(tui.handle_key("j"))
+        self.assertEqual(tui.help_scroll_offset, 1)
+        self.assertTrue(tui.handle_key("PGDN"))
+        self.assertGreater(tui.help_scroll_offset, 1)
+        self.assertTrue(tui.handle_key("HOME"))
+        self.assertEqual(tui.help_scroll_offset, 0)
+        self.assertTrue(tui.handle_key("ESC"))
+        self.assertFalse(tui.show_help_overlay)
+
+        # Clients tab: Host can kick Admin via 'K' with confirmation dialog
+        tui.view = "clients"
+        tui.selected_client_idx = 0  # Admin client 192.168.1.20
+        admin_client = src.snap["clients"][0]  # type: ignore[index]
+        self.assertTrue(tui.handle_key("K", clients_count=2, selected_client=admin_client))
+        self.assertIsNotNone(tui.pending_confirm)
+        self.assertTrue(tui.handle_key("y"))
+        self.assertEqual(src.kicked_calls, ["192.168.1.20"])
+
+        # Attached daemon: uppercase 'S' prompts to stop background server
+        self.assertTrue(tui.handle_key("S"))
+        self.assertIsNotNone(tui.pending_confirm)
+        self.assertTrue(tui.handle_key("y"))
+        self.assertTrue(src.shutdown_called)
 
 
 if __name__ == "__main__":
