@@ -852,6 +852,9 @@ const presenterCtrl = createPresenterController({
       );
       syncDrawButtonVisibility(canPaintNow);
     }
+    if (state && typeof state.media_playing === "boolean") {
+      setMediaPlayingState(state.media_playing);
+    }
     syncSettingsIdentity(state);
     if (annotateCtrl) {
       annotateCtrl.syncFromPresenterState(state);
@@ -1155,6 +1158,12 @@ if (settingsBtnEl && settingsModalEl) {
       syncSettingsIdentity(lastRenderedConfig);
       syncSettingsVisibility(lastRenderedConfig);
     }
+    if (annotateCtrl && typeof annotateCtrl.syncSettingsUi === "function") {
+      annotateCtrl.syncSettingsUi();
+    }
+    if (pointerCtrl && typeof pointerCtrl.syncSettingsUi === "function") {
+      pointerCtrl.syncSettingsUi();
+    }
     openModal(settingsModalEl, settingsBtnEl);
   });
 }
@@ -1172,7 +1181,7 @@ window.addEventListener("offline", () => {
 [
   { id: "rehearsal-modal", scroll: ".rehearsal-bars" },
   { id: "qa-modal", scroll: ".qa-list", ignore: "textarea, input" },
-  { id: "settings-modal", scroll: ".settings-scroll", ignore: "input, select" },
+  { id: "settings-modal", scroll: ".settings-scroll", ignore: "input, select, button" },
   { id: "invite-modal", scroll: null },
   { id: "report-export-modal", scroll: null },
   { id: "deck-info-modal", scroll: ".deck-info-body" },
@@ -1355,6 +1364,11 @@ async function triggerAction(actionId, buttonEl) {
   } else if (actionId === "exit") {
     setBlackScreenState(false);
   }
+  if (typeof data.media_playing === "boolean") {
+    setMediaPlayingState(data.media_playing);
+  } else if (actionId === "play_pause") {
+    setMediaPlayingState(!isMediaPlaying);
+  }
   if (presenterCtrl.isHudEnabled() && !presenterCtrl.hasEventSource()) {
     presenterCtrl.fetchState();
   }
@@ -1370,7 +1384,7 @@ function makeLaserToggleButton() {
   const iconSpan = document.createElement("span");
   iconSpan.className = "btn-icon";
   iconSpan.setAttribute("aria-hidden", "true");
-  iconSpan.textContent = "◉";
+  appendActionIcon(iconSpan, "laser");
   btn.appendChild(iconSpan);
 
   const labelSpan = document.createElement("span");
@@ -1397,7 +1411,7 @@ function makeAnnotateToggleButton() {
   const iconSpan = document.createElement("span");
   iconSpan.className = "btn-icon";
   iconSpan.setAttribute("aria-hidden", "true");
-  iconSpan.textContent = "✎";
+  appendActionIcon(iconSpan, "draw");
   btn.appendChild(iconSpan);
 
   const labelSpan = document.createElement("span");
@@ -1418,31 +1432,79 @@ function makeAnnotateToggleButton() {
 }
 
 const VECTOR_ACTION_ICONS = {
-  vol_down: [
-    "M11 5L6 9H3v6h3l5 4V5z",
-    "M15.5 8.5a5 5 0 0 1 0 7",
-  ],
+  vol_down: ["M11 5L6 9H3v6h3l5 4V5z", "M15.5 8.5a5 5 0 0 1 0 7"],
   vol_up: [
     "M11 5L6 9H3v6h3l5 4V5z",
     "M15.5 8.5a5 5 0 0 1 0 7",
     "M18.5 5.5a9 9 0 0 1 0 13",
   ],
-  mute: [
-    "M11 5L6 9H3v6h3l5 4V5z",
-    "M22 9l-6 6",
-    "M16 9l6 6",
+  mute: ["M11 5L6 9H3v6h3l5 4V5z", "M22 9l-6 6", "M16 9l6 6"],
+  prev: ["M15 18l-6-6 6-6"],
+  next: ["M9 18l6-6-6-6"],
+  left: ["M15 18l-6-6 6-6"],
+  right: ["M9 18l6-6-6-6"],
+  up: ["M18 15l-6-6-6 6"],
+  down: ["M6 9l6 6 6-6"],
+  track_prev: ["M19 18l-7-6 7-6v12z", "M6 6v12"],
+  track_next: ["M5 18l7-6-7-6v12z", "M18 6v12"],
+  play: ["M8 5.5a1.5 1.5 0 0 1 2.28-1.28l9.5 6.5a1.5 1.5 0 0 1 0 2.56l-9.5 6.5A1.5 1.5 0 0 1 8 18.5v-13z"],
+  pause: [
+    "M7.5 5h2a1.5 1.5 0 0 1 1.5 1.5v11a1.5 1.5 0 0 1-1.5 1.5h-2A1.5 1.5 0 0 1 6 17.5v-11A1.5 1.5 0 0 1 7.5 5z",
+    "M14.5 5h2A1.5 1.5 0 0 1 18 6.5v11a1.5 1.5 0 0 1-1.5 1.5h-2a1.5 1.5 0 0 1-1.5-1.5v-11A1.5 1.5 0 0 1 14.5 5z",
   ],
+  blank: ["M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z", "M8 12h8"],
+  exit: ["M18 6L6 18", "M6 6l12 12"],
+  enter: ["M9 10l-5 5 5 5", "M20 5v7a3 3 0 0 1-3 3H4"],
+  space: ["M4 13v2.5A1.5 1.5 0 0 0 5.5 17h13a1.5 1.5 0 0 0 1.5-1.5V13"],
+  laser: ["M12 4a8 8 0 1 0 0 16 8 8 0 0 0 0-16z", "M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z"],
+  draw: ["M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5z"],
 };
 
+const UNICODE_ICON_ALIAS = {
+  "◀": "prev",
+  "▶": "next",
+  "▲": "up",
+  "▼": "down",
+  "■": "blank",
+  "✕": "exit",
+  "⏮": "track_prev",
+  "⏭": "track_next",
+  "⏯": "play",
+  "↵": "enter",
+  "␣": "space",
+  "◉": "laser",
+  "✎": "draw",
+};
+
+let isMediaPlaying = false;
+let playPauseBtnEl = null;
+
+function setMediaPlayingState(playing) {
+  isMediaPlaying = Boolean(playing);
+  if (!playPauseBtnEl) return;
+  playPauseBtnEl.setAttribute("aria-pressed", String(isMediaPlaying));
+  playPauseBtnEl.classList.toggle("is-playing", isMediaPlaying);
+  const iconSpan = playPauseBtnEl.querySelector(".btn-icon");
+  if (iconSpan) {
+    iconSpan.replaceChildren();
+    appendActionIcon(iconSpan, isMediaPlaying ? "pause" : "play");
+  }
+  const labelSpan = playPauseBtnEl.querySelector(".btn-label");
+  if (labelSpan) {
+    labelSpan.textContent = isMediaPlaying ? t("pause", "Pause") : t("play", "Play");
+  }
+}
+
 function appendActionIcon(iconSpan, iconKey) {
-  const paths = VECTOR_ACTION_ICONS[iconKey];
+  const mappedKey = UNICODE_ICON_ALIAS[iconKey] || iconKey;
+  const paths = VECTOR_ACTION_ICONS[mappedKey];
   if (paths && typeof document.createElementNS === "function") {
     const svgNS = "http://www.w3.org/2000/svg";
     const svg = document.createElementNS(svgNS, "svg");
     svg.setAttribute("viewBox", "0 0 24 24");
     svg.setAttribute("fill", "none");
     svg.setAttribute("stroke", "currentColor");
-    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("stroke-width", "2.1");
     svg.setAttribute("stroke-linecap", "round");
     svg.setAttribute("stroke-linejoin", "round");
     svg.setAttribute("aria-hidden", "true");
@@ -1472,18 +1534,24 @@ function makeButton(action) {
     syncBlankAvailability();
   }
 
-  if (action.icon) {
+  if (action.icon || action.id === "play_pause") {
     const iconSpan = document.createElement("span");
     iconSpan.className = "btn-icon";
     iconSpan.setAttribute("aria-hidden", "true");
-    appendActionIcon(iconSpan, action.icon);
+    const iconKey =
+      action.id === "play_pause" ? (isMediaPlaying ? "pause" : "play") : action.icon || action.id;
+    appendActionIcon(iconSpan, iconKey);
     btn.appendChild(iconSpan);
   }
   const labelSpan = document.createElement("span");
   labelSpan.className = "btn-label";
   const i18nActionMap = { prev: "prev", next: "next", blank: "black_screen" };
   const i18nKey = i18nActionMap[action.id];
-  if (i18nKey) {
+  if (action.id === "play_pause") {
+    playPauseBtnEl = btn;
+    btn.setAttribute("aria-pressed", String(isMediaPlaying));
+    labelSpan.textContent = isMediaPlaying ? t("pause", "Pause") : t("play", "Play");
+  } else if (i18nKey) {
     labelSpan.setAttribute("data-i18n", i18nKey);
     labelSpan.textContent = t(i18nKey, action.label);
   } else {
@@ -1711,7 +1779,11 @@ function renderControls(config) {
 
   controlsEl.replaceChildren();
   blankBtnEl = null;
+  playPauseBtnEl = null;
   isBlackScreen = false;
+  if (typeof config.media_playing === "boolean") {
+    isMediaPlaying = config.media_playing;
+  }
   controlsEl.dataset.mode = config.mode || "";
   if (isViewer) {
     return;
@@ -2163,10 +2235,20 @@ document.addEventListener("keydown", (e) => {
     }
     return;
   }
-  if (currentRouteIsAdmin || e.altKey || e.ctrlKey || e.metaKey) {
+  if (currentRouteIsAdmin) {
     return;
   }
   if (e.target instanceof HTMLElement && e.target.closest("input, select, textarea")) {
+    return;
+  }
+  if (
+    pointerCtrl &&
+    typeof pointerCtrl.handleDesktopKeydown === "function" &&
+    pointerCtrl.handleDesktopKeydown(e)
+  ) {
+    return;
+  }
+  if (e.altKey || e.ctrlKey || e.metaKey) {
     return;
   }
   if (e.key === "ArrowLeft" && swipeConfig.right) {

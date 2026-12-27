@@ -150,6 +150,106 @@ export function createPointerController({
   let pendingPinchScale = null;
   const canUseTouchPointer = () => Boolean(pointerMode && (isTouchDevice() || !isHostClient));
 
+  let kbdQueue = Promise.resolve();
+  function postKeyboard(endpoint, payload) {
+    kbdQueue = kbdQueue
+      .then(async () => {
+        const wsMsg =
+          endpoint === "type" ? { t: "kt", text: payload.text } : { t: "kk", keys: payload.keys };
+        if (sendWs(wsMsg)) {
+          setStatus("connected");
+          return;
+        }
+        await postJson(`/api/keyboard/${endpoint}`, payload);
+      })
+      .catch(() => {});
+  }
+
+  const DESKTOP_SPECIAL_KEY_MAP = {
+    Enter: "enter",
+    Backspace: "backspace",
+    Delete: "delete",
+    Tab: "tab",
+    Escape: "escape",
+    ArrowLeft: "left",
+    ArrowRight: "right",
+    ArrowUp: "up",
+    ArrowDown: "down",
+    Home: "home",
+    End: "end",
+    PageUp: "page_up",
+    PageDown: "page_down",
+    Insert: "insert",
+    " ": "space",
+  };
+
+  function mapDesktopKeyEvent(e) {
+    if (!e || !e.key || e.isComposing) {
+      return null;
+    }
+    const key = e.key;
+    if (key === "Control" || key === "Shift" || key === "Alt" || key === "Meta") {
+      return null;
+    }
+    const mods = [];
+    if (e.ctrlKey) mods.push("ctrl");
+    if (e.altKey) mods.push("alt");
+    if (e.metaKey) mods.push("super");
+    if (e.shiftKey && mods.length > 0) mods.push("shift");
+
+    if (mods.length === 0 && key.length === 1 && key !== " ") {
+      return { kind: "type", text: key };
+    }
+    let canonical = DESKTOP_SPECIAL_KEY_MAP[key] || null;
+    if (!canonical && /^F([1-9]|1[0-2])$/i.test(key)) {
+      canonical = key.toLowerCase();
+    }
+    if (!canonical && key.length === 1) {
+      canonical = key === " " ? "space" : key.toLowerCase();
+    }
+    if (!canonical) {
+      return null;
+    }
+    if (e.shiftKey && mods.length === 0 && DESKTOP_SPECIAL_KEY_MAP[key]) {
+      mods.push("shift");
+    }
+    return { kind: "key", keys: [...mods, canonical] };
+  }
+
+  function handleDesktopKeydown(e) {
+    if (!pointerMode || isHostClient || isTouchDevice()) {
+      return false;
+    }
+    if (!kbdDrawer.hidden) {
+      return false;
+    }
+    const mapped = mapDesktopKeyEvent(e);
+    if (!mapped) {
+      return false;
+    }
+    e.preventDefault();
+    if (mapped.kind === "type") {
+      postKeyboard("type", { text: mapped.text });
+    } else {
+      postKeyboard("key", { keys: mapped.keys });
+    }
+    return true;
+  }
+
+  function syncSettingsUi() {
+    setMouseButtonsVisible(mouseBtnsVisible, { persist: false });
+    setCombinedMode(combinedMode, { persist: false });
+    setPointerInputMode(pointerInputMode, { persist: false });
+    setSnailMode(snailMode, { persist: false });
+    setPalmRejection(palmRejection, { persist: false });
+  }
+
+  if (typeof window !== "undefined") {
+    window.addEventListener("slider:localechange", () => {
+      syncSettingsUi();
+    });
+  }
+
   function setScrollMode(mode, { persist = true } = {}) {
     scrollMode = mode === "regular" ? "regular" : "natural";
     scrollNaturalBtn.classList.toggle("active", scrollMode === "natural");
@@ -1560,21 +1660,6 @@ export function createPointerController({
     let lastKbdVal = "";
     let isComposing = false;
     let lastEmptyBkspAt = 0;
-    let kbdQueue = Promise.resolve();
-
-    function postKeyboard(endpoint, payload) {
-      kbdQueue = kbdQueue
-        .then(async () => {
-          const wsMsg =
-            endpoint === "type" ? { t: "kt", text: payload.text } : { t: "kk", keys: payload.keys };
-          if (sendWs(wsMsg)) {
-            setStatus("connected");
-            return;
-          }
-          await postJson(`/api/keyboard/${endpoint}`, payload);
-        })
-        .catch(() => {});
-    }
 
     function syncModifierUi() {
       if (!kbdModsEl) {
@@ -1849,6 +1934,9 @@ export function createPointerController({
     releaseDrag() {
       releaseDragState({ releaseLock: true });
     },
+    handleDesktopKeydown,
+    syncSettingsUi,
+    isPointerMode: () => Boolean(pointerMode),
     isMouseButtonsVisible: () => mouseBtnsVisible,
     isDragging: () => dragLocked || tapDragging,
     isEnabled: () => canUseTouchPointer() || isModalVisible(laserModal),

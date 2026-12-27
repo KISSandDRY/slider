@@ -316,27 +316,85 @@ def _draw_gdiplus_stroke(
     lw = max(2.0, float(stroke.get("width", 0.005)) * scale)
 
     if len(pts) == 1:
+        p0 = float(pts[0][2]) if len(pts[0]) >= 3 else 1.0
+        diam = max(2.0, lw * p0)
         brush = ctypes.c_void_p()
         if gdiplus.GdipCreateSolidFill(argb, ctypes.byref(brush)) == 0 and brush.value:
             try:
                 cx = float(pts[0][0]) * width
                 cy = float(pts[0][1]) * height
-                gdiplus.GdipFillEllipse(graphics, brush, cx - lw / 2.0, cy - lw / 2.0, lw, lw)
+                gdiplus.GdipFillEllipse(graphics, brush, cx - diam / 2.0, cy - diam / 2.0, diam, diam)
             finally:
                 gdiplus.GdipDeleteBrush(brush)
         return
 
-    pen = ctypes.c_void_p()
-    if gdiplus.GdipCreatePen1(argb, lw, 2, ctypes.byref(pen)) != 0 or not pen.value:
+    has_pressure = any(len(p) >= 3 for p in pts)
+    if not has_pressure:
+        pen = ctypes.c_void_p()
+        if gdiplus.GdipCreatePen1(argb, lw, 2, ctypes.byref(pen)) != 0 or not pen.value:
+            return
+        try:
+            gdiplus.GdipSetPenStartCap(pen, LINE_CAP_ROUND)
+            gdiplus.GdipSetPenEndCap(pen, LINE_CAP_ROUND)
+            gdiplus.GdipSetPenLineJoin(pen, LINE_JOIN_ROUND)
+            arr = (_PointF * len(pts))(
+                *(_PointF(float(p[0]) * width, float(p[1]) * height) for p in pts)
+            )
+            gdiplus.GdipDrawLines(graphics, pen, arr, len(pts))
+        finally:
+            gdiplus.GdipDeletePen(pen)
         return
-    try:
-        gdiplus.GdipSetPenStartCap(pen, LINE_CAP_ROUND)
-        gdiplus.GdipSetPenEndCap(pen, LINE_CAP_ROUND)
-        gdiplus.GdipSetPenLineJoin(pen, LINE_JOIN_ROUND)
-        arr = (_PointF * len(pts))(*(_PointF(float(p[0]) * width, float(p[1]) * height) for p in pts))
-        gdiplus.GdipDrawLines(graphics, pen, arr, len(pts))
-    finally:
-        gdiplus.GdipDeletePen(pen)
+
+    # Variable-pressure per-segment rendering (preserves stylus pressure modulation).
+    for idx in range(len(pts) - 1):
+        a = pts[idx]
+        b = pts[idx + 1]
+        pa = float(a[2]) if len(a) >= 3 else 1.0
+        pb = float(b[2]) if len(b) >= 3 else 1.0
+        seg_w = max(1.5, lw * ((pa + pb) * 0.5))
+        seg_pen = ctypes.c_void_p()
+        if gdiplus.GdipCreatePen1(argb, seg_w, 2, ctypes.byref(seg_pen)) != 0 or not seg_pen.value:
+            continue
+        try:
+            gdiplus.GdipSetPenStartCap(seg_pen, LINE_CAP_ROUND)
+            gdiplus.GdipSetPenEndCap(seg_pen, LINE_CAP_ROUND)
+            gdiplus.GdipSetPenLineJoin(seg_pen, LINE_JOIN_ROUND)
+            seg_arr = (_PointF * 2)(
+                _PointF(float(a[0]) * width, float(a[1]) * height),
+                _PointF(float(b[0]) * width, float(b[1]) * height),
+            )
+            gdiplus.GdipDrawLines(graphics, seg_pen, seg_arr, 2)
+        finally:
+            gdiplus.GdipDeletePen(seg_pen)
+
+
+def _draw_gdiplus_author_pills(
+    gdiplus: Any,
+    graphics: Any,
+    active_drawers: list[dict[str, Any]],
+    width: int,
+    height: int,
+    scale: float,
+) -> None:
+    """Draw a compact colored Miro-style author indicator dot/pill near active stroke tips."""
+    if not active_drawers:
+        return
+    badge_r = max(6.0, scale * 0.008)
+    for drawer in active_drawers[:6]:
+        if not str(drawer.get("client_name") or "").strip():
+            continue
+        color = str(drawer.get("color", "#3b82f6"))
+        cx = min(max(badge_r + 6.0, float(drawer.get("x", 0.5)) * width + 14.0), width - badge_r - 6.0)
+        cy = min(max(badge_r + 6.0, float(drawer.get("y", 0.5)) * height - 14.0), height - badge_r - 6.0)
+        argb = hex_to_argb(color, 235)
+        brush = ctypes.c_void_p()
+        if gdiplus.GdipCreateSolidFill(argb, ctypes.byref(brush)) == 0 and brush.value:
+            try:
+                gdiplus.GdipFillEllipse(
+                    graphics, brush, cx - badge_r, cy - badge_r, badge_r * 2.0, badge_r * 2.0
+                )
+            finally:
+                gdiplus.GdipDeleteBrush(brush)
 
 
 def _draw_gdiplus_laser(
@@ -373,8 +431,9 @@ def render_overlay_to_graphics(
     height: int,
     strokes: list[dict[str, Any]],
     laser: dict[str, Any],
+    active_drawers: list[dict[str, Any]] | None = None,
 ) -> None:
-    """Clear *graphics* to transparent and draw highlighters, pen strokes, and laser dot."""
+    """Clear *graphics* to transparent and draw highlighters, pen strokes, author pills, and laser."""
     gdiplus.GdipGraphicsClear(graphics, 0x00000000)
     gdiplus.GdipSetSmoothingMode(graphics, SMOOTHING_MODE_ANTIALIAS)
     scale = max(1.0, float(min(width, height)))
@@ -384,6 +443,8 @@ def render_overlay_to_graphics(
     for stroke in ordered:
         _draw_gdiplus_stroke(gdiplus, graphics, stroke, width, height, scale)
     _draw_gdiplus_laser(gdiplus, graphics, laser, width, height, scale)
+    if active_drawers:
+        _draw_gdiplus_author_pills(gdiplus, graphics, active_drawers, width, height, scale)
 
 
 class Win32OverlayWindow:  # pragma: no cover - Win32 runtime
@@ -570,6 +631,7 @@ class Win32OverlayWindow:  # pragma: no cover - Win32 runtime
                 height,
                 snap.get("strokes", []),
                 snap.get("laser", {"active": False}),
+                snap.get("active_drawers", []),
             )
             dst_pt = _POINT(left, top)
             src_pt = _POINT(0, 0)

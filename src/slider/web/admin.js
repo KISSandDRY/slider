@@ -60,7 +60,10 @@ export function createAdminController({
   const adminClientSearchEl = document.getElementById("admin-client-search");
   const adminClientSearchClearBtn = document.getElementById("admin-client-search-clear");
   const adminClientSearchModeEl = document.getElementById("admin-client-search-mode");
+  const adminClientSortEl = document.getElementById("admin-client-sort");
+  const adminClientSortDropdown = enhanceSelectDropdown(adminClientSortEl);
   let clientSearchMode = loadDefaultSearchMode();
+  let clientSortBy = "last_active";
   const adminClientsHeadingEl = document.getElementById("admin-clients-heading");
   const adminMuteAllBtn = document.getElementById("admin-mute-all-btn");
   const adminSummaryEl = document.getElementById("admin-status-summary");
@@ -69,6 +72,7 @@ export function createAdminController({
   const adminRawWrapEl = adminRawEl ? adminRawEl.closest("details") : null;
   const adminModeSwitchEl = document.getElementById("admin-mode-switch");
   const adminQualityAutoBtn = document.getElementById("admin-quality-auto-btn");
+  const adminQualityBarEl = document.getElementById("admin-quality-bar");
   const adminQualitySlider = document.getElementById("admin-quality-slider");
   const adminQualityValEl = document.getElementById("admin-quality-val");
   const adminMonitorRowEl = document.getElementById("admin-monitor-row");
@@ -168,7 +172,7 @@ export function createAdminController({
   const activeClientFilters = new Set();
 
   const savedTab = safeStorageGet(typeof sessionStorage !== "undefined" ? sessionStorage : null, ADMIN_TAB_KEY);
-  if (savedTab && ["status", "clients", "logs", "about"].includes(savedTab)) {
+  if (savedTab && ["status", "config", "clients", "logs", "about"].includes(savedTab)) {
     activeAdminTab = savedTab;
   }
 
@@ -294,7 +298,15 @@ export function createAdminController({
   }
   syncClientSearchModeButtons();
 
+  if (adminClientSortEl) {
+    adminClientSortEl.addEventListener("change", () => {
+      clientSortBy = adminClientSortEl.value || "last_active";
+      refreshClientsView();
+    });
+  }
+
   function refreshClientsView() {
+    const viewerIsHost = myClientIp === "127.0.0.1" || myClientIp === "::1";
     renderFilteredClients({
       listEl: adminClientsListEl,
       searchEl: adminClientSearchEl,
@@ -306,8 +318,13 @@ export function createAdminController({
       postAdmin,
       confirmAction: modals.confirmAction,
       myClientIp,
+      viewerIsHost,
+      sortBy: clientSortBy,
       fuzzy: clientSearchMode === "fuzzy",
     });
+    if (adminClientSortDropdown) {
+      adminClientSortDropdown.sync();
+    }
   }
 
   function renderAdminPendingQa(qaData) {
@@ -447,6 +464,9 @@ export function createAdminController({
       adminQualityAutoBtn.classList.toggle("primary", currentQualityAuto);
       adminQualityAutoBtn.setAttribute("aria-pressed", String(currentQualityAuto));
       adminQualityAutoBtn.textContent = currentQualityAuto ? "Smart Auto" : "Manual";
+    }
+    if (adminQualityBarEl) {
+      adminQualityBarEl.classList.toggle("is-auto", currentQualityAuto);
     }
     if (adminQualitySlider && document.activeElement !== adminQualitySlider) {
       adminQualitySlider.value = String(pq.effective_quality || currentQualityValue || 75);
@@ -739,6 +759,10 @@ export function createAdminController({
     });
     syncRovingTabindex(tabBtns, activeBtn);
     document.getElementById("admin-tab-status").hidden = tabName !== "status";
+    const configTab = document.getElementById("admin-tab-config");
+    if (configTab) {
+      configTab.hidden = tabName !== "config";
+    }
     document.getElementById("admin-tab-clients").hidden = tabName !== "clients";
     document.getElementById("admin-tab-logs").hidden = tabName !== "logs";
     const aboutTab = document.getElementById("admin-tab-about");

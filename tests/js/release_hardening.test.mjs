@@ -333,9 +333,11 @@ test("renderFilteredClients surfaces mac_unavailable_reason when MAC cannot be o
     postAdmin: () => {},
     confirmAction: async () => true,
   });
+  const helpTip = listEl.querySelector(".help-tip-inline");
+  assert.ok(helpTip, "Expected inline ? help tip button for unavailable MAC");
   assert.ok(
-    (listEl.textContent || "").includes("routed subnet"),
-    `Expected MAC limitation hint in: ${listEl.textContent}`
+    String((helpTip.dataset && helpTip.dataset.help) || "").includes("routed subnet"),
+    `Expected MAC limitation hint in ? popover: ${helpTip.dataset && helpTip.dataset.help}`
   );
 });
 

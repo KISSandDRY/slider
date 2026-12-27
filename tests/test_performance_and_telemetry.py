@@ -511,7 +511,7 @@ class AudioStreamAndTuiUxTests(unittest.TestCase):
             tui = SliderTUI(direct, initial_view="controls", unicode_blocks=True)
             snap = direct.get_snapshot()
             frame = tui.render_frame(width=110, height=30, snap=snap, logs=[])
-            self.assertIn("Host Controls (Admin Parity)", frame)
+            self.assertIn("Host Controls (PRESENTATION)", frame)
             self.assertIn("4 Controls", frame)
 
             # Commands toggle host features identically to Web Admin

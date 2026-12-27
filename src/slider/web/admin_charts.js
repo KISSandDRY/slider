@@ -1,6 +1,7 @@
 // Live SVG System Health & Telemetry charts for the Admin Console (XSS-safe DOM/SVG)
 
 const SVG_NS = "http://www.w3.org/2000/svg";
+let chartGradSeq = 0;
 
 function svgEl(tag, attrs = {}) {
   const node = document.createElementNS(SVG_NS, tag);
@@ -34,33 +35,63 @@ export function buildSmoothPath(points) {
   return d;
 }
 
-function buildAreaChartSvg({
+function splitSegments(arr, count, plotW, plotH, padT, niceMax) {
+  const segments = [];
+  let cur = [];
+  for (let idx = 0; idx < arr.length; idx += 1) {
+    const raw = arr[idx];
+    if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) {
+      if (cur.length > 0) {
+        segments.push(cur);
+        cur = [];
+      }
+      continue;
+    }
+    const x = count <= 1 ? plotW : (idx / (count - 1)) * plotW;
+    const clamped = Math.min(niceMax, Math.max(0, raw));
+    const y = padT + plotH - (clamped / niceMax) * plotH;
+    cur.push({ x, y });
+  }
+  if (cur.length > 0) {
+    segments.push(cur);
+  }
+  return segments;
+}
+
+function buildAreaChartPlot({
   values,
   secondaryValues = null,
   maxHint = 10,
   unit = "",
   strokeVar = "var(--accent)",
-  fillColor = "rgba(59, 130, 246, 0.22)",
+  fillHex = "#3b82f6",
   secondaryStrokeVar = "var(--warn)",
   ariaLabel = "Telemetry chart",
 }) {
-  const W = 280;
-  const H = 86;
-  const padL = 28;
-  const padR = 8;
+  const W = 560;
+  const H = 132;
   const padT = 8;
-  const padB = 14;
-  const plotW = W - padL - padR;
+  const padB = 8;
+  const plotW = W;
   const plotH = H - padT - padB;
 
-  const clean = values.map((v) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0));
-  const secClean = Array.isArray(secondaryValues)
-    ? secondaryValues.map((v) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0))
-    : null;
-  const allVals = secClean ? [...clean, ...secClean] : clean;
+  const validPrim = values.filter((v) => typeof v === "number" && Number.isFinite(v) && v >= 0);
+  const validSec = Array.isArray(secondaryValues)
+    ? secondaryValues.filter((v) => typeof v === "number" && Number.isFinite(v) && v >= 0)
+    : [];
+  const allVals = [...validPrim, ...validSec];
   const peak = Math.max(maxHint, ...allVals, 1);
   const niceMax = peak <= 10 ? Math.ceil(peak) : Math.ceil(peak / 5) * 5;
 
+  const plotWrap = el("div", "health-chart-plot");
+  const yAxis = el("div", "health-y-axis");
+  const fmtTick = (v) => (unit ? `${v}${unit}` : String(v));
+  yAxis.appendChild(el("span", "health-y-tick", fmtTick(Math.round(niceMax))));
+  yAxis.appendChild(el("span", "health-y-tick", fmtTick(Math.round(niceMax / 2))));
+  yAxis.appendChild(el("span", "health-y-tick", fmtTick(0)));
+  plotWrap.appendChild(yAxis);
+
+  const canvasBox = el("div", "health-chart-canvas-box");
   const svg = svgEl("svg", {
     viewBox: `0 0 ${W} ${H}`,
     class: "health-chart-svg",
@@ -69,113 +100,120 @@ function buildAreaChartSvg({
     preserveAspectRatio: "none",
   });
 
+  // Crisp area gradient
+  const gradId = `slider-chart-grad-${++chartGradSeq}`;
+  const defs = svgEl("defs");
+  const grad = svgEl("linearGradient", { id: gradId, x1: "0", y1: "0", x2: "0", y2: "1" });
+  grad.appendChild(svgEl("stop", { offset: "0%", "stop-color": fillHex, "stop-opacity": "0.32" }));
+  grad.appendChild(svgEl("stop", { offset: "100%", "stop-color": fillHex, "stop-opacity": "0.02" }));
+  defs.appendChild(grad);
+  svg.appendChild(defs);
+
   // Horizontal gridlines (0%, 50%, 100%)
   for (const frac of [0, 0.5, 1]) {
     const y = padT + plotH * (1 - frac);
     svg.appendChild(
       svgEl("line", {
-        x1: padL,
+        x1: 0,
         y1: y.toFixed(1),
-        x2: W - padR,
+        x2: W,
         y2: y.toFixed(1),
         class: "health-grid-line",
+        "vector-effect": "non-scaling-stroke",
       })
     );
-    const lblVal = Math.round(niceMax * frac);
-    const lbl = svgEl("text", {
-      x: padL - 4,
-      y: (y + 3).toFixed(1),
-      class: "health-axis-label",
-      "text-anchor": "end",
-    });
-    lbl.textContent = `${lblVal}${frac === 1 && unit ? "" : ""}`;
-    svg.appendChild(lbl);
   }
 
-  const count = clean.length;
-  if (count === 0) {
-    const emptyText = svgEl("text", {
-      x: (padL + plotW / 2).toFixed(1),
-      y: (padT + plotH / 2 + 3).toFixed(1),
-      class: "health-axis-label",
-      "text-anchor": "middle",
-    });
-    emptyText.textContent = "Collecting samples…";
-    svg.appendChild(emptyText);
-    return svg;
+  const count = values.length;
+  const primSegments = count > 0 ? splitSegments(values, count, plotW, plotH, padT, niceMax) : [];
+  if (primSegments.length === 0) {
+    canvasBox.appendChild(svg);
+    canvasBox.appendChild(el("div", "health-chart-empty-overlay", "Waiting for live samples…"));
+    plotWrap.appendChild(canvasBox);
+    return plotWrap;
   }
 
-  const mapPoints = (arr) =>
-    arr.map((v, idx) => {
-      const x = count === 1 ? padL + plotW : padL + (idx / (count - 1)) * plotW;
-      const clamped = Math.min(niceMax, Math.max(0, v));
-      const y = padT + plotH - (clamped / niceMax) * plotH;
-      return { x, y };
-    });
-
-  const pts = mapPoints(clean);
-  const lineD = buildSmoothPath(pts);
   const baseY = (padT + plotH).toFixed(1);
-  const firstX = pts[0].x.toFixed(1);
-  const lastX = pts[pts.length - 1].x.toFixed(1);
-
-  if (pts.length >= 2) {
+  for (const pts of primSegments) {
+    const lineD = buildSmoothPath(pts);
+    if (pts.length >= 2) {
+      svg.appendChild(
+        svgEl("path", {
+          d: `${lineD} L ${pts[pts.length - 1].x.toFixed(1)} ${baseY} L ${pts[0].x.toFixed(1)} ${baseY} Z`,
+          fill: `url(#${gradId})`,
+        })
+      );
+    }
     svg.appendChild(
       svgEl("path", {
-        d: `${lineD} L ${lastX} ${baseY} L ${firstX} ${baseY} Z`,
-        fill: fillColor,
-      })
-    );
-  }
-  svg.appendChild(
-    svgEl("path", {
-      d: lineD,
-      fill: "none",
-      stroke: strokeVar,
-      "stroke-width": "2.1",
-      "stroke-linecap": "round",
-      "stroke-linejoin": "round",
-    })
-  );
-
-  if (secClean && secClean.length > 0) {
-    const secPts = mapPoints(secClean);
-    svg.appendChild(
-      svgEl("path", {
-        d: buildSmoothPath(secPts),
+        d: lineD,
         fill: "none",
-        stroke: secondaryStrokeVar,
-        "stroke-width": "1.5",
-        "stroke-dasharray": "4 3",
+        stroke: strokeVar,
+        "stroke-width": "2.2",
         "stroke-linecap": "round",
+        "stroke-linejoin": "round",
+        "vector-effect": "non-scaling-stroke",
       })
     );
   }
 
-  // Highlight latest sample point
-  const lastPt = pts[pts.length - 1];
-  svg.appendChild(
-    svgEl("circle", {
-      cx: lastPt.x.toFixed(1),
-      cy: lastPt.y.toFixed(1),
-      r: "3.2",
-      fill: strokeVar,
-    })
-  );
+  if (Array.isArray(secondaryValues) && secondaryValues.length > 0) {
+    const secSegments = splitSegments(secondaryValues, count, plotW, plotH, padT, niceMax);
+    for (const secPts of secSegments) {
+      svg.appendChild(
+        svgEl("path", {
+          d: buildSmoothPath(secPts),
+          fill: "none",
+          stroke: secondaryStrokeVar,
+          "stroke-width": "1.7",
+          "stroke-dasharray": "6 4",
+          "stroke-linecap": "round",
+          "vector-effect": "non-scaling-stroke",
+        })
+      );
+    }
+  }
 
-  return svg;
+  canvasBox.appendChild(svg);
+  // Crisp non-distorted CSS dot for latest primary sample
+  const lastSeg = primSegments[primSegments.length - 1];
+  const lastPt = lastSeg[lastSeg.length - 1];
+  const dot = el("span", "health-chart-last-dot");
+  dot.style.left = `${(lastPt.x / W) * 100}%`;
+  dot.style.top = `${(lastPt.y / H) * 100}%`;
+  dot.style.background = strokeVar;
+  canvasBox.appendChild(dot);
+
+  plotWrap.appendChild(canvasBox);
+  return plotWrap;
 }
 
-function buildChartCard({ title, readout, subtext, svg }) {
+function buildLegendRow(items) {
+  if (!Array.isArray(items) || items.length === 0) return null;
+  const row = el("div", "health-chart-legend");
+  for (const item of items) {
+    const entry = el("span", "health-legend-item");
+    const swatch = el("span", `health-legend-swatch${item.dashed ? " is-dashed" : ""}`);
+    swatch.style.borderColor = item.color;
+    entry.appendChild(swatch);
+    entry.appendChild(el("span", "health-legend-label", item.label));
+    row.appendChild(entry);
+  }
+  return row;
+}
+
+function buildChartCard({ title, readout, subtext, plotEl, legend = [] }) {
   const card = el("div", "health-chart-card");
   const head = el("div", "health-chart-head");
   head.appendChild(el("span", "health-chart-title", title));
   head.appendChild(el("span", "health-chart-readout", readout));
   card.appendChild(head);
-  card.appendChild(svg);
-  if (subtext) {
-    card.appendChild(el("div", "health-chart-sub", subtext));
-  }
+  card.appendChild(plotEl);
+  const foot = el("div", "health-chart-foot");
+  const leg = buildLegendRow(legend);
+  if (leg) foot.appendChild(leg);
+  if (subtext) foot.appendChild(el("div", "health-chart-sub", subtext));
+  card.appendChild(foot);
   return card;
 }
 
@@ -189,9 +227,9 @@ function buildHistogramCard(buckets, encode) {
 
   const specs = [
     ["lt_5ms", "<5ms"],
-    ["5_15ms", "5-15"],
-    ["15_30ms", "15-30"],
-    ["30_60ms", "30-60"],
+    ["5_15ms", "5–15ms"],
+    ["15_30ms", "15–30ms"],
+    ["30_60ms", "30–60ms"],
     ["gt_60ms", ">60ms"],
   ];
   const counts = specs.map(([k]) => Number((buckets && buckets[k]) || 0));
@@ -216,7 +254,9 @@ function buildHistogramCard(buckets, encode) {
   const kf = Number((encode && encode.keyframes) || 0);
   const dl = Number((encode && encode.deltas) || 0);
   const sk = Number((encode && encode.skipped_identical) || 0);
-  card.appendChild(el("div", "health-chart-sub", `Keyframes: ${kf} · Deltas: ${dl} · Skipped: ${sk}`));
+  card.appendChild(
+    el("div", "health-chart-sub", `Keyframes: ${kf} · Deltas: ${dl} · Skipped identical: ${sk}`)
+  );
   return card;
 }
 
@@ -232,8 +272,10 @@ export function renderAdminHealthCharts(container, telemetry) {
   const enc = telemetry.encode_ms || {};
 
   const fpsSeries = history.map((h) => Number(h.fps || 0));
-  const rttSeries = history.map((h) => (typeof h.rtt_ms === "number" ? h.rtt_ms : 0));
-  const jitterSeries = history.map((h) => Number(h.jitter_ms || 0));
+  const rttSeries = history.map((h) => (typeof h.rtt_ms === "number" ? h.rtt_ms : null));
+  const jitterSeries = history.map((h) =>
+    typeof h.rtt_ms === "number" ? Number(h.jitter_ms || 0) : null
+  );
   const encSeries = history.map((h) => Number(h.encode_ms || 0));
   const kbpsSeries = history.map((h) => Number(h.kbps || 0));
 
@@ -247,11 +289,12 @@ export function renderAdminHealthCharts(container, telemetry) {
       title: "Preview Stream FPS",
       readout: curFps,
       subtext: `Throughput: ${curKbps} · Avg packet: ${enc.avg_kb ?? 0} KB`,
-      svg: buildAreaChartSvg({
+      legend: [{ color: "var(--ok)", label: "Frames / sec (FPS)", dashed: false }],
+      plotEl: buildAreaChartPlot({
         values: fpsSeries,
         maxHint: 24,
         strokeVar: "var(--ok)",
-        fillColor: "rgba(34, 197, 94, 0.2)",
+        fillHex: "#22c55e",
         ariaLabel: "Preview frames per second history",
       }),
     })
@@ -265,12 +308,17 @@ export function renderAdminHealthCharts(container, telemetry) {
       title: "Network Ping / RTT & Jitter",
       readout: rttLast,
       subtext: rttSub,
-      svg: buildAreaChartSvg({
+      legend: [
+        { color: "var(--accent)", label: "RTT (ms)", dashed: false },
+        { color: "var(--warn)", label: "Jitter (ms)", dashed: true },
+      ],
+      plotEl: buildAreaChartPlot({
         values: rttSeries,
         secondaryValues: jitterSeries,
         maxHint: 25,
+        unit: "ms",
         strokeVar: "var(--accent)",
-        fillColor: "rgba(59, 130, 246, 0.22)",
+        fillHex: "#3b82f6",
         secondaryStrokeVar: "var(--warn)",
         ariaLabel: "Network RTT and jitter milliseconds history",
       }),
@@ -281,15 +329,20 @@ export function renderAdminHealthCharts(container, telemetry) {
   const encLast = enc.last !== null && enc.last !== undefined ? `${enc.last} ms` : "—";
   grid.appendChild(
     buildChartCard({
-      title: "Frame Encode Latency",
+      title: "Frame Encode Latency & Throughput",
       readout: encLast,
       subtext: `Avg: ${enc.avg ?? "—"}ms · p50: ${enc.p50 ?? "—"}ms · BW: ${curKbps}`,
-      svg: buildAreaChartSvg({
+      legend: [
+        { color: "var(--accent-text)", label: "Encode (ms)", dashed: false },
+        { color: "var(--ok)", label: "Throughput (KB/s ÷ 4)", dashed: true },
+      ],
+      plotEl: buildAreaChartPlot({
         values: encSeries,
         secondaryValues: kbpsSeries.map((k) => Math.min(60, k / 4)),
         maxHint: 20,
+        unit: "ms",
         strokeVar: "var(--accent-text)",
-        fillColor: "rgba(147, 197, 253, 0.18)",
+        fillHex: "#93c5fd",
         secondaryStrokeVar: "var(--ok)",
         ariaLabel: "Frame encode duration milliseconds history",
       }),

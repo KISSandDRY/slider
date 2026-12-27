@@ -81,6 +81,54 @@ class SlideInkPreviewCanvas(QtWidgets.QFrame):
         y = avail.top() + (avail.height() - h) / 2.0
         return QtCore.QRectF(x, y, w, h)
 
+    @staticmethod
+    def _draw_stroke_segments(
+        target_painter: QtGui.QPainter,
+        pts: list[Any],
+        stage: QtCore.QRectF,
+        color: QtGui.QColor,
+        base_w: float,
+        ox: float,
+        oy: float,
+    ) -> None:
+        pen = QtGui.QPen(color, base_w)
+        pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(QtCore.Qt.PenJoinStyle.RoundJoin)
+        if len(pts) == 1:
+            p0 = float(pts[0][2]) if len(pts[0]) >= 3 else 1.0
+            pen.setWidthF(max(1.4, base_w * p0))
+            target_painter.setPen(pen)
+            target_painter.drawPoint(
+                QtCore.QPointF(
+                    ox + float(pts[0][0]) * stage.width(),
+                    oy + float(pts[0][1]) * stage.height(),
+                )
+            )
+            return
+        if not any(len(pt) >= 3 for pt in pts):
+            target_painter.setPen(pen)
+            poly = QtGui.QPolygonF(
+                [
+                    QtCore.QPointF(
+                        ox + float(pt[0]) * stage.width(),
+                        oy + float(pt[1]) * stage.height(),
+                    )
+                    for pt in pts
+                ]
+            )
+            target_painter.drawPolyline(poly)
+            return
+        for idx in range(len(pts) - 1):
+            a, b = pts[idx], pts[idx + 1]
+            pa = float(a[2]) if len(a) >= 3 else 1.0
+            pb = float(b[2]) if len(b) >= 3 else 1.0
+            pen.setWidthF(max(1.4, base_w * ((pa + pb) * 0.5)))
+            target_painter.setPen(pen)
+            target_painter.drawLine(
+                QtCore.QPointF(ox + float(a[0]) * stage.width(), oy + float(a[1]) * stage.height()),
+                QtCore.QPointF(ox + float(b[0]) * stage.width(), oy + float(b[1]) * stage.height()),
+            )
+
     def paintEvent(self, event: QtGui.QPaintEvent) -> None:
         super().paintEvent(event)
         painter = QtGui.QPainter(self)
@@ -110,34 +158,39 @@ class SlideInkPreviewCanvas(QtWidgets.QFrame):
                 caption,
             )
 
-        # Composite pen & highlighter strokes drawn on this slide
-        for stroke in self._strokes:
-            pts = stroke.get("points") or []
+        # Composite pen & highlighter strokes drawn on this slide (with variable pressure)
+        ordered = [s for s in self._strokes if s.get("tool") == "highlighter"] + [
+            s for s in self._strokes if s.get("tool") != "highlighter"
+        ]
+        for stroke in ordered:
+            pts = [
+                pt
+                for pt in (stroke.get("points") or [])
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2
+            ]
             if not pts:
                 continue
             tool = str(stroke.get("tool") or "pen")
             col = QtGui.QColor(str(stroke.get("color") or "#ef4444"))
-            if tool == "highlighter":
-                col.setAlphaF(0.36)
             width_norm = float(stroke.get("width") or (0.028 if tool == "highlighter" else 0.005))
-            pen_w = max(1.6, width_norm * stage.height())
-            pen = QtGui.QPen(col, pen_w)
-            pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
-            pen.setJoinStyle(QtCore.Qt.PenJoinStyle.RoundJoin)
-            painter.setPen(pen)
-
-            mapped = [
-                QtCore.QPointF(
-                    stage.left() + float(pt[0]) * stage.width(),
-                    stage.top() + float(pt[1]) * stage.height(),
-                )
-                for pt in pts
-                if isinstance(pt, (list, tuple)) and len(pt) >= 2
-            ]
-            if len(mapped) == 1:
-                painter.drawPoint(mapped[0])
-            elif len(mapped) >= 2:
-                painter.drawPolyline(QtGui.QPolygonF(mapped))
+            base_w = max(1.6, width_norm * stage.height())
+            if tool == "highlighter":
+                sw = max(1, round(stage.width()))
+                sh = max(1, round(stage.height()))
+                layer = QtGui.QImage(sw, sh, QtGui.QImage.Format.Format_ARGB32_Premultiplied)
+                layer.fill(0)
+                lp = QtGui.QPainter(layer)
+                lp.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+                opaque = QtGui.QColor(col)
+                opaque.setAlpha(255)
+                self._draw_stroke_segments(lp, pts, stage, opaque, base_w, 0.0, 0.0)
+                lp.end()
+                painter.save()
+                painter.setOpacity(0.36)
+                painter.drawImage(stage.topLeft(), layer)
+                painter.restore()
+            else:
+                self._draw_stroke_segments(painter, pts, stage, col, base_w, stage.left(), stage.top())
 
         painter.restore()
 

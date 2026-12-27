@@ -214,36 +214,83 @@
 .device-card {
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 8px 10px;
+  border-radius: 14px;
+  padding: 12px 14px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.device-card.is-self-card {
+  border-color: var(--accent-border);
+  background: color-mix(in srgb, var(--accent-soft) 35%, var(--surface));
 }
 
 .device-row {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+
+.device-identity {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex: 1 1 150px;
+}
+
+.device-type-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--accent-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.device-type-icon svg {
+  width: 17px;
+  height: 17px;
+}
+
+.device-name-block {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  min-width: 0;
 }
 
 .device-ip {
   font-weight: 700;
-  font-size: 0.86rem;
-  color: var(--accent-text);
+  font-size: 0.94rem;
+  color: var(--text);
   min-width: 0;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
+}
+
+.device-ip-sub {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.76rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
 
 .device-badges {
   display: flex;
   align-items: center;
-  justify-content: flex-end;
-  margin-left: auto;
+  justify-content: flex-start;
   gap: 5px;
   flex-wrap: wrap;
-  flex-shrink: 0;
+  flex-shrink: 1;
 }
 
 .device-badge {
@@ -326,9 +373,30 @@
 }
 
 .device-meta {
-  font-size: 0.74rem;
+  font-size: 0.78rem;
+  line-height: 1.45;
   color: var(--muted);
-  word-break: break-all;
+  overflow-wrap: break-word;
+  word-break: normal;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 4px;
+}
+
+.device-meta-mac-na {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.help-tip-inline {
+  width: 18px;
+  height: 18px;
+  min-width: 18px;
+  min-height: 18px;
+  font-size: 0.68rem;
+  padding: 0;
 }
 
 .device-actions {
@@ -548,13 +616,17 @@
 }
 
 .join-policy-seg {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
   width: fit-content;
+  max-width: 100%;
+  flex-wrap: wrap;
 }
 
 .join-policy-seg .seg-btn {
   min-height: 34px;
-  padding: 5px 12px;
+  padding: 5px 11px;
+  white-space: nowrap;
+}
   font-size: 0.8rem;
   white-space: nowrap;
 }
@@ -739,14 +811,16 @@
 
 .search-mode-seg {
   flex: 0 0 auto;
-  min-height: 44px;
-  padding: 4px;
+  min-height: 40px;
+  height: 40px;
+  padding: 3px;
   align-items: center;
 }
 
 .search-mode-seg .seg-btn {
-  padding: 8px 12px;
-  font-size: 0.82rem;
+  padding: 5px 12px;
+  font-size: 0.8rem;
+  min-height: 32px;
 }
 
 .log-search-input::-webkit-search-cancel-button {
@@ -783,8 +857,55 @@
   border: 1px solid var(--border);
   border-radius: 10px;
   padding: 6px 10px;
-  min-height: 44px;
-  font-size: 1rem;
+  min-height: 40px;
+  height: 40px;
+  box-sizing: border-box;
+  font-size: 0.86rem;
+}
+
+.logs-toolbar .custom-select-trigger,
+.clients-toolbar .custom-select-trigger,
+.logs-toolbar .mini-btn,
+.clients-toolbar .mini-btn {
+  min-height: 40px;
+  height: 40px;
+  box-sizing: border-box;
+}
+
+.client-sort-select {
+  min-width: 145px;
+}
+
+.admin-quality-bar {
+  flex: 1 1 200px;
+  min-height: 38px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  transition: opacity 160ms ease, border-color 160ms ease;
+}
+
+.admin-quality-bar.is-auto {
+  opacity: 0.65;
+}
+
+.admin-quality-bar .admin-quality-slider {
+  flex: 1;
+  min-width: 100px;
+  accent-color: var(--accent);
+}
+
+.admin-quality-val {
+  font-size: 0.78rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent-text);
+  min-width: 68px;
+  text-align: right;
 }
 
 .log-search-input {
@@ -926,18 +1047,18 @@
 
 .health-charts-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 10px;
+  grid-template-columns: 1fr;
+  gap: 12px;
 }
 
 .health-chart-card {
   background: var(--surface-2);
   border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 10px 12px;
+  border-radius: 14px;
+  padding: 12px 14px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
 }
 
@@ -949,24 +1070,106 @@
 }
 
 .health-chart-title {
-  font-size: 0.74rem;
+  font-size: 0.78rem;
   font-weight: 700;
   color: var(--muted);
   text-transform: uppercase;
-  letter-spacing: 0.03em;
+  letter-spacing: 0.04em;
 }
 
 .health-chart-readout {
-  font-size: 0.9rem;
+  font-size: 0.96rem;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
   color: var(--text);
 }
 
+.health-chart-plot {
+  display: grid;
+  grid-template-columns: 42px minmax(0, 1fr);
+  gap: 8px;
+  align-items: stretch;
+  height: 142px;
+}
+
+.health-y-axis {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: flex-end;
+  padding: 4px 0;
+  font-size: 0.7rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+
+.health-chart-canvas-box {
+  position: relative;
+  min-width: 0;
+  height: 100%;
+  border-radius: 8px;
+  overflow: hidden;
+}
+
 .health-chart-svg {
   width: 100%;
-  height: 86px;
+  height: 100%;
   display: block;
+}
+
+.health-chart-empty-overlay {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font-size: 0.76rem;
+  color: var(--muted);
+  pointer-events: none;
+}
+
+.health-chart-last-dot {
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  transform: translate(-50%, -50%);
+  box-shadow: 0 0 0 2px var(--surface-2);
+  pointer-events: none;
+}
+
+.health-chart-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+}
+
+.health-chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.health-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.73rem;
+  color: var(--text);
+}
+
+.health-legend-swatch {
+  width: 16px;
+  height: 0;
+  border-top: 2.5px solid var(--accent);
+  border-radius: 2px;
+}
+
+.health-legend-swatch.is-dashed {
+  border-top-style: dashed;
 }
 
 .health-grid-line {
@@ -975,14 +1178,8 @@
   stroke-dasharray: 2 3;
 }
 
-.health-axis-label {
-  fill: var(--muted);
-  font-size: 9px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-}
-
 .health-chart-sub {
-  font-size: 0.72rem;
+  font-size: 0.74rem;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
@@ -990,8 +1187,8 @@
 .health-hist-bars {
   display: grid;
   grid-template-columns: repeat(5, 1fr);
-  gap: 6px;
-  height: 86px;
+  gap: 8px;
+  height: 132px;
   align-items: end;
   padding-top: 4px;
 }
@@ -1500,6 +1697,13 @@
   }
 }
 
+.clients-main-col {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
 @media (min-width: 1024px) {
   #admin-status-cards {
     grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
@@ -1507,24 +1711,18 @@
 
   #admin-tab-clients:not([hidden]) {
     display: grid;
-    grid-template-columns: minmax(0, 1.5fr) minmax(330px, 1fr);
-    grid-template-rows: auto auto auto minmax(0, 1fr);
-    align-content: start;
+    grid-template-columns: minmax(0, 1.55fr) minmax(320px, 1fr);
     align-items: start;
-    gap: 12px 16px;
+    gap: 16px;
     padding-right: 0;
   }
 
-  #admin-tab-clients > .join-policy-row,
-  #admin-tab-clients > .clients-toolbar,
-  #admin-tab-clients > #admin-client-filters,
-  #admin-tab-clients > #admin-clients-list {
+  #admin-tab-clients > .clients-main-col {
     grid-column: 1;
   }
 
   #admin-tab-clients > #admin-trusted-section {
     grid-column: 2;
-    grid-row: 1 / span 4;
     margin-top: 0;
   }
 }

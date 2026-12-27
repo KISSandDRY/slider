@@ -45,10 +45,104 @@ const SIZE_LEVELS = [
 ];
 
 const TOOL_META = {
-  pen: { icon: "✎", label: "Pen" },
-  highlighter: { icon: "🖍", label: "Highlight" },
-  laser: { icon: "◉", label: "Laser" },
+  pen: {
+    label: "Pen",
+    paths: ["M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"],
+  },
+  highlighter: {
+    label: "Highlight",
+    paths: [
+      "m9 11-6 6v3h9l3-3",
+      "m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4",
+    ],
+  },
+  laser: {
+    label: "Laser",
+    paths: ["M12 4a8 8 0 1 0 0 16 8 8 0 0 0 0-16Z", "M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6Z"],
+  },
 };
+
+function renderToolIconSvg(target, paths) {
+  if (!target) return;
+  if (typeof document === "undefined" || typeof document.createElementNS !== "function") {
+    target.textContent = "";
+    return;
+  }
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("class", "ui-svg-icon ui-svg-sm");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  for (const d of paths || []) {
+    const p = document.createElementNS(ns, "path");
+    p.setAttribute("d", d);
+    svg.appendChild(p);
+  }
+  target.replaceChildren(svg);
+}
+
+function parseHexLuminance(hex) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || "").trim());
+  if (!m) return 0.3;
+  const n = parseInt(m[1], 16);
+  const r = ((n >> 16) & 255) / 255;
+  const g = ((n >> 8) & 255) / 255;
+  const b = (n & 255) / 255;
+  return 0.299 * r + 0.587 * g + 0.114 * b;
+}
+
+function drawRoundedPill(ctx, x, y, w, h, r) {
+  const rad = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + rad, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rad);
+  ctx.arcTo(x + w, y + h, x, y + h, rad);
+  ctx.arcTo(x, y + h, x, y, rad);
+  ctx.arcTo(x, y, x + w, y, rad);
+  ctx.closePath();
+}
+
+export function drawFloatingAuthorTags(ctx, drawers, w, h, scale) {
+  if (!ctx || !Array.isArray(drawers) || drawers.length === 0) {
+    return;
+  }
+  const fontPx = Math.max(11, Math.min(15, Math.round(scale * 0.024)));
+  const padX = Math.round(fontPx * 0.65);
+  const pillH = fontPx + 10;
+  ctx.save();
+  ctx.font = `700 ${fontPx}px system-ui, -apple-system, sans-serif`;
+  ctx.textBaseline = "middle";
+  for (const drawer of drawers.slice(0, 6)) {
+    const label = String(drawer.client_name || drawer.name || "").trim().slice(0, 20);
+    if (!label) continue;
+    const col = String(drawer.color || "#3b82f6");
+    const textW =
+      typeof ctx.measureText === "function" ? ctx.measureText(label).width : label.length * fontPx * 0.6;
+    const pillW = Math.max(36, Math.ceil(textW + padX * 2));
+    const tipX = Number(drawer.x ?? 0.5) * w;
+    const tipY = Number(drawer.y ?? 0.5) * h;
+    const px = Math.min(Math.max(8, tipX + 12), Math.max(8, w - pillW - 8));
+    const py = Math.min(Math.max(8, tipY - pillH - 10), Math.max(8, h - pillH - 8));
+
+    drawRoundedPill(ctx, px, py, pillW, pillH, pillH / 2);
+    ctx.fillStyle = col;
+    ctx.globalAlpha = 0.94;
+    ctx.fill();
+    ctx.lineWidth = 1.25;
+    ctx.strokeStyle = "rgba(255,255,255,0.45)";
+    ctx.stroke();
+
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = parseHexLuminance(col) > 0.62 ? "#0f172a" : "#ffffff";
+    ctx.fillText(label, px + padX, py + pillH / 2 + 0.5);
+  }
+  ctx.restore();
+}
 
 const MIN_ANNOTATE_SCALE = 1.0;
 const MAX_ANNOTATE_SCALE = 4.0;
@@ -134,6 +228,7 @@ export function createAnnotateController({
   const toolGroup = document.getElementById("annotate-tools");
   const colorGroup = document.getElementById("annotate-colors");
   const zoomBtn = document.getElementById("annotate-zoom-btn");
+  const zoomLabelEl = document.getElementById("annotate-zoom-label");
   const toolIconEl = document.getElementById("annotate-tool-icon");
   const toolLabelEl = document.getElementById("annotate-tool-label");
   const colorPreviewEl = document.getElementById("annotate-color-preview");
@@ -193,6 +288,8 @@ export function createAnnotateController({
   let selectedAuthorIp = "";
   let selectedAuthorName = "";
   let activeDrawerTimer = null;
+  let activeDrawers = [];
+  let activeDrawersClearTimer = null;
   let initialFetched = false;
   const checkAdmin = typeof isAdmin === "function" ? isAdmin : () => Boolean(isAdmin);
 
@@ -282,7 +379,11 @@ export function createAnnotateController({
     }
     if (zoomBtn) {
       const pct = Math.round(vpScale * 100);
-      zoomBtn.textContent = `${pct}%`;
+      if (zoomLabelEl) {
+        zoomLabelEl.textContent = `${pct}%`;
+      } else {
+        zoomBtn.textContent = `${pct}%`;
+      }
       zoomBtn.classList.toggle("is-zoomed", vpScale > 1.01);
     }
     const rect = cachedStageRect || refreshStageRect();
@@ -447,7 +548,8 @@ export function createAnnotateController({
     if (!stageInkCanvas || typeof stageInkCanvas.getContext !== "function") {
       return;
     }
-    const hasContent = strokes.length > 0 || Boolean(laserState.active);
+    const hasContent =
+      strokes.length > 0 || Boolean(laserState.active) || activeDrawers.length > 0;
     stageInkCanvas.hidden = !hasContent;
     if (!hasContent) {
       return;
@@ -485,6 +587,7 @@ export function createAnnotateController({
       }
     }
     renderLaserDot(ctx, w, h, scale);
+    drawFloatingAuthorTags(ctx, activeDrawers, w, h, scale);
   }
 
   function drawStrokeSelectionHalo(ctx, stroke, w, h, scale) {
@@ -544,6 +647,7 @@ export function createAnnotateController({
       }
     }
     renderLaserDot(ctx, w, h, scale);
+    drawFloatingAuthorTags(ctx, activeDrawers, w, h, scale);
   }
 
   function scheduleDraw() {
@@ -668,7 +772,7 @@ export function createAnnotateController({
     }
     const meta = TOOL_META[activeTool] || TOOL_META.pen;
     if (toolIconEl) {
-      toolIconEl.textContent = meta.icon;
+      renderToolIconSvg(toolIconEl, meta.paths);
     }
     if (toolLabelEl) {
       toolLabelEl.textContent = meta.label;
@@ -972,6 +1076,16 @@ export function createAnnotateController({
         color: snap.laser.color || activeColor,
         size: typeof snap.laser.size === "number" ? snap.laser.size : laserState.size || 1.0,
       };
+    }
+    if (Array.isArray(snap.active_drawers)) {
+      activeDrawers = snap.active_drawers;
+      clearTimeout(activeDrawersClearTimer);
+      if (activeDrawers.length > 0) {
+        activeDrawersClearTimer = setTimeout(() => {
+          activeDrawers = [];
+          scheduleDraw();
+        }, 2000);
+      }
     }
     if (snap.active_drawer) {
       showActiveDrawer(snap.active_drawer);
@@ -1592,6 +1706,7 @@ export function createAnnotateController({
       }
     },
     syncFromPresenterState,
+    syncSettingsUi: syncToolbarUi,
     applySnapshot,
     setTool,
     setColor,

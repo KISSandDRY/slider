@@ -108,6 +108,8 @@ export function createStageUiController({
   let reactionsAllowedInMode = false;
   let remoteAudioAllowed = false;
   let remoteAudioActive = false;
+  let userMutedRemoteAudio = false;
+  let audioUnlockCleanup = null;
   let audioAbort = null;
   let audioCtx = null;
   let isHostClient = false;
@@ -276,8 +278,48 @@ export function createStageUiController({
     });
   }
 
+  function clearAudioUnlockListener() {
+    if (typeof audioUnlockCleanup === "function") {
+      audioUnlockCleanup();
+      audioUnlockCleanup = null;
+    }
+  }
+
+  function armAutoplayUnlock(ctx) {
+    clearAudioUnlockListener();
+    if (!ctx || ctx.state !== "suspended" || typeof document === "undefined") {
+      return;
+    }
+    if (remoteAudioBtn) {
+      remoteAudioBtn.textContent = "Audio: Tap to unmute";
+    }
+    const onGesture = () => {
+      clearAudioUnlockListener();
+      if (!remoteAudioActive || audioCtx !== ctx) {
+        return;
+      }
+      if (typeof ctx.resume === "function") {
+        ctx
+          .resume()
+          .then(() => {
+            if (remoteAudioActive && remoteAudioBtn && audioCtx === ctx) {
+              remoteAudioBtn.textContent = "Audio: On";
+            }
+          })
+          .catch(() => {});
+      }
+    };
+    document.addEventListener("pointerdown", onGesture, { capture: true, once: true });
+    document.addEventListener("keydown", onGesture, { capture: true, once: true });
+    audioUnlockCleanup = () => {
+      document.removeEventListener("pointerdown", onGesture, { capture: true });
+      document.removeEventListener("keydown", onGesture, { capture: true });
+    };
+  }
+
   function stopRemoteAudio() {
     remoteAudioActive = false;
+    clearAudioUnlockListener();
     if (audioAbort) {
       audioAbort.abort();
       audioAbort = null;
@@ -295,14 +337,16 @@ export function createStageUiController({
     }
   }
 
-  async function startRemoteAudio() {
+  async function startRemoteAudio({ auto = false } = {}) {
     if (!remoteAudioAllowed || isHostClient) {
       return;
     }
     const AudioCtx =
       typeof window !== "undefined" ? window.AudioContext || window.webkitAudioContext : null;
     if (!AudioCtx) {
-      showToast("WebAudio unavailable in this browser");
+      if (!auto) {
+        showToast("WebAudio unavailable in this browser");
+      }
       return;
     }
     stopRemoteAudio();
@@ -319,7 +363,18 @@ export function createStageUiController({
     const ctx = new AudioCtx();
     audioCtx = ctx;
     if (ctx.state === "suspended" && typeof ctx.resume === "function") {
-      ctx.resume().catch(() => {});
+      ctx
+        .resume()
+        .then(() => {
+          if (ctx.state === "suspended" && remoteAudioActive && audioCtx === ctx) {
+            armAutoplayUnlock(ctx);
+          }
+        })
+        .catch(() => {
+          if (remoteAudioActive && audioCtx === ctx) {
+            armAutoplayUnlock(ctx);
+          }
+        });
     }
     let nextPlayAt = ctx.currentTime + 0.08;
     let leftover = new Uint8Array(0);
@@ -330,12 +385,17 @@ export function createStageUiController({
       });
       if (!resp.ok || !resp.body) {
         const err = await resp.json().catch(() => ({}));
-        showToast(err.error || "Host audio stream unavailable");
+        if (!auto) {
+          showToast(err.error || "Host audio stream unavailable");
+        }
         stopRemoteAudio();
         return;
       }
       if (ctx.state === "suspended" && typeof ctx.resume === "function") {
         await ctx.resume().catch(() => {});
+        if (ctx.state === "suspended" && remoteAudioActive && audioCtx === ctx) {
+          armAutoplayUnlock(ctx);
+        }
       }
       const reader = resp.body.getReader();
       while (remoteAudioActive) {
@@ -388,18 +448,41 @@ export function createStageUiController({
       remoteAudioBtn.hidden = !enabled;
     }
     syncPreviewSurfaceBar();
-    if (!enabled && remoteAudioActive) {
-      stopRemoteAudio();
+    if (!enabled) {
+      if (remoteAudioActive) {
+        stopRemoteAudio();
+      }
+      userMutedRemoteAudio = false;
+      return;
+    }
+    if (!remoteAudioActive && !userMutedRemoteAudio) {
+      startRemoteAudio({ auto: true });
     }
   }
 
   if (remoteAudioBtn) {
     remoteAudioBtn.addEventListener("click", () => {
       haptic();
+      if (remoteAudioActive && audioCtx && audioCtx.state === "suspended") {
+        if (typeof audioCtx.resume === "function") {
+          audioCtx
+            .resume()
+            .then(() => {
+              clearAudioUnlockListener();
+              if (remoteAudioActive && remoteAudioBtn) {
+                remoteAudioBtn.textContent = "Audio: On";
+              }
+            })
+            .catch(() => {});
+        }
+        return;
+      }
       if (remoteAudioActive) {
+        userMutedRemoteAudio = true;
         stopRemoteAudio();
       } else {
-        startRemoteAudio();
+        userMutedRemoteAudio = false;
+        startRemoteAudio({ auto: false });
       }
     });
   }

@@ -1,6 +1,7 @@
 // Live preview image/binary WS decoder, window app icon, and automatic tablet 3-pane stage
 
 import { safeStorageGet, safeStorageSet } from "./dom_utils.js";
+import { t } from "./i18n.js";
 
 const DEBUG_HUD_PREF_KEY = "slider_preview_debug_hud";
 
@@ -123,7 +124,13 @@ export function createPresenterStageController({ basePath, getFlags, onRequestKe
     if (!settingsDebugHudBtn) return;
     settingsDebugHudBtn.classList.toggle("primary", debugHudEnabled);
     settingsDebugHudBtn.setAttribute("aria-pressed", String(debugHudEnabled));
-    settingsDebugHudBtn.textContent = debugHudEnabled ? "On" : "Off";
+    settingsDebugHudBtn.textContent = debugHudEnabled ? t("on", "On") : t("off", "Off");
+  }
+
+  if (typeof window !== "undefined") {
+    window.addEventListener("slider:localechange", () => {
+      syncDebugHudButton();
+    });
   }
 
   function renderDebugHud() {

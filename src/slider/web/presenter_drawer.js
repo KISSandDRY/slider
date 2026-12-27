@@ -174,6 +174,11 @@ export function createPresenterDrawerController({
       });
     }
   });
+  if (typeof window !== "undefined") {
+    window.addEventListener("slider:localechange", () => {
+      applyNotesReadability({ persist: false });
+    });
+  }
 
   function setDrawerPane(pane) {
     activeDrawerPane = pane === "notes" ? "notes" : "slides";

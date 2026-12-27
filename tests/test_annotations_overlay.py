@@ -306,6 +306,69 @@ class AnnotationHttpIntegrationTests(ServerTestBase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(raw)["strokes"], [])
 
+    def test_active_drawers_pressure_overlays_and_idle_telemetry(self) -> None:
+        from unittest.mock import MagicMock
+
+        from slider.annotations import AnnotationState
+        from slider.overlay_linux import _draw_overlay_cairo
+        from slider.overlay_win32 import render_overlay_to_graphics
+        from slider.telemetry import TelemetryTracker
+
+        clock_t = [100.0]
+        ann = AnnotationState(clock=lambda: clock_t[0])
+        ann.begin_stroke(
+            stroke_id="p1",
+            tool="pen",
+            color="#38bdf8",
+            width=0.008,
+            points=[[0.1, 0.2, 0.4], [0.4, 0.5, 1.5]],
+            client_id="10.0.0.7",
+            client_name="Otter",
+        )
+        snap = ann.snapshot()
+        self.assertEqual(len(snap["active_drawers"]), 1)
+        self.assertEqual(snap["active_drawers"][0]["client_name"], "Otter")
+        self.assertAlmostEqual(snap["active_drawers"][0]["x"], 0.4)
+
+        # Cairo overlay renders per-segment pressure widths and Miro author pill
+        cairo_ctx = MagicMock()
+        cairo_ctx.text_extents.return_value = MagicMock(x_advance=42.0)
+        fake_cairo = MagicMock()
+        _draw_overlay_cairo(
+            cairo_ctx,
+            fake_cairo,
+            1280,
+            720,
+            snap["strokes"],
+            {"active": False},
+            snap["active_drawers"],
+        )
+        line_widths = [call.args[0] for call in cairo_ctx.set_line_width.call_args_list]
+        self.assertTrue(any(w > 4.0 for w in line_widths))
+        cairo_ctx.show_text.assert_called_with("Otter")
+
+        # Win32 GDI+ overlay renders variable-pressure segment pen + author badge
+        gdip = MagicMock()
+        gdip.GdipCreatePen1.side_effect = lambda _argb, _w, _u, out: setattr(out._obj, "value", 1) or 0
+        gdip.GdipCreateSolidFill.side_effect = lambda _argb, out: setattr(out._obj, "value", 2) or 0
+        render_overlay_to_graphics(
+            gdip, 99, 1280, 720, snap["strokes"], {"active": False}, snap["active_drawers"]
+        )
+        self.assertGreaterEqual(gdip.GdipDrawLines.call_count, 1)
+        self.assertGreaterEqual(gdip.GdipFillEllipse.call_count, 1)
+
+        # Active drawers expire after TTL
+        clock_t[0] += 3.0
+        self.assertEqual(ann.snapshot()["active_drawers"], [])
+
+        # Idle telemetry does not repeat stale RTT across history buckets
+        tel = TelemetryTracker()
+        tel.record_rtt(12.0, client_ip="10.0.0.7")
+        tel._last_rtt_mono -= 30.0
+        tel._last_history_mono = 0.0
+        s = tel.snapshot()
+        self.assertIsNone(s["history"][-1]["rtt_ms"])
+
 
 if __name__ == "__main__":
     unittest.main()

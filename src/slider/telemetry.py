@@ -85,6 +85,8 @@ class TelemetryTracker:
         self._encode_byte_events: deque[tuple[float, int]] = deque(maxlen=180)
         self._history: deque[dict[str, Any]] = deque(maxlen=MAX_HISTORY_POINTS)
         self._last_history_mono: float = 0.0
+        self._last_rtt_mono: float = 0.0
+        self._last_encode_mono: float = 0.0
         self._dropped_strokes: dict[str, int] = {}
         self._rate_limits: dict[str, int] = {}
 
@@ -94,6 +96,7 @@ class TelemetryTracker:
             self._global_jitter_ms += (diff - self._global_jitter_ms) / 16.0
         self._rtt_ms.append(val)
         self._last_rtt_ms = val
+        self._last_rtt_mono = time.monotonic()
         if client_ip:
             stats = self._client_rtt.get(client_ip)
             if stats is not None:
@@ -159,6 +162,7 @@ class TelemetryTracker:
             self._encode_ms.append(val)
             self._encode_buckets[bucket] += 1
             now_mono = time.monotonic()
+            self._last_encode_mono = now_mono
             if skipped:
                 self._encode_skipped += 1
             elif is_keyframe:
@@ -211,13 +215,17 @@ class TelemetryTracker:
             return
         self._last_history_mono = now_mono
         live_fps, live_kbps = self._live_fps_and_kbps_locked(now_mono)
+        rtt_fresh = self._last_rtt_mono > 0.0 and (now_mono - self._last_rtt_mono) <= 15.0
+        enc_fresh = self._last_encode_mono > 0.0 and (now_mono - self._last_encode_mono) <= 3.0
         self._history.append(
             {
                 "ts": int(time.time() * 1000),
                 "fps": live_fps,
-                "rtt_ms": self._last_rtt_ms,
-                "jitter_ms": round(self._global_jitter_ms, 1) if len(self._rtt_ms) >= 2 else 0.0,
-                "encode_ms": self._encode_ms[-1] if self._encode_ms else 0.0,
+                "rtt_ms": self._last_rtt_ms if rtt_fresh else None,
+                "jitter_ms": (
+                    round(self._global_jitter_ms, 1) if (rtt_fresh and len(self._rtt_ms) >= 2) else 0.0
+                ),
+                "encode_ms": self._encode_ms[-1] if (enc_fresh and self._encode_ms) else 0.0,
                 "kbps": live_kbps,
                 "dropped": server_dropped + self._client_dropped_frames,
                 "queue_depth": queue_depth,

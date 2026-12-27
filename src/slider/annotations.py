@@ -16,6 +16,7 @@ MAX_SLIDES_STORED = 80
 MAX_TOTAL_POINTS = 50_000
 MAX_BATCH_POINTS = 128
 LASER_IDLE_TIMEOUT_S = 1.5
+ACTIVE_DRAWER_TTL_S = 1.8
 MAX_LASER_TRAIL_POINTS = 16
 MAX_LASER_TRAIL_MS = 900
 DEFAULT_LASER_TRAIL_MS = 350
@@ -118,6 +119,7 @@ class AnnotationState:
             "client_name": "",
             "updated_at": 0.0,
         }
+        self._active_drawers: dict[str, dict[str, Any]] = {}
         self._version = 0
         self._strokes_version = 0
         self._total_points = 0
@@ -297,11 +299,24 @@ class AnnotationState:
             strokes.append(stroke)
             self._total_points += len(clean_points)
             if clean_cid or clean_cname:
+                now = float(self._clock())
+                drawer_name = clean_cname or clean_cid
                 self._active_drawer = {
                     "client_id": clean_cid,
-                    "client_name": clean_cname or clean_cid,
-                    "updated_at": float(self._clock()),
+                    "client_name": drawer_name,
+                    "updated_at": now,
                 }
+                if clean_points:
+                    tip = clean_points[-1]
+                    dkey = clean_cid or drawer_name
+                    self._active_drawers[dkey] = {
+                        "client_id": clean_cid,
+                        "client_name": drawer_name,
+                        "color": clean_color,
+                        "x": float(tip[0]),
+                        "y": float(tip[1]),
+                        "updated_at": now,
+                    }
             self._version += 1
             self._strokes_version += 1
             return {
@@ -341,13 +356,25 @@ class AnnotationState:
                     pts.extend(to_add)
                     self._total_points += len(to_add)
                     if stroke.get("client_id") or stroke.get("client_name"):
+                        now = float(self._clock())
+                        dcid = str(stroke.get("client_id") or "")
+                        dname = str(stroke.get("client_name") or dcid)
                         self._active_drawer = {
-                            "client_id": str(stroke.get("client_id") or ""),
-                            "client_name": str(
-                                stroke.get("client_name") or stroke.get("client_id") or ""
-                            ),
-                            "updated_at": float(self._clock()),
+                            "client_id": dcid,
+                            "client_name": dname,
+                            "updated_at": now,
                         }
+                        if to_add:
+                            tip = to_add[-1]
+                            dkey = dcid or dname
+                            self._active_drawers[dkey] = {
+                                "client_id": dcid,
+                                "client_name": dname,
+                                "color": str(stroke.get("color") or DEFAULT_PEN_COLOR),
+                                "x": float(tip[0]),
+                                "y": float(tip[1]),
+                                "updated_at": now,
+                            }
                     self._version += 1
                     self._strokes_version += 1
                     return True
@@ -426,6 +453,7 @@ class AnnotationState:
                     empty_keys.append(key)
             for key in empty_keys:
                 self._slides.pop(key, None)
+            self._active_drawers.pop(cid, None)
             if removed_count > 0:
                 self._version += 1
                 self._strokes_version += 1
@@ -509,6 +537,7 @@ class AnnotationState:
             self._laser["active"] = False
             self._laser["trail"] = []
             self._lasers_by_client.clear()
+            self._active_drawers.clear()
             if had_anything:
                 self._version += 1
                 self._strokes_version += 1
@@ -597,11 +626,31 @@ class AnnotationState:
             now = float(self._clock())
             drawer = self._active_drawer
             active_drawer: dict[str, str] | None = None
-            if drawer.get("client_name") and (now - float(drawer.get("updated_at", 0.0))) <= 2.5:
+            if (
+                drawer.get("client_name")
+                and (now - float(drawer.get("updated_at", 0.0))) <= ACTIVE_DRAWER_TTL_S
+            ):
                 active_drawer = {
                     "client_id": str(drawer.get("client_id", "")),
                     "client_name": str(drawer.get("client_name", "")),
                 }
+            active_drawers: list[dict[str, Any]] = []
+            stale_drawers: list[str] = []
+            for dkey, dinfo in self._active_drawers.items():
+                if (now - float(dinfo.get("updated_at", 0.0))) <= ACTIVE_DRAWER_TTL_S:
+                    active_drawers.append(
+                        {
+                            "client_id": str(dinfo.get("client_id", "")),
+                            "client_name": str(dinfo.get("client_name", "")),
+                            "color": str(dinfo.get("color", DEFAULT_PEN_COLOR)),
+                            "x": float(dinfo.get("x", 0.5)),
+                            "y": float(dinfo.get("y", 0.5)),
+                        }
+                    )
+                else:
+                    stale_drawers.append(dkey)
+            for dkey in stale_drawers:
+                self._active_drawers.pop(dkey, None)
             return {
                 "slide_key": key,
                 "active_slide_key": self._active_slide_key,
@@ -611,5 +660,6 @@ class AnnotationState:
                 "laser": self._laser_public_locked(),
                 "lasers": self._all_lasers_public_locked(),
                 "active_drawer": active_drawer,
+                "active_drawers": active_drawers,
                 "annotated_slides": len(self._slides),
             }

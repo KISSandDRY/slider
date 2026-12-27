@@ -222,6 +222,7 @@ class LinuxOverlayProcess:
                 "cmd": "state",
                 "strokes": snapshot.get("strokes", []),
                 "laser": snapshot.get("laser", {"active": False}),
+                "active_drawers": snapshot.get("active_drawers", []),
             },
             separators=(",", ":"),
         )
@@ -281,6 +282,95 @@ def _load_gtk_overlay_modules() -> tuple[Any, Any, Any, Any, Any | None] | None:
     return glib, gdk, gtk, cairo, layer_shell
 
 
+def _stroke_cairo_segments(
+    ctx: Any,
+    pts: list[list[float]],
+    width: int,
+    height: int,
+    base_lw: float,
+) -> None:
+    """Stroke *pts* onto *ctx*, applying variable pressure width when ``pt[2]`` is present."""
+    if len(pts) == 1:
+        p0 = float(pts[0][2]) if len(pts[0]) >= 3 else 1.0
+        r = max(1.0, (base_lw * p0) / 2.0)
+        ctx.arc(float(pts[0][0]) * width, float(pts[0][1]) * height, r, 0.0, 6.283185307179586)
+        ctx.fill()
+        return
+
+    has_pressure = any(len(pt) >= 3 for pt in pts)
+    if not has_pressure:
+        ctx.set_line_width(base_lw)
+        ctx.new_path()
+        ctx.move_to(float(pts[0][0]) * width, float(pts[0][1]) * height)
+        for pt in pts[1:]:
+            ctx.line_to(float(pt[0]) * width, float(pt[1]) * height)
+        ctx.stroke()
+        return
+
+    for idx in range(len(pts) - 1):
+        a = pts[idx]
+        b = pts[idx + 1]
+        pa = float(a[2]) if len(a) >= 3 else 1.0
+        pb = float(b[2]) if len(b) >= 3 else 1.0
+        seg_w = max(1.5, base_lw * ((pa + pb) * 0.5))
+        ctx.set_line_width(seg_w)
+        ctx.new_path()
+        ctx.move_to(float(a[0]) * width, float(a[1]) * height)
+        ctx.line_to(float(b[0]) * width, float(b[1]) * height)
+        ctx.stroke()
+
+
+def _draw_cairo_author_pills(
+    ctx: Any,
+    cairo: Any,
+    width: int,
+    height: int,
+    active_drawers: list[dict[str, Any]],
+) -> None:
+    """Draw Miro/Meet-style floating colored author name pills next to active stroke tips."""
+    if not active_drawers or not hasattr(ctx, "show_text"):
+        return
+    ctx.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+    font_px = max(12.0, min(16.0, float(min(width, height)) * 0.015))
+    ctx.set_font_size(font_px)
+    pad_x = 9.0
+    pill_h = font_px + 10.0
+    radius = pill_h * 0.5
+    pi = 3.141592653589793
+    for drawer in active_drawers[:6]:
+        label = str(drawer.get("client_name") or "").strip()[:20]
+        if not label:
+            continue
+        r, g, b, _ = parse_hex_rgba(str(drawer.get("color", "#3b82f6")), 1.0)
+        ext = ctx.text_extents(label)
+        text_w = float(getattr(ext, "x_advance", len(label) * font_px * 0.6))
+        pill_w = max(36.0, text_w + pad_x * 2.0)
+        tip_x = float(drawer.get("x", 0.5)) * width
+        tip_y = float(drawer.get("y", 0.5)) * height
+        px = min(max(8.0, tip_x + 14.0), max(8.0, width - pill_w - 8.0))
+        py = min(max(8.0, tip_y - pill_h - 10.0), max(8.0, height - pill_h - 8.0))
+
+        # Rounded capsule background
+        ctx.new_sub_path()
+        ctx.arc(px + pill_w - radius, py + radius, radius, -pi / 2.0, pi / 2.0)
+        ctx.arc(px + radius, py + radius, radius, pi / 2.0, 1.5 * pi)
+        ctx.close_path()
+        ctx.set_source_rgba(r, g, b, 0.94)
+        ctx.fill_preserve()
+        ctx.set_line_width(1.25)
+        ctx.set_source_rgba(1.0, 1.0, 1.0, 0.45)
+        ctx.stroke()
+
+        # High-contrast label text
+        luma = 0.299 * r + 0.587 * g + 0.114 * b
+        if luma > 0.62:
+            ctx.set_source_rgba(0.06, 0.09, 0.16, 0.98)
+        else:
+            ctx.set_source_rgba(1.0, 1.0, 1.0, 0.98)
+        ctx.move_to(px + pad_x, py + pill_h - 7.0)
+        ctx.show_text(label)
+
+
 def _draw_overlay_cairo(
     ctx: Any,
     cairo: Any,
@@ -288,8 +378,9 @@ def _draw_overlay_cairo(
     height: int,
     strokes: list[dict[str, Any]],
     laser: dict[str, Any],
+    active_drawers: list[dict[str, Any]] | None = None,
 ) -> None:
-    """Render translucent highlighter, crisp pen strokes, and radial laser dot onto Cairo."""
+    """Render translucent highlighter, crisp pen strokes, floating author tags, and laser dot."""
     ctx.set_operator(cairo.OPERATOR_SOURCE)
     ctx.set_source_rgba(0.0, 0.0, 0.0, 0.0)
     ctx.paint()
@@ -310,35 +401,17 @@ def _draw_overlay_cairo(
         is_hl = stroke.get("tool") == "highlighter"
         r, g, b, a = parse_hex_rgba(str(stroke.get("color", "#ef4444")), 0.36 if is_hl else 0.95)
         lw = max(2.0, float(stroke.get("width", 0.005)) * scale)
-        ctx.set_line_width(lw)
-        x0, y0 = float(pts[0][0]) * width, float(pts[0][1]) * height
         if is_hl:
             # Draw highlighter onto an isolated Cairo group at alpha=1.0, then composite once
             # at alpha=0.36 so overlapping stroke segments never compound into opaque blobs.
             ctx.push_group()
             ctx.set_source_rgba(r, g, b, 1.0)
-            if len(pts) == 1:
-                ctx.arc(x0, y0, lw / 2.0, 0.0, 6.283185307179586)
-                ctx.fill()
-            else:
-                ctx.new_path()
-                ctx.move_to(x0, y0)
-                for pt in pts[1:]:
-                    ctx.line_to(float(pt[0]) * width, float(pt[1]) * height)
-                ctx.stroke()
+            _stroke_cairo_segments(ctx, pts, width, height, lw)
             ctx.pop_group_to_source()
             ctx.paint_with_alpha(a)
             continue
         ctx.set_source_rgba(r, g, b, a)
-        if len(pts) == 1:
-            ctx.arc(x0, y0, lw / 2.0, 0.0, 6.283185307179586)
-            ctx.fill()
-            continue
-        ctx.new_path()
-        ctx.move_to(x0, y0)
-        for pt in pts[1:]:
-            ctx.line_to(float(pt[0]) * width, float(pt[1]) * height)
-        ctx.stroke()
+        _stroke_cairo_segments(ctx, pts, width, height, lw)
 
     if laser.get("active"):
         r, g, b, _ = parse_hex_rgba(str(laser.get("color", "#ef4444")), 1.0)
@@ -354,6 +427,9 @@ def _draw_overlay_cairo(
         ctx.set_source(grad)
         ctx.arc(lx, ly, radius, 0.0, 6.283185307179586)
         ctx.fill()
+
+    if active_drawers:
+        _draw_cairo_author_pills(ctx, cairo, width, height, active_drawers)
 
 
 def _configure_overlay_window(
@@ -473,6 +549,10 @@ def _apply_overlay_command(state: dict[str, Any], line: str) -> tuple[bool, bool
         return False, True
     if cmd == "state":
         state["strokes"] = msg.get("strokes", [])
+        drawers = msg.get("active_drawers", [])
+        state["active_drawers"] = drawers if isinstance(drawers, list) else []
+        if state["active_drawers"]:
+            state["drawers_ts"] = time.monotonic()
     elif cmd != "laser":
         return False, False
     laser = msg.get("laser", {"active": False})
@@ -480,6 +560,18 @@ def _apply_overlay_command(state: dict[str, Any], line: str) -> tuple[bool, bool
     if laser.get("active"):
         state["laser_ts"] = time.monotonic()
     return False, True
+
+
+def _expire_overlay_timers(state: dict[str, Any], now: float) -> bool:
+    """Clear expired transient laser and active-drawer pills; return True if dirty."""
+    dirty = False
+    if state["laser"].get("active") and (now - float(state["laser_ts"])) > 1.6:
+        state["laser"] = {"active": False}
+        dirty = True
+    if state.get("active_drawers") and (now - float(state.get("drawers_ts", 0.0))) > 1.9:
+        state["active_drawers"] = []
+        dirty = True
+    return dirty
 
 
 def _run_overlay_process(argv: list[str]) -> int:  # pragma: no cover - runs under system GTK3
@@ -499,7 +591,13 @@ def _run_overlay_process(argv: list[str]) -> int:  # pragma: no cover - runs und
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     glib, gdk, gtk, cairo, layer_shell = loaded
 
-    state: dict[str, Any] = {"strokes": [], "laser": {"active": False}, "laser_ts": 0.0}
+    state: dict[str, Any] = {
+        "strokes": [],
+        "laser": {"active": False},
+        "laser_ts": 0.0,
+        "active_drawers": [],
+        "drawers_ts": 0.0,
+    }
     win = gtk.Window(type=gtk.WindowType.TOPLEVEL)
     mode = _configure_overlay_window(win, gdk, gtk, cairo, layer_shell)
 
@@ -509,7 +607,13 @@ def _run_overlay_process(argv: list[str]) -> int:  # pragma: no cover - runs und
     def on_draw(widget: Any, ctx: Any) -> bool:
         alloc = widget.get_allocation()
         _draw_overlay_cairo(
-            ctx, cairo, max(1, alloc.width), max(1, alloc.height), state["strokes"], state["laser"]
+            ctx,
+            cairo,
+            max(1, alloc.width),
+            max(1, alloc.height),
+            state["strokes"],
+            state["laser"],
+            state.get("active_drawers", []),
         )
         return False
 
@@ -544,9 +648,7 @@ def _run_overlay_process(argv: list[str]) -> int:  # pragma: no cover - runs und
         return True
 
     def on_tick() -> bool:
-        laser = state["laser"]
-        if laser.get("active") and (time.monotonic() - float(state["laser_ts"])) > 1.6:
-            state["laser"] = {"active": False}
+        if _expire_overlay_timers(state, time.monotonic()):
             drawing.queue_draw()
         return True
 
@@ -554,6 +656,7 @@ def _run_overlay_process(argv: list[str]) -> int:  # pragma: no cover - runs und
         def _do_clear() -> bool:
             state["strokes"] = []
             state["laser"] = {"active": False}
+            state["active_drawers"] = []
             drawing.queue_draw()
             with contextlib.suppress(OSError, ValueError):
                 sys.stdout.write("panic_clear\n")

@@ -652,7 +652,8 @@ body.is-combined-remote .preview-canvas {
   justify-content: center;
   flex-wrap: nowrap;
   gap: 6px;
-  padding: 4px 2px 0;
+  padding: 6px 2px 0;
+  max-width: 100%;
 }
 
 .annotate-dock-btn {
@@ -662,20 +663,69 @@ body.is-combined-remote .preview-canvas {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: 5px;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
-.annotate-zoom-btn {
+.annotate-tool-icon-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.annotate-zoom-pill {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 15;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface) 88%, transparent);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  color: var(--text);
+  font-size: 0.76rem;
+  font-weight: 700;
   font-variant-numeric: tabular-nums;
-  font-size: 0.78rem;
-  min-width: 52px;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+  transition: transform 120ms ease, border-color 140ms ease, background-color 140ms ease;
 }
 
-.annotate-zoom-btn.is-zoomed {
+.annotate-zoom-pill:hover {
+  border-color: var(--accent-border);
+}
+
+.annotate-zoom-pill:active {
+  transform: scale(0.96);
+}
+
+.annotate-zoom-pill.is-zoomed {
   background: var(--accent-soft);
   border-color: var(--accent-border);
   color: var(--accent-text);
+}
+
+@media (max-width: 440px) {
+  .annotate-dock {
+    gap: 4px;
+  }
+
+  .annotate-dock-btn {
+    padding: 5px 8px;
+    min-width: 34px;
+    font-size: 0.76rem;
+  }
+
+  .annotate-mod-label {
+    display: none;
+  }
 }
 
 .annotate-color-dot {

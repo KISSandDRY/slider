@@ -5,6 +5,108 @@ import { t } from "./i18n.js";
 import { matchesSearchQuery } from "./search_utils.js";
 
 const ROLE_FILTERS = ["admin", "moderator", "presenter", "viewer"];
+const ROLE_ORDER = { host: 0, admin: 1, moderator: 2, presenter: 3, client: 3, viewer: 4 };
+
+export function formatDurationHuman(seconds) {
+  const num = Number(seconds);
+  if (!Number.isFinite(num) || num < 0) return "—";
+  const sec = Math.floor(num);
+  if (sec < 3) return "Just now";
+  if (sec < 60) return `${sec}s ago`;
+  const days = Math.floor(sec / 86400);
+  const remD = sec % 86400;
+  const hrs = Math.floor(remD / 3600);
+  const remH = remD % 3600;
+  const mins = Math.floor(remH / 60);
+  const s = remH % 60;
+  if (days > 0) return hrs > 0 ? `${days}d ${hrs}h ago` : `${days}d ago`;
+  if (hrs > 0) return mins > 0 ? `${hrs}h ${mins}m ago` : `${hrs}h ago`;
+  return s > 0 ? `${mins}m ${s}s ago` : `${mins}m ago`;
+}
+
+export function formatRemainingShort(seconds) {
+  const sec = Math.max(0, Math.floor(Number(seconds) || 0));
+  if (sec < 60) return `${sec}s`;
+  const mins = Math.floor(sec / 60);
+  const s = sec % 60;
+  return s > 0 ? `${mins}m ${s}s` : `${mins}m`;
+}
+
+export function inferDeviceType(client) {
+  if (client && typeof client.device_type === "string" && client.device_type) {
+    return client.device_type;
+  }
+  const dev = String((client && client.device) || "").toLowerCase();
+  if (dev.includes("ipad") || dev.includes("tablet")) return "tablet";
+  if (dev.includes("android") || dev.includes("iphone") || dev.includes("ios") || dev.includes("mobile")) {
+    return "mobile";
+  }
+  if (dev.includes("mac") || dev.includes("chromeos") || dev.includes("laptop")) return "laptop";
+  if (dev.includes("windows") || dev.includes("linux") || dev.includes("desktop")) return "desktop";
+  return "desktop";
+}
+
+function buildDeviceTypeIcon(deviceType) {
+  const wrap = el("span", { className: `device-type-icon is-${deviceType}`, "aria-hidden": "true" });
+  if (typeof document === "undefined" || typeof document.createElementNS !== "function") {
+    return wrap;
+  }
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.9");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  const add = (tag, attrs) => {
+    const n = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v));
+    svg.appendChild(n);
+  };
+  if (deviceType === "mobile") {
+    add("rect", { x: 7, y: 2.5, width: 10, height: 19, rx: 2.5 });
+    add("line", { x1: 11, y1: 18, x2: 13, y2: 18 });
+  } else if (deviceType === "tablet") {
+    add("rect", { x: 4, y: 3, width: 16, height: 18, rx: 2.5 });
+    add("line", { x1: 11, y1: 17.5, x2: 13, y2: 17.5 });
+  } else if (deviceType === "laptop") {
+    add("rect", { x: 4, y: 4, width: 16, height: 11, rx: 2 });
+    add("path", { d: "M2 19h20" });
+  } else {
+    add("rect", { x: 3, y: 4, width: 18, height: 12, rx: 2 });
+    add("line", { x1: 8, y1: 20, x2: 16, y2: 20 });
+    add("line", { x1: 12, y1: 16, x2: 12, y2: 20 });
+  }
+  wrap.appendChild(svg);
+  return wrap;
+}
+
+export function sortClientsList(clients, sortBy = "last_active") {
+  const arr = [...clients];
+  arr.sort((a, b) => {
+    const onlineDiff = Number(Boolean(b.online)) - Number(Boolean(a.online));
+    if (sortBy === "requests") {
+      return (Number(b.requests) || 0) - (Number(a.requests) || 0) || onlineDiff;
+    }
+    if (sortBy === "rate") {
+      return (Number(b.action_rate) || 0) - (Number(a.action_rate) || 0) || onlineDiff;
+    }
+    if (sortBy === "name") {
+      const na = String(a.display_name || a.hostname || a.ip || "");
+      const nb = String(b.display_name || b.hostname || b.ip || "");
+      return na.localeCompare(nb);
+    }
+    if (sortBy === "role") {
+      const ra = ROLE_ORDER[a.role] ?? 5;
+      const rb = ROLE_ORDER[b.role] ?? 5;
+      return ra - rb || onlineDiff;
+    }
+    // Default: online first, then most recently active
+    return onlineDiff || (Number(a.last_seen_ago_s) || 0) - (Number(b.last_seen_ago_s) || 0);
+  });
+  return arr;
+}
 
 export const FILTER_CONFLICTS = {
   online: ["offline"],
@@ -161,25 +263,37 @@ export function renderTrustedDevices({
   return sig;
 }
 
-function formatClientMeta(client) {
+function buildClientMetaEl(client) {
+  const metaWrap = el("div", { className: "device-meta" });
   const vendorPart = client.vendor ? ` (${client.vendor})` : "";
-  const macText = client.mac
-    ? `MAC: ${client.mac}${vendorPart}`
-    : client.mac_unavailable_reason
-      ? `MAC: unavailable (${client.mac_unavailable_reason})`
-      : "MAC: unavailable (LAN L2 only)";
+  if (client.mac) {
+    metaWrap.appendChild(el("span", { className: "device-meta-seg", text: `MAC: ${client.mac}${vendorPart}` }));
+  } else {
+    const macSpan = el("span", { className: "device-meta-seg device-meta-mac-na" });
+    macSpan.appendChild(el("span", { text: "MAC: N/A" }));
+    const reason =
+      client.mac_unavailable_reason ||
+      "MAC addresses are only visible on the same Layer-2 LAN subnet; routers, VPNs, or OS privacy controls hide remote MACs.";
+    macSpan.appendChild(
+      el("button", {
+        type: "button",
+        className: "help-tip-btn help-tip-inline",
+        "aria-label": "Why MAC is unavailable",
+        dataset: { help: reason },
+        text: "?",
+      })
+    );
+    metaWrap.appendChild(macSpan);
+  }
   const actText = client.last_action ? `Last: ${client.last_action}` : "No actions yet";
   const rateVal = Number(client.action_rate) || 0;
   const strokeVal = Number(client.paint_strokes) || 0;
-  const parts = [macText, actText, `${client.requests} reqs`];
-  if (rateVal > 0) {
-    parts.push(`${rateVal}/min`);
-  }
-  if (strokeVal > 0) {
-    parts.push(`${strokeVal} ${strokeVal === 1 ? "stroke" : "strokes"}`);
-  }
-  parts.push(`${client.last_seen_ago_s}s ago`);
-  return parts.join(" • ");
+  const tail = [actText, `${client.requests ?? 0} reqs`];
+  if (rateVal > 0) tail.push(`${rateVal}/min`);
+  if (strokeVal > 0) tail.push(`${strokeVal} ${strokeVal === 1 ? "stroke" : "strokes"}`);
+  tail.push(formatDurationHuman(client.last_seen_ago_s));
+  metaWrap.appendChild(el("span", { className: "device-meta-seg", text: ` • ${tail.join(" • ")}` }));
+  return metaWrap;
 }
 
 function buildClientBadges(client) {
@@ -227,7 +341,7 @@ function buildClientBadges(client) {
     badges.appendChild(
       el("span", {
         className: "device-badge is-muted",
-        text: remM > 0 ? `${mutedTxt} ${remM}s` : mutedTxt,
+        text: remM > 0 ? `${mutedTxt} ${formatRemainingShort(remM)}` : mutedTxt,
       })
     );
   }
@@ -242,7 +356,7 @@ function buildClientBadges(client) {
     badges.appendChild(
       el("span", {
         className: "device-badge is-banned",
-        text: remB > 0 ? `${bannedTxt} ${remB}s` : bannedTxt,
+        text: remB > 0 ? `${bannedTxt} ${formatRemainingShort(remB)}` : bannedTxt,
       })
     );
   }
@@ -347,19 +461,26 @@ function makeClientMenu(label, btnClass, items) {
 
 function buildClientCard(
   client,
-  { pendingTransferState, adminMode, trustStoreEnabled, postAdmin, confirmAction, isSelf = false }
+  {
+    pendingTransferState,
+    adminMode,
+    trustStoreEnabled,
+    postAdmin,
+    confirmAction,
+    isSelf = false,
+    viewerIsHost = false,
+  }
 ) {
-  const primaryLabel = client.display_name
-    ? `${client.display_name} (${client.ip})`
-    : client.hostname
-      ? `${client.hostname} (${client.ip})`
-      : client.ip;
+  const displayName = client.display_name || client.hostname || client.ip;
+  const showIpSub = Boolean(client.ip && displayName !== client.ip);
   const isManageable =
     !isSelf &&
+    client.role !== "host" &&
     (client.role === "client" ||
       client.role === "presenter" ||
       client.role === "moderator" ||
-      client.role === "viewer");
+      client.role === "viewer" ||
+      (viewerIsHost && client.role === "admin"));
   const strokeCount = Number(client.paint_strokes) || 0;
   const badges = buildClientBadges(client);
   if (isSelf) {
@@ -377,23 +498,30 @@ function buildClientCard(
     normalizedRole === "viewer"
       ? ` role-card-${normalizedRole}`
       : "";
+  const devType = inferDeviceType(client);
+  const identEl = el(
+    "div",
+    { className: "device-identity" },
+    buildDeviceTypeIcon(devType),
+    el(
+      "div",
+      { className: "device-name-block" },
+      el("span", {
+        className: "device-ip",
+        text: displayName,
+        title: client.hostname ? `${client.hostname} — ${client.ip}` : client.ip,
+      }),
+      showIpSub ? el("span", { className: "device-ip-sub", text: client.ip }) : null
+    )
+  );
   const card = el(
     "div",
     {
       className: `device-card${isSelf ? " is-self-card" : ""}${roleCardClass}${!client.online && client.role !== "host" ? " is-offline-card" : ""}`,
       dataset: { clientIp: client.ip || "" },
     },
-    el(
-      "div",
-      { className: "device-row" },
-      el("span", {
-        className: "device-ip",
-        text: primaryLabel,
-        title: client.hostname ? `${client.hostname} — ${client.ip}` : client.ip,
-      }),
-      badges
-    ),
-    el("div", { className: "device-meta", text: formatClientMeta(client) })
+    el("div", { className: "device-row" }, identEl, badges),
+    buildClientMetaEl(client)
   );
 
   if (client.role !== "host" && !isSelf) {
@@ -401,16 +529,27 @@ function buildClientCard(
 
     if (isManageable) {
       const curRole =
-        client.role === "moderator" || client.role === "viewer" ? client.role : "presenter";
+        client.role === "admin" || client.role === "moderator" || client.role === "viewer"
+          ? client.role
+          : "presenter";
       const roleSelect = el("select", {
         className: "log-level-select client-role-select",
         "aria-label": `Role for ${client.display_name || client.ip}`,
       });
-      for (const [rKey, rLabel] of [
-        ["presenter", t("role_presenter", "Presenter")],
-        ["moderator", t("role_moderator", "Moderator")],
-        ["viewer", t("role_viewer", "Viewer")],
-      ]) {
+      const roleChoices =
+        curRole === "admin"
+          ? [
+              ["admin", t("role_admin", "Admin")],
+              ["presenter", t("role_presenter", "Presenter")],
+              ["moderator", t("role_moderator", "Moderator")],
+              ["viewer", t("role_viewer", "Viewer")],
+            ]
+          : [
+              ["presenter", t("role_presenter", "Presenter")],
+              ["moderator", t("role_moderator", "Moderator")],
+              ["viewer", t("role_viewer", "Viewer")],
+            ];
+      for (const [rKey, rLabel] of roleChoices) {
         const opt = el("option", { value: rKey, text: rLabel });
         if (rKey === curRole) {
           opt.selected = true;
@@ -433,7 +572,7 @@ function buildClientCard(
       actionsRow.appendChild(roleSelect);
       enhanceSelectDropdown(roleSelect);
 
-      if (curRole === "presenter") {
+      if (curRole === "presenter" || curRole === "admin") {
         if (client.muted) {
           const unmuteBtn = el("button", {
             type: "button",
@@ -505,7 +644,13 @@ function buildClientCard(
           ),
       });
     }
-    if (isManageable && adminMode === "first" && !client.banned && client.role !== "viewer") {
+    if (
+      isManageable &&
+      adminMode === "first" &&
+      !client.banned &&
+      client.role !== "viewer" &&
+      client.role !== "admin"
+    ) {
       overflowItems.push({
         label:
           pendingTransferState && pendingTransferState.target_ip === client.ip
@@ -616,7 +761,14 @@ function buildClientCard(
   return card;
 }
 
-function clientCardStateSig(client, pendingTransferState, adminMode, trustStoreEnabled, isSelf = false) {
+function clientCardStateSig(
+  client,
+  pendingTransferState,
+  adminMode,
+  trustStoreEnabled,
+  isSelf = false,
+  viewerIsHost = false
+) {
   const pendTarget = pendingTransferState ? pendingTransferState.target_ip : "";
   const pendSec = pendingTransferState ? pendingTransferState.expires_in_s : "";
   return [
@@ -625,8 +777,10 @@ function clientCardStateSig(client, pendingTransferState, adminMode, trustStoreE
     client.hostname || "",
     client.mac || "",
     client.device || "",
+    client.device_type || "",
     client.role || "",
     isSelf ? 1 : 0,
+    viewerIsHost ? 1 : 0,
     client.online ? 1 : 0,
     client.ws ? 1 : 0,
     client.trusted ? 1 : 0,
@@ -655,6 +809,8 @@ export function renderFilteredClients({
   postAdmin,
   confirmAction,
   myClientIp = "",
+  viewerIsHost = false,
+  sortBy = "last_active",
   fuzzy = false,
 }) {
   const query = (searchEl ? searchEl.value : "").trim();
@@ -687,7 +843,8 @@ export function renderFilteredClients({
   if (fuzzy && query) {
     scored.sort((a, b) => b.score - a.score);
   }
-  const filtered = scored.map((entry) => entry.client);
+  const filtered =
+    fuzzy && query ? scored.map((entry) => entry.client) : sortClientsList(scored.map((e) => e.client), sortBy);
 
   const existingCards = new Map();
   let existingPendingBar = null;
@@ -742,13 +899,20 @@ export function renderFilteredClients({
 
   const appendCard = (client, isSelf) => {
     const ip = client.ip || "";
-    const sig = clientCardStateSig(client, pendingTransferState, adminMode, trustStoreEnabled, isSelf);
-    const metaText = formatClientMeta(client);
+    const sig = clientCardStateSig(
+      client,
+      pendingTransferState,
+      adminMode,
+      trustStoreEnabled,
+      isSelf,
+      viewerIsHost
+    );
     const prevCard = existingCards.get(ip);
     if (prevCard && prevCard.dataset.sig === sig) {
-      const metaEl = prevCard.querySelector(".device-meta");
-      if (metaEl && metaEl.textContent !== metaText) {
-        metaEl.textContent = metaText;
+      const oldMeta = prevCard.querySelector(".device-meta");
+      const newMeta = buildClientMetaEl(client);
+      if (oldMeta && oldMeta.textContent !== newMeta.textContent) {
+        oldMeta.replaceChildren(...Array.from(newMeta.childNodes));
       }
       desiredNodes.push(prevCard);
     } else {
@@ -759,6 +923,7 @@ export function renderFilteredClients({
         postAdmin,
         confirmAction,
         isSelf,
+        viewerIsHost,
       });
       card.dataset.sig = sig;
       desiredNodes.push(card);

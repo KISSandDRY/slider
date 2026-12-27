@@ -104,6 +104,32 @@
   display: block;
 }
 
+.ui-svg-icon {
+  width: 17px;
+  height: 17px;
+  display: block;
+  flex-shrink: 0;
+}
+
+.ui-svg-sm {
+  width: 14px;
+  height: 14px;
+}
+
+.icon-only-mini {
+  padding: 6px;
+  min-width: 34px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.btn-icon svg {
+  width: 1.15em;
+  height: 1.15em;
+  display: block;
+}
+
 .fullscreen-btn .fs-icon-exit,
 .fullscreen-btn.is-fullscreen .fs-icon-enter {
   display: none;
