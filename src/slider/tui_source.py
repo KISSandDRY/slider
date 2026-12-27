@@ -239,6 +239,9 @@ class DirectStateSource:
     def set_monitor(self, monitor_id: str) -> str:
         return self._server.state.set_target_monitor(monitor_id)
 
+    def set_auto_title_mode(self, mode: str) -> str:
+        return self._server.state.set_auto_title_mode(mode)
+
     def set_client_role(self, ip: str, role: str) -> str:
         clean_role = role.strip().lower()
         self._server.state.set_client_role(ip.strip(), clean_role, caller_is_host=True)

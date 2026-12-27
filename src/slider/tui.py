@@ -416,6 +416,13 @@ class SliderTUI:
             if not args:
                 return "Usage: monitor <auto|monitor_id>"
             return f"Display monitor set to {mon_fn(args[0])}."
+        if cmd in ("auto-title", "auto_title", "autotitle"):
+            at_fn = getattr(self.source, "set_auto_title_mode", None)
+            if not callable(at_fn):
+                return "Auto browser title setting unavailable."
+            if not args:
+                return "Usage: auto-title <off|deck|slide|auto>"
+            return f"Auto browser title set to {at_fn(args[0])}."
         if cmd == "role":
             role_fn = getattr(self.source, "set_client_role", None)
             if not callable(role_fn) or len(args) < 2:
@@ -858,7 +865,7 @@ class SliderTUI:
             return True
         return False
 
-    def _activate_control_item(self, item_id: str, snap: dict[str, Any]) -> bool:
+    def _activate_session_control_item(self, item_id: str, snap: dict[str, Any]) -> bool:
         if item_id == "mode":
             modes = list(
                 snap.get("available_modes")
@@ -867,6 +874,12 @@ class SliderTUI:
             cur = str(snap.get("mode") or "presentation")
             nxt = modes[(modes.index(cur) + 1) % len(modes)] if cur in modes else modes[0]
             self.set_toast(self.execute_command(f"mode {nxt}"))
+            return True
+        if item_id == "auto_title":
+            opts = ("off", "deck", "slide", "auto")
+            cur = str(snap.get("auto_title_mode") or "off").lower()
+            nxt = opts[(opts.index(cur) + 1) % len(opts)] if cur in opts else "off"
+            self.set_toast(self.execute_command(f"auto-title {nxt}"))
             return True
         if item_id == "room_access":
             cur_lock = bool(snap.get("lock_ip", True))
@@ -883,12 +896,15 @@ class SliderTUI:
                 str(m.get("id"))
                 for m in (snap.get("monitors") or [])
                 if isinstance(m, dict) and m.get("id")
-            ]
-            if not mons:
-                mons = ["auto"]
+            ] or ["auto"]
             cur = str(snap.get("selected_monitor") or "auto")
             nxt = mons[(mons.index(cur) + 1) % len(mons)] if cur in mons else mons[0]
             self.set_toast(self.execute_command(f"monitor {shlex.quote(nxt)}"))
+            return True
+        return False
+
+    def _activate_control_item(self, item_id: str, snap: dict[str, Any]) -> bool:
+        if self._activate_session_control_item(item_id, snap):
             return True
         if item_id == "pin":
             self.set_toast(self.execute_command("pin"))

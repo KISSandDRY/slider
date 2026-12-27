@@ -11,7 +11,7 @@ from typing import Any
 import uuid
 
 MAX_STROKES_PER_SLIDE = 200
-MAX_POINTS_PER_STROKE = 600
+MAX_POINTS_PER_STROKE = 1000
 MAX_SLIDES_STORED = 80
 MAX_TOTAL_POINTS = 50_000
 MAX_BATCH_POINTS = 128
@@ -606,6 +606,29 @@ class AnnotationState:
             laser = self._laser_public_locked()
             return bool(laser["active"] or self._slides.get(self._active_slide_key))
 
+    def active_drawers_snapshot(self) -> list[dict[str, Any]]:
+        """Return currently active drawer pills without copying slide strokes."""
+        with self._lock:
+            now = float(self._clock())
+            active_drawers: list[dict[str, Any]] = []
+            stale_drawers: list[str] = []
+            for dkey, dinfo in self._active_drawers.items():
+                if (now - float(dinfo.get("updated_at", 0.0))) <= ACTIVE_DRAWER_TTL_S:
+                    active_drawers.append(
+                        {
+                            "client_id": str(dinfo.get("client_id", "")),
+                            "client_name": str(dinfo.get("client_name", "")),
+                            "color": str(dinfo.get("color", DEFAULT_PEN_COLOR)),
+                            "x": float(dinfo.get("x", 0.5)),
+                            "y": float(dinfo.get("y", 0.5)),
+                        }
+                    )
+                else:
+                    stale_drawers.append(dkey)
+            for dkey in stale_drawers:
+                self._active_drawers.pop(dkey, None)
+            return active_drawers
+
     def snapshot(self, slide_key: str | None = None) -> dict[str, Any]:
         """Return a thread-safe serializable snapshot for the requested or active slide."""
         with self._lock:
@@ -662,4 +685,5 @@ class AnnotationState:
                 "active_drawer": active_drawer,
                 "active_drawers": active_drawers,
                 "annotated_slides": len(self._slides),
+                "max_points_per_stroke": MAX_POINTS_PER_STROKE,
             }

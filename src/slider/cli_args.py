@@ -12,6 +12,7 @@ from .config import (
     MODE_ALIASES,
     MODES,
     VALID_ADMIN_MODES,
+    VALID_AUTO_TITLE_MODES,
     VALID_JOIN_POLICIES,
     VALID_JUMP_MODES,
 )
@@ -257,6 +258,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Input backend to use (default: auto).",
     )
     parser.add_argument("--title", default=None, help="Custom remote title shown in the browser.")
+    parser.add_argument(
+        "--auto-title",
+        dest="auto_title_mode",
+        choices=sorted(VALID_AUTO_TITLE_MODES),
+        default=None,
+        help="Automatically update browser tab title from active deck/slide: off (default), deck, slide, or auto.",
+    )
     parser.add_argument("--token", default=None, help="Custom URL secret token (default: random).")
     parser.add_argument(
         "--no-ip-lock",

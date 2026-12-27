@@ -14,6 +14,9 @@ import { createAnnotateController } from "./presenter_annotate.js";
 import { createQaRehearsalController } from "./presenter_qa_rehearsal.js";
 import { createPointerController } from "./remote_pad.js";
 import { createStageUiController } from "./stage_ui.js";
+import { createTabMetaController } from "./tab_meta.js";
+
+const tabMetaCtrl = createTabMetaController();
 
 const isAdminPathname = (pathname) => /\/admin\/?$/.test(pathname || "");
 let currentRouteIsAdmin = isAdminPathname(window.location.pathname);
@@ -388,6 +391,7 @@ async function probeConnectionDiagnosis() {
 
 function setStatus(state, detailMsg = "") {
   statusDot.className = `status-dot ${state}`;
+  tabMetaCtrl.update({ connectionStatus: state, isAdminRoute: currentRouteIsAdmin });
   if (statusTextEl) {
     statusTextEl.textContent =
       state === "connected" ? "Connected" : state === "error" ? "Connection error" : "Connecting";
@@ -942,6 +946,20 @@ const presenterCtrl = createPresenterController({
     if (stageUiCtrl) {
       stageUiCtrl.syncFromState(state);
     }
+    tabMetaCtrl.update({
+      isAdminRoute: currentRouteIsAdmin,
+      deckName: (state && state.deck_name) || "",
+      slideTitle: (state && state.current_slide_title) || (state && state.slide_title) || "",
+      currentSlide: Number((state && state.current_slide) || 0),
+      totalSlides: Number((state && state.total_slides) || 0),
+      isPresenting: Boolean(state && state.is_presenting),
+      handoffPending: Boolean(
+        state &&
+          state.stage_handoff &&
+          Array.isArray(state.stage_handoff.queue) &&
+          state.stage_handoff.queue.length > 0
+      ),
+    });
   },
   onRehearsalUpdate(snap) {
     if (qaRehearsalCtrl) {
@@ -951,6 +969,13 @@ const presenterCtrl = createPresenterController({
   onQaUpdate(snap) {
     if (qaRehearsalCtrl) {
       qaRehearsalCtrl.applyQaState(snap);
+    }
+    if (snap && typeof snap === "object") {
+      const pending = Array.isArray(snap.pending) ? snap.pending.length : 0;
+      const openQ = Array.isArray(snap.questions)
+        ? snap.questions.filter((q) => q && !q.answered).length
+        : 0;
+      tabMetaCtrl.update({ qaCount: pending > 0 ? pending : openQ });
     }
   },
   onReactionsUpdate(snap) {
@@ -1334,16 +1359,34 @@ function connectControlSocket() {
     wsOpenedOnce = true;
     wsRetryMs = 800;
     let lastWsRttMs = null;
+    let lastPongAt = Date.now();
+    let pingSentAt = 0;
     clearInterval(wsPingTimer);
-    sendWs({ t: "ping", ts: Date.now() });
+    pingSentAt = Date.now();
+    sendWs({ t: "ping", ts: pingSentAt });
     const pingIntervalMs = pointerCtrl && pointerCtrl.isEnabled() ? 3000 : 12000;
     wsPingTimer = setInterval(() => {
-      if (controlWs === ws && ws.readyState === WebSocket.OPEN) {
-        sendWs({ t: "ping", ts: Date.now(), ...(lastWsRttMs !== null ? { rtt_ms: lastWsRttMs } : {}) });
+      if (controlWs !== ws || ws.readyState !== WebSocket.OPEN) {
+        return;
       }
+      const nowMs = Date.now();
+      // Recover automatically from half-open Wi-Fi sockets where pings stop receiving pongs
+      if (
+        document.visibilityState === "visible" &&
+        pingSentAt > lastPongAt &&
+        nowMs - pingSentAt >= 4500
+      ) {
+        try {
+          ws.close();
+        } catch (_) {}
+        return;
+      }
+      pingSentAt = nowMs;
+      sendWs({ t: "ping", ts: nowMs, ...(lastWsRttMs !== null ? { rtt_ms: lastWsRttMs } : {}) });
     }, pingIntervalMs);
     ws._setLastRtt = (v) => {
       lastWsRttMs = v;
+      lastPongAt = Date.now();
     };
     if (stageUiCtrl) {
       stageUiCtrl.updateNetworkIndicator({ transport: "ws" });
@@ -1789,7 +1832,11 @@ function syncDrawButtonVisibility(canPaintNow) {
 function renderControls(config) {
   lastRenderedConfig = config;
   titleEl.textContent = config.title || "Remote";
-  document.title = titleEl.textContent;
+  tabMetaCtrl.update({
+    baseTitle: titleEl.textContent,
+    autoTitleMode: config.auto_title_mode || "off",
+    isAdminRoute: currentRouteIsAdmin,
+  });
   handleProtocolVersion(config.protocol_version);
   if (typeof config.epoch === "number") {
     if (serverBootEpoch !== null && serverBootEpoch !== config.epoch) {

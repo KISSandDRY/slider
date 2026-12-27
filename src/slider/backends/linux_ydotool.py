@@ -532,7 +532,9 @@ class _UInputAbsPointer:
                 _UINPUT_MOUSE_BTNS["middle"],
             ):
                 fcntl.ioctl(fd, _UI_SET_KEYBIT, keybit)
-            fcntl.ioctl(fd, _UI_SET_PROPBIT, cls._INPUT_PROP_DIRECT)
+            # Do NOT set INPUT_PROP_DIRECT without BTN_TOUCH/BTN_TOOL_PEN: Wayland libinput
+            # ignores EV_ABS on DIRECT devices lacking touch/pen bits, whereas a standard
+            # QEMU-style absolute pointer (ABS_X + ABS_Y + BTN_LEFT) maps cleanly to screen coords.
             for code in (_ABS_X, _ABS_Y):
                 fcntl.ioctl(fd, _UI_SET_ABSBIT, code)
                 fcntl.ioctl(
@@ -540,7 +542,7 @@ class _UInputAbsPointer:
                     _UI_ABS_SETUP,
                     struct.pack("=HHiiiiii", code, 0, 0, 0, cls._MAX_ABS, 0, 0, 0),
                 )
-            setup = struct.pack("=HHHH80sI", 0x03, 0x1234, 0x567A, 1, b"Slider Virtual Tablet", 0)
+            setup = struct.pack("=HHHH80sI", 0x03, 0x1234, 0x567A, 1, b"Slider Absolute Pointer", 0)
             fcntl.ioctl(fd, _UI_DEV_SETUP, setup)
             fcntl.ioctl(fd, _UI_DEV_CREATE)
             time.sleep(0.06)
@@ -845,6 +847,88 @@ class YdotoolBackend(InputBackend):
             env=self._ydotool_env,
         )
 
+    @staticmethod
+    def _resolve_abs_bounds(
+        bounds: tuple[int, int, int, int] | None,
+    ) -> tuple[int, int, int, int] | None:
+        if bounds is not None and bounds[2] > 0 and bounds[3] > 0:
+            return bounds
+        try:
+            from ..preview import list_available_monitors
+
+            mons = list_available_monitors()
+            primary = next(
+                (
+                    m
+                    for m in mons
+                    if m.get("primary")
+                    and int(m.get("width") or 0) > 0
+                    and int(m.get("height") or 0) > 0
+                ),
+                None,
+            )
+            chosen = primary or (
+                mons[0]
+                if mons and int(mons[0].get("width") or 0) > 0 and int(mons[0].get("height") or 0) > 0
+                else None
+            )
+            if chosen is not None:
+                return (
+                    int(chosen.get("x") or 0),
+                    int(chosen.get("y") or 0),
+                    int(chosen.get("width") or 0),
+                    int(chosen.get("height") or 0),
+                )
+        except Exception:
+            return None
+        return None
+
+    @staticmethod
+    def _run_warp_cmd(cmd: list[str]) -> bool:
+        try:
+            res = subprocess.run(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=0.5,
+                check=False,
+            )
+            return res.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def _try_compositor_move_abs(
+        self,
+        nx: float,
+        ny: float,
+        bounds: tuple[int, int, int, int] | None,
+    ) -> bool:
+        """Prefer compositor-native absolute cursor warp on Hyprland/Sway/X11 when available."""
+        px_bounds = self._resolve_abs_bounds(bounds)
+        if px_bounds is None:
+            return False
+        px = str(round(px_bounds[0] + nx * max(1, px_bounds[2] - 1)))
+        py = str(round(px_bounds[1] + ny * max(1, px_bounds[3] - 1)))
+
+        candidates: list[list[str]] = []
+        if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+            hyprctl = shutil.which("hyprctl")
+            if hyprctl:
+                candidates.append([hyprctl, "dispatch", "movecursor", px, py])
+        if os.environ.get("SWAYSOCK"):
+            swaymsg = shutil.which("swaymsg")
+            if swaymsg:
+                candidates.append([swaymsg, "seat", "-", "cursor", "set", px, py])
+        if not os.environ.get("WAYLAND_DISPLAY") and os.environ.get("DISPLAY"):
+            xdotool = shutil.which("xdotool")
+            if xdotool:
+                candidates.append([xdotool, "mousemove", "--sync", px, py])
+        for cmd in candidates:
+            if self._run_warp_cmd(cmd):
+                self._last_pointer_abs = False
+                return True
+        return False
+
     def move_mouse_abs(
         self,
         norm_x: float,
@@ -854,6 +938,8 @@ class YdotoolBackend(InputBackend):
     ) -> None:
         nx = min(1.0, max(0.0, float(norm_x)))
         ny = min(1.0, max(0.0, float(norm_y)))
+        if self._try_compositor_move_abs(nx, ny, bounds):
+            return
         abs_dev = self._get_uinput_abs()
         if abs_dev is not None:
             try:

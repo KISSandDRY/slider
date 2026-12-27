@@ -100,6 +100,7 @@ def build_control_rows(
 ) -> list[ControlRowSpec]:
     """Build mode-contextual Admin-equivalent interactive controls from *snap*."""
     mode = str(snap.get("mode") or "presentation").lower()
+    auto_title = str(snap.get("auto_title_mode") or "off").lower()
     lock_ip = bool(snap.get("lock_ip", True))
     policy = str(snap.get("join_policy") or "allow")
     monitor = str(snap.get("selected_monitor") or "auto")
@@ -136,6 +137,14 @@ def build_control_rows(
     rows: list[ControlRowSpec] = [
         ControlRowSpec(
             "mode", "Session", "Control Mode", mode.upper(), active=True, hint="Enter: cycle"
+        ),
+        ControlRowSpec(
+            "auto_title",
+            "Session",
+            "Auto Browser Title",
+            auto_title.upper(),
+            active=(auto_title != "off"),
+            hint="Enter: cycle",
         ),
         ControlRowSpec(
             "room_access",
@@ -445,6 +454,7 @@ def overlay_help_dialog(
             [
                 (":single / :multi", "Switch Room Access between Single-Client and Multi-Client"),
                 (":mode <name>", "presentation | remote | media | navigation | simple"),
+                (":auto-title <m>", "off | deck | slide | auto (automatic browser tab title)"),
                 (":policy <p>", "allow | viewer | muted | reject (Multi-Client mode)"),
                 (":pin / :rotate [kick]", "Toggle Join PIN; rotate URL token (optional instant kick)"),
                 (

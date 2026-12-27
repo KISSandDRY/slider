@@ -37,6 +37,7 @@ Annotated ``remote.toml`` Example
    # Mode, Presentation & Display
    mode = "presentation"          # presentation | remote | media | navigation | simple
    title = "Conference Talk"
+   auto_title_mode = "off"        # off | deck | slide | auto (dynamic browser tab title)
    target_monitor = "auto"        # auto | primary | monitor name/index
    jump_mode = "digits_enter"     # digits_enter | relative_steps
    enable_preview = true

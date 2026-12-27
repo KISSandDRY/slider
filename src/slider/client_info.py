@@ -96,28 +96,175 @@ def generate_display_name(seq: int, *, pool: tuple[str, ...] | list[str] | None 
     return f"{base}-{cycle}"[:MAX_DISPLAY_NAME_LEN]
 
 
-def classify_device_type(ua: str, *, device_hint: str = "") -> str:
-    """Classify a client User-Agent into ``'mobile'``, ``'tablet'``, ``'laptop'``, ``'desktop'``, or ``'unknown'``."""
-    raw = (ua or "").strip()
-    low = raw.lower()
-    if raw:
-        if "ipad" in low or "tablet" in low or "kindle" in low or "silk/" in low or "playbook" in low:
-            return "tablet"
-        if "iphone" in low or "ipod" in low or "windows phone" in low or "mobile" in low:
-            return "mobile"
-        if "android" in low:
-            # Android tablets omit the "Mobile" token in Chrome/Firefox/Edge UAs
-            return "tablet"
-        if "macintosh" in low or "mac os x" in low or "cros" in low:
-            return "laptop"
-        if "windows" in low or "linux" in low or "x11" in low:
-            return "desktop"
+_HOSTNAME_MOBILE_HINTS = (
+    "android",
+    "iphone",
+    "pixel",
+    "galaxy-s",
+    "galaxy-a",
+    "galaxy-z",
+    "oneplus",
+    "redmi",
+    "xiaomi",
+    "huawei",
+    "oppo",
+    "vivo",
+    "nothing-phone",
+    "sm-s",
+    "sm-a",
+    "sm-g",
+    "sm-f",
+)
+_HOSTNAME_TABLET_HINTS = (
+    "ipad",
+    "galaxy-tab",
+    "sm-t",
+    "sm-x",
+    "pixel-tablet",
+    "lenovo-tab",
+    "mi-pad",
+    "xiaomi-pad",
+    "tab-",
+)
+_HOSTNAME_LAPTOP_HINTS = (
+    "macbook",
+    "thinkpad",
+    "ideapad",
+    "xps",
+    "zenbook",
+    "vivobook",
+    "spectre",
+    "envy",
+    "elitebook",
+    "latitude",
+    "surface-laptop",
+    "chromebook",
+    "laptop",
+    "notebook",
+)
+
+
+def _strip_ch_quotes(value: str) -> str:
+    return (value or "").strip().strip('"').strip("'").strip()
+
+
+def _infer_from_client_hints(
+    plat: str,
+    model: str,
+    host: str,
+    low: str,
+    *,
+    is_mobile_ch: bool,
+    is_not_mobile_ch: bool,
+) -> tuple[str, str] | None:
+    if plat == "android":
+        if is_mobile_ch:
+            return "Android", "mobile"
+        if any(tok in model for tok in ("tab", "pad", "sm-t", "sm-x")) or any(
+            tok in host for tok in _HOSTNAME_TABLET_HINTS
+        ):
+            return "Android", "tablet"
+        if is_not_mobile_ch and "mobile" not in low:
+            return "Android", "tablet"
+        return "Android", "mobile"
+    if plat == "ios":
+        return (
+            ("iPad", "tablet")
+            if ("ipad" in model or "ipad" in low or "ipad" in host)
+            else ("iPhone", "mobile")
+        )
+    if plat in ("chrome os", "chromium os"):
+        return "ChromeOS", "laptop"
+    if plat == "macos":
+        return "macOS", "laptop"
+    if plat == "windows":
+        return "Windows", ("laptop" if any(t in host for t in _HOSTNAME_LAPTOP_HINTS) else "desktop")
+    return None
+
+
+def _infer_from_ua(low: str, host: str, *, is_mobile_ch: bool) -> tuple[str, str]:
+    if "ipad" in low or "tablet" in low or "kindle" in low or "silk/" in low or "playbook" in low:
+        return ("iPad" if "ipad" in low else ("Android" if "android" in low else "Tablet")), "tablet"
+    if "iphone" in low or "ipod" in low:
+        return "iPhone", "mobile"
+    if "windows phone" in low:
+        return "Windows", "mobile"
+    if "android" in low:
+        return "Android", ("mobile" if ("mobile" in low or is_mobile_ch) else "tablet")
+    if "mobile" in low:
+        return ("Linux" if "linux" in low else ""), "mobile"
+    if "cros" in low:
+        return "ChromeOS", "laptop"
+    if "macintosh" in low or "mac os x" in low:
+        return "macOS", "laptop"
+    is_laptop_host = any(t in host for t in _HOSTNAME_LAPTOP_HINTS)
+    if "windows" in low:
+        return "Windows", ("laptop" if is_laptop_host else "desktop")
+    if "linux" in low or "x11" in low:
+        return "Linux", ("laptop" if is_laptop_host else "desktop")
+    return "", ("laptop" if is_laptop_host else "unknown")
+
+
+def _infer_platform_from_hints(
+    ua: str,
+    *,
+    ch_platform: str = "",
+    ch_mobile: str = "",
+    ch_model: str = "",
+    hostname: str = "",
+) -> tuple[str, str]:
+    """Return ``(os_label, device_type)`` combining User-Agent, Client Hints, and hostname clues."""
+    plat = _strip_ch_quotes(ch_platform).lower()
+    model = _strip_ch_quotes(ch_model).lower()
+    mob = _strip_ch_quotes(ch_mobile).lower()
+    host = (hostname or "").strip().lower().removesuffix(".local")
+    low = (ua or "").strip().lower()
+    is_mobile_ch = mob in ("?1", "1", "true")
+    is_not_mobile_ch = mob in ("?0", "0", "false")
+
+    hint_res = _infer_from_client_hints(
+        plat,
+        model,
+        host,
+        low,
+        is_mobile_ch=is_mobile_ch,
+        is_not_mobile_ch=is_not_mobile_ch,
+    )
+    if hint_res is not None:
+        return hint_res
+    if host:
+        if any(tok in host for tok in _HOSTNAME_TABLET_HINTS):
+            return ("iPad" if "ipad" in host else "Android"), "tablet"
+        if any(tok in host for tok in _HOSTNAME_MOBILE_HINTS):
+            return ("iPhone" if "iphone" in host else "Android"), "mobile"
+    return _infer_from_ua(low, host, is_mobile_ch=is_mobile_ch)
+
+
+def classify_device_type(
+    ua: str,
+    *,
+    device_hint: str = "",
+    ch_platform: str = "",
+    ch_mobile: str = "",
+    ch_model: str = "",
+    hostname: str = "",
+) -> str:
+    """Classify a client into ``'mobile'``, ``'tablet'``, ``'laptop'``, ``'desktop'``, or ``'unknown'``."""
+    _os_lbl, dtype = _infer_platform_from_hints(
+        ua,
+        ch_platform=ch_platform,
+        ch_mobile=ch_mobile,
+        ch_model=ch_model,
+        hostname=hostname,
+    )
+    if dtype != "unknown":
+        return dtype
     hint_low = (device_hint or "").lower()
     if "ipad" in hint_low:
         return "tablet"
     if "iphone" in hint_low or "android" in hint_low:
         return "mobile"
-    if "macos" in hint_low:
+    if "macos" in hint_low or "chromeos" in hint_low:
         return "laptop"
     if "windows" in hint_low or "linux" in hint_low:
         return "desktop"
@@ -156,6 +303,9 @@ class ClientIdentity:
     _local_probed_at: float = 0.0
     _resolving: bool = False
     _ua_seen: str = ""
+    _ch_platform: str = ""
+    _ch_mobile: str = ""
+    _ch_model: str = ""
 
     def record_action_ts(self, now: float) -> None:
         cutoff = now - _ACTION_RATE_WINDOW_S
@@ -198,7 +348,14 @@ class ClientIdentity:
             "device": self.device_hint,
             "device_type": self.device_type
             if self.device_type != "unknown"
-            else classify_device_type(self._ua_seen, device_hint=self.device_hint),
+            else classify_device_type(
+                self._ua_seen,
+                device_hint=self.device_hint,
+                ch_platform=self._ch_platform,
+                ch_mobile=self._ch_mobile,
+                ch_model=self._ch_model,
+                hostname=self.hostname or "",
+            ),
             "requests": self.request_count,
             "action_rate": self.actions_per_min(now),
             "last_action": self.last_action,
@@ -206,24 +363,24 @@ class ClientIdentity:
         }
 
 
-def parse_user_agent(ua: str) -> str:
-    """Extract a short OS + browser label from an HTTP User-Agent string."""
-    if not ua:
+def parse_user_agent(
+    ua: str,
+    *,
+    ch_platform: str = "",
+    ch_mobile: str = "",
+    ch_model: str = "",
+    hostname: str = "",
+) -> str:
+    """Extract a short OS + browser label combining User-Agent, Client Hints, and hostname."""
+    os_label, _dtype = _infer_platform_from_hints(
+        ua,
+        ch_platform=ch_platform,
+        ch_mobile=ch_mobile,
+        ch_model=ch_model,
+        hostname=hostname,
+    )
+    if not ua and not os_label:
         return ""
-
-    os_label = ""
-    if "iPhone" in ua:
-        os_label = "iPhone"
-    elif "iPad" in ua:
-        os_label = "iPad"
-    elif "Android" in ua:
-        os_label = "Android"
-    elif "Windows" in ua:
-        os_label = "Windows"
-    elif "Macintosh" in ua or "Mac OS X" in ua:
-        os_label = "macOS"
-    elif "Linux" in ua:
-        os_label = "Linux"
 
     browser = ""
     if "Edg/" in ua or "EdgA/" in ua or "EdgiOS/" in ua:
@@ -425,17 +582,78 @@ class ClientResolver:
         except OSError:
             return None
 
+    @staticmethod
+    def _reclassify_entry_locked(entry: ClientIdentity) -> None:
+        hint = parse_user_agent(
+            entry._ua_seen,
+            ch_platform=entry._ch_platform,
+            ch_mobile=entry._ch_mobile,
+            ch_model=entry._ch_model,
+            hostname=entry.hostname or "",
+        )
+        dtype = classify_device_type(
+            entry._ua_seen,
+            device_hint=hint or entry.device_hint,
+            ch_platform=entry._ch_platform,
+            ch_mobile=entry._ch_mobile,
+            ch_model=entry._ch_model,
+            hostname=entry.hostname or "",
+        )
+        if hint:
+            entry.device_hint = hint
+        if dtype != "unknown":
+            entry.device_type = dtype
+
+    def observe_client_hints(
+        self,
+        ip: str,
+        *,
+        ch_platform: str = "",
+        ch_mobile: str = "",
+        ch_model: str = "",
+        user_agent: str = "",
+    ) -> None:
+        """Merge HTTP Sec-CH-UA-* Client Hints for *ip* and refine OS/device classification."""
+        p = _strip_ch_quotes(ch_platform)
+        m = _strip_ch_quotes(ch_mobile)
+        mdl = _strip_ch_quotes(ch_model)
+        if not (p or m or mdl):
+            return
+        with self._lock:
+            entry = self._clients.get(ip)
+            if entry is None:
+                return
+            changed = False
+            if p and p != entry._ch_platform:
+                entry._ch_platform = p
+                changed = True
+            if m and m != entry._ch_mobile:
+                entry._ch_mobile = m
+                changed = True
+            if mdl and mdl != entry._ch_model:
+                entry._ch_model = mdl
+                changed = True
+            if user_agent and not entry._ua_seen:
+                entry._ua_seen = user_agent
+                changed = True
+            if changed:
+                self._reclassify_entry_locked(entry)
+
     def observe(
         self,
         ip: str,
         *,
         user_agent: str = "",
         action_id: str | None = None,
+        ch_platform: str = "",
+        ch_mobile: str = "",
+        ch_model: str = "",
     ) -> ClientIdentity:
         """Record a request from *ip* and return its current cached ``ClientIdentity``."""
         now = time.monotonic()
-        device_hint = parse_user_agent(user_agent)
-        device_type = classify_device_type(user_agent, device_hint=device_hint)
+        p_hint = _strip_ch_quotes(ch_platform)
+        m_hint = _strip_ch_quotes(ch_mobile)
+        mdl_hint = _strip_ch_quotes(ch_model)
         needs_refresh = False
         needs_local_probe = False
 
@@ -447,12 +665,14 @@ class ClientResolver:
                 entry = ClientIdentity(
                     ip=ip,
                     display_name=self._assign_name_locked(ip),
-                    device_hint=device_hint,
-                    device_type=device_type,
                     first_seen=now,
                     last_seen=now,
                     _ua_seen=user_agent,
+                    _ch_platform=p_hint,
+                    _ch_mobile=m_hint,
+                    _ch_model=mdl_hint,
                 )
+                self._reclassify_entry_locked(entry)
                 self._clients[ip] = entry
             else:
                 if not entry.display_name:
@@ -460,10 +680,13 @@ class ClientResolver:
                 entry.last_seen = now
                 if user_agent:
                     entry._ua_seen = user_agent
-                if device_hint:
-                    entry.device_hint = device_hint
-                if device_type != "unknown":
-                    entry.device_type = device_type
+                if p_hint:
+                    entry._ch_platform = p_hint
+                if m_hint:
+                    entry._ch_mobile = m_hint
+                if mdl_hint:
+                    entry._ch_model = mdl_hint
+                self._reclassify_entry_locked(entry)
                 self._clients.move_to_end(ip)
             entry.request_count += 1
             if action_id is not None:
@@ -505,12 +728,14 @@ class ClientResolver:
                         cur_entry.mac = probed_mac
                     if probed_host:
                         cur_entry.hostname = sanitize_terminal_text(probed_host)
+                        self._reclassify_entry_locked(cur_entry)
                     snapshot = ClientIdentity(
                         ip=cur_entry.ip,
                         display_name=cur_entry.display_name,
                         hostname=cur_entry.hostname,
                         mac=cur_entry.mac,
                         device_hint=cur_entry.device_hint,
+                        device_type=cur_entry.device_type,
                         first_seen=cur_entry.first_seen,
                         last_seen=cur_entry.last_seen,
                         request_count=cur_entry.request_count,
@@ -556,6 +781,7 @@ class ClientResolver:
                         entry.mac = mac
                     if hostname:
                         entry.hostname = sanitize_terminal_text(hostname)
+                        self._reclassify_entry_locked(entry)
                     entry._resolved_at = now
                     entry._resolving = False
 

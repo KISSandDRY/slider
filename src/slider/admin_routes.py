@@ -780,6 +780,13 @@ def _post_simple_admin_route(
             lambda v: state.set_target_monitor(str(v)),
             "selected_monitor",
         ),
+        ("auto-title",): (
+            "mode",
+            str,
+            'Expected JSON {"mode": "off|deck|slide|auto"}',
+            lambda v: state.set_auto_title_mode(str(v)),
+            "auto_title_mode",
+        ),
         ("reactions", "toggle"): (
             "enabled",
             bool,

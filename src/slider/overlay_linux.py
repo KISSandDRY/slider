@@ -212,6 +212,16 @@ class LinuxOverlayProcess:
             proc.stdin.write(payload + "\n")
             proc.stdin.flush()
 
+    def push_delta(self, delta: dict[str, Any]) -> None:
+        """Send an incremental stroke begin/append delta over stdin without copying all strokes."""
+        proc = self._proc
+        if self._stopped or proc is None or proc.poll() is not None or proc.stdin is None:
+            return
+        payload = json.dumps({"cmd": "delta", **delta}, separators=(",", ":"))
+        with self._write_lock, contextlib.suppress(OSError, ValueError):
+            proc.stdin.write(payload + "\n")
+            proc.stdin.flush()
+
     def push_state(self, snapshot: dict[str, Any]) -> None:
         """Send the latest normalized strokes and laser state over stdin as JSON."""
         proc = self._proc
@@ -594,6 +604,30 @@ def _apply_overlay_command(state: dict[str, Any], line: str) -> tuple[bool, bool
         state["active_drawers"] = drawers if isinstance(drawers, list) else []
         if state["active_drawers"]:
             state["drawers_ts"] = time.monotonic()
+    elif cmd == "delta":
+        op = msg.get("op")
+        strokes = state.setdefault("strokes", [])
+        if op == "begin" and isinstance(msg.get("stroke"), dict):
+            stroke = dict(msg["stroke"])
+            sid = stroke.get("id")
+            strokes[:] = [s for s in strokes if s.get("id") != sid]
+            strokes.append(stroke)
+        elif op == "append":
+            sid = msg.get("id")
+            pts = msg.get("points")
+            if isinstance(pts, list) and pts:
+                for s in reversed(strokes):
+                    if s.get("id") == sid:
+                        s.setdefault("points", []).extend(pts)
+                        break
+        else:
+            return False, False
+        if "active_drawers" in msg:
+            drawers = msg.get("active_drawers", [])
+            state["active_drawers"] = drawers if isinstance(drawers, list) else []
+            if state["active_drawers"]:
+                state["drawers_ts"] = time.monotonic()
+        return False, True
     elif cmd != "laser":
         return False, False
     laser = msg.get("laser", {"active": False})

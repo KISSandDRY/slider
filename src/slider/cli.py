@@ -469,6 +469,7 @@ def _build_runtime_config(args: argparse.Namespace) -> RemoteConfig:
         token=args.token,
         lock_ip=False if args.no_ip_lock else None,
         title=args.title,
+        auto_title_mode=getattr(args, "auto_title_mode", None),
         mode=args.mode,
         backend=args.backend,
         auto_start_daemon=False if getattr(args, "no_auto_daemon", False) else None,

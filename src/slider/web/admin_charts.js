@@ -23,15 +23,51 @@ export function buildSmoothPath(points) {
   if (points.length === 1) {
     return `M ${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)}`;
   }
-  let d = `M ${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)}`;
-  for (let i = 1; i < points.length; i += 1) {
-    const prev = points[i - 1];
-    const cur = points[i];
-    const midX = ((prev.x + cur.x) / 2).toFixed(1);
-    d += ` Q ${prev.x.toFixed(1)} ${prev.y.toFixed(1)} ${midX} ${((prev.y + cur.y) / 2).toFixed(1)}`;
+  if (points.length === 2) {
+    return `M ${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)} L ${points[1].x.toFixed(1)} ${points[1].y.toFixed(1)}`;
   }
-  const last = points[points.length - 1];
-  d += ` L ${last.x.toFixed(1)} ${last.y.toFixed(1)}`;
+  // Fritsch-Carlson monotone cubic Hermite spline (zero overshoot, silky smooth curves)
+  const n = points.length;
+  const dx = new Array(n - 1);
+  const slope = new Array(n - 1);
+  for (let i = 0; i < n - 1; i += 1) {
+    dx[i] = Math.max(0.0001, points[i + 1].x - points[i].x);
+    slope[i] = (points[i + 1].y - points[i].y) / dx[i];
+  }
+  const tangents = new Array(n);
+  tangents[0] = slope[0];
+  tangents[n - 1] = slope[n - 2];
+  for (let i = 1; i < n - 1; i += 1) {
+    if (slope[i - 1] * slope[i] <= 0) {
+      tangents[i] = 0;
+    } else {
+      tangents[i] = (slope[i - 1] + slope[i]) / 2;
+    }
+  }
+  for (let i = 0; i < n - 1; i += 1) {
+    if (Math.abs(slope[i]) < 1e-6) {
+      tangents[i] = 0;
+      tangents[i + 1] = 0;
+    } else {
+      const a = tangents[i] / slope[i];
+      const b = tangents[i + 1] / slope[i];
+      const mag = Math.hypot(a, b);
+      if (mag > 3) {
+        const tau = 3 / mag;
+        tangents[i] = tau * a * slope[i];
+        tangents[i + 1] = tau * b * slope[i];
+      }
+    }
+  }
+  let d = `M ${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)}`;
+  for (let i = 0; i < n - 1; i += 1) {
+    const step = dx[i] / 3;
+    const c1x = points[i].x + step;
+    const c1y = points[i].y + tangents[i] * step;
+    const c2x = points[i + 1].x - step;
+    const c2y = points[i + 1].y - tangents[i + 1] * step;
+    d += ` C ${c1x.toFixed(1)} ${c1y.toFixed(1)} ${c2x.toFixed(1)} ${c2y.toFixed(1)} ${points[i + 1].x.toFixed(1)} ${points[i + 1].y.toFixed(1)}`;
+  }
   return d;
 }
 
@@ -141,6 +177,7 @@ function buildAreaChartPlot({
         svgEl("path", {
           d: `${lineD} L ${pts[pts.length - 1].x.toFixed(1)} ${baseY} L ${pts[0].x.toFixed(1)} ${baseY} Z`,
           fill: `url(#${gradId})`,
+          class: "health-chart-area-path",
         })
       );
     }
@@ -153,6 +190,7 @@ function buildAreaChartPlot({
         "stroke-linecap": "round",
         "stroke-linejoin": "round",
         "vector-effect": "non-scaling-stroke",
+        class: "health-chart-line-path",
       })
     );
   }
@@ -384,5 +422,10 @@ export function renderAdminHealthCharts(container, telemetry) {
     frag.appendChild(clientStrip);
   }
 
+  const firstPaint = !container.dataset || container.dataset.chartsMounted !== "1";
+  if (container.dataset) {
+    container.dataset.chartsMounted = "1";
+  }
+  container.classList.toggle("is-charts-entering", firstPaint);
   container.replaceChildren(frag);
 }

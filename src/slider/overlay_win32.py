@@ -524,6 +524,37 @@ class Win32OverlayWindow:  # pragma: no cover - Win32 runtime
             self._latest_snapshot = {
                 "strokes": snapshot.get("strokes", []),
                 "laser": snapshot.get("laser", {"active": False}),
+                "active_drawers": snapshot.get("active_drawers", []),
+            }
+            hwnd = self._hwnd
+            user32 = self._user32
+        if hwnd and user32 is not None:
+            with contextlib.suppress(Exception):
+                user32.PostMessageW(hwnd, WM_APP_RENDER, 0, 0)
+
+    def push_delta(self, delta: dict[str, Any]) -> None:
+        with self._lock:
+            strokes = list(self._latest_snapshot.get("strokes") or [])
+            op = delta.get("op")
+            if op == "begin" and isinstance(delta.get("stroke"), dict):
+                stroke = dict(delta["stroke"])
+                stroke["points"] = [list(pt) for pt in stroke.get("points") or []]
+                sid = stroke.get("id")
+                strokes = [s for s in strokes if s.get("id") != sid]
+                strokes.append(stroke)
+            elif op == "append":
+                sid = delta.get("id")
+                pts = delta.get("points") or []
+                for s in reversed(strokes):
+                    if s.get("id") == sid:
+                        s.setdefault("points", []).extend(pts)
+                        break
+            self._latest_snapshot = {
+                "strokes": strokes,
+                "laser": self._latest_snapshot.get("laser", {"active": False}),
+                "active_drawers": delta.get(
+                    "active_drawers", self._latest_snapshot.get("active_drawers", [])
+                ),
             }
             hwnd = self._hwnd
             user32 = self._user32
@@ -536,6 +567,7 @@ class Win32OverlayWindow:  # pragma: no cover - Win32 runtime
             self._latest_snapshot = {
                 "strokes": self._latest_snapshot.get("strokes", []),
                 "laser": dict(laser),
+                "active_drawers": self._latest_snapshot.get("active_drawers", []),
             }
             hwnd = self._hwnd
             user32 = self._user32

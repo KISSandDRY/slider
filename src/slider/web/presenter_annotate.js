@@ -269,6 +269,12 @@ export function createAnnotateController({
     ) === "1";
   let currentSlideKey = "0:1";
   let strokes = [];
+  let maxPointsPerStroke = 1000;
+  let limitToastShownForStroke = "";
+  let committedCanvas = null;
+  let committedCtx = null;
+  let committedDirty = true;
+  let committedKey = "";
   let hlScratchCanvas = null;
   let hlScratchCtx = null;
   let laserState = { active: false, x: 0.5, y: 0.5, color: "#ef4444", size: 1.0 };
@@ -525,6 +531,49 @@ export function createAnnotateController({
     ctx.stroke();
   }
 
+  function invalidateCommittedLayer() {
+    committedDirty = true;
+  }
+
+  function ensureCommittedCanvas(w, h) {
+    if (typeof document === "undefined") {
+      return null;
+    }
+    if (!committedCanvas) {
+      committedCanvas = document.createElement("canvas");
+      committedCtx =
+        typeof committedCanvas.getContext === "function" ? committedCanvas.getContext("2d") : null;
+    }
+    if (!committedCtx || typeof committedCtx.drawImage !== "function") {
+      return null;
+    }
+    if (committedCanvas.width !== w || committedCanvas.height !== h) {
+      committedCanvas.width = w;
+      committedCanvas.height = h;
+      committedDirty = true;
+    }
+    return committedCtx;
+  }
+
+  function drawOverflowTail(ctx, stroke, w, h, scale) {
+    const over = stroke && stroke.overflowPoints;
+    if (!Array.isArray(over) || over.length === 0) {
+      return;
+    }
+    const pts = stroke.points || [];
+    const anchor = pts.length > 0 ? pts[pts.length - 1] : null;
+    const seq = anchor ? [anchor, ...over] : over;
+    const lw = Math.max(2, (stroke.width || 0.005) * scale);
+    ctx.save();
+    ctx.globalAlpha = 0.1;
+    ctx.strokeStyle = stroke.color || "#ef4444";
+    ctx.fillStyle = stroke.color || "#ef4444";
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    strokePolylinePath(ctx, seq, w, h, lw, false);
+    ctx.restore();
+  }
+
   function drawSingleStroke(ctx, stroke, w, h, scale) {
     const pts = stroke.points || [];
     if (pts.length === 0) {
@@ -535,7 +584,7 @@ export function createAnnotateController({
     const hasPressure = pts.some((pt) => pt.length >= 3 && typeof pt[2] === "number");
     const col = stroke.color || "#ef4444";
 
-    if (isHl) {
+    if (isHl && typeof ctx.drawImage === "function") {
       // Composite highlighter via an opaque offscreen scratch layer drawn once at 0.34 alpha so
       // overlapping round caps / pressure segments never compound into opaque dots.
       const scratch = ensureHighlighterScratch(w, h);
@@ -553,6 +602,7 @@ export function createAnnotateController({
         ctx.globalAlpha = 0.34;
         ctx.drawImage(hlScratchCanvas, 0, 0);
         ctx.restore();
+        drawOverflowTail(ctx, stroke, w, h, scale);
         return;
       }
     }
@@ -563,6 +613,7 @@ export function createAnnotateController({
     ctx.fillStyle = col;
     strokePolylinePath(ctx, pts, w, h, lw, isHl ? false : hasPressure);
     ctx.restore();
+    drawOverflowTail(ctx, stroke, w, h, scale);
   }
 
   function renderLaserDot(ctx, w, h, scale) {
@@ -651,7 +702,11 @@ export function createAnnotateController({
 
   function drawCanvas() {
     drawRafId = null;
-    renderStageInkOverlay();
+    const modalOpen = isOpen();
+    if (!modalOpen) {
+      renderStageInkOverlay();
+      return;
+    }
     if (!canvas || typeof canvas.getContext !== "function") {
       return;
     }
@@ -667,14 +722,47 @@ export function createAnnotateController({
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
 
-    for (let i = 0; i < strokes.length; i += 1) {
-      if (strokes[i].tool === "highlighter") {
-        drawSingleStroke(ctx, strokes[i], w, h, scale);
+    const activeStroke = activeStrokeId ? strokes.find((s) => s.id === activeStrokeId) : null;
+    const useCommittedCache =
+      typeof ctx.drawImage === "function" && (strokes.length >= 3 || (activeStroke && strokes.length >= 2));
+    const cacheCtx = useCommittedCache ? ensureCommittedCanvas(w, h) : null;
+    if (cacheCtx) {
+      const nextKey = `${currentSlideKey}|${activeStrokeId || ""}|${strokes.length}`;
+      if (committedDirty || nextKey !== committedKey) {
+        committedDirty = false;
+        committedKey = nextKey;
+        cacheCtx.clearRect(0, 0, w, h);
+        cacheCtx.lineCap = "round";
+        cacheCtx.lineJoin = "round";
+        for (let i = 0; i < strokes.length; i += 1) {
+          const s = strokes[i];
+          if (s === activeStroke) continue;
+          if (s.tool === "highlighter") {
+            drawSingleStroke(cacheCtx, s, w, h, scale);
+          }
+        }
+        for (let i = 0; i < strokes.length; i += 1) {
+          const s = strokes[i];
+          if (s === activeStroke) continue;
+          if (s.tool !== "highlighter") {
+            drawSingleStroke(cacheCtx, s, w, h, scale);
+          }
+        }
       }
-    }
-    for (let i = 0; i < strokes.length; i += 1) {
-      if (strokes[i].tool !== "highlighter") {
-        drawSingleStroke(ctx, strokes[i], w, h, scale);
+      ctx.drawImage(committedCanvas, 0, 0);
+      if (activeStroke) {
+        drawSingleStroke(ctx, activeStroke, w, h, scale);
+      }
+    } else {
+      for (let i = 0; i < strokes.length; i += 1) {
+        if (strokes[i].tool === "highlighter") {
+          drawSingleStroke(ctx, strokes[i], w, h, scale);
+        }
+      }
+      for (let i = 0; i < strokes.length; i += 1) {
+        if (strokes[i].tool !== "highlighter") {
+          drawSingleStroke(ctx, strokes[i], w, h, scale);
+        }
       }
     }
     if (moderationMode) {
@@ -699,7 +787,11 @@ export function createAnnotateController({
       return;
     }
     if (drawRafId === null) {
-      drawRafId = requestAnimationFrame(drawCanvas);
+      drawRafId = -1;
+      const id = requestAnimationFrame(drawCanvas);
+      if (drawRafId === -1) {
+        drawRafId = id;
+      }
     }
   }
 
@@ -1053,6 +1145,7 @@ export function createAnnotateController({
     haptic();
     if (strokes.length > 0) {
       strokes = strokes.slice(0, -1);
+      invalidateCommittedLayer();
       drawCanvas();
     }
     sendAnnotate({ op: "undo", slide_key: currentSlideKey });
@@ -1061,6 +1154,7 @@ export function createAnnotateController({
   function clearSlide() {
     haptic();
     strokes = [];
+    invalidateCommittedLayer();
     drawCanvas();
     sendAnnotate({ op: "clear_slide", slide_key: currentSlideKey });
   }
@@ -1069,6 +1163,7 @@ export function createAnnotateController({
     haptic();
     strokes = [];
     laserState = { ...laserState, active: false };
+    invalidateCommittedLayer();
     drawCanvas();
     sendAnnotate({ op: "clear_all" });
   }
@@ -1077,6 +1172,9 @@ export function createAnnotateController({
     if (!snap) {
       return;
     }
+    if (typeof snap.max_points_per_stroke === "number" && snap.max_points_per_stroke >= 50) {
+      maxPointsPerStroke = snap.max_points_per_stroke;
+    }
     const prevKey = currentSlideKey;
     if (snap.active_slide_key) {
       currentSlideKey = snap.active_slide_key;
@@ -1084,6 +1182,57 @@ export function createAnnotateController({
       currentSlideKey = snap.slide_key;
     }
     const sameSlide = currentSlideKey === prevKey;
+
+    if (snap.delta === true) {
+      if (sameSlide) {
+        if (snap.op === "begin" && snap.stroke && snap.stroke.id) {
+          const s = snap.stroke;
+          if (!activeStrokeId || s.id !== activeStrokeId) {
+            strokes = strokes.filter((item) => item.id !== s.id);
+            strokes.push({
+              id: s.id,
+              tool: s.tool,
+              color: s.color,
+              width: s.width,
+              author: s.client_id || s.author || "",
+              author_name: s.client_name || s.author_name || "",
+              points: Array.isArray(s.points)
+                ? s.points.map((pt) => (pt.length >= 3 ? [pt[0], pt[1], pt[2]] : [pt[0], pt[1]]))
+                : [],
+            });
+            invalidateCommittedLayer();
+          }
+        } else if (snap.op === "append" && snap.id && Array.isArray(snap.points)) {
+          if (!activeStrokeId || snap.id !== activeStrokeId) {
+            const target = strokes.find((item) => item.id === snap.id);
+            if (target) {
+              for (const pt of snap.points) {
+                if (Array.isArray(pt) && pt.length >= 2) {
+                  target.points.push(pt.length >= 3 ? [pt[0], pt[1], pt[2]] : [pt[0], pt[1]]);
+                }
+              }
+              invalidateCommittedLayer();
+            }
+          }
+        }
+      }
+      if (Array.isArray(snap.active_drawers)) {
+        activeDrawers = snap.active_drawers;
+        clearTimeout(activeDrawersClearTimer);
+        if (activeDrawers.length > 0) {
+          activeDrawersClearTimer = setTimeout(() => {
+            activeDrawers = [];
+            scheduleDraw();
+          }, 2000);
+        }
+      }
+      if (moderationMode) {
+        renderModerationBar();
+      }
+      scheduleDraw();
+      return;
+    }
+
     const activeLocal =
       sameSlide && activeStrokeId ? strokes.find((s) => s.id === activeStrokeId) : null;
 
@@ -1111,6 +1260,7 @@ export function createAnnotateController({
         nextStrokes.push(activeLocal);
       }
       strokes = nextStrokes;
+      invalidateCommittedLayer();
     }
     if (snap.laser) {
       laserState = {
@@ -1387,14 +1537,34 @@ export function createAnnotateController({
       typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents() : null;
     const samples = rawSamples && rawSamples.length > 0 ? rawSamples : [e];
     let added = false;
+    let addedCommitted = false;
     for (let i = 0; i < samples.length; i += 1) {
       const ev = samples[i];
       const pt = transformViewportPoint(ev.clientX, ev.clientY, stageRect, vp);
       if (!pt) {
         continue;
       }
-      const last = current.points[current.points.length - 1];
+      const atLimit = current.points.length >= maxPointsPerStroke;
+      const tailArr = atLimit && current.overflowPoints ? current.overflowPoints : current.points;
+      const last =
+        tailArr.length > 0
+          ? tailArr[tailArr.length - 1]
+          : current.points[current.points.length - 1];
       if (last && Math.hypot(pt[0] - last[0], pt[1] - last[1]) < 0.0012) {
+        continue;
+      }
+      if (atLimit) {
+        if (!current.overflowPoints) {
+          current.overflowPoints = [];
+        }
+        if (current.overflowPoints.length < 300) {
+          current.overflowPoints.push(pt);
+          added = true;
+        }
+        if (limitToastShownForStroke !== current.id) {
+          limitToastShownForStroke = current.id;
+          showToast("Max line length reached — lift pen to start a new line");
+        }
         continue;
       }
       const pressureMul = stylusPressureEnabled ? extractStylusPressure(ev) : null;
@@ -1402,11 +1572,15 @@ export function createAnnotateController({
       current.points.push(ptWithPressure);
       pendingPoints.push(ptWithPressure);
       added = true;
+      addedCommitted = true;
     }
     if (!added) {
       return;
     }
     scheduleDraw();
+    if (!addedCommitted) {
+      return;
+    }
     if (pendingPoints.length >= 16) {
       flushPendingPoints();
     } else {
@@ -1438,7 +1612,13 @@ export function createAnnotateController({
     flushPendingPoints();
     if (activeStrokeId) {
       const finishedId = activeStrokeId;
+      const finished = strokes.find((s) => s.id === finishedId);
+      if (finished && finished.overflowPoints) {
+        delete finished.overflowPoints;
+      }
       activeStrokeId = null;
+      invalidateCommittedLayer();
+      scheduleDraw();
       sendAnnotate({ op: "end", id: finishedId, slide_key: currentSlideKey });
     }
   }
@@ -1779,6 +1959,7 @@ export function createAnnotateController({
       if (laserState.active) {
         sendLaser(false);
       }
+      renderStageInkOverlay();
     },
     syncFromPresenterState,
     syncSettingsUi: syncToolbarUi,

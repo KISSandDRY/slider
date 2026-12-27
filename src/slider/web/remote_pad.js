@@ -3,7 +3,7 @@
 
 import { el, isModalVisible, safeStorageGet, safeStorageSet, syncPreviewSurfaceBar } from "./dom_utils.js";
 import { t } from "./i18n.js";
-import { createZoomMinimap } from "./minimap.js";
+import { computeImagePanBounds, createZoomMinimap } from "./minimap.js";
 
 const SCROLL_PREF_KEY = "slider_scroll_mode";
 const SPEED_PREF_KEY = "slider_pointer_speed";
@@ -376,6 +376,20 @@ export function createPointerController({
     return snailMode ? currentSpeed * SNAIL_SPEED_FACTOR : currentSpeed;
   }
 
+  function getPreviewMediaDimensions() {
+    if (!previewCard) {
+      return { mediaW: 0, mediaH: 0 };
+    }
+    const media = [
+      previewCard.querySelector("#preview-canvas"),
+      previewCard.querySelector("#preview-img"),
+    ].find((n) => n && !n.hidden && (n.naturalWidth || n.width || 0) > 0);
+    return {
+      mediaW: media ? media.naturalWidth || media.width || 0 : 0,
+      mediaH: media ? media.naturalHeight || media.height || 0 : 0,
+    };
+  }
+
   function applyInspectTransform() {
     if (!previewCard) {
       return;
@@ -385,17 +399,23 @@ export function createPointerController({
       previewCard.querySelector("#preview-img"),
       previewCard.querySelector("#preview-canvas"),
     ].filter(Boolean);
+    const cardRect =
+      typeof previewCard.getBoundingClientRect === "function"
+        ? previewCard.getBoundingClientRect()
+        : { width: 360, height: 220 };
+    const { mediaW, mediaH } = getPreviewMediaDimensions();
     if (!zoomed) {
       inspectScale = 1.0;
       inspectTx = 0;
       inspectTy = 0;
     } else {
-      const rect =
-        typeof previewCard.getBoundingClientRect === "function"
-          ? previewCard.getBoundingClientRect()
-          : { width: 360, height: 220 };
-      const maxX = Math.max(120, ((rect.width || 360) * (inspectScale - 1)) / 2);
-      const maxY = Math.max(90, ((rect.height || 220) * (inspectScale - 1)) / 2);
+      const { maxX, maxY } = computeImagePanBounds({
+        scale: inspectScale,
+        containerW: cardRect.width || 360,
+        containerH: cardRect.height || 220,
+        mediaW,
+        mediaH,
+      });
       inspectTx = Math.max(-maxX, Math.min(maxX, inspectTx));
       inspectTy = Math.max(-maxY, Math.min(maxY, inspectTy));
     }
@@ -412,16 +432,14 @@ export function createPointerController({
       previewZoomResetBtn.hidden = !zoomed;
       previewZoomResetBtn.textContent = `${Math.round(inspectScale * 100)}% · Reset`;
     }
-    const cardRect =
-      typeof previewCard.getBoundingClientRect === "function"
-        ? previewCard.getBoundingClientRect()
-        : { width: 360, height: 220 };
     previewMinimap.update({
       scale: inspectScale,
       tx: inspectTx,
       ty: inspectTy,
       containerW: cardRect.width || 360,
       containerH: cardRect.height || 220,
+      mediaW,
+      mediaH,
     });
     syncPreviewSurfaceBar();
   }
@@ -1723,6 +1741,9 @@ export function createPointerController({
     }
 
     function setKeyboardOpen(open) {
+      kbdDrawer.style.transform = "";
+      kbdDrawer.style.opacity = "";
+      kbdDrawer.style.transition = "";
       kbdDrawer.hidden = !open;
       if (pointerPanel && pointerPanel.classList) {
         pointerPanel.classList.toggle("has-kbd-open", open);
@@ -1735,6 +1756,94 @@ export function createPointerController({
         clearModifiers();
         kbdInput.blur();
       }
+    }
+
+    // Swipe-down-to-close on the keyboard drawer (handle or non-scrolling empty area)
+    if (kbdDrawer) {
+      let kbdDragStartX = null;
+      let kbdDragStartY = null;
+      let kbdDragStartAt = 0;
+      let kbdDragging = false;
+      const resetKbdDrag = () => {
+        kbdDragStartX = null;
+        kbdDragStartY = null;
+        kbdDragging = false;
+        kbdDrawer.style.transition = "transform 160ms ease, opacity 160ms ease";
+        kbdDrawer.style.transform = "";
+        kbdDrawer.style.opacity = "";
+      };
+      kbdDrawer.addEventListener(
+        "touchstart",
+        (e) => {
+          if (e.touches.length !== 1) return;
+          const target = e.target;
+          if (
+            target instanceof HTMLElement &&
+            target.closest("#kbd-input, .kbd-shortcuts") &&
+            !target.closest("#kbd-drag-handle")
+          ) {
+            return;
+          }
+          kbdDragStartX = e.touches[0].clientX;
+          kbdDragStartY = e.touches[0].clientY;
+          kbdDragStartAt = Date.now();
+          kbdDragging = false;
+        },
+        { passive: true }
+      );
+      kbdDrawer.addEventListener(
+        "touchmove",
+        (e) => {
+          if (kbdDragStartX === null || kbdDragStartY === null || e.touches.length !== 1) return;
+          const dx = e.touches[0].clientX - kbdDragStartX;
+          const dy = e.touches[0].clientY - kbdDragStartY;
+          if (!kbdDragging) {
+            if (dy > 10 && dy > Math.abs(dx) * 1.15) {
+              kbdDragging = true;
+            } else if (Math.abs(dx) > 14 || dy < -10) {
+              kbdDragStartX = null;
+              kbdDragStartY = null;
+              return;
+            }
+          }
+          if (kbdDragging) {
+            e.preventDefault();
+            const offset = Math.max(0, Math.min(220, dy));
+            kbdDrawer.style.transition = "none";
+            kbdDrawer.style.transform = `translateY(${offset}px)`;
+            kbdDrawer.style.opacity = String(Math.max(0.25, 1 - offset / 180));
+          }
+        },
+        { passive: false }
+      );
+      kbdDrawer.addEventListener(
+        "touchend",
+        (e) => {
+          if (!kbdDragging || kbdDragStartY === null || e.changedTouches.length !== 1) {
+            kbdDragStartX = null;
+            kbdDragStartY = null;
+            kbdDragging = false;
+            return;
+          }
+          const dy = e.changedTouches[0].clientY - kbdDragStartY;
+          const dt = Math.max(1, Date.now() - kbdDragStartAt);
+          const velocity = dy / dt;
+          kbdDragStartX = null;
+          kbdDragStartY = null;
+          kbdDragging = false;
+          if (dy > 48 || (dy > 24 && velocity > 0.35)) {
+            haptic();
+            kbdDrawer.style.transition = "transform 150ms ease, opacity 150ms ease";
+            kbdDrawer.style.transform = "translateY(140px)";
+            kbdDrawer.style.opacity = "0";
+            setTimeout(() => setKeyboardOpen(false), 140);
+          } else {
+            resetKbdDrag();
+          }
+        },
+        { passive: true }
+      );
+      kbdDrawer.addEventListener("touchcancel", resetKbdDrag);
     }
 
     kbdToggleBtn.addEventListener("click", () => {

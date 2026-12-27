@@ -3,38 +3,97 @@
 import { el } from "./dom_utils.js";
 import { t } from "./i18n.js";
 
+export const MINIMAP_OVERSCROLL_FRAC = 0.3;
+
+export function computeImagePanBounds({
+  scale,
+  containerW,
+  containerH,
+  mediaW = 0,
+  mediaH = 0,
+  overscrollFrac = null,
+}) {
+  const s = Math.max(1, Number(scale) || 1);
+  const cw = Math.max(1, Number(containerW) || 1);
+  const ch = Math.max(1, Number(containerH) || 1);
+  let drawW = cw;
+  let drawH = ch;
+  const hasMedia = mediaW > 0 && mediaH > 0;
+  if (hasMedia) {
+    const cRatio = cw / ch;
+    const mRatio = mediaW / mediaH;
+    if (mRatio > cRatio) {
+      drawW = cw;
+      drawH = cw / mRatio;
+    } else {
+      drawH = ch;
+      drawW = ch * mRatio;
+    }
+  }
+  // When image dimensions are known (object-fit: contain), clamp to image bounds + 30% overscroll margin.
+  const defaultOv = hasMedia ? MINIMAP_OVERSCROLL_FRAC : 0;
+  const ov = Math.max(0, Math.min(0.6, overscrollFrac === null ? defaultOv : Number(overscrollFrac) || 0));
+  const halfScaledW = (drawW * s) / 2;
+  const halfScaledH = (drawH * s) / 2;
+  const halfCardW = cw / 2;
+  const halfCardH = ch / 2;
+  const maxX = Math.max(0, halfScaledW - halfCardW) + drawW * ov;
+  const maxY = Math.max(0, halfScaledH - halfCardH) + drawH * ov;
+  return { drawW, drawH, maxX, maxY };
+}
+
 export function computeMinimapViewport({
   scale,
   tx,
   ty,
   containerW,
   containerH,
+  mediaW = 0,
+  mediaH = 0,
   originMode = "center",
 }) {
   const s = Math.max(1, Number(scale) || 1);
   const w = Math.max(1, Number(containerW) || 1);
   const h = Math.max(1, Number(containerH) || 1);
-  const widthPct = Math.min(100, Math.max(8, 100 / s));
-  const heightPct = Math.min(100, Math.max(8, 100 / s));
+  const { drawW, drawH } = computeImagePanBounds({
+    scale: s,
+    containerW: w,
+    containerH: h,
+    mediaW,
+    mediaH,
+  });
+  const offX = (w - drawW) / 2;
+  const offY = (h - drawH) / 2;
 
-  let leftFrac = 0;
-  let topFrac = 0;
   if (originMode === "topleft") {
-    leftFrac = Math.min(1 - 1 / s, Math.max(0, -(Number(tx) || 0) / (w * s)));
-    topFrac = Math.min(1 - 1 / s, Math.max(0, -(Number(ty) || 0) / (h * s)));
-  } else {
-    // CSS transform-origin: center -> translate3d(tx, ty, 0) scale(s)
-    // Top-left visible corner in unscaled coords is: x0 = w/2 - (w/2 + tx)/s
-    const visX = w / 2 - (w / 2 + (Number(tx) || 0)) / s;
-    const visY = h / 2 - (h / 2 + (Number(ty) || 0)) / s;
-    leftFrac = Math.min(1 - 1 / s, Math.max(0, visX / w));
-    topFrac = Math.min(1 - 1 / s, Math.max(0, visY / h));
+    const widthPct = Math.min(100, Math.max(8, 100 / s));
+    const heightPct = Math.min(100, Math.max(8, 100 / s));
+    const leftFrac = Math.min(1 - 1 / s, Math.max(0, -(Number(tx) || 0) / (w * s)));
+    const topFrac = Math.min(1 - 1 / s, Math.max(0, -(Number(ty) || 0) / (h * s)));
+    return {
+      leftPct: Number((leftFrac * 100).toFixed(2)),
+      topPct: Number((topFrac * 100).toFixed(2)),
+      widthPct: Number(widthPct.toFixed(2)),
+      heightPct: Number(heightPct.toFixed(2)),
+    };
   }
+
+  // Center origin: visible container span in unscaled image coordinates
+  const visLeft = w / 2 - (w / 2 + (Number(tx) || 0)) / s;
+  const visTop = h / 2 - (h / 2 + (Number(ty) || 0)) / s;
+  const visW = w / s;
+  const visH = h / s;
+  const relW = Math.min(1, Math.max(0.08, visW / drawW));
+  const relH = Math.min(1, Math.max(0.08, visH / drawH));
+  const rawLeft = (visLeft - offX) / drawW;
+  const rawTop = (visTop - offY) / drawH;
+  const leftFrac = Math.min(1 - relW, Math.max(0, rawLeft));
+  const topFrac = Math.min(1 - relH, Math.max(0, rawTop));
   return {
     leftPct: Number((leftFrac * 100).toFixed(2)),
     topPct: Number((topFrac * 100).toFixed(2)),
-    widthPct: Number(widthPct.toFixed(2)),
-    heightPct: Number(heightPct.toFixed(2)),
+    widthPct: Number((relW * 100).toFixed(2)),
+    heightPct: Number((relH * 100).toFixed(2)),
   };
 }
 
@@ -44,7 +103,10 @@ export function minimapPointToPan({
   scale,
   containerW,
   containerH,
+  mediaW = 0,
+  mediaH = 0,
   originMode = "center",
+  overscrollFrac = null,
 }) {
   const s = Math.max(1, Number(scale) || 1);
   const w = Math.max(1, Number(containerW) || 1);
@@ -62,12 +124,20 @@ export function minimapPointToPan({
       ty: Math.min(0, Math.max(h - h * s, rawY)),
     };
   }
-  // Center origin: center of viewport shows (nx*w, ny*h) -> tx = (0.5 - nx) * w * s
-  const maxX = Math.max(0, (w * (s - 1)) / 2);
-  const maxY = Math.max(0, (h * (s - 1)) / 2);
+  const { drawW, drawH, maxX, maxY } = computeImagePanBounds({
+    scale: s,
+    containerW: w,
+    containerH: h,
+    mediaW,
+    mediaH,
+    overscrollFrac,
+  });
+  // Center viewport on normalized image point (nx, ny) within the actual rendered image rect
+  const rawTx = (0.5 - nx) * drawW * s;
+  const rawTy = (0.5 - ny) * drawH * s;
   return {
-    tx: Math.max(-maxX, Math.min(maxX, (0.5 - nx) * w * s)),
-    ty: Math.max(-maxY, Math.min(maxY, (0.5 - ny) * h * s)),
+    tx: Math.max(-maxX, Math.min(maxX, rawTx)),
+    ty: Math.max(-maxY, Math.min(maxY, rawTy)),
   };
 }
 
@@ -98,9 +168,22 @@ export function createZoomMinimap({
   );
   containerEl.appendChild(rootEl);
 
-  let lastState = { scale: 1, tx: 0, ty: 0, containerW: 360, containerH: 220 };
+  let lastState = { scale: 1, tx: 0, ty: 0, containerW: 360, containerH: 220, mediaW: 0, mediaH: 0 };
   let lastDrawAt = 0;
   let dragging = false;
+
+  function resolveMediaSize() {
+    const nodes = typeof getSourceNodes === "function" ? getSourceNodes() : [];
+    for (const src of nodes) {
+      if (!src || src.hidden) continue;
+      const sw = src.naturalWidth || src.width || 0;
+      const sh = src.naturalHeight || src.height || 0;
+      if (sw > 0 && sh > 0) {
+        return { mediaW: sw, mediaH: sh };
+      }
+    }
+    return { mediaW: 0, mediaH: 0 };
+  }
 
   function drawThumbnail(force = false) {
     const now = typeof performance !== "undefined" ? performance.now() : Date.now();
@@ -149,6 +232,8 @@ export function createZoomMinimap({
       scale: lastState.scale,
       containerW: lastState.containerW,
       containerH: lastState.containerH,
+      mediaW: lastState.mediaW,
+      mediaH: lastState.mediaH,
       originMode,
     });
     onPanTo(next.tx, next.ty);
@@ -212,14 +297,37 @@ export function createZoomMinimap({
 
   return {
     element: rootEl,
-    update({ scale, tx, ty, containerW, containerH, forceRedraw = false }) {
-      lastState = { scale, tx, ty, containerW, containerH };
+    update({ scale, tx, ty, containerW, containerH, mediaW = 0, mediaH = 0, forceRedraw = false }) {
+      const detected = mediaW > 0 && mediaH > 0 ? { mediaW, mediaH } : resolveMediaSize();
+      lastState = {
+        scale,
+        tx,
+        ty,
+        containerW,
+        containerH,
+        mediaW: detected.mediaW,
+        mediaH: detected.mediaH,
+      };
       const visible = (Number(scale) || 1) > 1.04;
       rootEl.hidden = !visible;
       if (!visible) {
         return;
       }
-      const vp = computeMinimapViewport({ scale, tx, ty, containerW, containerH, originMode });
+      if (detected.mediaW > 0 && detected.mediaH > 0) {
+        const aspect = Math.max(0.6, Math.min(2.4, detected.mediaW / detected.mediaH));
+        canvas.width = 160;
+        canvas.height = Math.max(66, Math.min(130, Math.round(160 / aspect)));
+      }
+      const vp = computeMinimapViewport({
+        scale,
+        tx,
+        ty,
+        containerW,
+        containerH,
+        mediaW: detected.mediaW,
+        mediaH: detected.mediaH,
+        originMode,
+      });
       rectEl.style.left = `${vp.leftPct}%`;
       rectEl.style.top = `${vp.topPct}%`;
       rectEl.style.width = `${vp.widthPct}%`;

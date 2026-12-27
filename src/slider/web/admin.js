@@ -78,6 +78,7 @@ export function createAdminController({
   const adminMonitorRowEl = document.getElementById("admin-monitor-row");
   const adminMonitorSelectEl = document.getElementById("admin-monitor-select");
   const adminMonitorDropdown = enhanceSelectDropdown(adminMonitorSelectEl);
+  const adminAutoTitleSeg = document.getElementById("admin-auto-title-seg");
   const adminRehearsalToggleBtn = document.getElementById("admin-rehearsal-toggle");
   const adminHandoffToggleBtn = document.getElementById("admin-handoff-toggle");
   const adminQaToggleBtn = document.getElementById("admin-qa-toggle");
@@ -425,6 +426,30 @@ export function createAdminController({
     });
   }
 
+  if (adminAutoTitleSeg) {
+    adminAutoTitleSeg.addEventListener("click", async (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest("[data-auto-title]") : null;
+      if (!btn) return;
+      const modeVal = btn.getAttribute("data-auto-title") || "off";
+      try {
+        const resp = await fetch(`${basePath}/api/admin/auto-title`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mode: modeVal }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (resp.ok) {
+          showToast(`Auto tab title: ${modeVal}`);
+          if (data && data.state) renderAdminState(data.state);
+        } else if (data && data.error) {
+          showToast(data.error);
+        }
+      } catch (_) {
+        showToast("Connection lost");
+      }
+    });
+  }
+
   function renderAboutGrid(data) {
     if (!adminAboutGridEl) return;
     const items = [
@@ -515,6 +540,14 @@ export function createAdminController({
     }
     if (adminJoinPolicyRow) {
       adminJoinPolicyRow.hidden = currentLockIp;
+    }
+    if (adminAutoTitleSeg) {
+      const activeTitleMode = String(data.auto_title_mode || "off").toLowerCase();
+      adminAutoTitleSeg.querySelectorAll("[data-auto-title]").forEach((btn) => {
+        const match = btn.getAttribute("data-auto-title") === activeTitleMode;
+        btn.classList.toggle("active", match);
+        btn.setAttribute("aria-pressed", String(match));
+      });
     }
     refreshAdminMonitors(data.selected_monitor);
     currentRehearsalEnabled = Boolean(data.rehearsal && data.rehearsal.enabled);

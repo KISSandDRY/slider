@@ -152,6 +152,7 @@ class ScreenOverlayController:
         self._last_pushed_strokes_ver: int = -1
         self._last_snapshot_strokes: list[dict[str, Any]] = []
         self._pending_snapshot: dict[str, Any] | None = None
+        self._pending_deltas: list[dict[str, Any]] = []
         self._pending_laser: tuple[dict[str, Any], int] | None = None
         self._target_monitor: str = "auto"
         self._worker: threading.Thread | None = None
@@ -271,7 +272,36 @@ class ScreenOverlayController:
             if not self._started and not self._snapshot_has_content(snapshot):
                 return
             self._pending_snapshot = snapshot
+            self._pending_deltas.clear()
             self._pending_laser = None
+            worker = self._start_worker_if_needed_locked()
+        if worker is not None:
+            worker.start()
+        self._wakeup.set()
+
+    def push_delta(self, delta: dict[str, Any]) -> None:
+        """Schedule a lightweight incremental stroke delta (begin/append) without full copy."""
+        if not self._enabled or self._stop_event.is_set():
+            return
+        worker: threading.Thread | None = None
+        with self._lock:
+            if not self._available:
+                return
+            if self._failed and not self._can_retry_locked():
+                return
+            # Coalesce consecutive appends to the same stroke ID to minimize pipe traffic.
+            if (
+                delta.get("op") == "append"
+                and self._pending_deltas
+                and self._pending_deltas[-1].get("op") == "append"
+                and self._pending_deltas[-1].get("id") == delta.get("id")
+            ):
+                prev = self._pending_deltas[-1]
+                prev["points"] = list(prev.get("points") or []) + list(delta.get("points") or [])
+                prev["active_drawers"] = delta.get("active_drawers", prev.get("active_drawers", []))
+                prev["strokes_version"] = delta.get("strokes_version", prev.get("strokes_version", -1))
+            else:
+                self._pending_deltas.append(dict(delta))
             worker = self._start_worker_if_needed_locked()
         if worker is not None:
             worker.start()
@@ -349,6 +379,50 @@ class ScreenOverlayController:
                     setter(target_mon)
         return backend
 
+    def _dispatch_pending_frame(
+        self,
+        backend: OverlayBackend,
+        snap: dict[str, Any] | None,
+        deltas: list[dict[str, Any]],
+        laser_req: tuple[dict[str, Any], int] | None,
+    ) -> None:
+        if snap is not None:
+            if laser_req is not None:
+                snap = {**snap, "laser": laser_req[0]}
+            self._last_snapshot_strokes = list(snap.get("strokes") or [])
+            self._last_pushed_strokes_ver = int(snap.get("strokes_version", -1))
+            backend.push_state(snap)
+            return
+        if deltas:
+            push_delta_fn = getattr(backend, "push_delta", None)
+            for d in deltas:
+                self._apply_local_delta_cache(d)
+                if callable(push_delta_fn):
+                    push_delta_fn(d)
+                else:
+                    backend.push_state(
+                        {
+                            "strokes": self._last_snapshot_strokes,
+                            "laser": laser_req[0] if laser_req else {"active": False},
+                            "active_drawers": d.get("active_drawers", []),
+                        }
+                    )
+            if laser_req is not None:
+                push_laser_fn = getattr(backend, "push_laser", None)
+                if callable(push_laser_fn):
+                    push_laser_fn(laser_req[0])
+            return
+        if laser_req is not None:
+            laser_data, s_ver = laser_req
+            push_laser_fn = getattr(backend, "push_laser", None)
+            if callable(push_laser_fn) and (
+                self._last_pushed_strokes_ver == s_ver
+                or (self._last_pushed_strokes_ver == -1 and s_ver == 0)
+            ):
+                push_laser_fn(laser_data)
+            else:
+                backend.push_state({"strokes": self._last_snapshot_strokes, "laser": laser_data})
+
     def _run_worker(self) -> None:
         last_push = 0.0
         try:
@@ -359,10 +433,12 @@ class ScreenOverlayController:
                     break
                 with self._lock:
                     snap = self._pending_snapshot
+                    deltas = list(self._pending_deltas)
                     laser_req = self._pending_laser
                     self._pending_snapshot = None
+                    self._pending_deltas.clear()
                     self._pending_laser = None
-                if snap is None and laser_req is None:
+                if snap is None and not deltas and laser_req is None:
                     continue
                 backend = self._ensure_backend_started()
                 if backend is None:
@@ -375,28 +451,15 @@ class ScreenOverlayController:
                     if self._pending_snapshot is not None:
                         snap = self._pending_snapshot
                         self._pending_snapshot = None
+                        deltas.clear()
+                    if self._pending_deltas:
+                        deltas.extend(self._pending_deltas)
+                        self._pending_deltas.clear()
                     if self._pending_laser is not None:
                         laser_req = self._pending_laser
                         self._pending_laser = None
                 try:
-                    if snap is not None:
-                        if laser_req is not None:
-                            snap = {**snap, "laser": laser_req[0]}
-                        self._last_snapshot_strokes = list(snap.get("strokes") or [])
-                        self._last_pushed_strokes_ver = int(snap.get("strokes_version", -1))
-                        backend.push_state(snap)
-                    elif laser_req is not None:
-                        laser_data, s_ver = laser_req
-                        push_laser_fn = getattr(backend, "push_laser", None)
-                        if callable(push_laser_fn) and (
-                            self._last_pushed_strokes_ver == s_ver
-                            or (self._last_pushed_strokes_ver == -1 and s_ver == 0)
-                        ):
-                            push_laser_fn(laser_data)
-                        else:
-                            backend.push_state(
-                                {"strokes": self._last_snapshot_strokes, "laser": laser_data}
-                            )
+                    self._dispatch_pending_frame(backend, snap, deltas, laser_req)
                     last_push = time.monotonic()
                     child_proc = getattr(backend, "_proc", None)
                     if child_proc is not None and child_proc.poll() is not None:
@@ -418,6 +481,24 @@ class ScreenOverlayController:
                     break
         finally:
             self._shutdown_backend()
+
+    def _apply_local_delta_cache(self, delta: dict[str, Any]) -> None:
+        op = delta.get("op")
+        if op == "begin" and isinstance(delta.get("stroke"), dict):
+            stroke = dict(delta["stroke"])
+            stroke["points"] = [list(pt) for pt in stroke.get("points") or []]
+            sid = stroke.get("id")
+            self._last_snapshot_strokes = [s for s in self._last_snapshot_strokes if s.get("id") != sid]
+            self._last_snapshot_strokes.append(stroke)
+        elif op == "append":
+            sid = delta.get("id")
+            pts = delta.get("points") or []
+            for s in reversed(self._last_snapshot_strokes):
+                if s.get("id") == sid:
+                    s.setdefault("points", []).extend(pts)
+                    break
+        if "strokes_version" in delta:
+            self._last_pushed_strokes_ver = int(delta["strokes_version"])
 
     def _shutdown_backend(self) -> None:
         with self._lock:

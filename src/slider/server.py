@@ -82,6 +82,7 @@ STATIC_MIME_TYPES: dict[str, str] = {
     "admin_logs.js": "application/javascript; charset=utf-8",
     "admin_log_panel.js": "application/javascript; charset=utf-8",
     "admin_modals.js": "application/javascript; charset=utf-8",
+    "tab_meta.js": "application/javascript; charset=utf-8",
     "favicon.svg": "image/svg+xml; charset=utf-8",
     "sw.js": "application/javascript; charset=utf-8",
 }
@@ -357,6 +358,13 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             incoming_cookie = extract_cookie_value(cookie_hdr, "slider_client")
             if not incoming_cookie or not const_eq(incoming_cookie, bound_cookie):
                 self._pending_client_cookie = bound_cookie
+        self.server.state.client_resolver.observe_client_hints(
+            client_ip,
+            ch_platform=self.headers.get("Sec-CH-UA-Platform", ""),
+            ch_mobile=self.headers.get("Sec-CH-UA-Mobile", ""),
+            ch_model=self.headers.get("Sec-CH-UA-Model", ""),
+            user_agent=user_agent,
+        )
         return segments[1:]
 
     def _read_json_body(self, *, max_bytes: int = MAX_JSON_BODY_BYTES) -> dict[str, Any] | None:
@@ -1126,6 +1134,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 "text/html; charset=utf-8",
                 send_body=send_body,
                 gzip_body=gz_html,
+                extra_headers={"Accept-CH": "Sec-CH-UA-Platform, Sec-CH-UA-Mobile, Sec-CH-UA-Model"},
             )
             return
 
@@ -1160,6 +1169,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 "text/html; charset=utf-8",
                 send_body=send_body,
                 gzip_body=gz_html,
+                extra_headers={"Accept-CH": "Sec-CH-UA-Platform, Sec-CH-UA-Mobile, Sec-CH-UA-Model"},
             )
             return
 

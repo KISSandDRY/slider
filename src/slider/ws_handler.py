@@ -308,21 +308,86 @@ def _process_ws_text_payload(
     return last_mute_warn
 
 
+class _WsSocketReader:
+    """Explicit bytearray-backed WebSocket reader that never hides bytes inside C BufferedReader."""
+
+    __slots__ = ("_buf", "_sock")
+
+    def __init__(self, sock: socket.socket, initial: bytes = b"") -> None:
+        self._sock = sock
+        self._buf = bytearray(initial)
+
+    def has_buffered(self) -> bool:
+        if self._buf:
+            return True
+        pending_fn = getattr(self._sock, "pending", None)
+        if callable(pending_fn):
+            with contextlib.suppress(OSError, ssl.SSLError):
+                if int(pending_fn()) > 0:
+                    return True
+        return False
+
+    def read(self, size: int = -1, /) -> bytes:
+        if size == 0:
+            return b""
+        if not self._buf:
+            chunk = self._sock.recv(8192 if size < 0 else max(4096, size))
+            if not chunk:
+                return b""
+            self._buf.extend(chunk)
+        if size < 0 or size >= len(self._buf):
+            out = bytes(self._buf)
+            self._buf.clear()
+            return out
+        out = bytes(self._buf[:size])
+        del self._buf[:size]
+        return out
+
+
+def _drain_rfile_prefetched(rfile: Any) -> bytes:
+    """Extract any already-buffered bytes from ``rfile`` without blocking on the socket."""
+    buf = getattr(rfile, "_read_buf", None)
+    if isinstance(buf, bytes | bytearray) and buf:
+        return bytes(buf)
+    # Python's C BufferedReader has peek(); only call if raw is non-blocking, never block.
+    return b""
+
+
 def _drain_inline_previews(
     preview_lock: threading.Lock,
     preview_queue: deque[bytes],
     send_frame: Callable[[int, bytes], None],
-) -> None:
-    while True:
+    *,
+    max_packets: int = 1,
+) -> float:
+    """Send up to *max_packets* queued preview packets; return elapsed write seconds."""
+    sent = 0
+    elapsed = 0.0
+    while sent < max_packets:
         with preview_lock:
             if not preview_queue:
-                return
-            packet = preview_queue.popleft()
+                return elapsed
+            # If multiple frames accumulated, skip stale intermediate ones to avoid input lag.
+            if len(preview_queue) > 1 and max_packets == 1:
+                packet = preview_queue.pop()
+                preview_queue.clear()
+            else:
+                packet = preview_queue.popleft()
+        t0 = time.monotonic()
         send_frame(OP_BINARY, packet)
+        elapsed += time.monotonic() - t0
+        sent += 1
+        if elapsed >= 0.035:
+            # Socket backpressure detected: drop any remaining queued previews so input stays crisp.
+            with preview_lock:
+                preview_queue.clear()
+            return elapsed
+    return elapsed
 
 
 def _wait_tls_ws_readable(
     handler: RemoteRequestHandler,
+    reader: _WsSocketReader | None = None,
     *,
     state: ServerState,
     tls_preview_lock: threading.Lock,
@@ -330,37 +395,51 @@ def _wait_tls_ws_readable(
     tls_wake_r: socket.socket | None,
     send_frame: Callable[[int, bytes], None],
 ) -> str:
-    """Wait until the TLS WS socket has readable data, waking immediately on queued previews.
+    """Wait until the TLS WS socket has readable data, giving input priority over previews.
 
     Returns ``'read'`` (socket ready to read), ``'timeout'`` (no socket data yet), or ``'close'``.
     """
-    sock = handler.connection
-    _drain_inline_previews(tls_preview_lock, tls_preview_queue, send_frame)
-    pending_fn = getattr(sock, "pending", None)
-    if callable(pending_fn):
-        with contextlib.suppress(OSError, ssl.SSLError):
-            if int(pending_fn()) > 0:
-                return "read"
-    if callable(getattr(handler.rfile, "peek", None)) and getattr(handler.rfile, "_read_buf", None):
+    if reader is not None and reader.has_buffered():
         return "read"
+    sock = handler.connection
+    # Always prioritize immediately-readable input frames before pushing a preview frame.
+    try:
+        r_now, _, _ = select.select([sock], [], [], 0.0)
+        if sock in r_now:
+            return "read"
+    except (OSError, ValueError):
+        return "close"
+
+    with contextlib.suppress(OSError):
+        sock.settimeout(0.35)
+    _drain_inline_previews(tls_preview_lock, tls_preview_queue, send_frame, max_packets=1)
+    if reader is not None and reader.has_buffered():
+        return "read"
+
     wait_s = 0.5 if tls_wake_r is not None else (0.012 if state.mode_snapshot.pointer_mode else 0.15)
     watch = [sock, tls_wake_r] if tls_wake_r is not None else [sock]
     try:
         readable, _, _ = select.select(watch, [], [], wait_s)
     except (OSError, ValueError):
         return "close"
+    if sock in readable:
+        if tls_wake_r is not None and tls_wake_r in readable:
+            with contextlib.suppress(OSError):
+                tls_wake_r.recv(256)
+        return "read"
     if tls_wake_r is not None and tls_wake_r in readable:
         with contextlib.suppress(OSError):
             tls_wake_r.recv(256)
-        _drain_inline_previews(tls_preview_lock, tls_preview_queue, send_frame)
-    if sock not in readable:
-        return "timeout"
-    return "read"
+        with contextlib.suppress(OSError):
+            sock.settimeout(0.35)
+        _drain_inline_previews(tls_preview_lock, tls_preview_queue, send_frame, max_packets=1)
+    return "timeout"
 
 
 def _run_ws_frame_loop(
     handler: RemoteRequestHandler,
     *,
+    reader: _WsSocketReader,
     state: ServerState,
     client_ip: str,
     user_agent: str,
@@ -383,6 +462,7 @@ def _run_ws_frame_loop(
         if is_tls:
             status = _wait_tls_ws_readable(
                 handler,
+                reader,
                 state=state,
                 tls_preview_lock=tls_preview_lock,
                 tls_preview_queue=tls_preview_queue,
@@ -402,10 +482,12 @@ def _run_ws_frame_loop(
             with contextlib.suppress(OSError):
                 handler.connection.settimeout(10.0)
         try:
-            msg_frame = read_ws_frame(handler.rfile)
+            msg_frame = read_ws_frame(reader)
         except TimeoutError:
             if is_tls:
-                _drain_inline_previews(tls_preview_lock, tls_preview_queue, send_frame)
+                with contextlib.suppress(OSError):
+                    handler.connection.settimeout(0.35)
+                _drain_inline_previews(tls_preview_lock, tls_preview_queue, send_frame, max_packets=1)
                 if (time.monotonic() - last_activity) < 45.0:
                     continue
             missed_pings += 1
@@ -453,6 +535,7 @@ def handle_websocket(handler: RemoteRequestHandler) -> None:
     with contextlib.suppress(OSError):
         handler.connection.settimeout(0.1 if is_tls else 45.0)
         handler.connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        handler.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
     try:
         handler.send_response(HTTPStatus.SWITCHING_PROTOCOLS)
@@ -510,9 +593,11 @@ def handle_websocket(handler: RemoteRequestHandler) -> None:
         client_ip,
         sanitize_terminal_text(user_agent) or "browser",
     )
+    reader = _WsSocketReader(handler.connection, initial=_drain_rfile_prefetched(handler.rfile))
     try:
         _run_ws_frame_loop(
             handler,
+            reader=reader,
             state=state,
             client_ip=client_ip,
             user_agent=user_agent,

@@ -177,10 +177,28 @@
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 14px;
-  padding: 8px;
+  padding: 6px 8px 8px;
   display: flex;
   flex-direction: column;
   gap: 8px;
+  will-change: transform, opacity;
+}
+
+.kbd-drag-handle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 0 2px;
+  cursor: grab;
+  touch-action: none;
+}
+
+.kbd-drag-handle::before {
+  content: "";
+  width: 36px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--border);
 }
 
 .kbd-input-row {

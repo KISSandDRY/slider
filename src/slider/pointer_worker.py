@@ -7,6 +7,7 @@ import contextlib
 import logging
 import math
 import threading
+import time
 
 from ._security import MAX_MOUSE_DELTA, MAX_SCROLL_DELTA
 from .backends.base import BackendError, InputBackend
@@ -163,6 +164,9 @@ class PointerCoalescer:
         with self._input_lock:
             self._flush_pending_locked()
             self._backend.move_mouse_abs(nx, ny, bounds=bounds)
+            # Brief settle lets Wayland/X11/Win32 compositors update pointer hover focus before click.
+            if self._backend.name != "mock":
+                time.sleep(0.012)
             self._backend.click_mouse(button)
         self._on_activity()
         identity = self._client_resolver.observe(

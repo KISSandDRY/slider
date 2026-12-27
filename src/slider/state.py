@@ -118,6 +118,7 @@ WEB_ASSET_FILES: tuple[str, ...] = (
     "admin_logs.js",
     "admin_log_panel.js",
     "admin_modals.js",
+    "tab_meta.js",
     "favicon.svg",
     "sw.js",
 )
@@ -462,6 +463,7 @@ class ServerState:
         payload = self.config.to_public_dict(client_ip=client_ip, is_admin=is_admin)
         payload["is_host_client"] = is_local_host_ip(client_ip) if client_ip else False
         payload["title"] = snap.title
+        payload["auto_title_mode"] = self.config.auto_title_mode
         payload["mode"] = snap.mode
         payload["presentation_hud"] = snap.presentation_hud
         payload["pointer_mode"] = snap.pointer_mode
@@ -1621,6 +1623,21 @@ class ServerState:
         )
         return canonical
 
+    def set_auto_title_mode(self, mode: str) -> str:
+        """Set browser tab auto-title mode ('off', 'deck', 'slide', or 'auto') live."""
+        from .config import VALID_AUTO_TITLE_MODES
+
+        clean = (mode or "off").strip().lower()
+        if clean not in VALID_AUTO_TITLE_MODES:
+            raise ValueError(
+                f"Invalid auto_title_mode {mode!r}; expected one of {sorted(VALID_AUTO_TITLE_MODES)}."
+            )
+        self.config.auto_title_mode = clean
+        logger.info("Automatic browser title mode set to %r", clean)
+        self.event_bus.publish("config", {"auto_title_mode": clean})
+        self.notify_state_changed(invalidate_preview=False)
+        return clean
+
     def set_join_policy(self, policy: str) -> str:
         return self.access.set_join_policy(policy)
 
@@ -1662,6 +1679,9 @@ class ServerState:
             if new_title:
                 self.config.title = new_title
                 applied.append("title")
+        if opts.get("auto_title_mode"):
+            self.set_auto_title_mode(str(opts["auto_title_mode"]))
+            applied.append("auto_title_mode")
         if opts.get("join_policy"):
             self.set_join_policy(str(opts["join_policy"]))
             applied.append("join_policy")
@@ -1961,6 +1981,76 @@ class ServerState:
             self.overlay.push_laser(laser, strokes_version=self.annotations.strokes_version)
         return laser
 
+    def _apply_annotation_op(
+        self,
+        op: str,
+        payload: dict[str, Any],
+        key_str: str | None,
+        *,
+        client_ip: str,
+        client_name: str,
+        is_admin: bool,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        if op == "begin":
+            created = self.annotations.begin_stroke(
+                slide_key=key_str,
+                stroke_id=payload.get("id") if isinstance(payload.get("id"), str) else None,
+                tool=str(payload.get("tool", "pen")),
+                color=payload.get("color") if isinstance(payload.get("color"), str) else None,
+                width=payload.get("width"),
+                points=payload.get("points") or (),
+                client_id=client_ip,
+                client_name=client_name,
+            )
+            self.client_resolver.touch_fast(client_ip, action_id="paint")
+            return {
+                "delta": True,
+                "op": "begin",
+                "slide_key": key_str or self.annotations.active_slide_key,
+                "active_slide_key": self.annotations.active_slide_key,
+                "strokes_version": self.annotations.strokes_version,
+                "stroke": created,
+                "active_drawers": self.annotations.active_drawers_snapshot(),
+            }, True
+        if op == "append":
+            raw_pts = payload.get("points") or ()
+            sid = str(payload.get("id", ""))
+            appended = self.annotations.append_points(stroke_id=sid, points=raw_pts, slide_key=key_str)
+            if not appended:
+                return None, False
+            now_ap = time.monotonic()
+            bcast = (now_ap - self._last_append_broadcast_at) >= 0.05
+            if bcast:
+                self._last_append_broadcast_at = now_ap
+            return {
+                "delta": True,
+                "op": "append",
+                "slide_key": key_str or self.annotations.active_slide_key,
+                "active_slide_key": self.annotations.active_slide_key,
+                "strokes_version": self.annotations.strokes_version,
+                "id": sid,
+                "points": list(raw_pts) if isinstance(raw_pts, list | tuple) else [],
+                "active_drawers": self.annotations.active_drawers_snapshot(),
+            }, bcast
+        if op == "end":
+            return None, True
+        if op == "undo":
+            self.annotations.undo(slide_key=key_str, client_id=None if is_admin else client_ip)
+            return None, True
+        if op == "clear_slide":
+            if is_admin:
+                self.annotations.clear_slide(slide_key=key_str)
+            else:
+                self.annotations.clear_client(client_ip)
+            return None, True
+        if op == "clear_all":
+            if is_admin:
+                self.annotations.clear_all()
+            else:
+                self.annotations.clear_client(client_ip)
+            return None, True
+        raise ValueError(f"Unsupported annotation op: {op!r}")
+
     def handle_annotation_action(
         self,
         payload: dict[str, Any],
@@ -1975,7 +2065,6 @@ class ServerState:
         op = str(payload.get("op", "")).strip().lower()
         slide_key = payload.get("slide_key")
         key_str = str(slide_key) if isinstance(slide_key, str) and slide_key.strip() else None
-        should_broadcast = broadcast
         is_admin = self.is_admin_request(client_ip, cookie_header)
 
         if op == "laser":
@@ -1995,48 +2084,15 @@ class ServerState:
         ):
             self.telemetry.record_dropped_stroke("disabled")
             raise PermissionError("Drawing is currently disabled for your device by the admin.")
-        client_name = self.get_client_display_name(client_ip)
-        if op == "begin":
-            self.annotations.begin_stroke(
-                slide_key=key_str,
-                stroke_id=payload.get("id") if isinstance(payload.get("id"), str) else None,
-                tool=str(payload.get("tool", "pen")),
-                color=payload.get("color") if isinstance(payload.get("color"), str) else None,
-                width=payload.get("width"),
-                points=payload.get("points") or (),
-                client_id=client_ip,
-                client_name=client_name,
-            )
-            self.client_resolver.touch_fast(client_ip, action_id="paint")
-        elif op == "append":
-            self.annotations.append_points(
-                stroke_id=str(payload.get("id", "")),
-                points=payload.get("points") or (),
-                slide_key=key_str,
-            )
-            now_ap = time.monotonic()
-            if (now_ap - self._last_append_broadcast_at) >= 0.12:
-                self._last_append_broadcast_at = now_ap
-                should_broadcast = True
-            else:
-                should_broadcast = False
-        elif op == "end":
-            pass
-        elif op == "undo":
-            self.annotations.undo(slide_key=key_str, client_id=None if is_admin else client_ip)
-        elif op == "clear_slide":
-            if is_admin:
-                self.annotations.clear_slide(slide_key=key_str)
-            else:
-                self.annotations.clear_client(client_ip)
-        elif op == "clear_all":
-            if is_admin:
-                self.annotations.clear_all()
-            else:
-                self.annotations.clear_client(client_ip)
-        else:
-            raise ValueError(f"Unsupported annotation op: {op!r}")
-
+        delta_payload, op_broadcast = self._apply_annotation_op(
+            op,
+            payload,
+            key_str,
+            client_ip=client_ip,
+            client_name=self.get_client_display_name(client_ip),
+            is_admin=is_admin,
+        )
+        should_broadcast = broadcast and op_broadcast
         active_key = self.annotations.active_slide_key
         targets_active = key_str is None or key_str == active_key
         wants_overlay = bool(
@@ -2044,6 +2100,13 @@ class ServerState:
             and self.overlay.can_render
             and (targets_active or op == "clear_all")
         )
+        if delta_payload is not None:
+            if wants_overlay and targets_active and self.overlay is not None:
+                self.overlay.push_delta(delta_payload)
+            if should_broadcast:
+                self.event_bus.publish("annotation", delta_payload)
+            return self.annotations.snapshot(key_str) if need_snapshot else {}
+
         snap: dict[str, Any] = {}
         if need_snapshot or should_broadcast or (wants_overlay and targets_active):
             snap = self.annotations.snapshot(key_str)
@@ -2605,6 +2668,7 @@ class ServerState:
             "tls_cert": dict(self.tls_cert_info) if self.tls_cert_info else None,
             "media_playing": self.get_media_playing(),
             "mode": snap.mode,
+            "auto_title_mode": self.config.auto_title_mode,
             "available_modes": list(MODES.keys()),
             "backend": self.backend.name,
             "admin_mode": self.config.admin_mode,

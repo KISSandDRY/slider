@@ -323,6 +323,10 @@ class LoopbackControlClient:
         data = self._request_json("POST", "api/monitor", body={"monitor": monitor_id})
         return str(data.get("monitor", monitor_id))
 
+    def set_auto_title_mode(self, mode: str) -> str:
+        data = self._request_json("POST", "api/admin/auto-title", body={"mode": mode})
+        return str(data.get("auto_title_mode", mode))
+
     def set_client_role(self, ip: str, role: str) -> str:
         clean_role = role.strip().lower()
         self._request_json("POST", "api/admin/clients/role", body={"ip": ip.strip(), "role": clean_role})
@@ -479,6 +483,9 @@ class HttpDaemonSource:
 
     def set_monitor(self, monitor_id: str) -> str:
         return self.client.set_monitor(monitor_id)
+
+    def set_auto_title_mode(self, mode: str) -> str:
+        return self.client.set_auto_title_mode(mode)
 
     def set_client_role(self, ip: str, role: str) -> str:
         return self.client.set_client_role(ip, role)
