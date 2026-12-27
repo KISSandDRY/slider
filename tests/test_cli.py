@@ -112,12 +112,12 @@ class CliTests(unittest.TestCase):
         handlers_before = list(pkg_logger.handlers)
         with (
             tempfile.TemporaryDirectory() as tmp_state,
-            patch.dict("os.environ", {"SLIDER_STATE_DIR": tmp_state}),
+            patch.dict("os.environ", {"SLIDER_STATE_DIR": tmp_state, "SLIDER_LAUNCH_MODE": "plain"}),
             patch("slider.cli.create_server", side_effect=_wrapping_create_server),
             patch("slider.cli.TemporaryFirewallPort", return_value=fake_fw),
             contextlib.redirect_stdout(out_buf),
         ):
-            rc = main(["--backend", "mock", "--host", "127.0.0.1", "--port", "0", "--no-qr", "--plain"])
+            rc = main(["--backend", "mock", "--host", "127.0.0.1", "--port", "0", "--no-qr", "--no-tls"])
         self.assertEqual(rc, 0)
         self.assertEqual(len(captured_buffers), 1)
         entries, _ = captured_buffers[0].snapshot(since=0, min_level="ALL", limit=200)

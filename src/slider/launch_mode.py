@@ -70,6 +70,18 @@ def _stream_is_pipe_or_file(stream: Any) -> bool:
     return bool(stat.S_ISFIFO(mode) or stat.S_ISREG(mode))
 
 
+def _has_controlling_tty() -> bool:
+    """Return True on POSIX when the process is attached to a controlling terminal."""
+    if sys.platform == "win32":
+        return False
+    try:
+        fd = os.open("/dev/tty", os.O_RDONLY | os.O_NOCTTY)
+        os.close(fd)
+        return True
+    except OSError:
+        return False
+
+
 def _launched_from_terminal_auto(
     *,
     platform: str,
@@ -78,6 +90,7 @@ def _launched_from_terminal_auto(
     win_console_procs: int | None,
     stdin_stream: Any,
     stdout_stream: Any,
+    has_ctty: bool | None = None,
 ) -> bool:
     """Return True when the process appears to have been launched from an interactive terminal or script."""
     if platform == "win32":
@@ -90,7 +103,12 @@ def _launched_from_terminal_auto(
     if is_tty:
         return True
     if frozen:
-        # Standalone Linux/macOS binary launched without a controlling TTY (e.g., double-clicked / .desktop)
+        # Standalone Linux/macOS binary launched from a file manager (Thunar, Dolphin, Nautilus)
+        # or .desktop entry has no controlling terminal, even when the desktop session redirects
+        # stdout to a pipe (journald) or ~/.xsession-errors regular file.
+        ctty = _has_controlling_tty() if has_ctty is None else bool(has_ctty)
+        if not ctty:
+            return False
         return _stream_is_pipe_or_file(stdout_stream)
     # Non-frozen Python invocation without TTY: treat redirected pipes/files/tests as CLI;
     # treat detached desktop launchers (/dev/null or closed stdio with no terminal) as non-terminal.
@@ -108,14 +126,15 @@ def detect_launch_mode(
     win_console_procs: int | None = None,
     stdin_stream: Any = None,
     stdout_stream: Any = None,
+    has_ctty: bool | None = None,
 ) -> str:
     """Decide interface mode: ``'gui'``, ``'tui'``, or ``'plain'``.
 
     Rules:
     1. Explicit flags always win: ``--gui`` -> ``'gui'``; ``--tui`` -> ``'tui'``;
-       ``--plain``/``--no-tui``/``--no-gui``/``--daemon-child`` -> CLI.
+       ``--no-gui``/``--_daemon-child`` -> CLI.
     2. Started from a terminal -> CLI (``'tui'`` if TTY else ``'plain'``).
-    3. Started outside a terminal (e.g. double-clicked ``.exe`` or desktop launcher)
+    3. Started outside a terminal (e.g. double-clicked ``.exe`` or file manager / desktop launcher)
        -> ``'gui'`` when a desktop display and PySide6 are available, else ``'plain'``.
     """
     plat = platform if platform is not None else sys.platform
@@ -133,15 +152,9 @@ def detect_launch_mode(
     if getattr(args, "gui", False):
         return "gui"
     if getattr(args, "no_gui", False):
-        return (
-            "plain"
-            if getattr(args, "plain", False)
-            else ("tui" if (getattr(args, "tui", False) or is_tty) else "plain")
-        )
+        return "tui" if (getattr(args, "tui", False) or is_tty) else "plain"
     if getattr(args, "tui", False):
         return "tui"
-    if getattr(args, "plain", False):
-        return "plain"
 
     # Explicit environment override for headless CI / scripting
     env_mode = os.environ.get("SLIDER_LAUNCH_MODE", "").strip().lower()
@@ -160,6 +173,7 @@ def detect_launch_mode(
         win_console_procs=console_procs,
         stdin_stream=in_stream,
         stdout_stream=out_stream,
+        has_ctty=has_ctty,
     )
     if not from_terminal and has_display and has_pyside6:
         return "gui"

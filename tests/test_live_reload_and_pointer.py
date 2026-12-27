@@ -270,6 +270,7 @@ class LiveReloadAndPointerTests(unittest.TestCase):
             mode="presentation",
             admin_mode="first",
             lock_ip=False,
+            tls=False,
             ephemeral=True,
             enable_mdns=False,
         )

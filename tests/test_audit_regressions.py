@@ -34,7 +34,6 @@ from slider.presentation import PresentationState
 from slider.preview import PreviewCache
 from slider.qa import MAX_COOLDOWN_ENTRIES, MAX_UPVOTES_PER_ITEM, QaInbox
 from slider.state import ServerState
-from slider.tray_appindicator import _find_system_gi_python
 from slider.window_info import WindowInfo
 
 
@@ -209,7 +208,7 @@ class AuditSecurityAndLogicTests(unittest.TestCase):
         finally:
             ctrl.stop()
 
-        # Frozen binary guards: overlay_linux must skip sys.executable, tray_appindicator must allow frozen lookup.
+        # Frozen binary guard: overlay_linux must skip sys.executable.
         probed_bins: list[str] = []
 
         def fake_probe(py_bin: str, _script: Path) -> str | None:
@@ -227,20 +226,6 @@ class AuditSecurityAndLogicTests(unittest.TestCase):
             found = find_linux_overlay_python()
             self.assertIsNotNone(found)
             self.assertNotIn("/opt/slider-bin", probed_bins)
-
-        with (
-            patch("slider.tray_appindicator.sys.platform", "linux"),
-            patch("slider.tray_appindicator.sys.prefix", "/usr"),
-            patch("slider.tray_appindicator.sys.base_prefix", "/usr"),
-            patch("slider.tray_appindicator.sys.frozen", True, create=True),
-            patch("slider.tray_appindicator.sys.executable", "/opt/slider-bin"),
-            patch("slider.tray_appindicator.Path.is_file", return_value=True),
-            patch(
-                "slider.tray_appindicator.subprocess.run",
-                return_value=MagicMock(returncode=0),
-            ),
-        ):
-            self.assertEqual(_find_system_gi_python(), "/usr/bin/python3")
 
     def test_mdns_rate_limits_and_legacy_unicast_guards(self) -> None:
         resp = MdnsResponder(name="slider", ipv4="192.168.1.50", port=41458, use_avahi=False)

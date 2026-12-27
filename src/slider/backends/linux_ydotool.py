@@ -685,7 +685,7 @@ class YdotoolBackend(InputBackend):
         if not self._auto_start_daemon:
             raise BackendError(
                 "No running ydotoold socket found and auto-start is disabled. "
-                "Start 'ydotoold' manually or remove '--no-ydotoold'."
+                "Start 'ydotoold' manually or remove '--no-auto-daemon'."
             )
 
         self._start_managed_daemon()

@@ -180,16 +180,13 @@ export function buildStatusSections(data, { clientsMuted }) {
     ...(data.security && data.security.token_rotation && data.security.token_rotation.grace_active
       ? [["Token Grace", `${data.security.token_rotation.grace_remaining_s}s left`]]
       : []),
-    ...(data.retention &&
-    (data.retention.ephemeral || data.retention.retention_minutes > 0 || data.retention.purge_on_exit)
+    ...(data.retention && (data.retention.ephemeral || data.retention.zero_trace || data.retention.purge_on_exit)
       ? [
           [
             "Retention",
-            data.retention.ephemeral
-              ? "Zero-Trace (Ephemeral)"
-              : data.retention.retention_minutes > 0
-                ? `Auto-purge ${data.retention.retention_minutes}m`
-                : "Purge on exit",
+            data.retention.ephemeral || data.retention.zero_trace
+              ? "Zero-Trace"
+              : "Purge on exit",
           ],
         ]
       : []),

@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -23,53 +24,104 @@ _ZERO_MAC = "00:00:00:00:00:00"
 MAX_DISPLAY_NAME_LEN = 20
 _ACTION_RATE_WINDOW_S = 60.0
 _MAX_ACTION_TIMESTAMPS = 240
-_ADJECTIVES: tuple[str, ...] = (
-    "Swift",
-    "Calm",
-    "Bright",
-    "Bold",
-    "Clever",
-    "Kind",
-    "Keen",
-    "Steady",
-    "Quick",
-    "Crisp",
-    "Warm",
-    "Clear",
-    "Nimble",
-    "Brisk",
-    "Agile",
-    "Sunny",
-)
 _ANIMALS: tuple[str, ...] = (
     "Fox",
-    "Owl",
     "Lynx",
-    "Panda",
+    "Owl",
     "Otter",
-    "Robin",
     "Hawk",
-    "Koala",
-    "Seal",
+    "Orca",
+    "Puma",
     "Wren",
-    "Deer",
-    "Hare",
+    "Seal",
+    "Kiwi",
+    "Panda",
     "Crane",
-    "Finch",
+    "Tiger",
+    "Raven",
+    "Moose",
+    "Cobra",
+    "Robin",
+    "Shark",
+    "Zebra",
     "Gecko",
+    "Lemur",
+    "Heron",
+    "Bison",
+    "Koala",
+    "Falcon",
     "Badger",
+    "Puffin",
+    "Quail",
+    "Sloth",
+    "Tapir",
+    "Mink",
+    "Newt",
+    "Viper",
+    "Wolf",
+    "Bear",
+    "Dove",
+    "Frog",
+    "Ibis",
+    "Kite",
+    "Lark",
+    "Swan",
+    "Elk",
+    "Hare",
+    "Deer",
+    "Finch",
+    "Yak",
+    "Crab",
+    "Duck",
+    "Goat",
+    "Pike",
+    "Mole",
+    "Jay",
+    "Bongo",
+    "Llama",
+    "Coral",
+    "Vole",
 )
 
 
-def generate_display_name(seq: int) -> str:
-    """Return a readable server-assigned name capped at ``MAX_DISPLAY_NAME_LEN`` (20) chars."""
+def generate_display_name(seq: int, *, pool: tuple[str, ...] | list[str] | None = None) -> str:
+    """Return a short, distinct, memorable name capped at ``MAX_DISPLAY_NAME_LEN`` (20) chars."""
+    names = pool if pool else _ANIMALS
     idx = max(0, int(seq) - 1)
-    pool_size = len(_ADJECTIVES) * len(_ANIMALS)
-    if idx < pool_size:
-        adj = _ADJECTIVES[idx % len(_ADJECTIVES)]
-        ani = _ANIMALS[(idx // len(_ADJECTIVES)) % len(_ANIMALS)]
-        return f"{adj}-{ani}"[:MAX_DISPLAY_NAME_LEN]
-    return f"Guest-{seq:02d}"[:MAX_DISPLAY_NAME_LEN]
+    size = len(names)
+    if idx < size:
+        return str(names[idx])[:MAX_DISPLAY_NAME_LEN]
+    cycle = (idx // size) + 1
+    base = str(names[idx % size])
+    return f"{base}-{cycle}"[:MAX_DISPLAY_NAME_LEN]
+
+
+def classify_device_type(ua: str, *, device_hint: str = "") -> str:
+    """Classify a client User-Agent into ``'mobile'``, ``'tablet'``, ``'laptop'``, ``'desktop'``, or ``'unknown'``."""
+    raw = (ua or "").strip()
+    low = raw.lower()
+    if raw:
+        if "ipad" in low or "tablet" in low or "kindle" in low or "silk/" in low or "playbook" in low:
+            return "tablet"
+        if "iphone" in low or "ipod" in low or "windows phone" in low or "mobile" in low:
+            return "mobile"
+        if "android" in low:
+            # Android tablets omit the "Mobile" token in Chrome/Firefox/Edge UAs
+            return "tablet"
+        if "macintosh" in low or "mac os x" in low or "cros" in low:
+            return "laptop"
+        if "windows" in low or "linux" in low or "x11" in low:
+            return "desktop"
+    hint_low = (device_hint or "").lower()
+    if "ipad" in hint_low:
+        return "tablet"
+    if "iphone" in hint_low or "android" in hint_low:
+        return "mobile"
+    if "macos" in hint_low:
+        return "laptop"
+    if "windows" in hint_low or "linux" in hint_low:
+        return "desktop"
+    return "unknown"
 
 
 def classify_mac_unavailable_reason(ip: str, *, platform: str | None = None) -> str:
@@ -94,6 +146,7 @@ class ClientIdentity:
     hostname: str | None = None
     mac: str | None = None
     device_hint: str = ""
+    device_type: str = "unknown"
     first_seen: float = field(default_factory=time.monotonic)
     last_seen: float = field(default_factory=time.monotonic)
     request_count: int = 0
@@ -143,6 +196,9 @@ class ClientIdentity:
             "mac_unavailable_reason": "" if self.mac else classify_mac_unavailable_reason(self.ip),
             "vendor": lookup_mac_vendor(self.mac),
             "device": self.device_hint,
+            "device_type": self.device_type
+            if self.device_type != "unknown"
+            else classify_device_type(self._ua_seen, device_hint=self.device_hint),
             "requests": self.request_count,
             "action_rate": self.actions_per_min(now),
             "last_action": self.last_action,
@@ -301,12 +357,14 @@ class ClientResolver:
         self._clients: OrderedDict[str, ClientIdentity] = OrderedDict()
         self._mac_miss_at: OrderedDict[str, float] = OrderedDict()
         self._name_seq: int = 0
+        self._name_pool: list[str] = list(_ANIMALS)
+        secrets.SystemRandom().shuffle(self._name_pool)
 
     def _assign_name_locked(self, ip: str) -> str:
         if ip in ("127.0.0.1", "::1", "localhost"):
             return "Host"
         self._name_seq += 1
-        return generate_display_name(self._name_seq)
+        return generate_display_name(self._name_seq, pool=self._name_pool)
 
     def get_display_name(self, ip: str) -> str:
         """Return the server-assigned display name for *ip* (creating one if unseen)."""
@@ -377,6 +435,7 @@ class ClientResolver:
         """Record a request from *ip* and return its current cached ``ClientIdentity``."""
         now = time.monotonic()
         device_hint = parse_user_agent(user_agent)
+        device_type = classify_device_type(user_agent, device_hint=device_hint)
         needs_refresh = False
         needs_local_probe = False
 
@@ -389,6 +448,7 @@ class ClientResolver:
                     ip=ip,
                     display_name=self._assign_name_locked(ip),
                     device_hint=device_hint,
+                    device_type=device_type,
                     first_seen=now,
                     last_seen=now,
                     _ua_seen=user_agent,
@@ -402,6 +462,8 @@ class ClientResolver:
                     entry._ua_seen = user_agent
                 if device_hint:
                     entry.device_hint = device_hint
+                if device_type != "unknown":
+                    entry.device_type = device_type
                 self._clients.move_to_end(ip)
             entry.request_count += 1
             if action_id is not None:
@@ -425,6 +487,7 @@ class ClientResolver:
                 hostname=entry.hostname,
                 mac=entry.mac,
                 device_hint=entry.device_hint,
+                device_type=entry.device_type,
                 first_seen=entry.first_seen,
                 last_seen=entry.last_seen,
                 request_count=entry.request_count,

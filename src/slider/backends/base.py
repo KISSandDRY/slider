@@ -251,6 +251,96 @@ def try_linux_mpris_media(
     return False
 
 
+def probe_media_playback_state(
+    *,
+    platform: str | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+    run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> str:
+    """Best-effort probe returning host media playback state: ``'playing'``, ``'paused'``, or ``'unknown'``."""
+    plat = platform if platform is not None else sys.platform
+    if plat.startswith("linux"):
+        playerctl_bin = which("playerctl")
+        if playerctl_bin:
+            try:
+                res = run(
+                    [playerctl_bin, "-a", "status"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=0.8,
+                    check=False,
+                )
+                statuses = [
+                    line.strip().lower() for line in (res.stdout or "").splitlines() if line.strip()
+                ]
+                if "playing" in statuses:
+                    return "playing"
+                if "paused" in statuses or "stopped" in statuses:
+                    return "paused"
+            except (OSError, subprocess.SubprocessError):
+                pass
+        busctl_bin = which("busctl")
+        if busctl_bin:
+            target_svc = _MPRIS_STATE.get("last_player") or ""
+            if target_svc.startswith("org.mpris.MediaPlayer2."):
+                try:
+                    res = run(
+                        [
+                            busctl_bin,
+                            "--user",
+                            "get-property",
+                            target_svc,
+                            "/org/mpris/MediaPlayer2",
+                            "org.mpris.MediaPlayer2.Player",
+                            "PlaybackStatus",
+                        ],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=0.8,
+                        check=False,
+                    )
+                    low = (res.stdout or "").lower()
+                    if "playing" in low:
+                        return "playing"
+                    if "paused" in low or "stopped" in low:
+                        return "paused"
+                except (OSError, subprocess.SubprocessError):
+                    pass
+        return "unknown"
+
+    if plat == "darwin":
+        osascript_bin = which("osascript")
+        if osascript_bin:
+            script = (
+                'if application "Spotify" is running then\n'
+                '  tell application "Spotify" to return player state as string\n'
+                'else if application "Music" is running then\n'
+                '  tell application "Music" to return player state as string\n'
+                "end if"
+            )
+            try:
+                res = run(
+                    [osascript_bin, "-e", script],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=0.8,
+                    check=False,
+                )
+                low = (res.stdout or "").strip().lower()
+                if low == "playing":
+                    return "playing"
+                if low in ("paused", "stopped"):
+                    return "paused"
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return "unknown"
+
+    return "unknown"
+
+
 def copy_text_to_clipboard(
     text: str,
     *,

@@ -829,6 +829,24 @@ class ClientAccessManager:
             delegated = self.moderator_can_moderate_clients
         return role_capabilities(role, moderator_can_moderate_clients=delegated)
 
+    def is_client_explicitly_muted(self, client_ip: str, cookie_header: str = "") -> bool:
+        """Return True when *client_ip* is actively silenced (individually muted or global mute-all).
+
+        Unlike ``is_client_muted()``, this returns False for unmuted Viewers and Moderators so
+        they can participate in Live Q&A and Audience Reactions while silenced clients cannot.
+        """
+        if self._is_local_host(client_ip):
+            return False
+        with self._ip_lock:
+            self._prune_expired_locked()
+            if client_ip in self._muted_ips:
+                return True
+            all_muted = self.clients_muted
+            explicitly_unmuted = client_ip in self._unmuted_ips
+        if not all_muted or explicitly_unmuted:
+            return False
+        return not self.is_admin_request(client_ip, cookie_header)
+
     def is_client_muted(self, client_ip: str, cookie_header: str = "") -> bool:
         with self._ip_lock:
             self._prune_expired_locked()
@@ -846,14 +864,32 @@ class ClientAccessManager:
         return not self.is_admin_request(client_ip, cookie_header)
 
     def is_client_paint_blocked(self, client_ip: str, cookie_header: str = "") -> bool:
-        if self._is_local_host(client_ip) or self.is_admin_request(client_ip, cookie_header):
+        if self._is_local_host(client_ip):
             return False
         with self._ip_lock:
-            return client_ip in self._paint_blocked_ips
+            if client_ip in self._paint_blocked_ips:
+                return True
+        return False
 
-    def set_client_paint_blocked(self, target_ip: str, blocked: bool) -> bool:
+    def _release_admin_if_target_locked(self, ip: str) -> bool:
+        """Clear active Admin claim when the Host kicks, bans, or demotes the current Admin."""
+        with self._admin_policy._admin_lock:
+            if self._admin_policy.admin_ip != ip:
+                return False
+            self._admin_policy.admin_ip = None
+            self._admin_client_cookie = None
+            self._admin_mac = ""
+            self._admin_offline_since = None
+            self._role_invite_codes["admin"] = secrets.token_urlsafe(9)
+            return True
+
+    def set_client_paint_blocked(
+        self, target_ip: str, blocked: bool, *, caller_is_host: bool = False
+    ) -> bool:
         ip = (
-            self._validate_target_client(target_ip, verb="block drawing for")
+            self._validate_target_client(
+                target_ip, verb="block drawing for", caller_is_host=caller_is_host
+            )
             if blocked
             else target_ip.strip()
         )
@@ -864,7 +900,12 @@ class ClientAccessManager:
                 self._paint_blocked_ips.add(ip)
             else:
                 self._paint_blocked_ips.discard(ip)
-        logger.info("Client %s drawing %s by admin", ip, "blocked" if blocked else "allowed")
+        logger.info(
+            "Client %s drawing %s by %s",
+            ip,
+            "blocked" if blocked else "allowed",
+            "host" if caller_is_host else "admin",
+        )
         self._on_notify()
         return bool(blocked)
 
@@ -872,17 +913,21 @@ class ClientAccessManager:
         with self._ip_lock:
             return set(self._paint_blocked_ips)
 
-    def set_client_role(self, target_ip: str, role: str) -> str:
+    def set_client_role(self, target_ip: str, role: str, *, caller_is_host: bool = False) -> str:
         """Assign ``'moderator'``, ``'presenter'``, or ``'viewer'`` role to *target_ip*."""
         norm = role.strip().lower()
         if norm == "client":
             norm = "presenter"
         if norm not in VALID_ASSIGNABLE_ROLES:
             raise ValueError(f"Invalid role {role!r}; expected one of {sorted(VALID_ASSIGNABLE_ROLES)}.")
-        ip = self._validate_target_client(target_ip, verb="change role on")
+        ip = self._validate_target_client(
+            target_ip, verb="change role on", caller_is_host=caller_is_host
+        )
         with self._ip_lock:
+            if caller_is_host:
+                self._release_admin_if_target_locked(ip)
             self._apply_role_locked(ip, norm)
-        logger.info("Client %s role set to %s by admin", ip, norm)
+        logger.info("Client %s role set to %s by %s", ip, norm, "host" if caller_is_host else "admin")
         self._on_notify()
         return norm
 
@@ -939,10 +984,12 @@ class ClientAccessManager:
                 kicked.append(ip)
         return kicked
 
-    def kick_client(self, target_ip: str) -> None:
+    def kick_client(self, target_ip: str, *, caller_is_host: bool = False) -> None:
         """Disconnect *target_ip* and revoke its session without permanently banning it."""
-        ip = self._validate_target_client(target_ip, verb="kick")
+        ip = self._validate_target_client(target_ip, verb="kick", caller_is_host=caller_is_host)
         with self._ip_lock:
+            if caller_is_host:
+                self._release_admin_if_target_locked(ip)
             self._admitted_ips.pop(ip, None)
             self._viewer_ips.discard(ip)
             self._moderator_ips.discard(ip)
@@ -958,30 +1005,41 @@ class ClientAccessManager:
         self._presence.drop_ws_for_ip(ip)
         self._presence.drop_sse_for_ip(ip)
         self._admin_policy.cancel_transfer_for_ip(ip, reason="kicked")
-        logger.warning("Client %s kicked by admin", ip)
+        logger.warning("Client %s kicked by %s", ip, "host" if caller_is_host else "admin")
         self._on_notify()
 
-    def _validate_target_client(self, target_ip: str, *, verb: str) -> str:
+    def _validate_target_client(self, target_ip: str, *, verb: str, caller_is_host: bool = False) -> str:
         ip = target_ip.strip()
         if not ip:
             raise ValueError("Target client IP is required.")
         if self._is_local_host(ip):
             raise ValueError(f"Cannot {verb} the host address.")
         current_admin = self._admin_policy.get_admin_ip()
-        if current_admin is not None and ip == current_admin:
+        if not caller_is_host and current_admin is not None and ip == current_admin:
             raise ValueError(f"Cannot {verb} the active Admin device.")
         return ip
 
     def set_client_banned(
-        self, target_ip: str, banned: bool, *, duration_s: float | None = None
+        self,
+        target_ip: str,
+        banned: bool,
+        *,
+        duration_s: float | None = None,
+        caller_is_host: bool = False,
     ) -> None:
-        ip = self._validate_target_client(target_ip, verb="ban") if banned else target_ip.strip()
+        ip = (
+            self._validate_target_client(target_ip, verb="ban", caller_is_host=caller_is_host)
+            if banned
+            else target_ip.strip()
+        )
         if not ip:
             raise ValueError("Target client IP is required.")
         dur = self._validate_duration_s(duration_s) if banned else None
         now = float(self._clock())
         with self._ip_lock:
             if banned:
+                if caller_is_host:
+                    self._release_admin_if_target_locked(ip)
                 self._banned_ips.add(ip)
                 if dur is not None:
                     self._ban_until[ip] = now + dur
@@ -1016,8 +1074,19 @@ class ClientAccessManager:
         logger.warning("Client %s %s%s", ip, "banned" if banned else "unbanned", suffix)
         self._on_notify()
 
-    def set_client_muted(self, target_ip: str, muted: bool, *, duration_s: float | None = None) -> None:
-        ip = self._validate_target_client(target_ip, verb="mute") if muted else target_ip.strip()
+    def set_client_muted(
+        self,
+        target_ip: str,
+        muted: bool,
+        *,
+        duration_s: float | None = None,
+        caller_is_host: bool = False,
+    ) -> None:
+        ip = (
+            self._validate_target_client(target_ip, verb="mute", caller_is_host=caller_is_host)
+            if muted
+            else target_ip.strip()
+        )
         if not ip:
             raise ValueError("Target client IP is required.")
         dur = self._validate_duration_s(duration_s) if muted else None

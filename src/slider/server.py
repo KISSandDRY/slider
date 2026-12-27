@@ -750,6 +750,32 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         if subpath == ["api", "audio", "stream"]:
             self._handle_audio_stream_get(send_body=send_body)
             return True
+        if subpath == ["api", "tls", "ca.crt"]:
+            ca_path = self.server.state.tls_ca_cert_path
+            if ca_path is None or not ca_path.is_file():
+                self._send_json(
+                    HTTPStatus.NOT_FOUND,
+                    {"ok": False, "error": "Local CA certificate not available."},
+                    send_body=send_body,
+                )
+                return True
+            try:
+                ca_bytes = ca_path.read_bytes()
+            except OSError:
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"ok": False, "error": "Failed to read Local CA certificate."},
+                    send_body=send_body,
+                )
+                return True
+            self._send_bytes(
+                HTTPStatus.OK,
+                ca_bytes,
+                "application/x-x509-ca-cert",
+                send_body=send_body,
+                extra_headers={"Content-Disposition": 'attachment; filename="slider-local-ca.crt"'},
+            )
+            return True
         if subpath == ["api", "handoff"]:
             snap = self.server.state.stage_handoff.snapshot()
             snap["ok"] = True
@@ -833,6 +859,9 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         payload["client_role"] = self.server.state.get_client_role(client_ip, cookie_hdr)
         payload["client_capabilities"] = self.server.state.get_client_capabilities(client_ip, cookie_hdr)
         payload["client_muted"] = self.server.state.is_client_muted(client_ip, cookie_hdr)
+        payload["client_explicitly_muted"] = self.server.state.is_client_explicitly_muted(
+            client_ip, cookie_hdr
+        )
         payload["can_paint"] = self.server.state.can_client_paint(client_ip, cookie_hdr)
         payload["client_paint_enabled"] = self.server.state.client_paint_enabled
         payload["client_paint_blocked"] = self.server.state.access.is_client_paint_blocked(
@@ -1726,6 +1755,8 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             return
 
         response_payload: dict[str, Any] = {"ok": True, "action": action_id}
+        if action_id == "play_pause":
+            response_payload["media_playing"] = self.server.state.get_media_playing()
         if (
             self.server.state.mode_snapshot.presentation_hud
             and self.server.state.presentation is not None
@@ -2005,11 +2036,23 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self._handle_admin_post(subpath[2:], client_ip)
             return
 
-        # Audience Q&A, Reactions, and Telemetry reports work for muted/view-only phones too.
+        # Audience Q&A and Reactions allow unmuted Viewers/Moderators, but block explicitly muted clients.
         if len(subpath) == 3 and subpath[0] == "api" and subpath[1] == "qa":
+            if self.server.state.is_client_explicitly_muted(client_ip, self.headers.get("Cookie", "")):
+                self._send_json(
+                    HTTPStatus.LOCKED,
+                    {"ok": False, "error": "You are muted by admin"},
+                )
+                return
             self._handle_qa_post(subpath[2])
             return
         if subpath == ["api", "reactions"]:
+            if self.server.state.is_client_explicitly_muted(client_ip, self.headers.get("Cookie", "")):
+                self._send_json(
+                    HTTPStatus.LOCKED,
+                    {"ok": False, "error": "You are muted by admin"},
+                )
+                return
             self._handle_reactions_post(client_ip)
             return
         if subpath == ["api", "telemetry"]:

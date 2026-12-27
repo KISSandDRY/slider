@@ -231,6 +231,7 @@ class SystemReworkBackendTests(unittest.TestCase):
             port=0,
             token="stby-tok-1234567",
             backend="mock",
+            tls=False,
             enable_mdns=False,
             ephemeral=True,
             qa_enabled=True,

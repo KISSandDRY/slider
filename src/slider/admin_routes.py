@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs
 
 from .cli_doctor import create_debug_bundle_bytes
+from .network import is_local_host_ip
 from .qr import encode_qr_matrix, format_qr_svg
 from .state import TransferRateLimitError
 
@@ -384,11 +385,16 @@ def _post_client_flag(
     state = handler.server.state
     target_ip = str(body["ip"])
     flag_val = bool(body[field_name])
+    caller_is_host = is_local_host_ip(handler.client_address[0])
     try:
         if action_kind == "ban":
-            state.set_client_banned(target_ip, flag_val, duration_s=duration_s)
+            state.set_client_banned(
+                target_ip, flag_val, duration_s=duration_s, caller_is_host=caller_is_host
+            )
         else:
-            state.set_client_muted(target_ip, flag_val, duration_s=duration_s)
+            state.set_client_muted(
+                target_ip, flag_val, duration_s=duration_s, caller_is_host=caller_is_host
+            )
     except ValueError as exc:
         handler._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
         return
@@ -590,9 +596,14 @@ def _post_client_paint_block(handler: RemoteRequestHandler, *, is_admin: bool) -
     if body is not None:
         target_ip = str(body["ip"])
         blocked_val = bool(body["blocked"])
+        caller_is_host = is_local_host_ip(handler.client_address[0])
         _send_admin_mutation(
             handler,
-            lambda: {"blocked": handler.server.state.set_client_paint_blocked(target_ip, blocked_val)},
+            lambda: {
+                "blocked": handler.server.state.set_client_paint_blocked(
+                    target_ip, blocked_val, caller_is_host=caller_is_host
+                )
+            },
         )
 
 
@@ -627,7 +638,13 @@ def _post_clients_admin(
         if body is not None:
             target_ip = str(body["ip"])
             role_val = str(body["role"])
-            _send_admin_mutation(handler, lambda: {"role": state.set_client_role(target_ip, role_val)})
+            caller_is_host = is_local_host_ip(handler.client_address[0])
+            _send_admin_mutation(
+                handler,
+                lambda: {
+                    "role": state.set_client_role(target_ip, role_val, caller_is_host=caller_is_host)
+                },
+            )
         return
     if sub_action == "moderator-delegation":
         if not is_admin:
@@ -663,8 +680,9 @@ def _post_clients_admin(
         body = _parse_json_fields(handler, {"ip": str}, error_hint='Expected JSON {"ip": str}')
         if body is not None:
             target_ip = str(body["ip"])
+            caller_is_host = is_local_host_ip(handler.client_address[0])
             try:
-                state.kick_client(target_ip)
+                state.kick_client(target_ip, caller_is_host=caller_is_host)
             except ValueError as exc:
                 handler._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                 return
@@ -1010,16 +1028,6 @@ def _post_security_or_invites_admin(handler: RemoteRequestHandler, key: tuple[st
                 {"ok": False, "error": "Expected JSON retention policy object"},
             )
             return True
-        raw_mins = ret_body.get("retention_minutes")
-        mins: float | None = None
-        if raw_mins is not None:
-            if isinstance(raw_mins, bool) or not isinstance(raw_mins, int | float):
-                handler._send_json(
-                    HTTPStatus.BAD_REQUEST,
-                    {"ok": False, "error": "'retention_minutes' must be numeric"},
-                )
-                return True
-            mins = float(raw_mins)
         raw_exit = ret_body.get("purge_on_exit")
         purge_exit: bool | None = None
         if raw_exit is not None:
@@ -1032,11 +1040,7 @@ def _post_security_or_invites_admin(handler: RemoteRequestHandler, key: tuple[st
             purge_exit = raw_exit
         _send_admin_mutation(
             handler,
-            lambda: {
-                "retention": state.update_retention_policy(
-                    retention_minutes=mins, purge_on_exit=purge_exit
-                )
-            },
+            lambda: {"retention": state.update_retention_policy(purge_on_exit=purge_exit)},
         )
         return True
 

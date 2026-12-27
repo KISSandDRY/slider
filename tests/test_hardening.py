@@ -49,7 +49,6 @@ from slider.preview import PreviewCache, PreviewFrame
 from slider.server import create_server
 from slider.session_file import LocalSessionInfo
 from slider.state import ServerState
-from slider.tray import _SystemAppIndicatorTray
 from slider.tui_console import _ConsoleIO
 from slider.window_info import WindowInfo, infer_icon_key
 from slider.ws import OP_CONT, OP_PING, OP_TEXT, WebSocketError, read_ws_frame
@@ -375,9 +374,7 @@ class CrossPlatformAndCtlHardeningTests(unittest.TestCase):
         argv = build_daemon_child_argv(
             ["-d", "--title", "-d", "--mode", "remote"], frozen=True, executable="/bin/slider"
         )
-        self.assertEqual(
-            argv, ["/bin/slider", "--title", "-d", "--mode", "remote", "--plain", "--_daemon-child"]
-        )
+        self.assertEqual(argv, ["/bin/slider", "--title", "-d", "--mode", "remote", "--_daemon-child"])
 
         # Secret flags move into SLIDER_* env vars
         safe_args, env_map = split_daemon_secret_flags(
@@ -400,27 +397,6 @@ class CrossPlatformAndCtlHardeningTests(unittest.TestCase):
                 "SLIDER_TRANSFER_PASSWORD": "xfer1234",
             },
         )
-
-    def test_appindicator_tray_startup_failure_cleans_up_without_attribute_error(self) -> None:
-        fake_img = MagicMock()
-        fake_proc = MagicMock()
-        fake_proc.stdout = io.StringIO("")
-        fake_proc.stderr = io.StringIO("gi missing")
-        fake_proc.stdin = MagicMock()
-        fake_proc.poll.return_value = 1
-        with (
-            patch("subprocess.Popen", return_value=fake_proc),
-            self.assertRaises(RuntimeError) as ctx,
-        ):
-            _SystemAppIndicatorTray(
-                python_bin="/usr/bin/python3",
-                icon_img=fake_img,
-                title="Slider",
-                has_qr=False,
-                init_status="0 active",
-                on_action=lambda _: None,
-            )
-        self.assertIn("gi missing", str(ctx.exception))
 
     def test_console_io_buffers_split_posix_escape_and_utf8_sequences(self) -> None:
         keys1, rem1 = _ConsoleIO.parse_posix_keys_buffered(b"\x1b[")
@@ -754,68 +730,6 @@ class CrossPlatformAndCtlHardeningTests(unittest.TestCase):
         finally:
             slow_release.set()
             hub.close()
-
-    def test_appindicator_uses_isolated_module_file_not_inline_dash_c(self) -> None:
-        from slider.tray_appindicator import _resolve_bridge_script_path, _SystemAppIndicatorTray
-
-        bridge_path = _resolve_bridge_script_path()
-        self.assertIsNotNone(bridge_path)
-        assert bridge_path is not None
-        self.assertTrue(bridge_path.name == "tray_appindicator.py")
-
-        actions: list[str] = []
-        action_evt = threading.Event()
-        captured_cmd: list[str] = []
-
-        class _FakeStdout:
-            def __init__(self) -> None:
-                self._lines = iter(["ready\n", "show\n", "ignored_bad_cmd\n"])
-
-            def readline(self) -> str:
-                return next(self._lines, "")
-
-            def __iter__(self) -> object:
-                return self
-
-            def __next__(self) -> str:
-                return next(self._lines)
-
-            def close(self) -> None:
-                pass
-
-        fake_proc = MagicMock()
-        fake_proc.stdout = _FakeStdout()
-        fake_proc.stderr = io.StringIO("")
-        fake_proc.stdin = MagicMock()
-        fake_proc.poll.return_value = None
-
-        def _fake_popen(cmd: list[str], **_kw: object) -> MagicMock:
-            captured_cmd.extend(cmd)
-            return fake_proc
-
-        def _on_action(cmd: str) -> None:
-            actions.append(cmd)
-            action_evt.set()
-
-        fake_img = MagicMock()
-        with patch("slider.tray_appindicator.subprocess.Popen", side_effect=_fake_popen):
-            tray = _SystemAppIndicatorTray(
-                python_bin="/usr/bin/python3",
-                icon_img=fake_img,
-                title="Slider",
-                has_qr=True,
-                init_status="0 active",
-                on_action=_on_action,
-            )
-            try:
-                self.assertEqual(captured_cmd[0:3], ["/usr/bin/python3", "-I", str(bridge_path)])
-                self.assertNotIn("-c", captured_cmd)
-                self.assertTrue(action_evt.wait(timeout=2.0))
-                self.assertEqual(actions, ["show"])
-                tray.set_status("1 active\ninjected")
-                fake_proc.stdin.write.assert_any_call("status:1 active injected\n")
-            finally:
-                tray.stop()
 
 
 if __name__ == "__main__":

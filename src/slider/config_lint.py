@@ -16,7 +16,6 @@ from .config import (
     VALID_ADMIN_MODES,
     VALID_JOIN_POLICIES,
     VALID_JUMP_MODES,
-    VALID_SCROLL_MODES,
     build_config,
 )
 
@@ -29,6 +28,13 @@ DEPRECATED_KEY_MAP: dict[str, str] = {
     "admin_pass": "admin_password",
     "mdns": "enable_mdns",
     "pin_viewer": "auto_viewer_on_connect",
+    "ephemeral": "zero_trace",
+    "auto_ydotoold": "auto_start_daemon",
+}
+
+REMOVED_KEY_WARNINGS: dict[str, str] = {
+    "retention_minutes": "Periodic retention timer was removed; use 'purge_on_exit = true' instead.",
+    "scroll_mode": "Scroll direction is now configured per client in the Web UI Settings.",
 }
 
 KNOWN_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
@@ -56,16 +62,14 @@ KNOWN_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
         "trust_store_enabled",
         "use_trust_store",
         "random_port",
-        "auto_ydotoold",
+        "auto_start_daemon",
         "transfer_password",
         "transfer_timeout",
         "initial_slide",
         "total_slides",
-        "retention_minutes",
         "purge_on_exit",
-        "ephemeral",
+        "zero_trace",
         "jump_mode",
-        "scroll_mode",
         "keyboard_shortcuts",
         "swipe_left_action",
         "swipe_right_action",
@@ -84,6 +88,8 @@ KNOWN_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
         "tls",
         "tls_cert",
         "tls_key",
+        "webhooks",
+        "webhook_secret",
         "actions",
         "modes",
         "server",
@@ -190,7 +196,6 @@ def _validate_policy_values(
         ("admin_mode", VALID_ADMIN_MODES),
         ("join_policy", VALID_JOIN_POLICIES),
         ("jump_mode", VALID_JUMP_MODES),
-        ("scroll_mode", VALID_SCROLL_MODES),
     ]
     for key, allowed in enum_checks:
         if key in raw and isinstance(raw[key], str) and raw[key].strip().lower() not in allowed:
@@ -271,6 +276,16 @@ def lint_config_file(path: Path) -> ConfigLintReport:
                     key=key,
                     message=f"Deprecated key {key!r}.",
                     suggestion=f"Rename to {replacement!r} (or run `slider config migrate`).",
+                )
+            )
+        elif key in REMOVED_KEY_WARNINGS:
+            diags.append(
+                LintDiagnostic(
+                    severity="warning",
+                    line=_find_key_line(text, key, is_json=is_json),
+                    key=key,
+                    message=f"Deprecated key {key!r} is ignored.",
+                    suggestion=REMOVED_KEY_WARNINGS[key],
                 )
             )
         elif key not in KNOWN_TOP_LEVEL_KEYS:

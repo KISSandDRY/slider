@@ -51,7 +51,7 @@ class PackagingTests(unittest.TestCase):
         self.assertEqual(lin_path, Path("dist/slider-linux-x86_64/slider-linux-x86_64"))
 
     def test_build_pyinstaller_args_windows_and_linux_with_optional_extras(self) -> None:
-        fake_find = lambda mod: object() if mod in ("tkinter", "PIL", "qrcode", "pystray") else None  # noqa: E731
+        fake_find = lambda mod: object() if mod in ("PIL", "qrcode", "cryptography") else None  # noqa: E731
         win_args = build_exe.build_pyinstaller_args(
             stem="slider-windows-x86_64",
             platform_name="win32",
@@ -65,9 +65,10 @@ class PackagingTests(unittest.TestCase):
         self.assertIn("--copy-metadata", win_args)
         self.assertIn(";slider/web", joined)
         self.assertIn("PIL.Image", win_args)
-        self.assertIn("pystray", win_args)
+        self.assertIn("cryptography.x509", win_args)
         self.assertIn("--collect-submodules", win_args)
         self.assertIn("--icon", win_args)
+        self.assertNotIn("pystray", win_args)
 
         lin_minimal = build_exe.build_pyinstaller_args(
             stem="slider-linux-x86_64",

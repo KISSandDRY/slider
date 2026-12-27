@@ -41,6 +41,7 @@ CONTROL_SUBCOMMANDS: tuple[str, ...] = (
     "mode",
     "mute",
     "unmute",
+    "kick",
     "ban",
     "unban",
     "policy",
@@ -212,6 +213,27 @@ class LoopbackControlClient:
         self._request_json("POST", "api/admin/clients/ban", body={"ip": cleaned, "banned": banned})
         return f"{cleaned} {'banned' if banned else 'unbanned'}"
 
+    def kick_client(self, ip: str) -> str:
+        cleaned = ip.strip()
+        self._request_json("POST", "api/admin/clients/kick", body={"ip": cleaned})
+        return f"{cleaned} kicked"
+
+    def set_client_paint_blocked(self, ip: str, blocked: bool) -> str:
+        cleaned = ip.strip()
+        self._request_json(
+            "POST", "api/admin/clients/paint-block", body={"ip": cleaned, "blocked": blocked}
+        )
+        return f"{cleaned} drawing {'blocked' if blocked else 'allowed'}"
+
+    def set_lock_ip(self, locked: bool) -> bool:
+        data = self._request_json("POST", "api/admin/ip-lock", body={"lock_ip": bool(locked)})
+        return bool(data.get("lock_ip", locked))
+
+    def reset_admin_claim(self) -> str | None:
+        data = self._request_json("POST", "api/admin/reset-admin", body={})
+        prev = data.get("previous_admin")
+        return str(prev) if prev else None
+
     def _request_bytes(self, method: str, subpath: str) -> bytes:
         path = f"/{self.session.token}/{subpath.lstrip('/')}"
         headers = {"X-Slider-Ctl": self.session.ctl_secret}
@@ -264,7 +286,8 @@ class LoopbackControlClient:
             "api/admin/security/rotate-token",
             body={"grace_seconds": 0.0 if kick_guests else 60.0, "kick_guests": kick_guests},
         )
-        new_tok = str(data.get("new_token") or data.get("token") or "")
+        new_base = str(data.get("new_base_path") or "").strip("/")
+        new_tok = str(data.get("new_token") or data.get("token") or new_base or "")
         if new_tok:
             self.session.token = new_tok
             if data.get("invite_url"):
@@ -272,8 +295,8 @@ class LoopbackControlClient:
         return data
 
     def panic_clear_overlay(self) -> int:
-        data = self._request_json("POST", "api/admin/annotations/clear-all", body={})
-        return int(data.get("cleared", 0))
+        data = self._request_json("POST", "api/admin/annotations/clear-client", body={"all": True})
+        return int(data.get("removed", data.get("cleared", 0)))
 
     def set_feature(self, feature: str, enabled: bool) -> dict[str, Any]:
         routes: dict[str, tuple[str, dict[str, Any]]] = {
@@ -427,6 +450,15 @@ class HttpDaemonSource:
     def set_client_banned(self, ip: str, banned: bool) -> str:
         return self.client.set_client_banned(ip, banned)
 
+    def kick_client(self, ip: str) -> str:
+        return self.client.kick_client(ip)
+
+    def set_lock_ip(self, locked: bool) -> bool:
+        return self.client.set_lock_ip(locked)
+
+    def reset_admin_claim(self) -> str | None:
+        return self.client.reset_admin_claim()
+
     def release_ip_lock(self) -> str | None:
         return self.client.release_ip_lock()
 
@@ -476,7 +508,7 @@ class HttpDaemonSource:
         self.client.shutdown()
 
 
-_DAEMON_SKIP_FLAGS = frozenset({"-d", "--background", "--tui", "--no-tui", "--plain", "--_daemon-child"})
+_DAEMON_SKIP_FLAGS = frozenset({"-d", "--background", "--gui", "--no-gui", "--tui", "--_daemon-child"})
 _VALUE_TAKING_FLAGS = frozenset(
     {
         "-c",
@@ -493,7 +525,6 @@ _VALUE_TAKING_FLAGS = frozenset(
         "--slide",
         "--monitor",
         "--jump-mode",
-        "--scroll-mode",
         "--target-minutes",
         "--mdns-name",
         "--admin-mode",
@@ -503,11 +534,11 @@ _VALUE_TAKING_FLAGS = frozenset(
         "--transfer-timeout",
         "--join-policy",
         "--trust-proxy",
+        "--webhook",
+        "--webhook-secret",
         "--trust-store",
         "--tls-cert",
         "--tls-key",
-        "--retention-minutes",
-        "--view",
         "--log-file",
         "--log-level",
     }
@@ -577,7 +608,7 @@ def build_daemon_child_argv(
             idx += 2
             continue
         idx += 1
-    filtered.extend(["--plain", "--_daemon-child"])
+    filtered.append("--_daemon-child")
 
     is_frozen = bool(getattr(sys, "frozen", False)) if frozen is None else frozen
     exe = executable or sys.executable
@@ -600,10 +631,11 @@ def launch_background_server(
     session_path: Path | None = None,
     log_path: Path | None = None,
     no_qr: bool = False,
+    quiet: bool = False,
     wait_timeout_s: float = 12.0,
     out: IO[str] | None = None,
 ) -> int:
-    """Launch Slider detached in the background, print connection info/QR, and return."""
+    """Launch Slider detached in the background, optionally print connection info/QR, and return."""
     stream = out if out is not None else sys.stdout
     sess_file = session_path or default_session_path()
     existing = read_session_file(path=sess_file)
@@ -668,6 +700,8 @@ def launch_background_server(
 
         info = read_session_file(path=sess_file)
         if info is not None and info.pid == proc.pid:
+            if quiet:
+                return 0
             url = info.invite_url
             print("=" * 56, file=stream)
             print(
@@ -744,6 +778,9 @@ def build_ctl_parser() -> argparse.ArgumentParser:
     p_unmute = sub.add_parser("unmute", help="Unmute a client IP or 'all'.")
     p_unmute.add_argument("target", help="Client IP address or 'all'.")
 
+    p_kick = sub.add_parser("kick", help="Disconnect a client IP without permanently banning it.")
+    p_kick.add_argument("ip", help="Client IP address.")
+
     p_ban = sub.add_parser("ban", help="Ban a client IP.")
     p_ban.add_argument("ip", help="Client IP address.")
 
@@ -751,17 +788,11 @@ def build_ctl_parser() -> argparse.ArgumentParser:
     p_unban.add_argument("ip", help="Client IP address.")
 
     p_policy = sub.add_parser("policy", help="Set default policy for newly joining clients.")
-    p_policy.add_argument("value", choices=("allow", "muted", "reject"))
+    p_policy.add_argument("value", choices=("allow", "viewer", "muted", "reject"))
 
     sub.add_parser("unlock", help="Release the current first-device IP lock.")
 
-    p_attach = sub.add_parser("attach", help="Attach the Interactive Terminal UI to the running server.")
-    p_attach.add_argument(
-        "--view",
-        choices=("info", "logs", "clients"),
-        default="info",
-        help="Initial TUI view.",
-    )
+    sub.add_parser("attach", help="Attach the Interactive Terminal UI to the running server.")
 
     sub.add_parser("stop", help="Gracefully shut down the running background Slider server.")
     return parser
@@ -926,6 +957,8 @@ def _dispatch_ctl_command(
         print(f"Mode switched to '{client.set_mode(args.target_mode)}'.", file=stream)
     elif args.command in ("mute", "unmute"):
         print(client.set_client_muted(args.target, args.command == "mute"), file=stream)
+    elif args.command == "kick":
+        print(client.kick_client(args.ip), file=stream)
     elif args.command in ("ban", "unban"):
         print(client.set_client_banned(args.ip, args.command == "ban"), file=stream)
     elif args.command == "policy":
@@ -935,8 +968,16 @@ def _dispatch_ctl_command(
         print(f"Released IP lock ({rel or 'none'}).", file=stream)
     elif args.command == "attach":
         src = HttpDaemonSource(client)
-        if run_tui_loop(src, initial_view=args.view, silence_logging=False):
-            print("Detached from Slider (server still running).", file=stream)
+        if run_tui_loop(src, silence_logging=False):
+            print("Detached from Slider.", file=stream)
+        else:
+            # User stopped the daemon from inside the attached TUI: wait briefly and clean up session file.
+            deadline = time.monotonic() + 4.0
+            while is_pid_alive(sess.pid) and time.monotonic() < deadline:
+                time.sleep(0.1)
+            if not is_pid_alive(sess.pid):
+                remove_session_if_pid(sess.pid, path=session_path)
+            print(f"Stopped Slider (PID {sess.pid}).", file=stream)
     elif args.command == "stop":
         return _ctl_stop(client, sess, session_path=session_path, stream=stream, err_stream=err_stream)
     return 0

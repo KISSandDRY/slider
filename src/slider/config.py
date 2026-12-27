@@ -217,7 +217,7 @@ class RemoteConfig:
     title: str | None = None
     mode: str = "presentation"
     backend: str = "auto"
-    auto_ydotoold: bool = True
+    auto_start_daemon: bool = True
     actions: tuple[ActionConfig, ...] = ()
     swipe_left_action: str | None = None
     swipe_right_action: str | None = None
@@ -225,7 +225,6 @@ class RemoteConfig:
     initial_slide: int = 1
     jump_mode: str = "digits_enter"
     jump_mode_auto: bool = False
-    scroll_mode: str = "natural"
     deck_path: str | None = None
     presentation_hud: bool | None = None
     pointer_mode: bool | None = None
@@ -234,7 +233,7 @@ class RemoteConfig:
     join_pin: str | None = None
     transfer_password: str | None = None
     transfer_timeout: int = 20
-    tls: bool = False
+    tls: bool = True
     tls_cert: str | None = None
     tls_key: str | None = None
     enable_preview: bool = True
@@ -254,12 +253,21 @@ class RemoteConfig:
     join_policy: str = "allow"
     trust_store_path: str | None = None
     use_trust_store: bool = True
-    retention_minutes: float = 0.0
     purge_on_exit: bool = False
     ephemeral: bool = False
     webhooks: tuple[str, ...] = ()
     webhook_secret: str = ""
     keyboard_shortcuts: tuple[dict[str, Any], ...] = DEFAULT_KEYBOARD_SHORTCUTS
+
+    @property
+    def auto_ydotoold(self) -> bool:
+        """Backwards-compatible alias for ``auto_start_daemon``."""
+        return self.auto_start_daemon
+
+    @property
+    def zero_trace(self) -> bool:
+        """Canonical name for public-PC zero-trace mode."""
+        return self.ephemeral
 
     def _validate_network_and_slides(self) -> None:
         if isinstance(self.port, bool) or not (0 <= self.port <= 65535):
@@ -278,10 +286,6 @@ class RemoteConfig:
             raise ConfigError(
                 f"Invalid jump_mode {self.jump_mode!r}; expected one of {sorted(VALID_JUMP_MODES)}."
             )
-        if self.scroll_mode not in VALID_SCROLL_MODES:
-            raise ConfigError(
-                f"Invalid scroll_mode {self.scroll_mode!r}; expected one of {sorted(VALID_SCROLL_MODES)}."
-            )
         if self.target_minutes is not None:
             if isinstance(self.target_minutes, bool) or not isinstance(self.target_minutes, int | float):
                 raise ConfigError(
@@ -292,17 +296,6 @@ class RemoteConfig:
                     f"target_minutes must be between 0.5 and 360, got {self.target_minutes!r}."
                 )
             self.target_minutes = round(float(self.target_minutes), 2)
-        if isinstance(self.retention_minutes, bool) or not isinstance(
-            self.retention_minutes, int | float
-        ):
-            raise ConfigError(
-                f"retention_minutes must be a number between 0 and 1440, got {self.retention_minutes!r}."
-            )
-        if not (0.0 <= float(self.retention_minutes) <= 1440.0):
-            raise ConfigError(
-                f"retention_minutes must be between 0 and 1440, got {self.retention_minutes!r}."
-            )
-        self.retention_minutes = round(float(self.retention_minutes), 2)
         if self.ephemeral:
             self.use_trust_store = False
             self.purge_on_exit = True
@@ -411,7 +404,6 @@ class RemoteConfig:
             "mode": self.mode,
             "presentation_hud": bool(self.presentation_hud),
             "pointer_mode": bool(self.pointer_mode),
-            "scroll_mode": self.scroll_mode,
             "enable_preview": bool(self.enable_preview),
             "enable_overlay": bool(self.enable_overlay),
             "rehearsal_mode": bool(self.rehearsal_mode),
@@ -543,11 +535,11 @@ def build_config(
     title: str | None = None,
     mode: str | None = None,
     backend: str | None = None,
+    auto_start_daemon: bool | None = None,
     auto_ydotoold: bool | None = None,
     total_slides: int | None = None,
     initial_slide: int | None = None,
     jump_mode: str | None = None,
-    scroll_mode: str | None = None,
     deck_path: str | None = None,
     admin_mode: str | None = None,
     admin_password: str | None = None,
@@ -567,8 +559,8 @@ def build_config(
     join_policy: str | None = None,
     trust_store_path: str | None = None,
     use_trust_store: bool | None = None,
-    retention_minutes: float | None = None,
     purge_on_exit: bool | None = None,
+    zero_trace: bool | None = None,
     ephemeral: bool | None = None,
     trusted_proxies: Sequence[str] | None = None,
     target_monitor: str | None = None,
@@ -579,6 +571,19 @@ def build_config(
     raw: dict[str, Any] = {}
     if config_path is not None:
         raw = load_config_file(config_path)
+        for deprecated_key, guidance in (
+            ("retention_minutes", "use 'purge_on_exit = true' instead"),
+            ("scroll_mode", "scroll direction is now a per-client Web UI setting"),
+            ("ephemeral", "renamed to 'zero_trace'"),
+            ("auto_ydotoold", "renamed to 'auto_start_daemon'"),
+        ):
+            if deprecated_key in raw:
+                logger.warning(
+                    "Config key %r in %s is deprecated (%s).",
+                    deprecated_key,
+                    config_path,
+                    guidance,
+                )
 
     selected_mode = mode or str(raw.get("mode", "presentation"))
     mode_def = get_mode(selected_mode)
@@ -639,6 +644,25 @@ def build_config(
         else str(raw.get("target_monitor", "auto")).strip() or "auto"
     )
 
+    resolved_auto_daemon = (
+        auto_start_daemon
+        if auto_start_daemon is not None
+        else (
+            auto_ydotoold
+            if auto_ydotoold is not None
+            else bool(raw.get("auto_start_daemon", raw.get("auto_ydotoold", True)))
+        )
+    )
+    resolved_zero_trace = (
+        zero_trace
+        if zero_trace is not None
+        else (
+            ephemeral
+            if ephemeral is not None
+            else bool(raw.get("zero_trace", raw.get("ephemeral", False)))
+        )
+    )
+
     return RemoteConfig(
         host=host if host is not None else str(raw.get("host", DEFAULT_HOST)),
         port=resolved_port,
@@ -648,9 +672,7 @@ def build_config(
         title=resolved_title,
         mode=selected_mode,
         backend=backend if backend is not None else str(raw.get("backend", "auto")),
-        auto_ydotoold=(
-            auto_ydotoold if auto_ydotoold is not None else bool(raw.get("auto_ydotoold", True))
-        ),
+        auto_start_daemon=resolved_auto_daemon,
         actions=actions,
         swipe_left_action=swipe_left,
         swipe_right_action=swipe_right,
@@ -658,7 +680,6 @@ def build_config(
         initial_slide=initial_slide if initial_slide is not None else raw.get("initial_slide", 1),
         jump_mode=jump_mode if jump_mode is not None else str(raw.get("jump_mode", "digits_enter")),
         jump_mode_auto=(jump_mode is None and "jump_mode" not in raw),
-        scroll_mode=scroll_mode if scroll_mode is not None else str(raw.get("scroll_mode", "natural")),
         deck_path=deck_path if deck_path is not None else raw.get("deck_path"),
         presentation_hud=raw.get("presentation_hud"),
         pointer_mode=raw.get("pointer_mode") if "pointer_mode" in raw else raw.get("touchpad_mode"),
@@ -673,7 +694,7 @@ def build_config(
             transfer_password if transfer_password is not None else raw.get("transfer_password")
         ),
         transfer_timeout=resolved_timeout,
-        tls=tls if tls is not None else bool(raw.get("tls", False)),
+        tls=tls if tls is not None else bool(raw.get("tls", True)),
         tls_cert=tls_cert if tls_cert is not None else raw.get("tls_cert"),
         tls_key=tls_key if tls_key is not None else raw.get("tls_key"),
         enable_preview=(
@@ -703,15 +724,10 @@ def build_config(
         use_trust_store=(
             use_trust_store if use_trust_store is not None else bool(raw.get("use_trust_store", True))
         ),
-        retention_minutes=(
-            retention_minutes
-            if retention_minutes is not None
-            else float(raw.get("retention_minutes", 0.0))
-        ),
         purge_on_exit=(
             purge_on_exit if purge_on_exit is not None else bool(raw.get("purge_on_exit", False))
         ),
-        ephemeral=(ephemeral if ephemeral is not None else bool(raw.get("ephemeral", False))),
+        ephemeral=resolved_zero_trace,
         webhooks=tuple(
             str(u).strip()
             for u in (

@@ -33,6 +33,7 @@ from .backends.base import (
     BackendError,
     InputBackend,
     copy_text_to_clipboard,
+    probe_media_playback_state,
     read_text_from_clipboard,
 )
 from .client_access import ClientAccessManager
@@ -191,9 +192,14 @@ class ServerState:
     invite_url: str = ""
     mdns_url: str = ""
     tls_sha256: str = ""
+    tls_cert_info: dict[str, Any] = field(default_factory=dict)
+    tls_ca_cert_path: Path | None = None
     ctl_secret: str = ""
     on_shutdown_requested: Callable[[], None] | None = None
     on_hot_reload_requested: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+    on_token_rotated: Callable[[str, str], None] | None = None
+    _media_playing: bool = field(default=False, init=False)
+    _media_state_probed_at: float = field(default=0.0, init=False)
     _initial_authorized_ip: str | None = field(default=None, repr=False)
     started_at: float = field(default_factory=time.time)
     boot_epoch: int = field(default_factory=lambda: int(time.time() * 1000))
@@ -274,7 +280,6 @@ class ServerState:
         )
         self.retention = RetentionManager(
             policy=RetentionPolicy(
-                retention_minutes=self.config.retention_minutes,
                 purge_on_exit=self.config.purge_on_exit,
                 ephemeral=self.config.ephemeral,
             ),
@@ -336,6 +341,7 @@ class ServerState:
             on_slide_observed=self._on_slide_observed,
             telemetry=self.telemetry,
             get_preview_params=self.effective_preview_params,
+            get_media_playing=self.get_media_playing,
         )
         self.presentation.on_change = self.watcher.on_presentation_async_update
         self.presentation.on_deck_reloaded = self._on_deck_reloaded
@@ -464,7 +470,34 @@ class ServerState:
         payload["protocol_version"] = PROTOCOL_VERSION
         payload["epoch"] = self.boot_epoch
         payload["selected_monitor"] = self.selected_monitor
+        payload["media_playing"] = self.get_media_playing()
         return payload
+
+    def get_media_playing(self, *, force_probe: bool = False) -> bool:
+        """Return synced host media playback state (probing OS media session when available)."""
+        now = time.monotonic()
+        mode = self._mode_snapshot.mode
+        if mode in ("media", "remote") and (force_probe or (now - self._media_state_probed_at) >= 1.5):
+            self._media_state_probed_at = now
+            probed = probe_media_playback_state()
+            if probed == "playing":
+                self._media_playing = True
+            elif probed == "paused":
+                self._media_playing = False
+        return bool(self._media_playing)
+
+    def _schedule_media_state_confirm(self) -> None:
+        """Verify actual OS media playback state ~300ms after dispatching play/pause."""
+
+        def _confirm() -> None:
+            if self._stop_event.wait(timeout=0.3):
+                return
+            prev = self._media_playing
+            cur = self.get_media_playing(force_probe=True)
+            if cur != prev:
+                self.notify_state_changed(invalidate_preview=False)
+
+        threading.Thread(target=_confirm, name="slider-media-probe", daemon=True).start()
 
     def can_visual_sync(
         self, win: WindowInfo, *, require_match: bool = True, allow_blacked: bool = False
@@ -682,6 +715,9 @@ class ServerState:
             self.invite_url = self.invite_url.replace(f"/{old_tok}", f"/{new_tok}")
         if self.mdns_url and old_tok in self.mdns_url:
             self.mdns_url = self.mdns_url.replace(f"/{old_tok}", f"/{new_tok}")
+        if self.on_token_rotated is not None:
+            with contextlib.suppress(Exception):
+                self.on_token_rotated(new_tok, self.invite_url)
         kicked_ips: list[str] = []
         if kick_guests:
             kicked_ips = self.access.kick_all_guests(exclude_ip=caller_ip)
@@ -868,6 +904,9 @@ class ServerState:
     def is_client_muted(self, client_ip: str, cookie_header: str = "") -> bool:
         return self.access.is_client_muted(client_ip, cookie_header)
 
+    def is_client_explicitly_muted(self, client_ip: str, cookie_header: str = "") -> bool:
+        return self.access.is_client_explicitly_muted(client_ip, cookie_header)
+
     def is_client_viewer(self, client_ip: str, cookie_header: str = "") -> bool:
         return self.access.is_client_viewer(client_ip, cookie_header)
 
@@ -887,8 +926,8 @@ class ServerState:
     ) -> bool:
         return self.access.can_moderate_clients_request(client_ip, cookie_header, ctl_header)
 
-    def set_client_role(self, target_ip: str, role: str) -> str:
-        applied = self.access.set_client_role(target_ip, role)
+    def set_client_role(self, target_ip: str, role: str, *, caller_is_host: bool = False) -> str:
+        applied = self.access.set_client_role(target_ip, role, caller_is_host=caller_is_host)
         self.moderation_log.record(
             "role_changed",
             target_ip=target_ip.strip(),
@@ -1076,8 +1115,10 @@ class ServerState:
             "effective_scale": eff_scale,
         }
 
-    def set_client_paint_blocked(self, target_ip: str, blocked: bool) -> bool:
-        res = self.access.set_client_paint_blocked(target_ip, blocked)
+    def set_client_paint_blocked(
+        self, target_ip: str, blocked: bool, *, caller_is_host: bool = False
+    ) -> bool:
+        res = self.access.set_client_paint_blocked(target_ip, blocked, caller_is_host=caller_is_host)
         self.moderation_log.record(
             "paint_block" if res else "paint_unblock",
             target_ip=target_ip,
@@ -1183,11 +1224,11 @@ class ServerState:
         self.config.auto_viewer_on_connect = val
         return val
 
-    def kick_client(self, target_ip: str) -> None:
+    def kick_client(self, target_ip: str, *, caller_is_host: bool = False) -> None:
         clean = target_ip.strip()
         target_name = self.get_client_display_name(clean) if clean else ""
         self.stage_handoff.clear_client(target_ip)
-        self.access.kick_client(target_ip)
+        self.access.kick_client(target_ip, caller_is_host=caller_is_host)
         self.moderation_log.record("kick", target_ip=clean, target_name=target_name)
 
     def panic_clear_overlay(self) -> int:
@@ -1317,7 +1358,16 @@ class ServerState:
                 delay_preview_s=0.22 if should_verify else 0.15,
             )
         elif snap.pointer_mode:
+            if action.id == "play_pause":
+                self._media_playing = not self._media_playing
+                self._media_state_probed_at = time.monotonic()
+                self._schedule_media_state_confirm()
             self.notify_state_changed(invalidate_preview=True, delay_preview_s=0.18)
+        elif action.id == "play_pause":
+            self._media_playing = not self._media_playing
+            self._media_state_probed_at = time.monotonic()
+            self.notify_state_changed(invalidate_preview=False)
+            self._schedule_media_state_confirm()
 
         logger.info(
             "Action %r (%s) triggered by %s%s in %.1f ms",
@@ -1355,6 +1405,11 @@ class ServerState:
         elapsed_ms = (time.perf_counter() - start) * 1000.0
         if self.presentation is not None:
             self.presentation.note_media_action(media_action)
+        if media_action == "play_pause":
+            self._media_playing = not self._media_playing
+            self._media_state_probed_at = time.monotonic()
+            self.notify_state_changed(invalidate_preview=False)
+            self._schedule_media_state_confirm()
         identity = self.client_resolver.observe(
             client_ip, user_agent=user_agent, action_id=f"media:{media_action}"
         )
@@ -1433,14 +1488,21 @@ class ServerState:
         self.admin_policy.revoke_admin_session(cookie_header)
 
     def set_client_banned(
-        self, target_ip: str, banned: bool, *, duration_s: float | None = None
+        self,
+        target_ip: str,
+        banned: bool,
+        *,
+        duration_s: float | None = None,
+        caller_is_host: bool = False,
     ) -> None:
         clean = target_ip.strip()
         if banned:
             self.pointer.release_held_buttons(clean)
             self.clear_laser_if_owner(clean)
             self.stage_handoff.clear_client(clean)
-        self.access.set_client_banned(target_ip, banned, duration_s=duration_s)
+        self.access.set_client_banned(
+            target_ip, banned, duration_s=duration_s, caller_is_host=caller_is_host
+        )
         self.moderation_log.record(
             "ban" if banned else "unban",
             target_ip=clean,
@@ -1448,12 +1510,21 @@ class ServerState:
             detail=f"duration={int(duration_s)}s" if (banned and duration_s) else "",
         )
 
-    def set_client_muted(self, target_ip: str, muted: bool, *, duration_s: float | None = None) -> None:
+    def set_client_muted(
+        self,
+        target_ip: str,
+        muted: bool,
+        *,
+        duration_s: float | None = None,
+        caller_is_host: bool = False,
+    ) -> None:
         clean = target_ip.strip()
         if muted:
             self.pointer.release_held_buttons(clean)
             self.clear_laser_if_owner(clean)
-        self.access.set_client_muted(target_ip, muted, duration_s=duration_s)
+        self.access.set_client_muted(
+            target_ip, muted, duration_s=duration_s, caller_is_host=caller_is_host
+        )
         self.moderation_log.record(
             "mute" if muted else "unmute",
             target_ip=clean,
@@ -1591,9 +1662,6 @@ class ServerState:
             if self.presentation is not None:
                 self.presentation.set_jump_mode(self.config.jump_mode)
             applied.append("jump_mode")
-        if opts.get("scroll_mode"):
-            self.config.scroll_mode = str(opts["scroll_mode"])
-            applied.append("scroll_mode")
         if "no_preview" in opts:
             want_prev = not bool(opts["no_preview"])
             self.config.enable_preview = want_prev
@@ -1614,13 +1682,8 @@ class ServerState:
         if "no_mdns" in opts:
             self.toggle_mdns(not bool(opts["no_mdns"]))
             applied.append("mdns")
-        if "retention_minutes" in opts or "purge_on_exit" in opts:
-            self.update_retention_policy(
-                retention_minutes=float(opts["retention_minutes"])
-                if opts.get("retention_minutes") is not None
-                else None,
-                purge_on_exit=bool(opts["purge_on_exit"]) if "purge_on_exit" in opts else None,
-            )
+        if "purge_on_exit" in opts:
+            self.update_retention_policy(purge_on_exit=bool(opts["purge_on_exit"]))
             applied.append("retention")
         if "join_pin" in opts:
             pin_txt = str(opts["join_pin"] or "").strip() or None
@@ -2217,11 +2280,9 @@ class ServerState:
     def update_retention_policy(
         self,
         *,
-        retention_minutes: float | None = None,
         purge_on_exit: bool | None = None,
     ) -> dict[str, Any]:
         status = self.retention.update_policy(
-            retention_minutes=retention_minutes,
             purge_on_exit=purge_on_exit,
         )
         self.notify_state_changed(invalidate_preview=False)
@@ -2422,6 +2483,7 @@ class ServerState:
         sh_snap["peer_count"] = len(remote_live)
         payload["stage_handoff"] = sh_snap
         payload["remote_audio"] = self.audio_streamer.status_dict()
+        payload["media_playing"] = self.get_media_playing()
         payload["client_paint_enabled"] = self.client_paint_enabled
         payload["lock_ip"] = bool(self.config.lock_ip)
         payload["single_client_mode"] = bool(self.config.lock_ip)
@@ -2484,6 +2546,8 @@ class ServerState:
                     or (c_ip in muted_snapshot)
                     or (all_muted and c_ip not in unmuted_snapshot)
                 )
+            elif entry["role"] == "admin":
+                entry["muted"] = c_ip in muted_snapshot
             else:
                 entry["muted"] = False
 
@@ -2524,6 +2588,8 @@ class ServerState:
             "role_links": role_links,
             "mdns_url": self.mdns_url,
             "tls_sha256": self.tls_sha256,
+            "tls_cert": dict(self.tls_cert_info) if self.tls_cert_info else None,
+            "media_playing": self.get_media_playing(),
             "mode": snap.mode,
             "available_modes": list(MODES.keys()),
             "backend": self.backend.name,
@@ -2586,6 +2652,4 @@ class ServerState:
         payload["qa"] = self.get_qa_snapshot(include_client_ids=True, include_pending=True)
         payload["moderation_count"] = len(self.moderation_log.snapshot())
         payload["selected_monitor"] = self.selected_monitor
-        if snap.pointer_mode:
-            payload["pointer"] = {"scroll_mode": self.config.scroll_mode}
         return payload

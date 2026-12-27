@@ -83,14 +83,29 @@ def expected_binary_path(
 
 
 def _generate_windows_ico(ico_path: Path) -> Path | None:
-    """Create a multi-size ``.ico`` file from ``tray.build_tray_icon_image`` when Pillow is present."""
+    """Create a multi-size ``.ico`` file for Windows executables when Pillow is present."""
     if importlib.util.find_spec("PIL") is None:
         return None
-    if str(SRC_DIR) not in sys.path:
-        sys.path.insert(0, str(SRC_DIR))
-    from slider.tray import build_tray_icon_image
+    from PIL import Image, ImageDraw
 
-    img = build_tray_icon_image(256)
+    size = 256
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    pad = max(2, size // 16)
+    draw.rounded_rectangle(
+        (pad, pad, size - pad, size - pad),
+        radius=size // 5,
+        fill=(24, 98, 224, 255),
+        outline=(96, 165, 250, 255),
+        width=max(2, size // 32),
+    )
+    cx, cy = size // 2, size // 2
+    tri = [
+        (cx - size // 5, cy - size // 4),
+        (cx + size // 4, cy),
+        (cx - size // 5, cy + size // 4),
+    ]
+    draw.polygon(tri, fill=(255, 255, 255, 255))
     img.save(
         ico_path,
         format="ICO",
@@ -284,9 +299,6 @@ def _append_optional_pyinstaller_deps(
         hidden_imports.extend(["PIL.Image", "PIL.ImageDraw"])
     if find_spec("qrcode") is not None:
         hidden_imports.append("qrcode")
-    if find_spec("pystray") is not None:
-        hidden_imports.append("pystray")
-        args.extend(["--collect-submodules", "pystray"])
     if find_spec("cryptography") is not None:
         hidden_imports.extend(
             [
@@ -368,8 +380,6 @@ def build_pyinstaller_args(
         args.extend(
             [
                 "--add-data",
-                f"{repo_root / 'src' / 'slider' / 'tray_appindicator.py'}{data_sep}slider",
-                "--add-data",
                 f"{repo_root / 'src' / 'slider' / 'overlay_linux.py'}{data_sep}slider",
             ]
         )
@@ -435,8 +445,6 @@ def build_pyinstaller_args(
         "slider.tui",
         "slider.ctl",
         "slider.session_file",
-        "slider.tray",
-        "slider.tray_appindicator",
         "slider.backends.windows",
         "slider.backends.macos",
         "slider.backends.linux_ydotool",
@@ -444,8 +452,6 @@ def build_pyinstaller_args(
         "slider.backends.linux_wtype",
         "slider.backends.mock",
     ]
-    if find_spec("tkinter") is not None:
-        hidden_imports.append("tkinter")
 
     if include_optional:
         _append_optional_pyinstaller_deps(

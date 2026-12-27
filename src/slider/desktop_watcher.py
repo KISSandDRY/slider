@@ -52,6 +52,7 @@ class DesktopWatcher:
         on_slide_observed: Callable[[int, int, str, bool], None] | None = None,
         telemetry: TelemetryTracker | None = None,
         get_preview_params: Callable[..., tuple[int, float]] | None = None,
+        get_media_playing: Callable[[], bool] | None = None,
     ) -> None:
         self._get_mode_snapshot = get_mode_snapshot
         self._is_preview_enabled = is_preview_enabled
@@ -68,6 +69,7 @@ class DesktopWatcher:
         self._on_slide_observed = on_slide_observed
         self._telemetry = telemetry
         self._get_preview_params = get_preview_params
+        self._get_media_playing = get_media_playing
 
         self._timer_lock = threading.Lock()
         self._watcher_lock = threading.Lock()
@@ -595,6 +597,7 @@ class DesktopWatcher:
             "thumbs_loading": bool(matched_deck and matched_deck.thumbs_loading),
             "current_slide": cur_slide,
             "total_slides": pres.total_slides if (hud and pres) else None,
+            "media_playing": bool(self._get_media_playing()) if self._get_media_playing else False,
         }
 
     def _run_delayed_invalidation(

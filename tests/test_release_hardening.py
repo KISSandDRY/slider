@@ -312,7 +312,7 @@ class RetentionEphemeralAndUpdatesTests(unittest.TestCase):
             return {"qa": 2, "strokes": 3, "logs": 5}
 
         mgr = RetentionManager(
-            policy=RetentionPolicy(retention_minutes=0.0, purge_on_exit=True, ephemeral=False),
+            policy=RetentionPolicy(purge_on_exit=True, ephemeral=False),
             purge_callback=_purge,
             stop_event=stop_ev,
         )
@@ -320,9 +320,8 @@ class RetentionEphemeralAndUpdatesTests(unittest.TestCase):
         self.assertEqual(res["purged"]["qa"], 2)
         self.assertEqual(res["purge_count"], 1)
 
-        updated = mgr.update_policy(retention_minutes=15.0, purge_on_exit=True)
-        self.assertEqual(updated["retention_minutes"], 15.0)
-        self.assertIsNotNone(updated["next_purge_in_s"])
+        updated = mgr.update_policy(purge_on_exit=True)
+        self.assertTrue(updated["purge_on_exit"])
 
         end_counts = mgr.on_session_end()
         self.assertIsNotNone(end_counts)
@@ -553,10 +552,10 @@ class ReleaseHardeningHttpIntegrationTests(ServerTestBase):
         st_ret, _, ret_body = self._request(
             "POST",
             f"/{self.token}/api/admin/retention",
-            body=json.dumps({"retention_minutes": 10, "purge_on_exit": True}).encode("utf-8"),
+            body=json.dumps({"purge_on_exit": True}).encode("utf-8"),
         )
         self.assertEqual(st_ret, 200)
-        self.assertEqual(json.loads(ret_body)["retention"]["retention_minutes"], 10.0)
+        self.assertTrue(json.loads(ret_body)["retention"]["purge_on_exit"])
 
         st_purge, _, purge_body = self._request(
             "POST", f"/{self.token}/api/admin/retention/purge", body=b"{}"

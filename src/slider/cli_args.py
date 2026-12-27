@@ -14,7 +14,6 @@ from .config import (
     VALID_ADMIN_MODES,
     VALID_JOIN_POLICIES,
     VALID_JUMP_MODES,
-    VALID_SCROLL_MODES,
 )
 
 SUBCOMMANDS: tuple[str, ...] = (
@@ -25,6 +24,7 @@ SUBCOMMANDS: tuple[str, ...] = (
     "mode",
     "mute",
     "unmute",
+    "kick",
     "ban",
     "unban",
     "policy",
@@ -44,9 +44,9 @@ def build_parser() -> argparse.ArgumentParser:
     epilog = (
         "control & diagnostic subcommands:\n"
         "  status | qr | logs [-f] | clients | mode <name> | mute <ip|all> |\n"
-        "  unmute <ip|all> | ban <ip> | unban <ip> | policy <allow|viewer|muted|reject> |\n"
+        "  unmute <ip|all> | kick <ip> | ban <ip> | unban <ip> | policy <allow|viewer|muted|reject> |\n"
         "  unlock | attach | stop | debug-bundle [-o path.zip] | purge-traces |\n"
-        "  config <lint|migrate> <file> | completions <bash|zsh|fish|powershell>"
+        "  config <show|list|lint|migrate> [file] | completions <bash|zsh|fish|powershell|install>"
     )
     parser = argparse.ArgumentParser(
         prog="slider",
@@ -95,12 +95,6 @@ def build_parser() -> argparse.ArgumentParser:
         choices=sorted(VALID_JUMP_MODES),
         default=None,
         help="How jumping to slide N works: digits_enter (PowerPoint/Impress/Slides) or relative_steps (PDF viewers).",
-    )
-    parser.add_argument(
-        "--scroll-mode",
-        choices=sorted(VALID_SCROLL_MODES),
-        default=None,
-        help="Touchpad two-finger scroll direction: natural (default) or regular.",
     )
     parser.add_argument(
         "--no-preview",
@@ -220,7 +214,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--tls",
         action="store_true",
         default=None,
-        help="Enable HTTPS/WSS encryption on the LAN using an automatic temporary self-signed certificate (via openssl).",
+        help="Require HTTPS/WSS encryption on the LAN (enabled by default via persistent Local LAN CA).",
+    )
+    parser.add_argument(
+        "--no-tls",
+        action="store_true",
+        default=None,
+        help="Disable HTTPS/WSS encryption and serve plain HTTP/WS on the LAN.",
     )
     parser.add_argument(
         "--tls-cert",
@@ -265,10 +265,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Allow multiple devices on the network to use the token URL.",
     )
     parser.add_argument(
-        "--no-ydotoold",
+        "--no-auto-daemon",
         action="store_true",
         default=None,
-        help="Do not auto-start ydotoold on Linux; require an existing daemon.",
+        help="Do not auto-start backend helper daemons (e.g. ydotoold); connect only to an existing system interface.",
     )
     parser.add_argument(
         "--no-qr",
@@ -276,25 +276,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Do not print a terminal QR code on startup.",
     )
     parser.add_argument(
-        "--tray",
-        action="store_true",
-        help="Show a desktop system-tray icon (requires slider[tray]) and QR popup window while keeping terminal logs and control active.",
-    )
-    parser.add_argument(
         "--gui",
         action="store_true",
-        help="Launch the PySide6 (Qt 6) Desktop Control GUI and Qt system tray (requires slider[gui]).",
+        help="Launch the PySide6 (Qt 6) Desktop GUI and native Qt system tray (requires slider[gui]).",
     )
     parser.add_argument(
         "--no-gui",
         action="store_true",
         help="Force terminal/CLI mode even when launched outside a terminal (disables automatic GUI startup).",
-    )
-    parser.add_argument(
-        "--retention-minutes",
-        type=float,
-        default=None,
-        help="Automatically wipe Q&A, logs, and ink strokes every N minutes and on session end (0 = disabled).",
     )
     parser.add_argument(
         "--purge-on-exit",
@@ -303,36 +292,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Automatically wipe Q&A, logs, and ink strokes when the Slider session ends.",
     )
     parser.add_argument(
-        "--ephemeral",
         "--zero-trace",
-        dest="ephemeral",
+        dest="zero_trace",
         action="store_true",
         default=None,
-        help="Public-computer zero-trace mode: disable disk caches, session files, trust store, and log spools, and wipe all session data on exit.",
+        help="Public-computer zero-trace mode: disable disk caches, session files, persistent TLS CA, trust store, and log spools, and wipe all session data on exit.",
     )
     parser.add_argument(
         "-d",
         "--background",
         action="store_true",
-        help="Run Slider detached in the background, print the URL/QR code once, and return to the shell prompt.",
+        help="Run Slider detached in the background (with --gui, starts daemon quietly and attaches the GUI).",
     )
     parser.add_argument(
         "--tui",
         action="store_true",
-        help="Force the interactive terminal UI (Info/QR, Live Logs, Clients, and command prompt).",
-    )
-    parser.add_argument(
-        "--no-tui",
-        "--plain",
-        dest="plain",
-        action="store_true",
-        help="Use classic scrolling console logs instead of the interactive terminal UI.",
-    )
-    parser.add_argument(
-        "--view",
-        choices=("info", "logs", "clients"),
-        default="info",
-        help="Initial interactive terminal UI view (default: info).",
+        help="Force the interactive terminal UI (Info/QR, Live Logs, Clients, and Controls).",
     )
     parser.add_argument(
         "--_daemon-child", dest="daemon_child", action="store_true", help=argparse.SUPPRESS

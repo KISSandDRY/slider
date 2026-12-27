@@ -50,11 +50,6 @@ JUMP_OPTIONS: tuple[tuple[str, str], ...] = (
     ("relative_steps", "Relative Steps"),
 )
 
-SCROLL_OPTIONS: tuple[tuple[str, str], ...] = (
-    ("natural", "Natural"),
-    ("regular", "Regular"),
-)
-
 ADMIN_AUTH_OPTIONS: tuple[tuple[str, str], ...] = (
     ("first", "First Join"),
     ("password", "Password"),
@@ -359,18 +354,15 @@ class ConfigStudioPage(QtWidgets.QWidget):
     def _build_display_section(self) -> QtWidgets.QWidget:
         card = CardFrame(
             "Display",
-            "Target capture monitor, scroll gesture direction, live previews, and click-through ink overlay.",
+            "Target capture monitor, live previews, and click-through ink overlay.",
         )
         form = QtWidgets.QFormLayout()
         form.setSpacing(10)
 
         self.monitor_combo = StyledComboBox(card, min_width=130, max_width=210)
         self.monitor_combo.addItems(["auto", "primary"])
-        self.scroll_mode_seg = self._make_segmented(SCROLL_OPTIONS, card)
-        cap_field(self.scroll_mode_seg, 260)
 
         form.addRow("Target Monitor:", self.monitor_combo)
-        form.addRow("Scroll Direction:", self.scroll_mode_seg)
         card.body_layout.addLayout(form)
 
         chk_row = QtWidgets.QHBoxLayout()
@@ -544,16 +536,10 @@ class ConfigStudioPage(QtWidgets.QWidget):
     def _build_privacy_section(self) -> QtWidgets.QWidget:
         card = CardFrame(
             "Privacy",
-            "Data retention, public-PC zero-trace mode, input backend, and structured logging.",
+            "Data purge-on-exit, public-PC zero-trace mode, input backend, and structured logging.",
         )
         form = QtWidgets.QFormLayout()
         form.setSpacing(10)
-
-        self.retention_spin = StyledDoubleSpinBox(card)
-        self.retention_spin.setRange(0.0, 1440.0)
-        self.retention_spin.setSpecialValueText("Disabled (0 min)")
-        self.retention_spin.setSuffix(" min")
-        cap_field(self.retention_spin, 175)
 
         self.backend_combo = StyledComboBox(card, min_width=130, max_width=200)
         self.backend_combo.addItems(list(AVAILABLE_BACKENDS))
@@ -566,7 +552,6 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self.log_file_edit.setPlaceholderText("Optional structured log file path")
         cap_field(self.log_file_edit, 420)
 
-        form.addRow("Auto-Purge Interval:", self.retention_spin)
         form.addRow("Input Backend:", self.backend_combo)
         form.addRow("Console Log Level:", self.log_level_combo)
         form.addRow("Log File Path:", self.log_file_edit)
@@ -583,16 +568,16 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self.ephemeral_chk = AnimatedCheckBox(
             "Public-PC zero-trace mode (no disk writes)", card, motion=self._motion
         )
-        self.auto_ydotoold_chk = AnimatedCheckBox(
-            "Auto-start ydotoold daemon on Linux", card, motion=self._motion
+        self.auto_daemon_chk = AnimatedCheckBox(
+            "Auto-start backend helper daemon when needed", card, motion=self._motion
         )
-        self.auto_ydotoold_chk.setChecked(True)
+        self.auto_daemon_chk.setChecked(True)
         self.trace_events_chk = AnimatedCheckBox(
             "Trace SSE / WebSocket events in logs", card, motion=self._motion
         )
         toggles.addWidget(self.purge_exit_chk, 0, 0)
         toggles.addWidget(self.ephemeral_chk, 0, 1)
-        toggles.addWidget(self.auto_ydotoold_chk, 1, 0)
+        toggles.addWidget(self.auto_daemon_chk, 1, 0)
         toggles.addWidget(self.trace_events_chk, 1, 1)
         t_wrap = QtWidgets.QHBoxLayout()
         t_wrap.addLayout(toggles)
@@ -742,7 +727,6 @@ class ConfigStudioPage(QtWidgets.QWidget):
         for seg in (
             self.mode_seg,
             self.jump_mode_seg,
-            self.scroll_mode_seg,
             self.admin_mode_seg,
         ):
             seg.selectionChanged.connect(lambda _k: self._schedule_auto_apply(immediate=True))
@@ -766,14 +750,13 @@ class ConfigStudioPage(QtWidgets.QWidget):
             self.tls_chk,
             self.purge_exit_chk,
             self.ephemeral_chk,
-            self.auto_ydotoold_chk,
+            self.auto_daemon_chk,
             self.trace_events_chk,
         ):
             chk.toggled.connect(lambda _v: self._schedule_auto_apply(immediate=True))
         for spin in (self.slide_spin, self.port_spin, self.transfer_timeout_spin):
             spin.valueChanged.connect(lambda _v: self._schedule_auto_apply(immediate=False))
-        for dspin in (self.target_min_spin, self.retention_spin):
-            dspin.valueChanged.connect(lambda _v: self._schedule_auto_apply(immediate=False))
+        self.target_min_spin.valueChanged.connect(lambda _v: self._schedule_auto_apply(immediate=False))
         for edit in (
             self.title_edit,
             self.deck_edit,
@@ -880,7 +863,6 @@ class ConfigStudioPage(QtWidgets.QWidget):
                 self.slide_spin.setValue(int(cfg.initial_slide))
                 self.monitor_combo.setCurrentText(cfg.target_monitor or "auto")
                 self.jump_mode_seg.set_current(cfg.jump_mode, emit=False)
-                self.scroll_mode_seg.set_current(cfg.scroll_mode, emit=False)
                 self.enable_preview_chk.setChecked(cfg.enable_preview)
                 self.enable_overlay_chk.setChecked(cfg.enable_overlay)
                 self.rehearsal_chk.setChecked(cfg.rehearsal_mode)
@@ -901,11 +883,10 @@ class ConfigStudioPage(QtWidgets.QWidget):
                 self.tls_chk.setChecked(bool(cfg.tls))
                 self.tls_cert_edit.setText(cfg.tls_cert or "")
                 self.tls_key_edit.setText(cfg.tls_key or "")
-                self.retention_spin.setValue(float(cfg.retention_minutes))
                 self.purge_exit_chk.setChecked(bool(cfg.purge_on_exit))
                 self.ephemeral_chk.setChecked(bool(cfg.ephemeral))
                 self.backend_combo.setCurrentText(cfg.backend)
-                self.auto_ydotoold_chk.setChecked(bool(cfg.auto_ydotoold))
+                self.auto_daemon_chk.setChecked(bool(cfg.auto_start_daemon))
                 _ = monitors
             self.sync_preferences_from_app()
         finally:
@@ -922,7 +903,6 @@ class ConfigStudioPage(QtWidgets.QWidget):
             "slide": self.slide_spin.value(),
             "monitor": self.monitor_combo.currentText().strip() or "auto",
             "jump_mode": self.jump_mode_seg.current_key() or "digits_enter",
-            "scroll_mode": self.scroll_mode_seg.current_key() or "natural",
             "no_preview": not self.enable_preview_chk.isChecked(),
             "no_overlay": not self.enable_overlay_chk.isChecked(),
             "rehearsal": self.rehearsal_chk.isChecked(),
@@ -947,11 +927,10 @@ class ConfigStudioPage(QtWidgets.QWidget):
             "tls": self.tls_chk.isChecked(),
             "tls_cert": self.tls_cert_edit.text().strip() or None,
             "tls_key": self.tls_key_edit.text().strip() or None,
-            "retention_minutes": self.retention_spin.value(),
             "purge_on_exit": self.purge_exit_chk.isChecked(),
-            "ephemeral": self.ephemeral_chk.isChecked(),
+            "zero_trace": self.ephemeral_chk.isChecked(),
             "backend": self.backend_combo.currentText(),
-            "no_ydotoold": not self.auto_ydotoold_chk.isChecked(),
+            "no_auto_daemon": not self.auto_daemon_chk.isChecked(),
             "log_level": str(self.log_level_combo.currentData() or "info"),
             "log_file": self.log_file_edit.text().strip() or None,
             "trace_events": self.trace_events_chk.isChecked(),

@@ -32,7 +32,6 @@ from .mdns import DEFAULT_MDNS_NAME, is_mdns_eligible_ip
 from .network import detect_local_ip
 from .overlay import detect_overlay_capability
 from .session_file import default_daemon_log_path
-from .tray import detect_tray_capability
 from .window_info import WindowInspector
 
 
@@ -62,7 +61,6 @@ def collect_doctor_report(*, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT)
             "ydotoold_sockets": live_sockets,
         }
 
-    tray_cap = detect_tray_capability()
     qt_cap = detect_qt_capability()
     overlay_cap = detect_overlay_capability()
     effective_port = port if port > 0 else DEFAULT_PORT
@@ -105,10 +103,9 @@ def collect_doctor_report(*, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT)
             "qrencode": shutil.which("qrencode") is not None,
         },
         "tray": {
-            "display": tray_cap.has_display,
-            "pystray": tray_cap.has_pystray,
-            "pillow": tray_cap.has_pillow,
-            "tkinter": tray_cap.has_tkinter,
+            "display": qt_cap.has_display,
+            "backend": "qt6" if qt_cap.has_pyside6 else "unavailable",
+            "pillow": importlib.util.find_spec("PIL") is not None,
             "pyside6": qt_cap.has_pyside6,
             "qt_version": qt_cap.qt_version,
         },
@@ -188,9 +185,8 @@ def run_doctor(
     )
     tray_info = report["tray"]
     print(
-        f"Desktop tray:    display={tray_info['display']}, pystray={tray_info['pystray']}, "
-        f"pillow={tray_info['pillow']}, tkinter={tray_info['tkinter']}, "
-        f"pyside6={tray_info.get('pyside6', False)}",
+        f"Desktop GUI/Tray: display={tray_info['display']}, pyside6={tray_info.get('pyside6', False)}, "
+        f"qt={tray_info.get('qt_version') or 'none'}, pillow={tray_info['pillow']}",
         file=stream,
     )
     openssl_bin = report["tls"]["openssl"]

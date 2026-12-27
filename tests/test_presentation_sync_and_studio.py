@@ -20,7 +20,6 @@ from slider.overlay_win32 import bind_win32_overlay_apis
 from slider.presentation import PresentationDeck, PresentationState, SlideInfo
 from slider.preview import PreviewCache
 from slider.state import ServerState
-from slider.tray import handle_tty_command
 from slider.tui import SliderTUI
 from slider.tui_source import DirectStateSource
 from slider.tui_views import build_session_info_lines
@@ -370,28 +369,12 @@ class PresentationSyncAndStudioTests(unittest.TestCase):
                 any(e["action"] == "panic_clear_overlay" for e in state.moderation_log.snapshot())
             )
 
-            # TUI :clear-ink and Tray TTY clear-ink both trigger panic_clear_overlay.
+            # TUI :clear-ink triggers panic_clear_overlay cleanly.
             fake_server = MagicMock()
             fake_server.state = state
             src = DirectStateSource(fake_server, remote_url="http://127.0.0.1:41458/tok/", no_qr=True)
             tui = SliderTUI(src, unicode_blocks=False, browser_opener=lambda _: True)
             self.assertIn("Panic-cleared", tui.execute_command("clear-ink"))
-
-            import io
-
-            buf = io.StringIO()
-            keep = handle_tty_command(
-                "clear-ink",
-                server=fake_server,
-                remote_url="http://127.0.0.1:41458/tok/",
-                admin_url="http://127.0.0.1:41458/tok/admin",
-                on_show_qr=lambda: None,
-                on_open_url=lambda _u: None,
-                on_quit=lambda: None,
-                out=buf,
-            )
-            self.assertTrue(keep)
-            self.assertIn("Panic-cleared", buf.getvalue())
         finally:
             state.close()
 

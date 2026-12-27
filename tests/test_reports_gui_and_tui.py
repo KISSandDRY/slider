@@ -216,8 +216,7 @@ class QtGuiAndTuiTests(unittest.TestCase):
             join_pin="123456",
             admin_mode="password",
             admin_password="my-pass",
-            ephemeral=True,
-            retention_minutes=15.0,
+            zero_trace=True,
         )
         self.assertEqual(cfg.mode, "remote")
         self.assertEqual(cfg.port, 42000)
@@ -235,8 +234,6 @@ class QtGuiAndTuiTests(unittest.TestCase):
             build_config_from_gui_options(join_pin="abc")
         with self.assertRaisesRegex(ValueError, "at least 4 characters"):
             build_config_from_gui_options(admin_mode="password", admin_password="12")
-        with self.assertRaisesRegex(ValueError, "negative"):
-            build_config_from_gui_options(retention_minutes=-5.0)
 
     def test_mocked_qt_gui_mounts_all_six_tabs_and_runs_cleanly(self) -> None:
         srv, thread = self._make_server(join_pin=None)

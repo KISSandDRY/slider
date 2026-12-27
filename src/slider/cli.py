@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Sequence
 import contextlib
+import json
 import logging
 import os
 from pathlib import Path
@@ -18,7 +19,7 @@ from . import format_version
 from ._security import format_host_for_url, mask_token_in_text
 from .backends import BackendError, create_backend
 from .cli_args import build_parser
-from .cli_completions import SUPPORTED_SHELLS, generate_completion
+from .cli_completions import SUPPORTED_SHELLS, generate_completion, install_completion
 from .cli_doctor import create_debug_bundle, debug_bundle_main, run_doctor
 from .config import DEFAULT_HOST, DEFAULT_PORT, ConfigError, RemoteConfig, build_config
 from .config_lint import lint_config_file, migrate_config_file
@@ -48,7 +49,6 @@ from .session_file import (
     write_session_file,
 )
 from .tls import TlsConfig, TlsError, format_windows_trust_instructions, prepare_tls_config
-from .tray import run_server_with_tray
 from .trust_store import TrustStore
 from .tui import DirectStateSource, run_tui_loop
 from .window_info import WindowInspector
@@ -145,7 +145,7 @@ def _run_foreground_interface(
     standby_fns: tuple[Callable[[], dict[str, Any]], Callable[[], dict[str, Any]], Callable[[], bool]]
     | None = None,
 ) -> None:
-    """Run PySide6 Qt GUI, TUI, desktop tray, or classic plain console serving loop."""
+    """Run PySide6 Qt GUI, TUI, or non-interactive console serving loop."""
     use_tui = launch_mode == "tui"
     if launch_mode == "gui":
         if not getattr(args, "gui", False):
@@ -158,7 +158,7 @@ def _run_foreground_interface(
         ):
             return
         print(
-            "[GUI] PySide6 unavailable; falling back to terminal/tray mode (`pip install 'slider[gui]'`).",
+            "[GUI] PySide6 unavailable; falling back to terminal mode (`pip install 'slider[gui]'`).",
             file=sys.stderr,
         )
     if use_tui:
@@ -169,22 +169,10 @@ def _run_foreground_interface(
             no_qr=bool(args.no_qr),
             on_quit=shutdown_async,
         )
-        if args.tray:
-            run_server_with_tray(
-                server,
-                remote_url=url,
-                main_loop=lambda stop_ev, tick_fn, _quit: run_tui_loop(
-                    tui_source,
-                    initial_view=args.view,
-                    stop_event=stop_ev,
-                    tick_fn=tick_fn,
-                ),
-            )
-            return
         server_thread = threading.Thread(target=server.serve_forever, name="slider-http", daemon=True)
         server_thread.start()
         try:
-            run_tui_loop(tui_source, initial_view=args.view, stop_event=server.state.stop_event)
+            run_tui_loop(tui_source, stop_event=server.state.stop_event)
         finally:
             shutdown_async()
             server_thread.join(timeout=2.0)
@@ -200,18 +188,78 @@ def _run_foreground_interface(
             tls_session=tls_session,
             no_qr=bool(args.no_qr),
         )
-    if args.tray:
-        run_server_with_tray(server, remote_url=url)
-    else:
-        server.serve_forever()
+    server.serve_forever()
+
+
+def _format_effective_config_dict(cfg: RemoteConfig) -> dict[str, Any]:
+    """Build a secret-redacted dictionary of effective Slider configuration values."""
+    return {
+        "host": cfg.host,
+        "port": cfg.port,
+        "random_port": cfg.random_port,
+        "mode": cfg.mode,
+        "title": cfg.title,
+        "backend": cfg.backend,
+        "auto_start_daemon": cfg.auto_start_daemon,
+        "lock_ip": cfg.lock_ip,
+        "admin_mode": cfg.admin_mode,
+        "admin_password": "<set>" if cfg.admin_password else None,
+        "join_pin": "<set>" if cfg.join_pin else None,
+        "join_policy": cfg.join_policy,
+        "transfer_password": "<set>" if cfg.transfer_password else None,
+        "transfer_timeout": cfg.transfer_timeout,
+        "tls": cfg.tls,
+        "tls_cert": cfg.tls_cert,
+        "tls_key": "<set>" if cfg.tls_key else None,
+        "enable_preview": cfg.enable_preview,
+        "enable_overlay": cfg.enable_overlay,
+        "rehearsal_mode": cfg.rehearsal_mode,
+        "target_minutes": cfg.target_minutes,
+        "qa_enabled": cfg.qa_enabled,
+        "qa_moderation": cfg.qa_moderation,
+        "client_paint_enabled": cfg.client_paint_enabled,
+        "auto_viewer_on_connect": cfg.auto_viewer_on_connect,
+        "max_clients": cfg.max_clients,
+        "clipboard_enabled": cfg.clipboard_enabled,
+        "target_monitor": cfg.target_monitor,
+        "enable_mdns": cfg.enable_mdns,
+        "mdns_name": cfg.mdns_name,
+        "use_trust_store": cfg.use_trust_store,
+        "trust_store_path": cfg.trust_store_path,
+        "purge_on_exit": cfg.purge_on_exit,
+        "zero_trace": cfg.ephemeral,
+        "jump_mode": cfg.jump_mode,
+        "deck_path": cfg.deck_path,
+        "trusted_proxies": list(cfg.trusted_proxies),
+        "webhooks": list(cfg.webhooks),
+        "webhook_secret": "<set>" if cfg.webhook_secret else None,
+    }
+
+
+def _format_toml_value(val: Any) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, int | float):
+        return str(val)
+    if isinstance(val, list):
+        return "[" + ", ".join(_format_toml_value(item) for item in val) + "]"
+    return json.dumps(str(val))
 
 
 def _config_subcommand_main(argv: Sequence[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="slider config",
-        description="Lint or safely migrate Slider .toml/.json configuration files.",
+        description="Inspect, lint, or safely migrate Slider .toml/.json configuration files.",
     )
     sub = parser.add_subparsers(dest="action", required=True)
+    for alias in ("show", "list"):
+        p_show = sub.add_parser(
+            alias, help="Show the resolved effective Slider configuration (with secrets redacted)."
+        )
+        p_show.add_argument("-c", "--config", default=None, help="Optional .toml or .json config file.")
+        p_show.add_argument(
+            "--json", dest="as_json", action="store_true", help="Output configuration as JSON."
+        )
     p_lint = sub.add_parser("lint", help="Validate a config file with line-level diagnostics.")
     p_lint.add_argument("path", help="Path to .toml or .json config file.")
     p_mig = sub.add_parser(
@@ -220,6 +268,26 @@ def _config_subcommand_main(argv: Sequence[str]) -> int:
     p_mig.add_argument("path", help="Path to .toml or .json config file.")
     p_mig.add_argument("--dry-run", action="store_true", help="Print unified diff without writing.")
     args = parser.parse_args(list(argv))
+    if args.action in ("show", "list"):
+        cfg_path = Path(args.config).expanduser() if args.config else None
+        try:
+            cfg = build_config(config_path=cfg_path)
+        except ConfigError as exc:
+            print(f"Configuration error: {exc}", file=sys.stderr)
+            return 2
+        effective = _format_effective_config_dict(cfg)
+        if args.as_json:
+            print(json.dumps(effective, indent=2))
+            return 0
+        print(f"# Slider {format_version()} effective configuration")
+        if cfg_path is not None:
+            print(f"# Source file: {cfg_path}")
+        for key, val in effective.items():
+            if val is None:
+                print(f"# {key} = <unset>")
+            else:
+                print(f"{key} = {_format_toml_value(val)}")
+        return 0
     target = Path(args.path).expanduser()
     if args.action == "lint":
         report = lint_config_file(target)
@@ -249,11 +317,31 @@ def _config_subcommand_main(argv: Sequence[str]) -> int:
 def _completions_subcommand_main(argv: Sequence[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="slider completions",
-        description="Print shell completion script for bash, zsh, fish, or PowerShell.",
+        description="Print or install shell completion scripts for bash, zsh, fish, or PowerShell.",
     )
-    parser.add_argument("shell", choices=SUPPORTED_SHELLS, help="Target shell.")
+    parser.add_argument(
+        "target",
+        choices=(*SUPPORTED_SHELLS, "install"),
+        help="Target shell to print, or 'install' to install completions for your shell.",
+    )
+    parser.add_argument(
+        "install_shell",
+        nargs="?",
+        choices=SUPPORTED_SHELLS,
+        default=None,
+        help="Optional shell name when using 'slider completions install [shell]'.",
+    )
     args = parser.parse_args(list(argv))
-    print(generate_completion(args.shell), end="")
+    if args.target == "install":
+        shell_name, dest, reload_hint = install_completion(args.install_shell)
+        print(f"Installed {shell_name} completions to: {dest}")
+        print(f"Activate now with: {reload_hint}")
+        return 0
+    if args.install_shell is not None:
+        parser.error(
+            f"Unexpected extra argument {args.install_shell!r} for 'slider completions {args.target}'."
+        )
+    print(generate_completion(args.target), end="")
     return 0
 
 
@@ -277,6 +365,25 @@ def _purge_traces_subcommand_main(argv: Sequence[str]) -> int:
     return 0
 
 
+def _validate_parsed_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Reject contradictory or standalone-nonsensical CLI flag combinations before startup."""
+    if getattr(args, "as_json", False) and not getattr(args, "doctor", False):
+        parser.error(
+            "--json can only be used with --doctor "
+            "(or use 'slider status --json', 'slider clients --json', or 'slider config show --json')."
+        )
+    if getattr(args, "tls", False) and getattr(args, "no_tls", False):
+        parser.error("Cannot combine --tls and --no-tls.")
+    if getattr(args, "gui", False) and getattr(args, "no_gui", False):
+        parser.error("Cannot combine --gui and --no-gui.")
+    if getattr(args, "gui", False) and getattr(args, "tui", False):
+        parser.error("Cannot combine --gui and --tui.")
+    if getattr(args, "mdns", False) and getattr(args, "no_mdns", False):
+        parser.error("Cannot combine --mdns and --no-mdns.")
+    if getattr(args, "join_pin", None) and getattr(args, "require_pin", False):
+        parser.error("Cannot combine --join-pin with --require-pin.")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint."""
     _configure_safe_stdio()
@@ -296,9 +403,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         parser = build_parser()
         args = parser.parse_args(raw_argv)
-        is_ephemeral_flag = bool(getattr(args, "ephemeral", False))
-        effective_log_file = None if is_ephemeral_flag else args.log_file
-        early_log_buffer = LogBufferHandler(enable_spool=not is_ephemeral_flag)
+        _validate_parsed_args(parser, args)
+        is_zero_trace = bool(getattr(args, "zero_trace", False))
+        effective_log_file = None if is_zero_trace else args.log_file
+        early_log_buffer = LogBufferHandler(enable_spool=not is_zero_trace)
         file_handler = _configure_logging(
             level_name=args.log_level,
             verbose=args.verbose,
@@ -329,6 +437,11 @@ def _build_runtime_config(args: argparse.Namespace) -> RemoteConfig:
     resolved_pin = args.join_pin
     if not resolved_pin and getattr(args, "require_pin", False):
         resolved_pin = generate_join_pin()
+    tls_override: bool | None = None
+    if getattr(args, "no_tls", False):
+        tls_override = False
+    elif getattr(args, "tls", False):
+        tls_override = True
     return build_config(
         config_path=args.config,
         host=args.host,
@@ -339,17 +452,16 @@ def _build_runtime_config(args: argparse.Namespace) -> RemoteConfig:
         title=args.title,
         mode=args.mode,
         backend=args.backend,
-        auto_ydotoold=False if args.no_ydotoold else None,
+        auto_start_daemon=False if getattr(args, "no_auto_daemon", False) else None,
         initial_slide=args.slide,
         jump_mode=args.jump_mode,
-        scroll_mode=args.scroll_mode,
         deck_path=args.deck,
         admin_mode=args.admin_mode,
         admin_password=args.admin_password,
         join_pin=resolved_pin,
         transfer_password=args.transfer_password,
         transfer_timeout=args.transfer_timeout,
-        tls=True if args.tls else None,
+        tls=tls_override,
         tls_cert=args.tls_cert,
         tls_key=args.tls_key,
         enable_preview=False if args.no_preview else None,
@@ -362,9 +474,8 @@ def _build_runtime_config(args: argparse.Namespace) -> RemoteConfig:
         join_policy=args.join_policy,
         trust_store_path=args.trust_store,
         use_trust_store=False if args.no_trust_store else None,
-        retention_minutes=args.retention_minutes,
         purge_on_exit=True if args.purge_on_exit else None,
-        ephemeral=True if args.ephemeral else None,
+        zero_trace=True if getattr(args, "zero_trace", False) else None,
         trusted_proxies=args.trust_proxy,
         target_monitor=args.monitor,
         webhooks=args.webhook,
@@ -391,24 +502,50 @@ def _setup_optional_mdns(
 
 
 def _configure_optional_tls(
-    config: RemoteConfig, server: SliderHTTPServer, display_ip: str
+    config: RemoteConfig,
+    server: SliderHTTPServer,
+    display_ip: str,
+    *,
+    strict: bool = False,
 ) -> TlsConfig | None:
     if not (config.tls or config.tls_cert):
+        server.ssl_context = None
+        server.is_tls = False
+        server.state.tls_sha256 = ""
+        server.state.tls_cert_info = {}
+        server.state.tls_ca_cert_path = None
         return None
     extra_dns: tuple[str, ...] = (
         (f"{config.mdns_name}.local",) if (config.enable_mdns and config.mdns_name) else ()
     )
-    tls_session = prepare_tls_config(
-        tls_enabled=config.tls,
-        tls_cert=config.tls_cert,
-        tls_key=config.tls_key,
-        lan_ip=display_ip,
-        extra_dns_names=extra_dns,
-    )
+    try:
+        tls_session = prepare_tls_config(
+            tls_enabled=config.tls,
+            tls_cert=config.tls_cert,
+            tls_key=config.tls_key,
+            lan_ip=display_ip,
+            extra_dns_names=extra_dns,
+            ephemeral=bool(config.ephemeral),
+        )
+    except TlsError as exc:
+        if not strict and not config.tls_cert:
+            logger.warning(
+                "Default TLS unavailable (%s); falling back to HTTP. Install 'slider[tls]' or 'openssl' for HTTPS.",
+                exc,
+            )
+            server.ssl_context = None
+            server.is_tls = False
+            server.state.tls_sha256 = ""
+            server.state.tls_cert_info = {}
+            server.state.tls_ca_cert_path = None
+            return None
+        raise
     if tls_session is not None:
         server.ssl_context = tls_session.create_ssl_context()
         server.is_tls = True
         server.state.tls_sha256 = tls_session.sha256_fingerprint
+        server.state.tls_cert_info = dict(tls_session.cert_info)
+        server.state.tls_ca_cert_path = tls_session.ca_cert_path
     return tls_session
 
 
@@ -501,17 +638,17 @@ def _build_presentation_components(
 
 
 def _requests_isolated_server_instance(args: argparse.Namespace) -> bool:
-    """Return True when the user explicitly asked for a separate bind/config/ephemeral server."""
+    """Return True when the user explicitly asked for a separate bind/config/zero-trace server."""
     return any(
         (
-            args.port is not None,
-            bool(args.random_port),
-            bool(args.ephemeral),
-            bool(args.config),
-            bool(args.host),
-            bool(args.tls),
-            bool(args.tls_cert),
-            bool(args.token),
+            getattr(args, "port", None) is not None,
+            bool(getattr(args, "random_port", False)),
+            bool(getattr(args, "zero_trace", False)),
+            bool(getattr(args, "config", None)),
+            bool(getattr(args, "host", None)),
+            bool(getattr(args, "tls", False)),
+            bool(getattr(args, "tls_cert", None)),
+            bool(getattr(args, "token", None)),
         )
     )
 
@@ -562,7 +699,7 @@ def _try_attach_to_running_server(
         from .ctl import HttpDaemonSource, LoopbackControlClient
 
         source = HttpDaemonSource(LoopbackControlClient(existing), no_qr=bool(args.no_qr))
-        run_tui_loop(source, initial_view=args.view)
+        run_tui_loop(source)
         return True
     return False
 
@@ -661,7 +798,7 @@ class _LiveRuntimeController:
             if not self.is_standby:
                 return {"ok": True, "standby": False, "url": state.invite_url}
             cfg = self.config
-            new_backend = create_backend(cfg.backend, auto_ydotoold=cfg.auto_ydotoold)
+            new_backend = create_backend(cfg.backend, auto_start_daemon=cfg.auto_start_daemon)
             new_backend.start()
             state.swap_backend(new_backend)
             self.backend = new_backend
@@ -735,16 +872,16 @@ class _LiveRuntimeController:
 
     def _swap_backend_if_needed(self, state: Any, opts: dict[str, Any], applied: list[str]) -> None:
         want_backend = str(opts.get("backend") or "").strip().lower()
-        want_ydotoold = not bool(opts.get("no_ydotoold", False))
+        want_auto_daemon = not bool(opts.get("no_auto_daemon", opts.get("no_ydotoold", False)))
         if not want_backend or (
-            want_backend == self.config.backend and want_ydotoold == self.config.auto_ydotoold
+            want_backend == self.config.backend and want_auto_daemon == self.config.auto_start_daemon
         ):
             return
-        new_backend = create_backend(want_backend, auto_ydotoold=want_ydotoold)
+        new_backend = create_backend(want_backend, auto_start_daemon=want_auto_daemon)
         new_backend.start()
         state.swap_backend(new_backend)
         self.backend = new_backend
-        self.config.auto_ydotoold = want_ydotoold
+        self.config.auto_start_daemon = want_auto_daemon
         applied.append("backend")
 
     def _rebind_listener_if_needed(self, state: Any, opts: dict[str, Any], applied: list[str]) -> bool:
@@ -831,8 +968,10 @@ class _LiveRuntimeController:
                     cfg.tls_key = str(opts.get("tls_key") or "").strip() or None
                 if opts.get("backend"):
                     cfg.backend = str(opts["backend"]).strip().lower()
-                if "no_ydotoold" in opts:
-                    cfg.auto_ydotoold = not bool(opts["no_ydotoold"])
+                if "no_auto_daemon" in opts or "no_ydotoold" in opts:
+                    cfg.auto_start_daemon = not bool(
+                        opts.get("no_auto_daemon", opts.get("no_ydotoold", False))
+                    )
                 if opts.get("mdns_name"):
                     cfg.mdns_name = str(opts["mdns_name"]).strip() or "slider"
                 if "no_mdns" in opts:
@@ -885,7 +1024,7 @@ class _LiveRuntimeController:
 def _start_input_backend(config: RemoteConfig, deck: PresentationDeck | None) -> Any | None:
     """Create and start the OS input backend, printing a clean error and closing *deck* on failure."""
     try:
-        backend = create_backend(config.backend, auto_ydotoold=config.auto_ydotoold)
+        backend = create_backend(config.backend, auto_start_daemon=config.auto_start_daemon)
         backend.start()
         return backend
     except BackendError as exc:
@@ -988,6 +1127,29 @@ def _prepare_runtime_subsystems(
     return deck, window_inspector, presentation_state, backend
 
 
+def _handle_background_launch(args: argparse.Namespace, raw_argv: list[str]) -> int | None:
+    """Handle ``-d/--background`` (including silent daemon + attached GUI for ``--gui -d``)."""
+    if not (args.background and not args.daemon_child):
+        return None
+    if getattr(args, "gui", False):
+        rc = launch_background_server(raw_argv, no_qr=True, quiet=True)
+        if rc != 0:
+            return rc
+        try:
+            sess = read_active_session()
+        except ControlError as exc:
+            print(f"Background server started, but could not attach GUI: {exc}", file=sys.stderr)
+            return 1
+        if not run_attached_qt_gui(sess):
+            print(
+                "[GUI] PySide6 unavailable; daemon is running in the background (`slider attach` or `slider stop`).",
+                file=sys.stderr,
+            )
+            return 1
+        return 0
+    return launch_background_server(raw_argv, no_qr=bool(args.no_qr))
+
+
 def _main_with_parsed_args(
     args: argparse.Namespace,
     raw_argv: list[str],
@@ -1012,8 +1174,9 @@ def _main_with_parsed_args(
         return 2
 
     early_log_buffer.set_redacted_token(config.token)
-    if args.background and not args.daemon_child:
-        return launch_background_server(raw_argv, no_qr=bool(args.no_qr))
+    bg_rc = _handle_background_launch(args, raw_argv)
+    if bg_rc is not None:
+        return bg_rc
 
     qt_cap = detect_qt_capability()
     launch_mode = detect_launch_mode(
@@ -1062,6 +1225,18 @@ def _main_with_parsed_args(
     server.state.on_shutdown_requested = rt.shutdown_async
     server.state.on_hot_reload_requested = rt.hot_reload
 
+    def _on_token_rotated(_new_tok: str, new_url: str) -> None:
+        if not config.ephemeral and not rt.is_standby:
+            _persist_runtime_session(
+                server=rt.server,
+                config=config,
+                pid=rt.pid,
+                actual_port=rt.actual_port,
+                invite_url=new_url or rt.server.state.invite_url,
+            )
+
+    server.state.on_token_rotated = _on_token_rotated
+
     cleanup_lock = threading.Lock()
     cleaned_up = False
     previous_sigterm: Any = None
@@ -1091,7 +1266,12 @@ def _main_with_parsed_args(
     previous_sigterm, previous_sighup, win32_ctrl_handle = _install_stop_signals(_cleanup_once)
     try:
         try:
-            rt.tls_session = _configure_optional_tls(config, server, rt.display_ip)
+            rt.tls_session = _configure_optional_tls(
+                config,
+                server,
+                rt.display_ip,
+                strict=bool(getattr(args, "tls", False) or config.tls_cert),
+            )
         except TlsError as exc:
             logger.error("TLS error: %s", exc)
             print(f"TLS error: {exc}", file=sys.stderr)
@@ -1238,13 +1418,18 @@ def _print_plain_banner(
         print(f"Admin Console: {url}admin (automatic: host + first connected device)")
     if tls_session is not None:
         cert_kind = (
-            f"ephemeral self-signed via {tls_session.tls_backend}"
-            if tls_session.is_self_signed
-            else "custom PEM"
+            f"persistent Local CA via {tls_session.tls_backend}"
+            if tls_session.is_local_ca
+            else (
+                f"ephemeral self-signed via {tls_session.tls_backend}"
+                if tls_session.is_self_signed
+                else "custom PEM"
+            )
         )
         print(f"TLS ({cert_kind}): SHA-256 {tls_session.sha256_fingerprint}")
         if tls_session.is_self_signed and sys.platform == "win32":
-            print(format_windows_trust_instructions(tls_session.cert_path))
+            trust_target = tls_session.ca_cert_path or tls_session.cert_path
+            print(format_windows_trust_instructions(trust_target))
 
     if not no_qr:
         qr = render_terminal_qr(url)

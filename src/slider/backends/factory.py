@@ -66,15 +66,21 @@ def detect_backend_name(
     )
 
 
-def create_backend(name: str = "auto", *, auto_ydotoold: bool = True) -> InputBackend:
+def create_backend(
+    name: str = "auto",
+    *,
+    auto_start_daemon: bool = True,
+    auto_ydotoold: bool | None = None,
+) -> InputBackend:
     """Instantiate an input backend by name or auto-detect it."""
+    auto_daemon = auto_start_daemon if auto_ydotoold is None else bool(auto_ydotoold)
     selected = detect_backend_name() if name == "auto" else name
     if selected == "windows":
         return WindowsSendInputBackend()
     if selected == "macos":
         return MacOSBackend()
     if selected == "ydotool":
-        return YdotoolBackend(auto_start_daemon=auto_ydotoold)
+        return YdotoolBackend(auto_start_daemon=auto_daemon)
     if selected == "xdotool":
         return XdotoolBackend()
     if selected == "wtype":

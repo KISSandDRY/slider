@@ -340,7 +340,7 @@ class QtGuiOffscreenCockpitTests(unittest.TestCase):
         self.assertTrue(backend.toggle_join_pin(enable=True, pin="4321")["enabled"])
         self.assertFalse(backend.toggle_join_pin(enable=False)["enabled"])
         inv = backend.mint_one_use_invite(role="viewer")
-        self.assertIn("/i/", inv["url"])
+        self.assertIn("/invite/", inv["url"])
         rot = backend.rotate_token(kick_existing=False)
         self.assertTrue(rot.get("token"))
         backend.release_ip_lock()
@@ -375,7 +375,7 @@ class QtGuiOffscreenCockpitTests(unittest.TestCase):
         ):
             backend.set_feature_flag(flag, True)
             backend.set_feature_flag(flag, False)
-        backend.update_retention(retention_minutes=5.0, purge_on_exit=True)
+        backend.update_retention(purge_on_exit=True)
         backend.set_lock_ip(False)
         with tempfile.TemporaryDirectory() as tmp:
             out_md = Path(tmp) / "rep.md"
@@ -442,7 +442,7 @@ class QtGuiOffscreenCockpitTests(unittest.TestCase):
         d.set_qa_enabled(True)
         d.moderate_qa("q1", "approve")
         d.set_feature_flag("clipboard", True)
-        d.update_retention(retention_minutes=10.0, purge_on_exit=True)
+        d.update_retention(purge_on_exit=True)
         d.set_lock_ip(True)
         rep_txt, _ = d.export_report(scope="combined", fmt="md", redact=True)
         self.assertEqual(rep_txt, "# Report")

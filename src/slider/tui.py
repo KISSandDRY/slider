@@ -13,9 +13,9 @@ import webbrowser
 from . import format_version
 from ._search import matches_query, normalize_search_mode
 from ._security import sanitize_terminal_text
+from .backends.base import copy_text_to_clipboard
 from .log_buffer import LOG_LEVELS
 from .network import render_terminal_qr, supports_unicode_blocks
-from .tray import copy_text_to_clipboard
 from .tui_console import (
     _BG_ACCENT,
     _BG_BADGE_GREEN,

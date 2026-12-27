@@ -203,7 +203,6 @@ class CtlUnitAndServerIntegrationTests(unittest.TestCase):
                 "--mode",
                 "media",
                 "--no-qr",
-                "--plain",
                 "--_daemon-child",
             ],
         )
@@ -215,7 +214,7 @@ class CtlUnitAndServerIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(
             exe_argv,
-            ["C:\\slider.exe", "--port", "8080", "--plain", "--_daemon-child"],
+            ["C:\\slider.exe", "--port", "8080", "--_daemon-child"],
         )
 
     def test_read_active_session_missing_and_stale_cleanup(self) -> None:

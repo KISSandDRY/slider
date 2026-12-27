@@ -84,7 +84,7 @@ test("buildStatusSections displays Retention status for ephemeral and auto-purge
       platform: "linux",
       admin_mode: "first",
       uptime_s: 42,
-      retention: { ephemeral: true, retention_minutes: 0, purge_on_exit: true },
+      retention: { ephemeral: true, zero_trace: true, purge_on_exit: true },
     },
     {
       clientsMuted: false,
@@ -99,7 +99,7 @@ test("buildStatusSections displays Retention status for ephemeral and auto-purge
   const overview = sections.find((s) => s.key === "overview");
   assert.ok(overview);
   const retentionPair = overview.pairs.find(([k]) => k === "Retention");
-  assert.deepEqual(retentionPair, ["Retention", "Zero-Trace (Ephemeral)"]);
+  assert.deepEqual(retentionPair, ["Retention", "Zero-Trace"]);
 });
 
 test("renderFilteredClients displays decoded MAC OUI vendor alongside MAC and searches by vendor", () => {

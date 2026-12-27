@@ -71,10 +71,13 @@ class CockpitBackend(Protocol):
     def purge_session(self) -> dict[str, Any]: ...
     def mute_client(self, ip: str, muted: bool, *, duration_s: float | None = None) -> None: ...
     def mute_all(self, muted: bool) -> None: ...
+    def kick_client(self, ip: str) -> None: ...
     def ban_client(self, ip: str, banned: bool, *, duration_s: float | None = None) -> None: ...
     def set_client_role(self, ip: str, role: str) -> None: ...
+    def set_client_paint_blocked(self, ip: str, blocked: bool) -> bool: ...
     def clear_client_paints(self, ip: str) -> int: ...
     def transfer_admin(self, ip: str, *, password: str | None = None) -> dict[str, Any]: ...
+    def cancel_admin_transfer(self) -> bool: ...
     def trust_mac(self, mac: str, *, label: str = "") -> bool: ...
     def untrust_mac(self, mac: str) -> bool: ...
     def list_trusted_macs(self) -> list[dict[str, Any]]: ...
@@ -86,9 +89,7 @@ class CockpitBackend(Protocol):
     def set_qa_enabled(self, enabled: bool) -> dict[str, Any]: ...
     def moderate_qa(self, qid: str, action: str, *, merge_into: str = "") -> dict[str, Any]: ...
     def set_feature_flag(self, flag: str, enabled: bool) -> dict[str, Any]: ...
-    def update_retention(
-        self, *, retention_minutes: float | None = None, purge_on_exit: bool | None = None
-    ) -> dict[str, Any]: ...
+    def update_retention(self, *, purge_on_exit: bool | None = None) -> dict[str, Any]: ...
     def set_lock_ip(self, locked: bool) -> bool: ...
     def apply_live_config(self, opts: dict[str, Any]) -> dict[str, Any]: ...
     def export_report(
@@ -239,7 +240,7 @@ class InProcessBackend:
         base = self.remote_url.rstrip("/")
         parsed = urlsplit(base)
         origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else base
-        url = f"{origin}/i/{inv.token}"
+        url = f"{origin}/invite/{inv.token}"
         return {"url": url, "id": inv.id, "role": inv.role, "expires_at_wall": inv.expires_at_wall}
 
     def release_ip_lock(self) -> str | None:
@@ -270,16 +271,22 @@ class InProcessBackend:
         return dict(self.state.purge_session_data(reason="gui-manual"))
 
     def mute_client(self, ip: str, muted: bool, *, duration_s: float | None = None) -> None:
-        self.state.set_client_muted(ip, muted, duration_s=duration_s)
+        self.state.set_client_muted(ip, muted, duration_s=duration_s, caller_is_host=True)
 
     def mute_all(self, muted: bool) -> None:
         self.state.set_all_clients_muted(muted)
 
+    def kick_client(self, ip: str) -> None:
+        self.state.kick_client(ip, caller_is_host=True)
+
     def ban_client(self, ip: str, banned: bool, *, duration_s: float | None = None) -> None:
-        self.state.set_client_banned(ip, banned, duration_s=duration_s)
+        self.state.set_client_banned(ip, banned, duration_s=duration_s, caller_is_host=True)
 
     def set_client_role(self, ip: str, role: str) -> None:
-        self.state.set_client_role(ip, role)
+        self.state.set_client_role(ip, role, caller_is_host=True)
+
+    def set_client_paint_blocked(self, ip: str, blocked: bool) -> bool:
+        return bool(self.state.set_client_paint_blocked(ip, blocked, caller_is_host=True))
 
     def clear_client_paints(self, ip: str) -> int:
         return int(self.state.clear_client_annotations(ip))
@@ -288,6 +295,9 @@ class InProcessBackend:
         if password is not None:
             self.state.config.transfer_password = password.strip() or None
         return dict(self.state.request_admin_transfer(ip, from_ip="127.0.0.1"))
+
+    def cancel_admin_transfer(self) -> bool:
+        return bool(self.state.cancel_admin_transfer())
 
     def trust_mac(self, mac: str, *, label: str = "") -> bool:
         res = self.state.trust_client(mac=mac, trusted=True, label=label)
@@ -350,14 +360,8 @@ class InProcessBackend:
         res = fn(bool(enabled))
         return dict(res) if isinstance(res, dict) else {"ok": True, flag: bool(enabled)}
 
-    def update_retention(
-        self, *, retention_minutes: float | None = None, purge_on_exit: bool | None = None
-    ) -> dict[str, Any]:
-        return dict(
-            self.state.update_retention_policy(
-                retention_minutes=retention_minutes, purge_on_exit=purge_on_exit
-            )
-        )
+    def update_retention(self, *, purge_on_exit: bool | None = None) -> dict[str, Any]:
+        return dict(self.state.update_retention_policy(purge_on_exit=purge_on_exit))
 
     def set_lock_ip(self, locked: bool) -> bool:
         return bool(self.state.set_lock_ip(bool(locked)))
@@ -472,7 +476,7 @@ class DaemonBackend:
         inv = self.client.get_invite()
         base = str(inv.get("url") or self._remote_url).rstrip("/")
         self._remote_url = f"{base}/"
-        links = inv.get("role_urls") or inv.get("deep_links") or {}
+        links = inv.get("role_links") or inv.get("role_urls") or inv.get("deep_links") or {}
         return {
             "remote": f"{base}/",
             "admin": f"{base}/admin",
@@ -507,12 +511,12 @@ class DaemonBackend:
         return self.client.set_join_policy(policy)
 
     def set_monitor(self, monitor: str) -> str:
-        res = self.client._request_json("POST", "api/admin/monitor", body={"monitor": monitor})
+        res = self.client._request_json("POST", "api/monitor", body={"monitor": monitor})
         return str(res.get("monitor", monitor))
 
     def list_monitors(self) -> list[dict[str, str]]:
-        snap = self.snapshot()
-        raw = snap.get("monitors") or []
+        res = self.client._request_json("GET", "api/monitors")
+        raw = res.get("monitors") or []
         return [dict(m) for m in raw if isinstance(m, dict)]
 
     def toggle_join_pin(self, enable: bool | None = None, *, pin: str | None = None) -> dict[str, Any]:
@@ -521,12 +525,13 @@ class DaemonBackend:
         body: dict[str, Any] = {"enabled": bool(enable)}
         if pin is not None:
             body["pin"] = pin
-        return self.client._request_json("POST", "api/admin/pin", body=body)
+        return self.client._request_json("POST", "api/admin/security/pin", body=body)
 
     def rotate_token(self, *, kick_existing: bool = False) -> dict[str, Any]:
-        return self.client._request_json(
-            "POST", "api/admin/token/rotate", body={"kick_guests": bool(kick_existing)}
-        )
+        res = self.client.rotate_token(kick_guests=bool(kick_existing))
+        if self.session.invite_url:
+            self._remote_url = self.session.invite_url
+        return res
 
     def mint_one_use_invite(self, *, role: str = "presenter") -> dict[str, Any]:
         url = self.client.create_one_use_invite(role=role)
@@ -546,8 +551,7 @@ class DaemonBackend:
         return {"ok": False, "standby": False}
 
     def panic_clear_overlay(self) -> int:
-        res = self.client._request_json("POST", "api/admin/overlay/panic-clear", body={})
-        return int(res.get("cleared", 0))
+        return self.client.panic_clear_overlay()
 
     def purge_session(self) -> dict[str, Any]:
         return self.client._request_json("POST", "api/admin/retention/purge", body={})
@@ -561,6 +565,9 @@ class DaemonBackend:
     def mute_all(self, muted: bool) -> None:
         self.client.set_client_muted("all", muted)
 
+    def kick_client(self, ip: str) -> None:
+        self.client.kick_client(ip)
+
     def ban_client(self, ip: str, banned: bool, *, duration_s: float | None = None) -> None:
         body: dict[str, Any] = {"ip": ip, "banned": bool(banned)}
         if duration_s is not None:
@@ -570,9 +577,15 @@ class DaemonBackend:
     def set_client_role(self, ip: str, role: str) -> None:
         self.client._request_json("POST", "api/admin/clients/role", body={"ip": ip, "role": role})
 
+    def set_client_paint_blocked(self, ip: str, blocked: bool) -> bool:
+        res = self.client._request_json(
+            "POST", "api/admin/clients/paint-block", body={"ip": ip, "blocked": bool(blocked)}
+        )
+        return bool(res.get("blocked", blocked))
+
     def clear_client_paints(self, ip: str) -> int:
         res = self.client._request_json("POST", "api/admin/annotations/clear-client", body={"ip": ip})
-        return int(res.get("cleared", 0))
+        return int(res.get("removed", res.get("cleared", 0)))
 
     def transfer_admin(self, ip: str, *, password: str | None = None) -> dict[str, Any]:
         payload: dict[str, Any] = {"ip": ip}
@@ -580,29 +593,31 @@ class DaemonBackend:
             payload["password"] = password
         return self.client._request_json("POST", "api/admin/transfer", body=payload)
 
+    def cancel_admin_transfer(self) -> bool:
+        res = self.client._request_json("POST", "api/admin/transfer/cancel", body={})
+        return bool(res.get("ok", True))
+
     def trust_mac(self, mac: str, *, label: str = "") -> bool:
         res = self.client._request_json(
-            "POST", "api/admin/clients/trust", body={"mac": mac, "trusted": True, "label": label}
+            "POST", "api/admin/trust", body={"mac": mac, "trusted": True, "label": label}
         )
-        return bool(res.get("trusted", True))
+        return bool(res.get("ok", True))
 
     def untrust_mac(self, mac: str) -> bool:
-        res = self.client._request_json(
-            "POST", "api/admin/clients/trust", body={"mac": mac, "trusted": False}
-        )
-        return not bool(res.get("trusted", False))
+        res = self.client._request_json("POST", "api/admin/trust", body={"mac": mac, "trusted": False})
+        return bool(res.get("ok", True))
 
     def list_trusted_macs(self) -> list[dict[str, Any]]:
         snap = self.snapshot()
-        raw = snap.get("trusted_macs") or []
+        raw = snap.get("trusted_devices") or snap.get("trusted_macs") or []
         return [item if isinstance(item, dict) else {"mac": str(item)} for item in raw]
 
     def set_black_screen(self, blacked: bool) -> dict[str, Any]:
-        return self.client._request_json("POST", "api/action", body={"action": "blank"})
+        return self.client._request_json("POST", "api/trigger/blank", body={})
 
     def jump_to_slide(self, slide: int) -> int:
-        res = self.client._request_json("POST", "api/presentation/jump", body={"slide": int(slide)})
-        return int(res.get("slide", slide))
+        res = self.client._request_json("POST", "api/jump", body={"slide": int(slide)})
+        return int(res.get("current_slide", res.get("slide", slide)))
 
     def control_rehearsal(
         self, action: str, *, target_minutes: float | None = None, has_target: bool = False
@@ -616,21 +631,29 @@ class DaemonBackend:
         return self.client._request_json("POST", "api/admin/qa/toggle", body={"enabled": bool(enabled)})
 
     def moderate_qa(self, qid: str, action: str, *, merge_into: str = "") -> dict[str, Any]:
-        body: dict[str, Any] = {"id": qid, "action": action}
-        if merge_into:
-            body["merge_into"] = merge_into
-        return self.client._request_json("POST", "api/admin/qa/moderate", body=body)
+        if action == "merge" and merge_into:
+            return self.client._request_json(
+                "POST", "api/admin/qa/merge", body={"source_id": qid, "target_id": merge_into}
+            )
+        return self.client._request_json(
+            "POST", "api/admin/qa/update", body={"id": qid, "action": action}
+        )
 
     def set_feature_flag(self, flag: str, enabled: bool) -> dict[str, Any]:
+        if flag == "privacy_guard":
+            return self.client._request_json(
+                "POST",
+                "api/admin/privacy",
+                body={"mute_audio": bool(enabled), "dnd": bool(enabled)},
+            )
         endpoint_map = {
-            "client_paint": ("api/admin/paint", "enabled"),
-            "clipboard": ("api/admin/clipboard", "enabled"),
-            "audio_stream": ("api/admin/audio", "enabled"),
-            "mdns": ("api/admin/mdns", "enabled"),
-            "mod_can_mute": ("api/admin/moderator-mute", "enabled"),
+            "client_paint": ("api/admin/paint/toggle", "enabled"),
+            "clipboard": ("api/admin/clipboard/toggle", "enabled"),
+            "audio_stream": ("api/admin/audio/toggle", "enabled"),
+            "mdns": ("api/admin/mdns/toggle", "enabled"),
+            "mod_can_mute": ("api/admin/clients/moderator-delegation", "enabled"),
             "qa_moderation": ("api/admin/qa/moderation", "enabled"),
             "qa_anon": ("api/admin/qa/anonymous", "enabled"),
-            "privacy_guard": ("api/admin/privacy-guard", "enabled"),
             "handoff": ("api/admin/handoff/toggle", "enabled"),
             "reactions": ("api/admin/reactions/toggle", "enabled"),
         }
@@ -640,12 +663,8 @@ class DaemonBackend:
         path, key = spec
         return self.client._request_json("POST", path, body={key: bool(enabled)})
 
-    def update_retention(
-        self, *, retention_minutes: float | None = None, purge_on_exit: bool | None = None
-    ) -> dict[str, Any]:
+    def update_retention(self, *, purge_on_exit: bool | None = None) -> dict[str, Any]:
         body: dict[str, Any] = {}
-        if retention_minutes is not None:
-            body["retention_minutes"] = float(retention_minutes)
         if purge_on_exit is not None:
             body["purge_on_exit"] = bool(purge_on_exit)
         return self.client._request_json("POST", "api/admin/retention", body=body)
@@ -808,16 +827,13 @@ def build_config_from_gui_options(options: dict[str, Any] | None = None, **kwarg
                 "Admin password must be at least 4 characters when admin mode is 'password'."
             )
 
-    ret_val = merged.get("retention_minutes")
-    if ret_val not in (None, "") and float(ret_val) < 0.0:
-        raise ValueError("Retention interval cannot be negative (use 0 to disable auto-purge).")
-
     lock_ip_resolved: bool | None = None
     if "lock_ip" in merged:
         lock_ip_resolved = bool(merged["lock_ip"])
     elif "no_ip_lock" in merged:
         lock_ip_resolved = not bool(merged["no_ip_lock"])
 
+    no_auto = merged.get("no_auto_daemon", merged.get("no_ydotoold"))
     return build_config(
         config_path=merged.get("config_path") or None,
         host=merged.get("host") or None,
@@ -828,10 +844,9 @@ def build_config_from_gui_options(options: dict[str, Any] | None = None, **kwarg
         title=merged.get("title") or None,
         mode=str(mode_val) if mode_val else None,
         backend=merged.get("backend") or None,
-        auto_ydotoold=(not bool(merged["no_ydotoold"])) if "no_ydotoold" in merged else None,
+        auto_start_daemon=(not bool(no_auto)) if no_auto is not None else None,
         initial_slide=int(merged["slide"]) if merged.get("slide") not in (None, "") else None,
         jump_mode=merged.get("jump_mode") or None,
-        scroll_mode=merged.get("scroll_mode") or None,
         deck_path=merged.get("deck_path") or None,
         admin_mode=merged.get("admin_mode") or None,
         admin_password=merged.get("admin_password") or None,
@@ -855,9 +870,10 @@ def build_config_from_gui_options(options: dict[str, Any] | None = None, **kwarg
         join_policy=merged.get("join_policy") or None,
         trust_store_path=merged.get("trust_store_path") or None,
         use_trust_store=(not bool(merged["no_trust_store"])) if "no_trust_store" in merged else None,
-        retention_minutes=float(ret_val) if ret_val not in (None, "") else None,
         purge_on_exit=bool(merged["purge_on_exit"]) if "purge_on_exit" in merged else None,
-        ephemeral=bool(merged["ephemeral"]) if "ephemeral" in merged else None,
+        zero_trace=bool(merged.get("zero_trace", merged.get("ephemeral")))
+        if ("zero_trace" in merged or "ephemeral" in merged)
+        else None,
         trusted_proxies=merged.get("trusted_proxies") or None,
         target_monitor=merged.get("monitor") or None,
     )

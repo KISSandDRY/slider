@@ -76,6 +76,7 @@ class TlsTests(unittest.TestCase):
             prepare_tls_config(
                 tls_enabled=True,
                 lan_ip="192.168.1.44",
+                ephemeral=True,
                 which=lambda n: "/usr/bin/openssl" if n == "openssl" else None,
                 run=fake_run,
             )
@@ -91,6 +92,7 @@ class TlsTests(unittest.TestCase):
             tls_enabled=True,
             lan_ip="192.168.1.44",
             extra_dns_names=("slider.local",),
+            ephemeral=True,
             which=lambda _n: None,
         )
         assert tls_cfg is not None
@@ -103,7 +105,7 @@ class TlsTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("openssl"), "openssl binary required for live TLS handshake test")
     def test_live_https_and_wss_with_auto_cert(self) -> None:
-        tls_cfg = prepare_tls_config(tls_enabled=True, lan_ip="127.0.0.1")
+        tls_cfg = prepare_tls_config(tls_enabled=True, lan_ip="127.0.0.1", ephemeral=True)
         assert tls_cfg is not None
         self.assertTrue(tls_cfg.is_self_signed)
         self.assertEqual(len(tls_cfg.sha256_fingerprint.split(":")), 32)
