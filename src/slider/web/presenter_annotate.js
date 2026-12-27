@@ -204,8 +204,6 @@ export function createAnnotateController({
   const viewportEl = document.getElementById("annotate-viewport");
   const canvas = document.getElementById("annotate-canvas");
   const stageInkCanvas = document.getElementById("stage-ink-overlay");
-  const stageDrawerPillEl = document.getElementById("stage-drawer-pill");
-  const annotateDrawerPillEl = document.getElementById("annotate-drawer-pill");
   const moderateBtn = document.getElementById("annotate-moderate-btn");
   const modBarEl = document.getElementById("annotate-mod-bar");
   const modDrawersEl = document.getElementById("annotate-mod-drawers");
@@ -287,7 +285,7 @@ export function createAnnotateController({
   let selectedStrokeId = null;
   let selectedAuthorIp = "";
   let selectedAuthorName = "";
-  let activeDrawerTimer = null;
+  let blockedClientsMap = new Map();
   let activeDrawers = [];
   let activeDrawersClearTimer = null;
   let initialFetched = false;
@@ -819,30 +817,8 @@ export function createAnnotateController({
     renderModerationBar();
   }
 
-  function showActiveDrawer(drawer) {
-    clearTimeout(activeDrawerTimer);
-    activeDrawerTimer = null;
-    const who = drawer
-      ? drawer.client_name || drawer.name || drawer.client_id || drawer.ip || ""
-      : "";
-    const label = who ? `${t("drawing_prefix", "Drawing:")} ${who}` : "";
-    if (!label) {
-      if (stageDrawerPillEl) stageDrawerPillEl.hidden = true;
-      if (annotateDrawerPillEl) annotateDrawerPillEl.hidden = true;
-      return;
-    }
-    if (stageDrawerPillEl) {
-      stageDrawerPillEl.textContent = label;
-      stageDrawerPillEl.hidden = false;
-    }
-    if (annotateDrawerPillEl) {
-      annotateDrawerPillEl.textContent = label;
-      annotateDrawerPillEl.hidden = false;
-    }
-    activeDrawerTimer = setTimeout(() => {
-      if (stageDrawerPillEl) stageDrawerPillEl.hidden = true;
-      if (annotateDrawerPillEl) annotateDrawerPillEl.hidden = true;
-    }, 2400);
+  function showActiveDrawer(_drawer) {
+    // Floating Miro-style author pills render directly on the canvas next to active strokes.
   }
 
   function renderModerationBar() {
@@ -859,7 +835,20 @@ export function createAnnotateController({
       if (existing) {
         existing.count += 1;
       } else {
-        authors.set(ip, { ip, name: s.author_name || ip, count: 1 });
+        authors.set(ip, {
+          ip,
+          name: s.author_name || ip,
+          count: 1,
+          blocked: blockedClientsMap.has(ip),
+        });
+      }
+    }
+    for (const [ip, name] of blockedClientsMap.entries()) {
+      const existing = authors.get(ip);
+      if (existing) {
+        existing.blocked = true;
+      } else {
+        authors.set(ip, { ip, name: name || ip, count: 0, blocked: true });
       }
     }
     if (selectedStrokeId && !strokes.some((s) => s.id === selectedStrokeId)) {
@@ -873,7 +862,7 @@ export function createAnnotateController({
     if (authors.size === 0) {
       frag.appendChild(
         el("span", {
-          class: "annotate-mod-empty",
+          className: "annotate-mod-empty",
           text: t("mod_no_drawings", "Tap a stroke or select a drawer to moderate."),
         })
       );
@@ -882,9 +871,15 @@ export function createAnnotateController({
         const isSel = selectedAuthorIp === info.ip;
         const chip = el("button", {
           type: "button",
-          class: `annotate-mod-chip${isSel ? " active" : ""}`,
-          text: `${info.name} (${info.count})`,
+          className: `annotate-mod-chip${isSel ? " active" : ""}${info.blocked ? " is-blocked" : ""}`,
         });
+        chip.appendChild(el("span", { className: "annotate-mod-chip-name", text: info.name }));
+        if (info.count > 0) {
+          chip.appendChild(el("span", { className: "annotate-mod-chip-count", text: String(info.count) }));
+        }
+        if (info.blocked) {
+          chip.appendChild(el("span", { className: "annotate-mod-chip-blocked", text: "Blocked" }));
+        }
         chip.addEventListener("click", () => {
           selectedStrokeId = null;
           selectedAuthorIp = isSel ? "" : info.ip;
@@ -897,25 +892,29 @@ export function createAnnotateController({
     }
     modDrawersEl.replaceChildren(frag);
     const hasSelection = Boolean(selectedStrokeId || selectedAuthorIp);
+    const selectedInfo = selectedAuthorIp ? authors.get(selectedAuthorIp) : null;
+    const isSelectedBlocked = Boolean(selectedInfo && selectedInfo.blocked);
     if (modActionsEl) {
       modActionsEl.hidden = !hasSelection;
     }
     if (modSelectedEl) {
-      modSelectedEl.textContent = selectedStrokeId
-        ? `${selectedAuthorName || selectedAuthorIp || "Stroke"}`
-        : selectedAuthorIp
-          ? `${selectedAuthorName || selectedAuthorIp}`
-          : "";
+      const baseLabel = selectedAuthorName || selectedAuthorIp || "Stroke";
+      modSelectedEl.textContent = isSelectedBlocked ? `${baseLabel} · Blocked` : baseLabel;
     }
     if (modDeleteBtn) {
       modDeleteBtn.hidden = !selectedStrokeId;
       modDeleteBtn.disabled = !selectedStrokeId;
     }
     if (modClearClientBtn) {
-      modClearClientBtn.disabled = !selectedAuthorIp;
+      const hasStrokes = Boolean(selectedInfo && selectedInfo.count > 0);
+      modClearClientBtn.hidden = !hasStrokes;
+      modClearClientBtn.disabled = !selectedAuthorIp || !hasStrokes;
     }
     if (modBlockBtn) {
       modBlockBtn.disabled = !selectedAuthorIp;
+      modBlockBtn.textContent = isSelectedBlocked ? "Allow Drawing" : "Block Drawing";
+      modBlockBtn.classList.toggle("primary", isSelectedBlocked);
+      modBlockBtn.classList.toggle("danger-outline", !isSelectedBlocked);
     }
   }
 
@@ -1085,6 +1084,14 @@ export function createAnnotateController({
           activeDrawers = [];
           scheduleDraw();
         }, 2000);
+      }
+    }
+    if (Array.isArray(snap.paint_blocked_clients)) {
+      blockedClientsMap = new Map();
+      for (const item of snap.paint_blocked_clients) {
+        if (item && item.ip) {
+          blockedClientsMap.set(String(item.ip), String(item.name || item.ip));
+        }
       }
     }
     if (snap.active_drawer) {
@@ -1471,6 +1478,8 @@ export function createAnnotateController({
       if (!moderationMode) {
         selectedAuthorIp = "";
         selectedAuthorName = "";
+      } else {
+        fetchAnnotations();
       }
       syncToolbarUi();
       scheduleDraw();
@@ -1509,11 +1518,20 @@ export function createAnnotateController({
       haptic();
       const targetIp = selectedAuthorIp;
       const targetName = selectedAuthorName || targetIp;
-      await postAdminModAction(
+      const wantBlock = !blockedClientsMap.has(targetIp);
+      const ok = await postAdminModAction(
         "/api/admin/clients/paint-block",
-        { ip: targetIp, blocked: true },
-        `Blocked drawing for ${targetName}`
+        { ip: targetIp, blocked: wantBlock },
+        wantBlock ? `Blocked drawing for ${targetName}` : `Restored drawing for ${targetName}`
       );
+      if (ok) {
+        if (wantBlock) {
+          blockedClientsMap.set(targetIp, targetName);
+        } else {
+          blockedClientsMap.delete(targetIp);
+        }
+        renderModerationBar();
+      }
     });
   }
   if (typeof window !== "undefined") {

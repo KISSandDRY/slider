@@ -915,11 +915,14 @@ def render_clients_view(
         role = sanitize_terminal_text(str(c.get("role", "presenter")))
         online = bool(c.get("online"))
         tx = "WS" if c.get("ws") else ("HTTP" if online else "Left")
-        flags = [
-            tag
-            for flag, tag in (("muted", "MUTED"), ("banned", "BANNED"), ("trusted", "TRUSTED"))
-            if c.get(flag)
-        ]
+        flags: list[str] = []
+        if c.get("muted"):
+            rem_s = int(c.get("mute_remaining_s") or 0)
+            flags.append(f"MUTED({format_duration_short(rem_s)})" if rem_s > 0 else "MUTED")
+        if c.get("banned"):
+            flags.append("BANNED")
+        if c.get("trusted"):
+            flags.append("TRUSTED")
         flag_str = ",".join(flags) if flags else "OK"
         seen_str = format_duration_short(c.get("last_seen_ago_s"))
         last_act = sanitize_terminal_text(str(c.get("last_action") or "-"))

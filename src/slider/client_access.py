@@ -1290,6 +1290,25 @@ class ClientAccessManager:
         logger.info("Admin role transferred from %s to %s", prev or "none", ip)
         self._on_notify()
 
+    def prune_expired(self) -> bool:
+        """Expire elapsed temporary mutes/bans and notify subscribers if any changed."""
+        with self._ip_lock:
+            changed = self._prune_expired_locked()
+        if changed:
+            self._on_notify()
+        return changed
+
+    def get_mute_remaining_seconds(self, client_ip: str) -> int:
+        """Return remaining temporary mute duration in seconds for *client_ip* (0 if permanent/unmuted)."""
+        now = float(self._clock())
+        with self._ip_lock:
+            changed = self._prune_expired_locked()
+            until = self._mute_until.get(client_ip, 0.0)
+            rem = max(1, int(until - now + 0.99)) if until > now else 0
+        if changed:
+            self._on_notify()
+        return rem
+
     def has_muted_clients(self) -> bool:
         with self._ip_lock:
             return bool(self.clients_muted or self._muted_ips or self._viewer_ips)

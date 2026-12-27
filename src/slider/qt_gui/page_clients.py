@@ -420,6 +420,7 @@ class ClientCardWidget(QtWidgets.QFrame):
         is_admin = bool(client.get("is_admin")) or role == "admin"
         is_banned = bool(client.get("banned"))
         is_muted = bool(client.get("muted"))
+        mute_rem = int(client.get("mute_remaining_s") or 0)
         is_online = bool(client.get("online"))
         is_trusted = bool(client.get("trusted"))
         is_paint_blk = bool(client.get("paint_blocked"))
@@ -443,6 +444,7 @@ class ClientCardWidget(QtWidgets.QFrame):
             is_admin,
             is_banned,
             is_muted,
+            mute_rem,
             is_online,
             is_trusted,
             is_paint_blk,
@@ -481,6 +483,13 @@ class ClientCardWidget(QtWidgets.QFrame):
         self._trusted_badge.setVisible(is_trusted)
         self._trusted_badge.apply_tone("info", tk)
         self._muted_badge.setVisible(is_muted)
+        if is_muted:
+            if mute_rem > 0:
+                mins, secs = divmod(mute_rem, 60)
+                rem_txt = f"{mins}m {secs:02d}s" if mins > 0 else f"{secs}s"
+                self._muted_badge.setText(f"Muted · {rem_txt}")
+            else:
+                self._muted_badge.setText("Muted")
         self._muted_badge.apply_tone("warn", tk)
         self._banned_badge.setVisible(is_banned)
         self._banned_badge.apply_tone("err", tk)

@@ -137,6 +137,8 @@ def get_icon(name: str, *, color: str = "#f3f5f8") -> Any:
 
     if icon_obj is None:
         icon_obj = _fallback_svg_icon(name, color)
+    if len(_icon_cache) >= 512:
+        _icon_cache.clear()
     _icon_cache[cache_key] = icon_obj
     return icon_obj
 

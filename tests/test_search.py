@@ -11,7 +11,12 @@ from urllib.request import urlopen
 
 sys.path.insert(0, "src")
 
-from slider._search import fuzzy_score, matches_query, normalize_search_mode
+from slider._search import (
+    fuzzy_match_with_positions,
+    fuzzy_score,
+    matches_query,
+    normalize_search_mode,
+)
 from slider.backends.mock import MockBackend
 from slider.config import build_config
 from slider.log_buffer import LogBufferHandler
@@ -46,6 +51,16 @@ class SharedSearchTests(unittest.TestCase):
         # Multi-token fuzzy matching requires all tokens to match
         self.assertTrue(matches_query("sw 112", "Swift-Fox 192.168.0.112", fuzzy=True)[0])
         self.assertFalse(matches_query("sw 999", "Swift-Fox 192.168.0.112", fuzzy=True)[0])
+
+        # FZF extended operators & matched character positions
+        ok_pre, _sc, pos_pre = fuzzy_match_with_positions("^slider", "slider.server started")
+        self.assertTrue(ok_pre)
+        self.assertEqual(pos_pre, [0, 1, 2, 3, 4, 5])
+        self.assertFalse(fuzzy_match_with_positions("^server", "slider.server started")[0])
+        self.assertTrue(fuzzy_match_with_positions("started$", "slider.server started")[0])
+        self.assertTrue(fuzzy_match_with_positions("'ws !debug", "INFO ws connected")[0])
+        self.assertFalse(fuzzy_match_with_positions("'ws !debug", "DEBUG ws connected")[0])
+        self.assertTrue(fuzzy_match_with_positions("error | warn", "WARNING jitter spike")[0])
 
     def test_log_buffer_and_admin_http_fuzzy_search(self) -> None:
         buf = LogBufferHandler(maxlen=50, enable_spool=False)
@@ -102,6 +117,13 @@ class SharedSearchTests(unittest.TestCase):
                 data_fuz = json.loads(resp.read().decode("utf-8"))
             self.assertEqual(len(data_fuz["entries"]), 1)
             self.assertIn("Quaz-Swift-Fox", data_fuz["entries"][0]["message"])
+
+            # Verify searching/polling /api/admin/logs does NOT pollute DEBUG logs
+            all_dbg = srv.state.log_buffer.snapshot_page(min_level="DEBUG", limit=200)["entries"]
+            self.assertFalse(
+                any("/api/admin/logs" in str(e.get("message", "")) for e in all_dbg),
+                "Log search GET requests must not pollute DEBUG log buffer",
+            )
 
             # Verify TUI Clients & Logs fuzzy search + mode toggle
             source = DirectStateSource(srv, remote_url=f"http://127.0.0.1:{port}/{cfg.token}/")

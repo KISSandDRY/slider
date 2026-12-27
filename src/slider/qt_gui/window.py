@@ -30,7 +30,7 @@ from .animations import (
 from .bridge import CockpitBackend, DaemonBackend, InProcessBackend, as_dict, create_task_runner
 from .dialogs import AboutDialog, HelpDialog, TlsCertDialog
 from .i18n import is_rtl_language, set_gui_language, tr
-from .icons import build_qt_tray_icon, clear_icon_cache, get_icon, qt_text
+from .icons import build_qt_tray_icon, get_icon, qt_text
 from .page_clients import ClientsTrustPage
 from .page_config import ConfigStudioPage
 from .page_dev import DevWorkbenchPage
@@ -90,6 +90,16 @@ def _format_uptime(seconds: float) -> str:
     return f"Up {s}s"
 
 
+def _theme_icon_and_tip(theme_name: str) -> tuple[str, str]:
+    """Return distinct (icon_name, tooltip) for Dark Slate, Light, and High Contrast themes."""
+    key = (theme_name or "dark").strip().lower()
+    if key == "light":
+        return "sun", "Theme: Light — click to switch"
+    if key == "high_contrast":
+        return "contrast", "Theme: High Contrast — click to switch"
+    return "moon", "Theme: Dark Slate — click to switch"
+
+
 class SliderMainWindow(QtWidgets.QMainWindow):
     """Host-side PySide6 (Qt 6) Desktop Control Cockpit with tiling-WM responsiveness."""
 
@@ -119,6 +129,9 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         self._runner = create_task_runner()
         self._force_quit = False
         self._backend_offline = False
+        self._was_standby = False
+        self._local_standby_op = False
+        self._dirty_theme_pages: set[str] = set()
         self._last_snapshot: dict[str, Any] = {}
         self._last_urls: dict[str, Any] = {}
         self._manual_rail_collapse: bool | None = None
@@ -132,7 +145,9 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         self.setWindowIcon(build_qt_tray_icon(64))
         self.resize(1180, 760)
         self.setMinimumSize(580, 480)
-        self.setMenuBar(AnimatedMenuBar(self))
+        self._menu_bar = AnimatedMenuBar(self)
+        self._menu_bar.set_theme(self._tokens)
+        self.setMenuBar(self._menu_bar)
         self._apply_layout_direction()
 
         self._toast = ToastManager(self, self._motion, self._tokens)
@@ -393,10 +408,9 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         self.theme_btn.setObjectName("GhostBtn")
         self.theme_btn.setFixedSize(38, 38)
         self.theme_btn.setIconSize(QtCore.QSize(22, 22))
-        self.theme_btn.setToolTip("Cycle Theme (Dark / Light / High Contrast)")
-        self.theme_btn.setIcon(
-            get_icon("sun" if self._tokens.is_dark else "moon", color=self._tokens.text)
-        )
+        t_ic, t_tip = _theme_icon_and_tip(self._prefs.theme)
+        self.theme_btn.setToolTip(t_tip)
+        self.theme_btn.setIcon(get_icon(t_ic, color=self._tokens.text))
         self.theme_btn.clicked.connect(self._cycle_theme)
 
         self.settings_btn = QtWidgets.QPushButton("", bar)
@@ -814,10 +828,13 @@ class SliderMainWindow(QtWidgets.QMainWindow):
                 confirm_label="Stop Server",
             ):
                 return
+            self._local_standby_op = True
             self.stop_btn.setEnabled(False)
             self.busy_spinner.start()
 
             def _done_stop(_r: Any) -> None:
+                self._local_standby_op = False
+                self._was_standby = True
                 self.busy_spinner.stop()
                 self.stop_btn.setEnabled(True)
                 self._sync_standby_button()
@@ -825,16 +842,20 @@ class SliderMainWindow(QtWidgets.QMainWindow):
                 self.show_toast("Server stopped (Standby). Click Start Server to resume.", "info")
 
             def _err_stop(e: str) -> None:
+                self._local_standby_op = False
                 self.busy_spinner.stop()
                 self.stop_btn.setEnabled(True)
                 self.show_toast(f"Standby stop failed: {e}", "err")
 
             self._runner.submit(self._backend.stop_standby, on_done=_done_stop, on_error=_err_stop)
         else:
+            self._local_standby_op = True
             self.stop_btn.setEnabled(False)
             self.busy_spinner.start()
 
             def _done_start(_r: Any) -> None:
+                self._local_standby_op = False
+                self._was_standby = False
                 self.busy_spinner.stop()
                 self.stop_btn.setEnabled(True)
                 self._sync_standby_button()
@@ -842,6 +863,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
                 self.show_toast("Server started and listening on LAN.", "ok")
 
             def _err_start(e: str) -> None:
+                self._local_standby_op = False
                 self.busy_spinner.stop()
                 self.stop_btn.setEnabled(True)
                 self.show_toast(f"Start server failed: {e}", "err")
@@ -882,6 +904,11 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         self.tls_lock_btn.setVisible(is_tls and not bool(getattr(self._backend, "is_standby", False)))
 
         is_standby = bool(getattr(self._backend, "is_standby", False))
+        if is_standby and not self._was_standby and not self._local_standby_op:
+            self._was_standby = True
+            self.show_toast("Server stopped externally (Standby). Click Start Server to resume.", "warn")
+        elif not is_standby and self._was_standby:
+            self._was_standby = False
         mode = str(snap.get("mode") or "presentation")
         self.hdr_mode.setText(mode.title())
         if is_standby:
@@ -955,6 +982,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         idx = self._page_indices.get(key)
         if idx is None:
             return
+        self._flush_dirty_theme_for_page(key)
         self.nav_rail.select(key, emit=False)
         self.stack.setCurrentIndexAnimated(idx)
         if key == "config":
@@ -1228,6 +1256,35 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         self.page_config.sync_preferences_from_app()
         self.show_toast(f"UI font size reset to {DEFAULT_UI_FONT_SIZE}px.", "info")
 
+    def _page_theme_map(self) -> dict[str, Any]:
+        return {
+            "home": self.page_home,
+            "room": self.page_room,
+            "clients": self.page_clients,
+            "config": self.page_config,
+            "dev": self.page_dev,
+        }
+
+    def _flush_dirty_theme_for_page(self, key: str) -> None:
+        if key not in self._dirty_theme_pages:
+            return
+        self._dirty_theme_pages.discard(key)
+        page = self._page_theme_map().get(key)
+        if page is not None and hasattr(page, "set_theme"):
+            page.set_theme(self._tokens)
+        if key == "room":
+            self.page_reports.set_theme(self._tokens)
+        elif key == "dev":
+            self.page_logs.set_theme(self._tokens)
+
+    def _flush_remaining_dirty_themes(self) -> None:
+        if not self._dirty_theme_pages:
+            return
+        nxt = next(iter(self._dirty_theme_pages))
+        self._flush_dirty_theme_for_page(nxt)
+        if self._dirty_theme_pages:
+            QtCore.QTimer.singleShot(20, self._flush_remaining_dirty_themes)
+
     def _apply_theme_tokens(self, theme_name: str, *, animate: bool = False) -> None:
         self._applied_theme = theme_name
         self._applied_font_size = self._prefs.ui_font_size
@@ -1236,38 +1293,43 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             if (animate and not self._motion.reduce_motion and self.isVisible())
             else QtGui.QPixmap()
         )
-        clear_icon_cache()
-        self._tokens = apply_theme(self._app, theme_name, QtGui, font_size=self._prefs.ui_font_size)
-        self.nav_rail.set_theme(self._tokens)
-        for key, _lbl, ic in NAV_ITEMS:
-            self.nav_rail.update_item_icon(key, get_icon(ic, color=self._tokens.text))
-        self.sidebar_btn.setIcon(get_icon("sidebar", color=self._tokens.text))
-        self.palette_btn.setIcon(get_icon("command", color=self._tokens.muted))
-        self.theme_btn.setIcon(
-            get_icon("sun" if self._tokens.is_dark else "moon", color=self._tokens.text)
-        )
-        self.settings_btn.setIcon(get_icon("settings", color=self._tokens.text))
-        self.detach_btn.setIcon(get_icon("close", color=self._tokens.text))
-        self.tls_lock_btn.setIcon(get_icon("lock", color=self._tokens.ok))
-        self.busy_spinner.set_theme(self._tokens)
-        self._sync_standby_button()
-        # Re-theme ALL top-bar PillBadges cleanly (fixes dark badges stuck in Light Theme!)
-        self.hdr_ver.set_theme(self._tokens)
-        self.hdr_mode.set_theme(self._tokens)
-        self.hdr_status.set_theme(self._tokens)
-        self.hdr_access.set_theme(self._tokens)
+        # Keep icon cache warm (keyed by (name, color)) and batch repaints for instant theme switches
+        self.setUpdatesEnabled(False)
+        try:
+            self._tokens = apply_theme(self._app, theme_name, QtGui, font_size=self._prefs.ui_font_size)
+            self._menu_bar.set_theme(self._tokens)
+            self.nav_rail.set_theme(self._tokens)
+            for key, _lbl, ic in NAV_ITEMS:
+                self.nav_rail.update_item_icon(key, get_icon(ic, color=self._tokens.text))
+            self.sidebar_btn.setIcon(get_icon("sidebar", color=self._tokens.text))
+            self.palette_btn.setIcon(get_icon("command", color=self._tokens.muted))
+            t_ic, t_tip = _theme_icon_and_tip(theme_name)
+            self.theme_btn.setToolTip(t_tip)
+            self.theme_btn.setIcon(get_icon(t_ic, color=self._tokens.text))
+            self.settings_btn.setIcon(get_icon("settings", color=self._tokens.text))
+            self.detach_btn.setIcon(get_icon("close", color=self._tokens.text))
+            self.tls_lock_btn.setIcon(get_icon("lock", color=self._tokens.ok))
+            self.busy_spinner.set_theme(self._tokens)
+            self._sync_standby_button()
+            self.hdr_ver.set_theme(self._tokens)
+            self.hdr_mode.set_theme(self._tokens)
+            self.hdr_status.set_theme(self._tokens)
+            self.hdr_access.set_theme(self._tokens)
 
-        self._hover_filter.set_theme(self._tokens)
-        self._toast.set_theme(self._tokens)
-        self.page_home.set_theme(self._tokens)
-        self.page_room.set_theme(self._tokens)
-        self.page_clients.set_theme(self._tokens)
-        self.page_reports.set_theme(self._tokens)
-        self.page_logs.set_theme(self._tokens)
-        self.page_config.set_theme(self._tokens)
-        self.page_dev.set_theme(self._tokens)
+            self._hover_filter.set_theme(self._tokens)
+            self._toast.set_theme(self._tokens)
+
+            # Re-theme the active visible page synchronously; defer hidden pages to keep switches snappy
+            cur_idx = self.stack.currentIndex()
+            active_key = next((k for k, idx in self._page_indices.items() if idx == cur_idx), "home")
+            self._dirty_theme_pages = set(self._page_theme_map().keys())
+            self._flush_dirty_theme_for_page(active_key)
+        finally:
+            self.setUpdatesEnabled(True)
         if not old_pix.isNull():
             run_theme_crossfade(self, old_pix, self._motion)
+        if self._dirty_theme_pages:
+            QtCore.QTimer.singleShot(45, self._flush_remaining_dirty_themes)
 
     def _attach_running_daemon(self) -> None:
         daemon = DaemonBackend.try_detect(exclude_pid=os.getpid())

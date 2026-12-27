@@ -1463,6 +1463,19 @@
   overflow-wrap: anywhere;
 }
 
+.log-match {
+  background: rgba(250, 204, 21, 0.28);
+  color: #fef08a;
+  border-radius: 3px;
+  padding: 0 2px;
+  font-weight: 700;
+}
+
+[data-theme="light"] .log-match {
+  background: rgba(234, 179, 8, 0.34);
+  color: #713f12;
+}
+
 .admin-content {
   margin: 6px 0 0;
   background: var(--bg);

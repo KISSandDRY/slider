@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { FakeNode, installDomEnv } from "./_dom_mock.mjs";
 import {
@@ -262,7 +262,8 @@ test("index.html splits Admin Status/Config tabs, wraps Clients main column, and
   assert.ok(html.includes('class="clients-main-col"'), "Expected .clients-main-col wrapper for 2-col grid");
   assert.ok(html.includes('id="admin-client-sort"'), "Expected client sort selector");
   assert.ok(html.includes('id="annotate-zoom-label"'), "Expected floating zoom pill in Slide Paint");
-  assert.ok(!html.includes("🛡"), "Shield emoji should be replaced with rounded SVG sliders icon");
+  assert.ok(!html.includes("🛡"), "Shield emoji should be replaced with stylized rounded SVG shield");
+  assert.ok(!html.includes('id="annotate-drawer-pill"'), "Redundant paint header drawer pill must be removed");
   for (const id of [
     "settings-debug-hud-btn",
     "settings-combined-btn",
@@ -274,4 +275,137 @@ test("index.html splits Admin Status/Config tabs, wraps Clients main column, and
     const re = new RegExp(`id="${id}"[^>]*data-i18n=`);
     assert.ok(!re.test(html), `Dynamic toggle #${id} must not carry static data-i18n attribute`);
   }
+});
+
+test("FZF fuzzy search supports extended operators and admin_logs highlights matched spans", async () => {
+  const { fuzzyMatchWithPositions, matchesSearchQuery } = await import(
+    pathToFileURL(path.join(WEB_DIR, "search_utils.js")).href
+  );
+  const { renderFilteredLogs } = await import(
+    pathToFileURL(path.join(WEB_DIR, "admin_logs.js")).href
+  );
+
+  // Extended FZF operators: exact ('), prefix (^), suffix ($), negation (!), OR (|)
+  assert.equal(fuzzyMatchWithPositions("^slider", "slider.server started").matched, true);
+  assert.equal(fuzzyMatchWithPositions("^server", "slider.server started").matched, false);
+  assert.equal(fuzzyMatchWithPositions("started$", "slider.server started").matched, true);
+  assert.equal(fuzzyMatchWithPositions("'ws !debug", "INFO ws connected").matched, true);
+  assert.equal(fuzzyMatchWithPositions("'ws !debug", "DEBUG ws connected").matched, false);
+  assert.equal(fuzzyMatchWithPositions("error | warn", "WARNING high jitter").matched, true);
+
+  // Word-boundary optimal alignment ranks tighter boundary match higher than scattered letters
+  const boundary = fuzzyMatchWithPositions("ws", "WebSocket connected");
+  const scattered = fuzzyMatchWithPositions("ws", "w------x------s");
+  assert.equal(boundary.matched, true);
+  assert.equal(scattered.matched, true);
+  assert.ok(boundary.score > scattered.score);
+
+  const reg = matchesSearchQuery("fox", "Otter and Fox connected", { fuzzy: false });
+  assert.equal(reg.matched, true);
+  assert.deepEqual(reg.positions, [10, 11, 12]);
+
+  // renderFilteredLogs emits <mark class="log-match"> nodes for matches
+  const feedEl = new FakeNode("div");
+  const searchEl = new FakeNode("input");
+  searchEl.value = "ws";
+  installDomEnv({});
+  renderFilteredLogs({
+    feedEl,
+    searchEl,
+    fuzzy: true,
+    logs: [
+      { seq: 1, ts: "12:00:00", level: "INFO", logger: "ws_handler", message: "WebSocket connected" },
+      { seq: 2, ts: "12:00:01", level: "INFO", logger: "server", message: "HTTP ready" },
+    ],
+  });
+  const marks = feedEl.querySelectorAll(".log-match");
+  assert.ok(marks.length > 0, "Expected highlighted <mark class='log-match'> elements in log feed");
+});
+
+test("Slide Paint moderation bar shows blocked clients even with zero strokes and toggles Allow Drawing", async () => {
+  const { createAnnotateController } = await import(
+    pathToFileURL(path.join(WEB_DIR, "presenter_annotate.js")).href
+  );
+  installDomEnv();
+  const modal = document.registerElement("annotate-modal", new FakeNode("div", "annotate-modal"));
+  const canvas = document.registerElement("annotate-canvas", new FakeNode("canvas", "annotate-canvas"));
+  canvas.getContext = () => ({
+    clearRect() {},
+    save() {},
+    restore() {},
+    beginPath() {},
+    moveTo() {},
+    lineTo() {},
+    stroke() {},
+    arc() {},
+    fill() {},
+    arcTo() {},
+    closePath() {},
+    fillText() {},
+    measureText: (t) => ({ width: String(t).length * 8 }),
+  });
+  document.registerElement("annotate-mod-bar", new FakeNode("div", "annotate-mod-bar"));
+  const modDrawers = document.registerElement(
+    "annotate-mod-drawers",
+    new FakeNode("div", "annotate-mod-drawers")
+  );
+  document.registerElement("annotate-mod-actions", new FakeNode("div", "annotate-mod-actions"));
+  document.registerElement("annotate-mod-selected", new FakeNode("span", "annotate-mod-selected"));
+  const modBlockBtn = document.registerElement(
+    "annotate-mod-block-client",
+    new FakeNode("button", "annotate-mod-block-client")
+  );
+  document.registerElement(
+    "annotate-mod-clear-client",
+    new FakeNode("button", "annotate-mod-clear-client")
+  );
+  const moderateBtn = document.registerElement(
+    "annotate-moderate-btn",
+    new FakeNode("button", "annotate-moderate-btn")
+  );
+  void modal;
+  const posted = [];
+  globalThis.fetch = async (url, opts = {}) => {
+    if (opts.method === "POST") {
+      posted.push({ url, body: JSON.parse(opts.body) });
+      return { ok: true, json: async () => ({ ok: true }) };
+    }
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        slide_key: "0:1",
+        strokes: [],
+        paint_blocked_clients: [{ ip: "192.168.1.55", name: "Otter" }],
+      }),
+    };
+  };
+
+  const ctrl = createAnnotateController({
+    basePath: "/tok",
+    sendWs: () => false,
+    isWsOpen: () => false,
+    postJson: async () => ({ ok: true }),
+    openModal: () => {},
+    closeModal: () => {},
+    haptic: () => {},
+    isAdmin: () => true,
+  });
+  ctrl.applySnapshot({
+    slide_key: "0:1",
+    strokes: [],
+    paint_blocked_clients: [{ ip: "192.168.1.55", name: "Otter" }],
+  });
+  moderateBtn.dispatchEvent("click");
+  await new Promise((r) => setTimeout(r, 10));
+
+  const chips = modDrawers.querySelectorAll(".annotate-mod-chip");
+  assert.equal(chips.length, 1, "Expected blocked client chip even with 0 strokes");
+  assert.ok(chips[0].classList.contains("is-blocked"));
+  chips[0].dispatchEvent("click");
+  assert.equal(modBlockBtn.textContent, "Allow Drawing");
+  modBlockBtn.dispatchEvent("click");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].body.blocked, false);
 });

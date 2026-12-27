@@ -197,7 +197,11 @@ export function createPresenterController({
       return;
     }
     if (onMutedChange && state.client_muted !== undefined) {
-      onMutedChange(Boolean(state.client_muted), state.client_role || "");
+      onMutedChange(
+        Boolean(state.client_muted),
+        state.client_role || "",
+        Number(state.client_mute_remaining_s) || 0
+      );
     }
     if (onAdminChange && state.is_admin !== undefined) {
       onAdminChange(Boolean(state.is_admin));

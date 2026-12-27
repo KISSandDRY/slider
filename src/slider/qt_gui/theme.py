@@ -338,23 +338,23 @@ QMenuBar {{
     background: {tokens.nav_bg};
     color: {tokens.muted};
     border-bottom: {bw}px solid {tokens.border};
-    padding: 2px 8px;
+    padding: 3px 8px;
     spacing: 4px;
 }}
 QMenuBar::item {{
     background: transparent;
     color: {tokens.text};
-    padding: 4px 10px;
+    padding: 5px 11px;
     border-radius: 6px;
     font-size: {muted_fs}px;
     font-weight: 600;
 }}
 QMenuBar::item:selected {{
-    background: {tokens.surface_2};
+    background: transparent;
     color: {tokens.text};
 }}
 QMenuBar::item:pressed {{
-    background: {tokens.accent_soft};
+    background: transparent;
     color: {tokens.accent_text};
 }}
 QWidget {{
@@ -741,31 +741,43 @@ QSplitter::handle {{
 }}
 QScrollBar:vertical {{
     background: transparent;
-    width: 10px;
-    margin: 2px;
+    border: none;
+    width: 12px;
+    padding: 2px;
 }}
 QScrollBar::handle:vertical {{
     background: {tokens.surface_2};
-    border-radius: 5px;
-    min-height: 28px;
+    border-radius: 4px;
+    min-height: 32px;
 }}
 QScrollBar::handle:vertical:hover {{
     background: {tokens.muted};
+}}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical,
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
+    background: transparent;
+    border: none;
 }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
     width: 0px;
     height: 0px;
+    border: none;
+    background: transparent;
 }}
 QScrollBar:horizontal {{
     background: transparent;
-    height: 10px;
-    margin: 2px;
+    border: none;
+    height: 12px;
+    padding: 2px;
 }}
 QScrollBar::handle:horizontal {{
     background: {tokens.surface_2};
-    border-radius: 5px;
-    min-width: 28px;
+    border-radius: 4px;
+    min-width: 32px;
+}}
+QScrollBar::handle:horizontal:hover {{
+    background: {tokens.muted};
 }}
 QToolTip {{
     background: {tokens.surface_2};

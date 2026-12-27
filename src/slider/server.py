@@ -671,10 +671,13 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self._send_security_headers()
             self.end_headers()
 
-            is_muted = self.server.state.is_client_muted(client_ip, self.headers.get("Cookie", ""))
+            cookie_hdr = self.headers.get("Cookie", "")
+            is_muted = self.server.state.is_client_muted(client_ip, cookie_hdr)
             initial = self.server.state.get_presentation_snapshot(
                 client_ip=client_ip, include_notes=not is_muted
             )
+            initial["client_muted"] = is_muted
+            initial["client_mute_remaining_s"] = self.server.state.get_client_mute_remaining(client_ip)
             self.wfile.write(f"event: state\ndata: {json.dumps(initial)}\n\n".encode())
             self.wfile.flush()
 
@@ -682,12 +685,20 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 try:
                     msg = sub.get(timeout=8.0)
                 except queue.Empty:
+                    self.server.state.prune_expired_access_timers()
                     self.wfile.write(b": ping\n\n")
                     self.wfile.flush()
                     continue
                 if msg is None:
                     break
-                payload = json.dumps(msg.data)
+                data_out = msg.data
+                if msg.event == "state" and isinstance(data_out, dict):
+                    data_out = dict(data_out)
+                    data_out["client_muted"] = self.server.state.is_client_muted(client_ip, cookie_hdr)
+                    data_out["client_mute_remaining_s"] = self.server.state.get_client_mute_remaining(
+                        client_ip
+                    )
+                payload = json.dumps(data_out)
                 self.wfile.write(f"event: {msg.event}\ndata: {payload}\n\n".encode())
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, TimeoutError, ssl.SSLError, OSError):
@@ -695,6 +706,32 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         finally:
             self.server.state.unregister_sse(sub)
             sub.close()
+
+    def _handle_tls_ca_get(self, *, send_body: bool) -> None:
+        ca_path = self.server.state.tls_ca_cert_path
+        if ca_path is None or not ca_path.is_file():
+            self._send_json(
+                HTTPStatus.NOT_FOUND,
+                {"ok": False, "error": "Local CA certificate not available."},
+                send_body=send_body,
+            )
+            return
+        try:
+            ca_bytes = ca_path.read_bytes()
+        except OSError:
+            self._send_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                {"ok": False, "error": "Failed to read Local CA certificate."},
+                send_body=send_body,
+            )
+            return
+        self._send_bytes(
+            HTTPStatus.OK,
+            ca_bytes,
+            "application/x-x509-ca-cert",
+            send_body=send_body,
+            extra_headers={"Content-Disposition": 'attachment; filename="slider-local-ca.crt"'},
+        )
 
     def _handle_misc_api_get(self, subpath: list[str], query: str, *, send_body: bool) -> bool:
         if subpath == ["api", "ping"]:
@@ -751,30 +788,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self._handle_audio_stream_get(send_body=send_body)
             return True
         if subpath == ["api", "tls", "ca.crt"]:
-            ca_path = self.server.state.tls_ca_cert_path
-            if ca_path is None or not ca_path.is_file():
-                self._send_json(
-                    HTTPStatus.NOT_FOUND,
-                    {"ok": False, "error": "Local CA certificate not available."},
-                    send_body=send_body,
-                )
-                return True
-            try:
-                ca_bytes = ca_path.read_bytes()
-            except OSError:
-                self._send_json(
-                    HTTPStatus.INTERNAL_SERVER_ERROR,
-                    {"ok": False, "error": "Failed to read Local CA certificate."},
-                    send_body=send_body,
-                )
-                return True
-            self._send_bytes(
-                HTTPStatus.OK,
-                ca_bytes,
-                "application/x-x509-ca-cert",
-                send_body=send_body,
-                extra_headers={"Content-Disposition": 'attachment; filename="slider-local-ca.crt"'},
-            )
+            self._handle_tls_ca_get(send_body=send_body)
             return True
         if subpath == ["api", "handoff"]:
             snap = self.server.state.stage_handoff.snapshot()
@@ -785,6 +799,12 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             qs = parse_qs(query)
             req_key = qs.get("slide_key", [""])[0].strip() or None
             snap = self.server.state.get_annotations_snapshot(req_key)
+            if self.server.state.is_admin_request(
+                self.client_address[0],
+                self.headers.get("Cookie", ""),
+                self.headers.get("X-Slider-Ctl", ""),
+            ):
+                snap["paint_blocked_clients"] = self.server.state.get_paint_blocked_clients()
             snap["ok"] = True
             self._send_json(HTTPStatus.OK, snap, send_body=send_body)
             return True
@@ -859,6 +879,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         payload["client_role"] = self.server.state.get_client_role(client_ip, cookie_hdr)
         payload["client_capabilities"] = self.server.state.get_client_capabilities(client_ip, cookie_hdr)
         payload["client_muted"] = self.server.state.is_client_muted(client_ip, cookie_hdr)
+        payload["client_mute_remaining_s"] = self.server.state.get_client_mute_remaining(client_ip)
         payload["client_explicitly_muted"] = self.server.state.is_client_explicitly_muted(
             client_ip, cookie_hdr
         )
@@ -975,6 +996,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             snap["client_role"] = self.server.state.get_client_role(client_ip, cookie_hdr)
             snap["client_capabilities"] = caps
             snap["client_muted"] = is_muted
+            snap["client_mute_remaining_s"] = self.server.state.get_client_mute_remaining(client_ip)
             snap["can_paint"] = self.server.state.can_client_paint(client_ip, cookie_hdr)
             snap["is_admin"] = self.server.state.is_admin_request(client_ip, cookie_hdr)
             snap["admin_ip"] = self.server.state.get_admin_ip()
@@ -2098,6 +2120,8 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args: object) -> None:
         msg = sanitize_terminal_text(format % args)
+        if "/api/admin/logs" in msg and '"GET ' in msg:
+            return
         token = self.server.state.config.token
         if token:
             msg = mask_token_in_text(msg, token)

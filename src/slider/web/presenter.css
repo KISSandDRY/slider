@@ -272,22 +272,93 @@ body.is-combined-remote .preview-canvas {
 .annotate-mod-bar {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 8px 12px;
+  gap: 8px;
+  padding: 10px 14px;
+  margin: 8px 12px 0;
   background: var(--surface-2);
-  border-bottom: 1px solid var(--border);
+  border: 1px solid var(--border);
+  border-radius: 14px;
 }
 
 .annotate-mod-drawers,
 .annotate-mod-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   flex-wrap: wrap;
 }
 
-.annotate-mod-selected {
+.annotate-mod-actions {
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.annotate-mod-empty {
   font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.annotate-mod-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease, transform 120ms ease;
+}
+
+.annotate-mod-chip:hover {
+  background: var(--surface-hover, var(--accent-soft));
+  border-color: var(--accent-border);
+}
+
+.annotate-mod-chip.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+.annotate-mod-chip.is-blocked {
+  border-color: rgba(239, 68, 68, 0.55);
+  background: rgba(239, 68, 68, 0.12);
+}
+
+.annotate-mod-chip-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 700;
+}
+
+.annotate-mod-chip-blocked {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(239, 68, 68, 0.22);
+  color: #fca5a5;
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+[data-theme="light"] .annotate-mod-chip-blocked {
+  color: #b91c1c;
+}
+
+.annotate-mod-selected {
+  font-size: 0.8rem;
   font-weight: 700;
   color: var(--text);
   margin-right: 4px;

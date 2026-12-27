@@ -217,7 +217,23 @@ class CoreCliRbacTlsTests(unittest.TestCase):
         )
         self.assertEqual(mode_desktop, "gui")
 
-        # Launched from terminal pipeline (`slider | tee log.txt`): has_ctty=True -> stays CLI plain
+        # Launched from Thunar inside a TTY-started Wayland session (Hyprland/Sway from tty1):
+        # has_ctty=True, stdout piped to journald, but NOT in a foreground TTY pgrp -> opens GUI!
+        mode_tty_wm = detect_launch_mode(
+            args,
+            has_display=True,
+            has_pyside6=True,
+            is_tty=False,
+            platform="linux",
+            frozen=True,
+            stdin_stream=fake_pipe,
+            stdout_stream=fake_pipe,
+            has_ctty=True,
+            fg_tty=False,
+        )
+        self.assertEqual(mode_tty_wm, "gui")
+
+        # Launched from terminal pipeline (`slider | tee log.txt`): has_ctty=True & fg_tty=True -> stays CLI plain
         mode_pipe = detect_launch_mode(
             args,
             has_display=True,
@@ -228,6 +244,7 @@ class CoreCliRbacTlsTests(unittest.TestCase):
             stdin_stream=fake_pipe,
             stdout_stream=fake_pipe,
             has_ctty=True,
+            fg_tty=True,
         )
         self.assertEqual(mode_pipe, "plain")
 

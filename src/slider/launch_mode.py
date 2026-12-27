@@ -82,6 +82,34 @@ def _has_controlling_tty() -> bool:
         return False
 
 
+def _stdin_is_devnull(stream: Any) -> bool:
+    """Return True on POSIX when *stream* points to ``/dev/null`` (desktop file-manager launch)."""
+    if sys.platform == "win32" or stream is None:
+        return False
+    fileno = getattr(stream, "fileno", None)
+    if not callable(fileno):
+        return False
+    try:
+        st_in = os.fstat(fileno())
+        st_null = os.stat("/dev/null")
+        return bool(stat.S_ISCHR(st_in.st_mode) and st_in.st_rdev == st_null.st_rdev)
+    except (OSError, ValueError):
+        return False
+
+
+def _is_foreground_tty_pgrp() -> bool:
+    """Return True on POSIX when this process belongs to a terminal's foreground process group."""
+    if sys.platform == "win32":
+        return False
+    for fd in (0, 1, 2):
+        try:
+            if os.isatty(fd) and os.tcgetpgrp(fd) == os.getpgrp():
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def _launched_from_terminal_auto(
     *,
     platform: str,
@@ -91,6 +119,7 @@ def _launched_from_terminal_auto(
     stdin_stream: Any,
     stdout_stream: Any,
     has_ctty: bool | None = None,
+    fg_tty: bool | None = None,
 ) -> bool:
     """Return True when the process appears to have been launched from an interactive terminal or script."""
     if platform == "win32":
@@ -104,10 +133,17 @@ def _launched_from_terminal_auto(
         return True
     if frozen:
         # Standalone Linux/macOS binary launched from a file manager (Thunar, Dolphin, Nautilus)
-        # or .desktop entry has no controlling terminal, even when the desktop session redirects
-        # stdout to a pipe (journald) or ~/.xsession-errors regular file.
+        # or .desktop entry has non-TTY stdio. Note that Wayland/X11 sessions started from a Linux
+        # VT (e.g. Hyprland/Sway from tty1) still inherit /dev/tty AND pipe stdout to journald or
+        # ~/.xsession-errors, so we must NOT misclassify /dev/null stdin or background non-TTY
+        # desktop launches as terminal pipelines.
+        if _stdin_is_devnull(stdin_stream):
+            return False
         ctty = _has_controlling_tty() if has_ctty is None else bool(has_ctty)
         if not ctty:
+            return False
+        in_fg = _is_foreground_tty_pgrp() if fg_tty is None else bool(fg_tty)
+        if not in_fg:
             return False
         return _stream_is_pipe_or_file(stdout_stream)
     # Non-frozen Python invocation without TTY: treat redirected pipes/files/tests as CLI;
@@ -127,6 +163,7 @@ def detect_launch_mode(
     stdin_stream: Any = None,
     stdout_stream: Any = None,
     has_ctty: bool | None = None,
+    fg_tty: bool | None = None,
 ) -> str:
     """Decide interface mode: ``'gui'``, ``'tui'``, or ``'plain'``.
 
@@ -174,6 +211,7 @@ def detect_launch_mode(
         stdin_stream=in_stream,
         stdout_stream=out_stream,
         has_ctty=has_ctty,
+        fg_tty=fg_tty,
     )
     if not from_terminal and has_display and has_pyside6:
         return "gui"

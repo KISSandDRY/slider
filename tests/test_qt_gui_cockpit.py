@@ -1319,6 +1319,173 @@ class QtGuiOffscreenCockpitTests(unittest.TestCase):
             win._tray.hide()
             win.close()
 
+    def test_animated_menu_bar_gap_hover_no_cropping_and_submenu(self) -> None:
+        from PySide6 import QtWidgets
+
+        from slider.qt_gui.bridge import InProcessBackend
+        from slider.qt_gui.window import SliderMainWindow
+
+        backend = InProcessBackend(self.srv, remote_url=self.url)
+        win = SliderMainWindow(backend, app=self._app)  # type: ignore[arg-type]
+        try:
+            win._prefs.dev_mode = True
+            win._sync_dev_mode_visibility(True)
+            win.resize(980, 620)
+            win.show()
+            QtWidgets.QApplication.processEvents()
+
+            mb = win._menu_bar
+            diag_act = next(a for a in mb.actions() if a.text().replace("&&", "&") == "Diagnostics")
+            mb._animate_hover_to(diag_act)
+            self.assertIs(mb._hovered_action, diag_act)
+
+            # Open Diagnostics menu: verify exact 6px gap below top menu bar & zero cropping
+            mb.open_menu_for_action(diag_act, animate=False)
+            QtWidgets.QApplication.processEvents()
+            ov = mb._overlay
+            self.assertIsNotNone(ov)
+            assert ov is not None
+            self.assertTrue(ov.isVisible())
+            bar_bottom = mb.y() + mb.height()
+            card_top = ov.y() + ov._card.y()
+            self.assertEqual(card_top - bar_bottom, mb.MENU_GAP_PX)
+            self.assertEqual(len(ov._list._rows), 3)
+            self.assertGreaterEqual(ov._card.height(), ov._list.height())
+            self.assertGreaterEqual(ov._card.width(), ov._list.content_width)
+
+            # Hovering an item inside the menu updates hover highlight cleanly
+            ov._list.set_hovered(1, animate=False, notify_submenu=False)
+            self.assertEqual(ov._list._hovered_idx, 1)
+            self.assertGreater(ov._list._hover_alpha, 0.9)
+
+            # Switch to View menu, open Appearance Theme submenu, then rapidly switch to UI Font Size
+            view_act = next(a for a in mb.actions() if a.text().replace("&&", "&") == "View")
+            mb.open_menu_for_action(view_act, animate=False)
+            QtWidgets.QApplication.processEvents()
+            view_ov = mb._overlay
+            assert view_ov is not None
+            sub_indices = [i for i, (a, _, _) in enumerate(view_ov._list._rows) if a.menu() is not None]
+            self.assertGreaterEqual(len(sub_indices), 2)
+            view_ov._list.set_hovered(sub_indices[0], animate=False, notify_submenu=True)
+            view_ov._apply_pending_submenu()
+            QtWidgets.QApplication.processEvents()
+            sub1 = view_ov._submenu_overlay
+            self.assertIsNotNone(sub1)
+            assert sub1 is not None
+            self.assertTrue(sub1.isVisible())
+            self.assertGreaterEqual(sub1._card.height(), sub1._list.height())
+
+            # Rapid switch to second submenu (previously orphaned sub2 when sub1 finished closing!)
+            view_ov._list.set_hovered(sub_indices[1], animate=False, notify_submenu=True)
+            view_ov._apply_pending_submenu()
+            QtWidgets.QApplication.processEvents()
+            sub2 = view_ov._submenu_overlay
+            self.assertIsNotNone(sub2)
+            assert sub2 is not None
+            self.assertTrue(sub2.isVisible())
+
+            # Closing menu must close BOTH parent overlay AND every submenu cleanly
+            mb.close_open_menu(animate=False)
+            QtWidgets.QApplication.processEvents()
+            self.assertIsNone(mb._overlay)
+            self.assertIsNone(mb._open_action)
+            self.assertFalse(sub1.isVisible())
+            self.assertFalse(sub2.isVisible())
+
+            # Dialogs must NEVER be left dimmed by a stuck QGraphicsOpacityEffect
+            from slider.qt_gui.dialogs import AboutDialog, ConfirmDialog
+
+            dlg = ConfirmDialog(win, "Stop?", "Body", tokens=win._tokens, motion=win._motion)
+            dlg.show()
+            QtWidgets.QApplication.processEvents()
+            lay = dlg.layout()
+            assert lay is not None and lay.count() == 1
+            inner_w = lay.itemAt(0).widget()
+            assert inner_w is not None
+            self.assertIsNone(inner_w.graphicsEffect())
+            dlg.close()
+
+            about = AboutDialog(win._tokens, win._motion, parent=win)
+            about.show()
+            QtWidgets.QApplication.processEvents()
+            alay = about.layout()
+            assert alay is not None and alay.count() == 1
+            ainner = alay.itemAt(0).widget()
+            assert ainner is not None
+            self.assertIsNone(ainner.graphicsEffect())
+            about.close()
+
+            # SpinBox internal QLineEdit must be excluded from SmoothHoverFilter
+            from PySide6 import QtCore
+
+            spin = win.page_config.port_spin
+            inner_edit = spin.lineEdit()
+            assert inner_edit is not None
+            win._hover_filter.eventFilter(inner_edit, QtCore.QEvent(QtCore.QEvent.Type.Enter))
+            self.assertNotIn(id(inner_edit), win._hover_filter._overlays)
+
+            # 3 distinct theme icons & tooltips for Dark Slate, Light, High Contrast
+            from slider.qt_gui.window import _theme_icon_and_tip
+
+            self.assertEqual(_theme_icon_and_tip("dark")[0], "moon")
+            self.assertEqual(_theme_icon_and_tip("light")[0], "sun")
+            self.assertEqual(_theme_icon_and_tip("high_contrast")[0], "contrast")
+
+            # Dynamic conditional Settings rows show/hide cleanly based on parent toggles
+            win.navigate_to("config")
+            QtWidgets.QApplication.processEvents()
+            cfg_page = win.page_config
+            cfg_page.rehearsal_chk.setChecked(False)
+            cfg_page._sync_dynamic_rows(animate=False)
+            self.assertTrue(cfg_page._target_min_row.isHidden())
+            cfg_page.rehearsal_chk.setChecked(True)
+            cfg_page._sync_dynamic_rows(animate=False)
+            self.assertFalse(cfg_page._target_min_row.isHidden())
+
+            cfg_page.admin_mode_seg.set_current("first", emit=False)
+            cfg_page._sync_dynamic_rows(animate=False)
+            self.assertTrue(cfg_page._admin_pass_row.isHidden())
+            self.assertFalse(cfg_page._transfer_pass_row.isHidden())
+            cfg_page.admin_mode_seg.set_current("password", emit=False)
+            cfg_page._sync_dynamic_rows(animate=False)
+            self.assertFalse(cfg_page._admin_pass_row.isHidden())
+            self.assertTrue(cfg_page._transfer_pass_row.isHidden())
+
+            cfg_page.enable_mdns_chk.setChecked(False)
+            cfg_page._sync_dynamic_rows(animate=False)
+            self.assertTrue(cfg_page._mdns_name_row.isHidden())
+            cfg_page.enable_mdns_chk.setChecked(True)
+            cfg_page._sync_dynamic_rows(animate=False)
+            self.assertFalse(cfg_page._mdns_name_row.isHidden())
+
+            # Timed mute countdown rendered on Qt ClientCardWidget
+            win.page_clients.refresh(
+                {
+                    "clients": [
+                        {
+                            "ip": "192.168.1.99",
+                            "display_name": "Otter",
+                            "role": "presenter",
+                            "online": True,
+                            "muted": True,
+                            "mute_remaining_s": 90,
+                        }
+                    ]
+                }
+            )
+            self.assertEqual(len(win.page_clients.client_cards), 1)
+            self.assertIn("1m 30s", win.page_clients.client_cards[0]._muted_badge.text())
+
+            # Inertial SmoothScrollFilter walks ancestor chain from child widget to QScrollArea
+            found_area = win._scroll_filter._find_scroll_area(cfg_page.title_edit)
+            self.assertIs(found_area, cfg_page.scroll_area)
+        finally:
+            win._force_quit = True
+            win._poll_timer.stop()
+            win._unsubscribe_event_bus()
+            win._tray.hide()
+            win.close()
+
 
 if __name__ == "__main__":
     unittest.main()

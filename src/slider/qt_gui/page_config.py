@@ -86,6 +86,70 @@ OUTLINE_SECTIONS: tuple[tuple[str, str], ...] = (
 )
 
 
+class _AnimatedSettingRow(QtWidgets.QWidget):
+    """Collapsible setting row with smooth OutCubic height animation for conditional options."""
+
+    def __init__(
+        self,
+        motion: MotionConfig,
+        *,
+        label: str = "",
+        field: QtWidgets.QWidget | None = None,
+        label_width: int = 165,
+        parent: QtWidgets.QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._motion = motion
+        self._shown = True
+        self._lay = QtWidgets.QHBoxLayout(self)
+        self._lay.setContentsMargins(0, 2, 0, 2)
+        self._lay.setSpacing(10)
+        if label:
+            lbl = QtWidgets.QLabel(label, self)
+            lbl.setFixedWidth(label_width)
+            lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
+            self._lay.addWidget(lbl)
+        if field is not None:
+            self._lay.addWidget(field, 1)
+        self._lay.addStretch(1)
+
+        self._anim = QtCore.QPropertyAnimation(self, b"maximumHeight", self)
+        self._anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+        self._anim.finished.connect(self._on_finished)
+
+    def _on_finished(self) -> None:
+        if self._shown:
+            self.setMaximumHeight(16777215)
+        else:
+            self.setVisible(False)
+
+    def set_revealed(self, show: bool, *, animate: bool = True) -> None:
+        want = bool(show)
+        if want == self._shown and (not want or self.isVisible()):
+            return
+        self._shown = want
+        dur = self._motion.duration(175) if animate else 0
+        self._anim.stop()
+        if dur <= 0:
+            self.setMaximumHeight(16777215 if want else 0)
+            self.setVisible(want)
+            return
+        if want:
+            self.setMaximumHeight(0)
+            self.setVisible(True)
+            target_h = max(34, self.sizeHint().height())
+            self._anim.setDuration(dur)
+            self._anim.setStartValue(0)
+            self._anim.setEndValue(target_h)
+            self._anim.start()
+        else:
+            cur_h = max(1, self.height())
+            self._anim.setDuration(dur)
+            self._anim.setStartValue(cur_h)
+            self._anim.setEndValue(0)
+            self._anim.start()
+
+
 class ConfigStudioPage(QtWidgets.QWidget):
     """Unified Settings page: outline scroll-spy navigation, sliding controls & automatic live save."""
 
@@ -269,11 +333,13 @@ class ConfigStudioPage(QtWidgets.QWidget):
         toggles.addWidget(self.dev_mode_chk, 1, 0)
         toggles.addWidget(self.close_tray_chk, 1, 1)
         toggles.addWidget(self.check_upd_chk, 2, 0)
-        toggles.addWidget(self.prerelease_chk, 2, 1)
         t_wrap = QtWidgets.QHBoxLayout()
         t_wrap.addLayout(toggles)
         t_wrap.addStretch(1)
         card.body_layout.addLayout(t_wrap)
+
+        self._prerelease_row = _AnimatedSettingRow(self._motion, field=self.prerelease_chk, parent=card)
+        card.body_layout.addWidget(self._prerelease_row)
         return card
 
     def _build_search_section(self) -> QtWidgets.QWidget:
@@ -311,7 +377,6 @@ class ConfigStudioPage(QtWidgets.QWidget):
 
         form.addRow("Remote Mode:", self.mode_seg)
         form.addRow("Session Title:", self.title_edit)
-        form.addRow("Rehearsal Target:", self.target_min_spin)
         card.body_layout.addLayout(form)
 
         chk_row = QtWidgets.QHBoxLayout()
@@ -322,6 +387,14 @@ class ConfigStudioPage(QtWidgets.QWidget):
         chk_row.addWidget(self.rehearsal_chk)
         chk_row.addStretch(1)
         card.body_layout.addLayout(chk_row)
+
+        self._target_min_row = _AnimatedSettingRow(
+            self._motion,
+            label="Rehearsal Target:",
+            field=self.target_min_spin,
+            parent=card,
+        )
+        card.body_layout.addWidget(self._target_min_row)
         return card
 
     def _build_deck_section(self) -> QtWidgets.QWidget:
@@ -429,12 +502,31 @@ class ConfigStudioPage(QtWidgets.QWidget):
         cap_field(self.token_edit, 320)
 
         form.addRow("Admin Auth:", self.admin_mode_seg)
-        form.addRow("Admin Password:", self.admin_pass_edit)
         form.addRow("Join PIN:", self.join_pin_edit)
-        form.addRow("Transfer Password:", self.transfer_pass_edit)
-        form.addRow("Transfer Timeout:", self.transfer_timeout_spin)
         form.addRow("Session Token:", self.token_edit)
         card.body_layout.addLayout(form)
+
+        self._admin_pass_row = _AnimatedSettingRow(
+            self._motion,
+            label="Admin Password:",
+            field=self.admin_pass_edit,
+            parent=card,
+        )
+        self._transfer_pass_row = _AnimatedSettingRow(
+            self._motion,
+            label="Transfer Password:",
+            field=self.transfer_pass_edit,
+            parent=card,
+        )
+        self._transfer_timeout_row = _AnimatedSettingRow(
+            self._motion,
+            label="Transfer Timeout:",
+            field=self.transfer_timeout_spin,
+            parent=card,
+        )
+        card.body_layout.addWidget(self._admin_pass_row)
+        card.body_layout.addWidget(self._transfer_pass_row)
+        card.body_layout.addWidget(self._transfer_timeout_row)
         return card
 
     def _build_access_section(self) -> QtWidgets.QWidget:
@@ -457,8 +549,6 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self.trusted_proxies_edit.setPlaceholderText("Comma-separated IPs/CIDRs (empty = direct LAN)")
         cap_field(self.trusted_proxies_edit, 400)
 
-        form.addRow("New Joiners Policy:", self.join_policy_combo)
-        form.addRow("Trust Store Path:", self.trust_store_edit)
         form.addRow("Trusted Proxies:", self.trusted_proxies_edit)
         card.body_layout.addLayout(form)
 
@@ -476,6 +566,21 @@ class ConfigStudioPage(QtWidgets.QWidget):
         chk_row.addWidget(self.use_trust_store_chk)
         chk_row.addStretch(1)
         card.body_layout.addLayout(chk_row)
+
+        self._join_policy_row = _AnimatedSettingRow(
+            self._motion,
+            label="New Joiners Policy:",
+            field=self.join_policy_combo,
+            parent=card,
+        )
+        self._trust_store_row = _AnimatedSettingRow(
+            self._motion,
+            label="Trust Store Path:",
+            field=self.trust_store_edit,
+            parent=card,
+        )
+        card.body_layout.addWidget(self._join_policy_row)
+        card.body_layout.addWidget(self._trust_store_row)
         return card
 
     def _build_network_section(self) -> QtWidgets.QWidget:
@@ -496,8 +601,6 @@ class ConfigStudioPage(QtWidgets.QWidget):
         cap_field(self.mdns_name_edit, 220)
 
         form.addRow("Bind Host:", self.host_edit)
-        form.addRow("Listen Port:", self.port_spin)
-        form.addRow("mDNS Hostname:", self.mdns_name_edit)
         card.body_layout.addLayout(form)
 
         toggles = QtWidgets.QGridLayout()
@@ -520,6 +623,21 @@ class ConfigStudioPage(QtWidgets.QWidget):
         t_wrap.addLayout(toggles)
         t_wrap.addStretch(1)
         card.body_layout.addLayout(t_wrap)
+
+        self._port_row = _AnimatedSettingRow(
+            self._motion,
+            label="Listen Port:",
+            field=self.port_spin,
+            parent=card,
+        )
+        self._mdns_name_row = _AnimatedSettingRow(
+            self._motion,
+            label="mDNS Hostname:",
+            field=self.mdns_name_edit,
+            parent=card,
+        )
+        card.body_layout.addWidget(self._port_row)
+        card.body_layout.addWidget(self._mdns_name_row)
         return card
 
     def _build_encryption_section(self) -> QtWidgets.QWidget:
@@ -530,17 +648,26 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self.tls_chk = AnimatedCheckBox("Enable HTTPS / WSS encryption (TLS)", card, motion=self._motion)
         card.body_layout.addWidget(self.tls_chk)
 
-        form = QtWidgets.QFormLayout()
-        form.setSpacing(10)
         self.tls_cert_edit = QtWidgets.QLineEdit(card)
         self.tls_cert_edit.setPlaceholderText("Optional custom PEM certificate chain")
         cap_field(self.tls_cert_edit, 440)
         self.tls_key_edit = QtWidgets.QLineEdit(card)
         self.tls_key_edit.setPlaceholderText("Optional matching PEM private key")
         cap_field(self.tls_key_edit, 440)
-        form.addRow("Certificate PEM:", self.tls_cert_edit)
-        form.addRow("Private Key PEM:", self.tls_key_edit)
-        card.body_layout.addLayout(form)
+        self._tls_cert_row = _AnimatedSettingRow(
+            self._motion,
+            label="Certificate PEM:",
+            field=self.tls_cert_edit,
+            parent=card,
+        )
+        self._tls_key_row = _AnimatedSettingRow(
+            self._motion,
+            label="Private Key PEM:",
+            field=self.tls_key_edit,
+            parent=card,
+        )
+        card.body_layout.addWidget(self._tls_cert_row)
+        card.body_layout.addWidget(self._tls_key_row)
         return card
 
     def _build_privacy_section(self) -> QtWidgets.QWidget:
@@ -735,6 +862,16 @@ class ConfigStudioPage(QtWidgets.QWidget):
         ):
             p_chk.toggled.connect(lambda _v: self._apply_desktop_prefs())
 
+        # Conditional visibility with smooth expand/collapse animations
+        self.rehearsal_chk.toggled.connect(lambda _v: self._sync_dynamic_rows(animate=True))
+        self.admin_mode_seg.selectionChanged.connect(lambda _k: self._sync_dynamic_rows(animate=True))
+        self.lock_ip_chk.toggled.connect(lambda _v: self._sync_dynamic_rows(animate=True))
+        self.use_trust_store_chk.toggled.connect(lambda _v: self._sync_dynamic_rows(animate=True))
+        self.random_port_chk.toggled.connect(lambda _v: self._sync_dynamic_rows(animate=True))
+        self.enable_mdns_chk.toggled.connect(lambda _v: self._sync_dynamic_rows(animate=True))
+        self.tls_chk.toggled.connect(lambda _v: self._sync_dynamic_rows(animate=True))
+        self.check_upd_chk.toggled.connect(lambda _v: self._sync_dynamic_rows(animate=True))
+
         # Live server controls apply immediately (segmented / combos / checkboxes) or debounced (text / spin)
         for seg in (
             self.mode_seg,
@@ -802,6 +939,22 @@ class ConfigStudioPage(QtWidgets.QWidget):
             return
         self._apply_live(silent_ok=True)
 
+    def _sync_dynamic_rows(self, *, animate: bool = True) -> None:
+        anim = animate and not self._loading
+        self._prerelease_row.set_revealed(self.check_upd_chk.isChecked(), animate=anim)
+        self._target_min_row.set_revealed(self.rehearsal_chk.isChecked(), animate=anim)
+        is_pw = (self.admin_mode_seg.current_key() or "first") == "password"
+        self._admin_pass_row.set_revealed(is_pw, animate=anim)
+        self._transfer_pass_row.set_revealed(not is_pw, animate=anim)
+        self._transfer_timeout_row.set_revealed(not is_pw, animate=anim)
+        self._join_policy_row.set_revealed(not self.lock_ip_chk.isChecked(), animate=anim)
+        self._trust_store_row.set_revealed(self.use_trust_store_chk.isChecked(), animate=anim)
+        self._port_row.set_revealed(not self.random_port_chk.isChecked(), animate=anim)
+        self._mdns_name_row.set_revealed(self.enable_mdns_chk.isChecked(), animate=anim)
+        tls_on = self.tls_chk.isChecked()
+        self._tls_cert_row.set_revealed(tls_on, animate=anim)
+        self._tls_key_row.set_revealed(tls_on, animate=anim)
+
     def sync_preferences_from_app(self) -> None:
         if self._get_prefs is None:
             return
@@ -828,6 +981,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
             self.prerelease_chk.setChecked(prefs.include_prerelease)
         finally:
             self._loading = prev
+        self._sync_dynamic_rows(animate=False)
 
     def _apply_desktop_prefs(self) -> None:
         if self._loading or self._on_apply_prefs is None:
@@ -912,6 +1066,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
             self.sync_preferences_from_app()
         finally:
             self._loading = prev
+        self._sync_dynamic_rows(animate=False)
 
     def collect_options(self) -> dict[str, Any]:
         proxies = [p.strip() for p in self.trusted_proxies_edit.text().split(",") if p.strip()]

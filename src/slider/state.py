@@ -1115,6 +1115,19 @@ class ServerState:
             "effective_scale": eff_scale,
         }
 
+    def get_client_mute_remaining(self, client_ip: str) -> int:
+        """Return remaining temporary mute seconds for *client_ip* (0 if not timed-muted)."""
+        return self.access.get_mute_remaining_seconds(client_ip)
+
+    def prune_expired_access_timers(self) -> bool:
+        """Expire any elapsed temporary mutes/bans and broadcast SSE updates if changed."""
+        return self.access.prune_expired()
+
+    def get_paint_blocked_clients(self) -> list[dict[str, str]]:
+        """Return currently drawing-blocked clients with their display names."""
+        blocked = sorted(self.access.snapshot_paint_blocked())
+        return [{"ip": ip, "name": self.get_client_display_name(ip)} for ip in blocked]
+
     def set_client_paint_blocked(
         self, target_ip: str, blocked: bool, *, caller_is_host: bool = False
     ) -> bool:
@@ -1124,6 +1137,7 @@ class ServerState:
             target_ip=target_ip,
             detail="Drawing blocked by admin" if res else "Drawing restored by admin",
         )
+        self.notify_state_changed(invalidate_preview=False)
         return res
 
     def delete_annotation_stroke(self, stroke_id: str, *, slide_key: str | None = None) -> bool:

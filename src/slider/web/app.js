@@ -187,19 +187,71 @@ function syncHostStudioState(state) {
 }
 
 let lastKnownClientIp = "";
+let muteCountdownTimer = null;
+let muteCountdownUntilMs = 0;
+let lastMutedRole = "";
 
-function setMutedState(muted, role = "") {
-  clientMuted = Boolean(muted);
-  const isViewer = role === "viewer";
-  const isModerator = role === "moderator";
-  if (mutedBannerEl) {
-    mutedBannerEl.hidden = !(clientMuted || isViewer || isModerator);
-    mutedBannerEl.textContent = isViewer
-      ? "Viewer mode — live preview, drawings & Q&A"
-      : isModerator
-        ? "Moderator mode — Q&A & paint triage active"
-        : "View-only mode — input muted by admin";
+function formatMuteCountdown(seconds) {
+  const s = Math.max(0, Math.ceil(Number(seconds) || 0));
+  if (s <= 0) return "";
+  const mins = Math.floor(s / 60);
+  const rem = s % 60;
+  return mins > 0 ? `${mins}m ${String(rem).padStart(2, "0")}s` : `${rem}s`;
+}
+
+function renderMutedBanner() {
+  if (!mutedBannerEl) return;
+  const isViewer = lastMutedRole === "viewer";
+  const isModerator = lastMutedRole === "moderator";
+  mutedBannerEl.hidden = !(clientMuted || isViewer || isModerator);
+  if (isViewer) {
+    mutedBannerEl.textContent = "Viewer mode — live preview, drawings & Q&A";
+    return;
   }
+  if (isModerator) {
+    mutedBannerEl.textContent = "Moderator mode — Q&A & paint triage active";
+    return;
+  }
+  const remS = muteCountdownUntilMs > Date.now() ? (muteCountdownUntilMs - Date.now()) / 1000 : 0;
+  const remTxt = formatMuteCountdown(remS);
+  mutedBannerEl.textContent = remTxt
+    ? `View-only mode — input muted by admin (${remTxt} remaining)`
+    : "View-only mode — input muted by admin";
+}
+
+function setMutedState(muted, role = "", muteRemainingS = 0) {
+  clientMuted = Boolean(muted);
+  if (role !== undefined && role !== null && role !== "") {
+    lastMutedRole = role;
+  } else if (!clientMuted) {
+    lastMutedRole = "";
+  }
+  const isViewer = lastMutedRole === "viewer";
+  const isModerator = lastMutedRole === "moderator";
+  if (muteCountdownTimer !== null) {
+    clearInterval(muteCountdownTimer);
+    muteCountdownTimer = null;
+  }
+  const rem = Number(muteRemainingS) || 0;
+  if (clientMuted && rem > 0 && !isViewer && !isModerator) {
+    muteCountdownUntilMs = Date.now() + rem * 1000;
+    muteCountdownTimer = setInterval(() => {
+      if (!clientMuted || Date.now() >= muteCountdownUntilMs) {
+        clearInterval(muteCountdownTimer);
+        muteCountdownTimer = null;
+        muteCountdownUntilMs = 0;
+        renderMutedBanner();
+        if (typeof fetchConfig === "function") {
+          fetchConfig().catch(() => {});
+        }
+        return;
+      }
+      renderMutedBanner();
+    }, 1000);
+  } else if (!clientMuted) {
+    muteCountdownUntilMs = 0;
+  }
+  renderMutedBanner();
   document.body.classList.toggle("is-client-muted", clientMuted);
   document.body.classList.toggle("is-viewer-role", isViewer);
   document.body.classList.toggle("is-moderator-role", isModerator);
@@ -1729,7 +1781,11 @@ function renderControls(config) {
   const clientRole = config.client_role || "";
   const isViewer = clientRole === "viewer";
   const isHost = Boolean(config.is_host_client);
-  setMutedState(Boolean(config.client_muted), clientRole);
+  setMutedState(
+    Boolean(config.client_muted),
+    clientRole,
+    Number(config.client_mute_remaining_s) || 0
+  );
 
   // Prevent OBS-like mirror recursion on host loopback even in remote test mode.
   const effectiveConfig = isHost ? { ...config, preview_enabled: false } : config;

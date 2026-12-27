@@ -17,6 +17,7 @@ test("search_utils.js normalizes search mode and matches regular vs fuzzy querie
   assert.deepEqual(matchesSearchQuery("swfx", "Swift-Fox", { fuzzy: false }), {
     matched: false,
     score: 0,
+    positions: [],
   });
   assert.equal(matchesSearchQuery("swift", "Swift-Fox", { fuzzy: false }).matched, true);
 

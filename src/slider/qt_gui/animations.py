@@ -613,28 +613,32 @@ class ToastManager(QtCore.QObject):
 
 
 def animate_dialog_entrance(dialog: QtWidgets.QDialog, motion: MotionConfig) -> None:
-    """Wayland-safe entrance fade animating inner child widgets instead of top-level windowOpacity."""
-    dur = motion.duration(150)
+    """Wayland-safe one-shot subtle vertical entrance slide (never uses stuck QGraphicsOpacityEffect)."""
+    if bool(dialog.property("_slider_dlg_entered")):
+        return
+    dialog.setProperty("_slider_dlg_entered", True)
+    dur = motion.duration(130)
     if dur <= 0:
         return
-    # Never call QDialog.setWindowOpacity() because Wayland QPA rejects it with log noise.
-    target: QtWidgets.QWidget | None = None
     lay = dialog.layout()
+    target: QtWidgets.QWidget | None = None
     if lay is not None and lay.count() == 1:
         item = lay.itemAt(0)
         if item is not None and item.widget() is not None:
             target = item.widget()
     if target is None:
         return
-    effect = QtWidgets.QGraphicsOpacityEffect(target)
-    effect.setOpacity(0.15)
-    target.setGraphicsEffect(effect)
-    anim = QtCore.QPropertyAnimation(effect, b"opacity", target)
+    # Ensure no lingering QGraphicsOpacityEffect can ever dim a modal dialog on Qt 6 Wayland
+    if target.graphicsEffect() is not None:
+        _clear_effect(target)
+    end_pos = target.pos()
+    start_pos = QtCore.QPoint(end_pos.x(), end_pos.y() - 6)
+    target.move(start_pos)
+    anim = QtCore.QPropertyAnimation(target, b"pos", target)
     anim.setDuration(dur)
-    anim.setStartValue(0.15)
-    anim.setEndValue(1.0)
+    anim.setStartValue(start_pos)
+    anim.setEndValue(end_pos)
     anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
-    anim.finished.connect(lambda: _clear_effect(target))
     anim.start()
     _attach_anim(dialog, "_slider_dlg_anim", anim)
 
@@ -891,6 +895,11 @@ class SmoothHoverFilter(QtCore.QObject):
                 QtWidgets.QDoubleSpinBox,
             ),
         ):
+            # Never paint an inner hover border on internal QLineEdit children of SpinBox/ComboBox
+            if isinstance(watched, QtWidgets.QLineEdit) and isinstance(
+                watched.parent(), (QtWidgets.QAbstractSpinBox, QtWidgets.QComboBox)
+            ):
+                return False
             et = event.type()
             if et == QtCore.QEvent.Type.Enter:
                 self._start_hover(watched, entering=True)
@@ -913,8 +922,15 @@ class SmoothHoverFilter(QtCore.QObject):
         return False
 
 
+@dataclass(slots=True)
+class _InertialBarState:
+    vbar: QtWidgets.QScrollBar
+    velocity: float = 0.0
+    remainder: float = 0.0
+
+
 class SmoothScrollFilter(QtCore.QObject):
-    """Smooth OutCubic wheel scrolling for QScrollArea viewports (native trackpad passthrough)."""
+    """60fps inertial wheel scrolling for QScrollArea trees with native touchpad passthrough."""
 
     def __init__(
         self,
@@ -926,11 +942,73 @@ class SmoothScrollFilter(QtCore.QObject):
         super().__init__(parent)
         self._motion = motion
         self._enabled = bool(enabled)
-        self._anims: dict[int, QtCore.QPropertyAnimation] = {}
-        self._targets: dict[int, int] = {}
+        self._states: dict[int, _InertialBarState] = {}
+        self._timer = QtCore.QTimer(self)
+        self._timer.setInterval(16)
+        self._timer.timeout.connect(self._tick)
 
     def set_enabled(self, enabled: bool) -> None:
         self._enabled = bool(enabled)
+        if not self._enabled:
+            self._states.clear()
+            self._timer.stop()
+
+    @staticmethod
+    def _is_touchpad_wheel(wheel: QtGui.QWheelEvent) -> bool:
+        if not wheel.pixelDelta().isNull():
+            return True
+        if wheel.phase() != QtCore.Qt.ScrollPhase.NoScrollPhase:
+            return True
+        if wheel.source() != QtCore.Qt.MouseEventSource.MouseEventNotSynthesized:
+            return True
+        # Sub-notch high-res angle deltas (< 60) usually come from precision touchpads
+        ay = abs(int(wheel.angleDelta().y()))
+        return 0 < ay < 60
+
+    @staticmethod
+    def _find_scroll_area(watched: QtCore.QObject) -> QtWidgets.QAbstractScrollArea | None:
+        w = watched if isinstance(watched, QtWidgets.QWidget) else None
+        while w is not None:
+            # Let wheel-interactive form widgets consume wheel when focused
+            if (
+                isinstance(w, (QtWidgets.QComboBox, QtWidgets.QAbstractSpinBox, QtWidgets.QSlider))
+                and w.hasFocus()
+            ):
+                return None
+            if isinstance(w, QtWidgets.QAbstractScrollArea):
+                vbar = w.verticalScrollBar()
+                if vbar is not None and vbar.maximum() > vbar.minimum():
+                    return w
+            w = w.parentWidget()
+        return None
+
+    def _tick(self) -> None:
+        dead: list[int] = []
+        for key, st in list(self._states.items()):
+            try:
+                vbar = st.vbar
+                cur = vbar.value()
+                lo = vbar.minimum()
+                hi = vbar.maximum()
+            except RuntimeError:
+                dead.append(key)
+                continue
+            step_f = st.velocity + st.remainder
+            step_i = int(step_f)
+            st.remainder = step_f - step_i
+            if step_i != 0:
+                nxt = max(lo, min(hi, cur + step_i))
+                vbar.setValue(nxt)
+                if nxt == cur:
+                    dead.append(key)
+                    continue
+            st.velocity *= 0.84
+            if abs(st.velocity) < 0.35:
+                dead.append(key)
+        for key in dead:
+            self._states.pop(key, None)
+        if not self._states:
+            self._timer.stop()
 
     def eventFilter(self, watched: QtCore.QObject, event: QtCore.QEvent) -> bool:
         if not self._enabled or self._motion.reduce_motion:
@@ -938,35 +1016,34 @@ class SmoothScrollFilter(QtCore.QObject):
         if event.type() != QtCore.QEvent.Type.Wheel:
             return False
         wheel = cast(QtGui.QWheelEvent, event)
-        # Pass native high-resolution trackpad pixel scrolling straight through
-        if not wheel.pixelDelta().isNull():
+        if wheel.modifiers() & QtCore.Qt.KeyboardModifier.ControlModifier:
+            return False
+        if self._is_touchpad_wheel(wheel):
             return False
         delta_y = wheel.angleDelta().y()
         if delta_y == 0:
             return False
-        area = watched.parent() if isinstance(watched, QtWidgets.QWidget) else None
-        if not isinstance(area, QtWidgets.QAbstractScrollArea):
+        area = self._find_scroll_area(watched)
+        if area is None:
             return False
         vbar = area.verticalScrollBar()
-        if vbar is None or vbar.maximum() <= vbar.minimum():
-            return False
         key = id(vbar)
-        step = -round((delta_y / 120.0) * max(48, vbar.singleStep() * 3))
-        base = self._targets.get(key, vbar.value()) if key in self._anims else vbar.value()
-        target = max(vbar.minimum(), min(vbar.maximum(), base + step))
-        self._targets[key] = target
-        old = self._anims.pop(key, None)
-        if old is not None:
-            old.stop()
-            old.deleteLater()
-        anim = QtCore.QPropertyAnimation(vbar, b"value", self)
-        anim.setDuration(self._motion.duration(150))
-        anim.setStartValue(vbar.value())
-        anim.setEndValue(target)
-        anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
-        anim.finished.connect(lambda k=key: (self._anims.pop(k, None), self._targets.pop(k, None)))
-        self._anims[key] = anim
-        anim.start()
+        notches = -delta_y / 120.0
+        # Impulse tuned so one wheel notch glides ~110px smoothly with momentum carry on rapid ticks
+        impulse = notches * 18.0
+        st = self._states.get(key)
+        if st is None:
+            st = _InertialBarState(vbar=vbar, velocity=impulse, remainder=0.0)
+            self._states[key] = st
+        else:
+            # Reversing direction clears old momentum cleanly
+            if (st.velocity > 0) != (impulse > 0):
+                st.velocity = impulse
+                st.remainder = 0.0
+            else:
+                st.velocity = max(-95.0, min(95.0, st.velocity + impulse * 0.92))
+        if not self._timer.isActive():
+            self._timer.start()
         wheel.accept()
         return True
 
