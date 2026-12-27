@@ -269,28 +269,84 @@ body.is-combined-remote .preview-canvas {
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.32);
 }
 
+.annotate-workspace {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
 .annotate-mod-bar {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 10px 14px;
-  margin: 8px 12px 0;
+  padding: 10px 12px;
   background: var(--surface-2);
   border: 1px solid var(--border);
   border-radius: 14px;
+  flex-shrink: 0;
+}
+
+.annotate-mod-bar[hidden] {
+  display: none;
+}
+
+.annotate-mod-head {
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--muted);
 }
 
 .annotate-mod-drawers,
 .annotate-mod-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-wrap: wrap;
 }
 
 .annotate-mod-actions {
-  padding-top: 6px;
+  padding-top: 8px;
   border-top: 1px solid var(--border);
+}
+
+@media (min-width: 768px) {
+  .annotate-workspace {
+    flex-direction: row;
+    align-items: stretch;
+  }
+
+  .annotate-mod-bar {
+    width: 244px;
+    flex: 0 0 244px;
+    max-height: 100%;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  .annotate-mod-drawers {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .annotate-mod-drawers .annotate-mod-chip {
+    width: 100%;
+    justify-content: space-between;
+    border-radius: 10px;
+  }
+
+  .annotate-mod-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .annotate-mod-actions .mini-btn {
+    width: 100%;
+    justify-content: center;
+  }
 }
 
 .annotate-mod-empty {

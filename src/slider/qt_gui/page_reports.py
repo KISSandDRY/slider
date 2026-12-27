@@ -14,12 +14,12 @@ from .charts import RehearsalPacingChart
 from .icons import get_icon, qt_text
 from .theme import ThemeTokens
 from .widgets import (
-    AnimatedCheckBox,
     CardFrame,
     EmptyStateWidget,
     SegmentedControl,
     SegmentedTabsAdapter,
     StyledComboBox,
+    ToggleSwitch,
     configure_table_headers,
 )
 
@@ -231,9 +231,7 @@ class ReportsQaPage(QtWidgets.QWidget):
         self.scope_combo.addItems(["combined", "qa", "rehearsal", "moderation"])
         self.fmt_combo = StyledComboBox(min_width=84, max_width=110)
         self.fmt_combo.addItems(["md", "json", "csv"])
-        self.redact_chk = AnimatedCheckBox(
-            qt_text("Redact IPs & MACs (recommended)"), motion=self._motion
-        )
+        self.redact_chk = ToggleSwitch(qt_text("Redact IPs & MACs (recommended)"), motion=self._motion)
         self.redact_chk.setChecked(True)
         save_btn = QtWidgets.QPushButton("Export File…")
         save_btn.setObjectName("PrimaryBtn")

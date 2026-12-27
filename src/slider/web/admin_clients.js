@@ -1,6 +1,6 @@
 // Client list filtering/rendering, connected-device trust picker, and Trusted MAC store UI
 
-import { el, enhanceSelectDropdown } from "./dom_utils.js";
+import { createAnimatedDropdownMenu, el, enhanceSelectDropdown } from "./dom_utils.js";
 import { t } from "./i18n.js";
 import { matchesSearchQuery } from "./search_utils.js";
 
@@ -364,99 +364,12 @@ function buildClientBadges(client) {
   return badges;
 }
 
-let clientMenuCloserInstalled = false;
-
-function closeAllClientMenus(exceptMenu = null) {
-  if (typeof document === "undefined") {
-    return;
-  }
-  document.querySelectorAll(".client-menu-pop:not([hidden])").forEach((menu) => {
-    if (menu !== exceptMenu) {
-      menu.hidden = true;
-      const trig = menu.previousElementSibling;
-      if (trig && typeof trig.setAttribute === "function") {
-        trig.setAttribute("aria-expanded", "false");
-      }
-    }
-  });
-}
-
-function ensureClientMenuCloser() {
-  if (clientMenuCloserInstalled || typeof document === "undefined") {
-    return;
-  }
-  clientMenuCloserInstalled = true;
-  document.addEventListener("click", (e) => {
-    const inside = e.target && e.target.closest ? e.target.closest(".client-menu-wrap") : null;
-    if (!inside) {
-      closeAllClientMenus();
-    }
-  });
-  document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") {
-      closeAllClientMenus();
-    }
-  });
-}
-
 function makeClientMenu(label, btnClass, items) {
-  ensureClientMenuCloser();
-  const wrap = el("div", { className: "client-menu-wrap" });
-  const toggleBtn = el("button", {
-    type: "button",
-    className: `mini-btn client-action-btn ${btnClass || ""}`.trim(),
-    text: label,
+  return createAnimatedDropdownMenu({
+    label: String(label || "").replace(/\s*▾\s*$/, ""),
+    btnClass: `client-action-btn ${btnClass || ""}`.trim(),
+    items,
   });
-  toggleBtn.setAttribute("aria-haspopup", "menu");
-  toggleBtn.setAttribute("aria-expanded", "false");
-
-  const pop = el("div", { className: "client-menu-pop", role: "menu" });
-  pop.hidden = true;
-
-  for (const item of items) {
-    const mi = el("button", {
-      type: "button",
-      className: `client-menu-item${item.tone ? ` is-${item.tone}` : ""}`,
-      role: "menuitem",
-      text: item.label,
-      disabled: Boolean(item.disabled),
-      title: item.title || undefined,
-    });
-    mi.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      closeAllClientMenus();
-      if (typeof item.onClick === "function") {
-        item.onClick(toggleBtn);
-      }
-    });
-    pop.appendChild(mi);
-  }
-
-  toggleBtn.addEventListener("click", (ev) => {
-    ev.stopPropagation();
-    const opening = pop.hidden;
-    closeAllClientMenus(pop);
-    pop.hidden = !opening;
-    toggleBtn.setAttribute("aria-expanded", String(opening));
-    if (opening && typeof toggleBtn.getBoundingClientRect === "function") {
-      pop.classList.remove("is-open-up", "is-align-left");
-      const trigRect = toggleBtn.getBoundingClientRect();
-      const popRect = pop.getBoundingClientRect();
-      const vh = typeof window !== "undefined" ? window.innerHeight || 640 : 640;
-      const spaceBelow = vh - trigRect.bottom - 10;
-      const spaceAbove = trigRect.top - 10;
-      const popH = popRect.height || 140;
-      if (spaceBelow < popH && spaceAbove > spaceBelow) {
-        pop.classList.add("is-open-up");
-      }
-      if (popRect.left < 8) {
-        pop.classList.add("is-align-left");
-      }
-    }
-  });
-
-  wrap.append(toggleBtn, pop);
-  return wrap;
 }
 
 function buildClientCard(

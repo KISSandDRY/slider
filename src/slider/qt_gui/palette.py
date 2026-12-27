@@ -257,7 +257,10 @@ class CommandPaletteDialog(QtWidgets.QDialog):
 
     def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
         key = event.key()
-        if key == QtCore.Qt.Key.Key_Escape:
+        if key == QtCore.Qt.Key.Key_Escape or (
+            key == QtCore.Qt.Key.Key_K
+            and bool(event.modifiers() & QtCore.Qt.KeyboardModifier.ControlModifier)
+        ):
             self.reject()
             return
         if key in (QtCore.Qt.Key.Key_Down, QtCore.Qt.Key.Key_Up):

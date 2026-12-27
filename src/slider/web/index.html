@@ -366,27 +366,30 @@
           <button class="modal-close" type="button" data-close="annotate-modal" aria-label="Close"><svg class="ui-svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
         </div>
       </div>
-      <div id="annotate-mod-bar" class="annotate-mod-bar" hidden>
-        <div id="annotate-mod-drawers" class="annotate-mod-drawers"></div>
-        <div id="annotate-mod-actions" class="annotate-mod-actions" hidden>
-          <span id="annotate-mod-selected" class="annotate-mod-selected"></span>
-          <button id="annotate-mod-del-stroke" class="mini-btn warn" type="button">Delete Stroke</button>
-          <button id="annotate-mod-clear-client" class="mini-btn warn" type="button">Clear Client</button>
-          <button id="annotate-mod-block-client" class="mini-btn danger-outline" type="button">Block Drawing</button>
+      <div class="annotate-workspace">
+        <div id="annotate-mod-bar" class="annotate-mod-bar" hidden>
+          <div class="annotate-mod-head" data-i18n="draw_moderation">Drawers</div>
+          <div id="annotate-mod-drawers" class="annotate-mod-drawers"></div>
+          <div id="annotate-mod-actions" class="annotate-mod-actions" hidden>
+            <span id="annotate-mod-selected" class="annotate-mod-selected"></span>
+            <button id="annotate-mod-del-stroke" class="mini-btn warn" type="button">Delete Stroke</button>
+            <button id="annotate-mod-clear-client" class="mini-btn warn" type="button">Clear Client</button>
+            <button id="annotate-mod-block-client" class="mini-btn danger-outline" type="button">Block Drawing</button>
+          </div>
         </div>
-      </div>
-      <div class="annotate-stage-wrap">
-        <div id="annotate-overlay-warn" class="overlay-warn-banner" role="status" hidden>
-          Host screen overlay unavailable — falling back to browser-only ink.
-        </div>
-        <button id="annotate-zoom-btn" class="annotate-zoom-pill" type="button" title="Pinch to zoom/pan · Tap to reset 100%" aria-label="Reset zoom to 100%">
-          <svg class="ui-svg-icon ui-svg-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16" y2="16"/></svg>
-          <span id="annotate-zoom-label">100%</span>
-        </button>
-        <div id="annotate-stage" class="annotate-stage">
-          <div id="annotate-viewport" class="annotate-viewport">
-            <img id="annotate-bg-img" class="annotate-bg-img" alt="Current slide background" hidden>
-            <canvas id="annotate-canvas" class="annotate-canvas" aria-label="Slide drawing surface"></canvas>
+        <div class="annotate-stage-wrap">
+          <div id="annotate-overlay-warn" class="overlay-warn-banner" role="status" hidden>
+            Host screen overlay unavailable — falling back to browser-only ink.
+          </div>
+          <button id="annotate-zoom-btn" class="annotate-zoom-pill" type="button" title="Pinch to zoom/pan · Tap to reset 100%" aria-label="Reset zoom to 100%">
+            <svg class="ui-svg-icon ui-svg-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16" y2="16"/></svg>
+            <span id="annotate-zoom-label">100%</span>
+          </button>
+          <div id="annotate-stage" class="annotate-stage">
+            <div id="annotate-viewport" class="annotate-viewport">
+              <img id="annotate-bg-img" class="annotate-bg-img" alt="Current slide background" hidden>
+              <canvas id="annotate-canvas" class="annotate-canvas" aria-label="Slide drawing surface"></canvas>
+            </div>
           </div>
         </div>
       </div>
@@ -731,13 +734,16 @@
                 <button class="seg-btn active" type="button" aria-pressed="true" data-search-mode="regular" data-i18n="search_regular">Regular</button>
                 <button class="seg-btn" type="button" aria-pressed="false" data-search-mode="fuzzy" data-i18n="search_fuzzy">Fuzzy</button>
               </div>
-              <select id="admin-client-sort" class="log-level-select client-sort-select" aria-label="Sort clients">
-                <option value="last_active">Sort: Last Active</option>
-                <option value="requests">Sort: Most Requests</option>
-                <option value="rate">Sort: Activity Rate</option>
-                <option value="name">Sort: Name</option>
-                <option value="role">Sort: Role</option>
-              </select>
+              <div class="clients-sort-group">
+                <span class="clients-sort-label" data-i18n="sort_label">Sort:</span>
+                <select id="admin-client-sort" class="log-level-select client-sort-select" aria-label="Sort clients">
+                  <option value="last_active">Last Active</option>
+                  <option value="requests">Most Requests</option>
+                  <option value="rate">Activity Rate</option>
+                  <option value="name">Name</option>
+                  <option value="role">Role</option>
+                </select>
+              </div>
             </div>
             <div id="admin-client-filters" class="client-filter-bar" role="group" aria-label="Filter clients by status or role">
               <button class="filter-chip active" type="button" aria-pressed="true" data-client-filter="all" data-i18n="filter_all">All</button>

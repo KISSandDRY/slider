@@ -107,8 +107,15 @@ function drawRoundedPill(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
-export function drawFloatingAuthorTags(ctx, drawers, w, h, scale) {
+export function drawFloatingAuthorTags(ctx, drawers, w, h, scale, excludeIp = "") {
   if (!ctx || !Array.isArray(drawers) || drawers.length === 0) {
+    return;
+  }
+  const selfIp = String(excludeIp || "").trim();
+  const visible = selfIp
+    ? drawers.filter((d) => String(d.client_id || d.ip || "").trim() !== selfIp)
+    : drawers;
+  if (visible.length === 0) {
     return;
   }
   const fontPx = Math.max(11, Math.min(15, Math.round(scale * 0.024)));
@@ -117,7 +124,7 @@ export function drawFloatingAuthorTags(ctx, drawers, w, h, scale) {
   ctx.save();
   ctx.font = `700 ${fontPx}px system-ui, -apple-system, sans-serif`;
   ctx.textBaseline = "middle";
-  for (const drawer of drawers.slice(0, 6)) {
+  for (const drawer of visible.slice(0, 6)) {
     const label = String(drawer.client_name || drawer.name || "").trim().slice(0, 20);
     if (!label) continue;
     const col = String(drawer.color || "#3b82f6");
@@ -196,6 +203,7 @@ export function createAnnotateController({
   onTriggerAction,
   onEnsureWs,
   isAdmin = () => false,
+  getSelfIp = () => "",
   showToast = () => {},
 }) {
   const modal = document.getElementById("annotate-modal");
@@ -459,25 +467,62 @@ export function createAnnotateController({
       ctx.beginPath();
       ctx.arc(x0, y0, Math.max(1.5, (lw * p0) / 2), 0, Math.PI * 2);
       ctx.fill();
-    } else if (hasPressure) {
-      for (let i = 1; i < pts.length; i += 1) {
-        const pPrev = typeof pts[i - 1][2] === "number" ? pts[i - 1][2] : 1;
-        const pCur = typeof pts[i][2] === "number" ? pts[i][2] : 1;
-        ctx.lineWidth = Math.max(1.5, lw * ((pPrev + pCur) / 2));
-        ctx.beginPath();
-        ctx.moveTo(pts[i - 1][0] * w, pts[i - 1][1] * h);
-        ctx.lineTo(pts[i][0] * w, pts[i][1] * h);
-        ctx.stroke();
-      }
-    } else {
-      ctx.lineWidth = lw;
+      return;
+    }
+    if (pts.length === 2) {
+      const p0 = hasPressure && typeof pts[0][2] === "number" ? pts[0][2] : 1;
+      const p1 = hasPressure && typeof pts[1][2] === "number" ? pts[1][2] : 1;
+      ctx.lineWidth = hasPressure ? Math.max(1.5, lw * ((p0 + p1) / 2)) : lw;
       ctx.beginPath();
       ctx.moveTo(x0, y0);
+      ctx.lineTo(pts[1][0] * w, pts[1][1] * h);
+      ctx.stroke();
+      return;
+    }
+    if (hasPressure) {
+      // Smooth quadratic midpoint spline with per-segment pressure width modulation
+      let prevMidX = x0;
+      let prevMidY = y0;
+      for (let i = 1; i < pts.length; i += 1) {
+        const cx = pts[i][0] * w;
+        const cy = pts[i][1] * h;
+        const pPrev = typeof pts[i - 1][2] === "number" ? pts[i - 1][2] : 1;
+        const pCur = typeof pts[i][2] === "number" ? pts[i][2] : 1;
+        const nextMidX = i + 1 < pts.length ? (cx + pts[i + 1][0] * w) * 0.5 : cx;
+        const nextMidY = i + 1 < pts.length ? (cy + pts[i + 1][1] * h) * 0.5 : cy;
+        ctx.lineWidth = Math.max(1.5, lw * ((pPrev + pCur) * 0.5));
+        ctx.beginPath();
+        ctx.moveTo(prevMidX, prevMidY);
+        if (i + 1 < pts.length && typeof ctx.quadraticCurveTo === "function") {
+          ctx.quadraticCurveTo(cx, cy, nextMidX, nextMidY);
+        } else {
+          ctx.lineTo(nextMidX, nextMidY);
+        }
+        ctx.stroke();
+        prevMidX = nextMidX;
+        prevMidY = nextMidY;
+      }
+      return;
+    }
+    ctx.lineWidth = lw;
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    if (typeof ctx.quadraticCurveTo === "function") {
+      for (let i = 1; i < pts.length - 1; i += 1) {
+        const cx = pts[i][0] * w;
+        const cy = pts[i][1] * h;
+        const midX = (cx + pts[i + 1][0] * w) * 0.5;
+        const midY = (cy + pts[i + 1][1] * h) * 0.5;
+        ctx.quadraticCurveTo(cx, cy, midX, midY);
+      }
+      const last = pts[pts.length - 1];
+      ctx.lineTo(last[0] * w, last[1] * h);
+    } else {
       for (let i = 1; i < pts.length; i += 1) {
         ctx.lineTo(pts[i][0] * w, pts[i][1] * h);
       }
-      ctx.stroke();
     }
+    ctx.stroke();
   }
 
   function drawSingleStroke(ctx, stroke, w, h, scale) {
@@ -585,7 +630,7 @@ export function createAnnotateController({
       }
     }
     renderLaserDot(ctx, w, h, scale);
-    drawFloatingAuthorTags(ctx, activeDrawers, w, h, scale);
+    drawFloatingAuthorTags(ctx, activeDrawers, w, h, scale, getSelfIp());
   }
 
   function drawStrokeSelectionHalo(ctx, stroke, w, h, scale) {
@@ -645,7 +690,7 @@ export function createAnnotateController({
       }
     }
     renderLaserDot(ctx, w, h, scale);
-    drawFloatingAuthorTags(ctx, activeDrawers, w, h, scale);
+    drawFloatingAuthorTags(ctx, activeDrawers, w, h, scale, getSelfIp());
   }
 
   function scheduleDraw() {
@@ -743,7 +788,7 @@ export function createAnnotateController({
     if (flushTimer !== null) {
       return;
     }
-    flushTimer = setTimeout(flushPendingPoints, 18);
+    flushTimer = setTimeout(flushPendingPoints, 10);
   }
 
   function syncToolbarUi() {
@@ -1325,32 +1370,44 @@ export function createAnnotateController({
       return;
     }
     e.preventDefault();
-    const pt = transformViewportPoint(e.clientX, e.clientY, cachedStageRect || refreshStageRect(), {
-      scale: vpScale,
-      panX: vpPanX,
-      panY: vpPanY,
-    });
-    if (!pt) {
-      return;
-    }
+    const stageRect = cachedStageRect || refreshStageRect();
+    const vp = { scale: vpScale, panX: vpPanX, panY: vpPanY };
     if (activeTool === "laser") {
-      sendLaser(true, pt[0], pt[1]);
+      const pt = transformViewportPoint(e.clientX, e.clientY, stageRect, vp);
+      if (pt) {
+        sendLaser(true, pt[0], pt[1]);
+      }
       return;
     }
     const current = strokes.find((s) => s.id === activeStrokeId);
     if (!current) {
       return;
     }
-    const last = current.points[current.points.length - 1];
-    if (last && Math.hypot(pt[0] - last[0], pt[1] - last[1]) < 0.0025) {
+    const rawSamples =
+      typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents() : null;
+    const samples = rawSamples && rawSamples.length > 0 ? rawSamples : [e];
+    let added = false;
+    for (let i = 0; i < samples.length; i += 1) {
+      const ev = samples[i];
+      const pt = transformViewportPoint(ev.clientX, ev.clientY, stageRect, vp);
+      if (!pt) {
+        continue;
+      }
+      const last = current.points[current.points.length - 1];
+      if (last && Math.hypot(pt[0] - last[0], pt[1] - last[1]) < 0.0012) {
+        continue;
+      }
+      const pressureMul = stylusPressureEnabled ? extractStylusPressure(ev) : null;
+      const ptWithPressure = pressureMul !== null ? [pt[0], pt[1], pressureMul] : pt;
+      current.points.push(ptWithPressure);
+      pendingPoints.push(ptWithPressure);
+      added = true;
+    }
+    if (!added) {
       return;
     }
-    const pressureMul = stylusPressureEnabled ? extractStylusPressure(e) : null;
-    const ptWithPressure = pressureMul !== null ? [pt[0], pt[1], pressureMul] : pt;
-    current.points.push(ptWithPressure);
-    pendingPoints.push(ptWithPressure);
     scheduleDraw();
-    if (pendingPoints.length >= 12) {
+    if (pendingPoints.length >= 16) {
       flushPendingPoints();
     } else {
       schedulePointFlush();

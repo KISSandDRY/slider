@@ -854,11 +854,36 @@ const presenterCtrl = createPresenterController({
     }
   },
   onAdminChange(isAdmin) {
+    const granted = Boolean(isAdmin);
+    if (lastRenderedConfig) {
+      lastRenderedConfig.is_admin = granted;
+      if (granted) {
+        lastRenderedConfig.client_role = "admin";
+      } else if (lastRenderedConfig.client_role === "admin") {
+        lastRenderedConfig.client_role = "presenter";
+      }
+      syncClipboardUi(
+        Boolean(lastRenderedConfig.clipboard_enabled),
+        granted,
+        Boolean(lastRenderedConfig.pointer_mode)
+      );
+      syncSettingsIdentity(lastRenderedConfig);
+      syncSettingsVisibility(lastRenderedConfig);
+      if (granted) {
+        syncDrawButtonVisibility(true);
+      }
+    }
     if (adminCtrl) {
-      adminCtrl.setAdminStatus(isAdmin);
+      adminCtrl.setAdminStatus(granted);
     }
     if (qaRehearsalCtrl) {
-      qaRehearsalCtrl.setAdminStatus(isAdmin);
+      qaRehearsalCtrl.setAdminStatus(granted);
+    }
+    if (annotateCtrl && typeof annotateCtrl.syncSettingsUi === "function") {
+      annotateCtrl.syncSettingsUi();
+    }
+    if (stageUiCtrl && typeof stageUiCtrl.syncFromState === "function") {
+      stageUiCtrl.syncFromState(presenterCtrl.getLatestState());
     }
   },
   onBlackChange(blacked) {
@@ -993,6 +1018,7 @@ annotateCtrl = createAnnotateController({
   onTriggerAction: triggerAction,
   isAdmin: () =>
     Boolean(lastRenderedConfig && (lastRenderedConfig.is_admin || lastRenderedConfig.is_host_client)),
+  getSelfIp: () => lastKnownClientIp,
   showToast,
   onEnsureWs() {
     wsRetryMs = 800;
@@ -1793,6 +1819,7 @@ function renderControls(config) {
   presenterCtrl.applyConfig(effectiveConfig);
   pointerCtrl.applyConfig(effectiveConfig);
   adminCtrl.applyRemoteConfig(config);
+  syncPointerSocket();
   if (qaRehearsalCtrl) {
     qaRehearsalCtrl.applyConfig(config);
   }

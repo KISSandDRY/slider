@@ -17,15 +17,16 @@ from .i18n import LANGUAGE_LABELS
 from .icons import get_icon, qt_text
 from .theme import DEFAULT_UI_FONT_SIZE, GuiPreferences, ThemeTokens
 from .widgets import (
-    AnimatedCheckBox,
     CardFrame,
-    PillBadge,
     SegmentedControl,
     StyledComboBox,
     StyledDoubleSpinBox,
     StyledSpinBox,
+    ToggleSwitch,
     cap_field,
 )
+
+LABEL_COL_WIDTH = 165
 
 THEME_OPTIONS: tuple[tuple[str, str], ...] = (
     ("dark", "Dark"),
@@ -95,7 +96,7 @@ class _AnimatedSettingRow(QtWidgets.QWidget):
         *,
         label: str = "",
         field: QtWidgets.QWidget | None = None,
-        label_width: int = 165,
+        label_width: int = LABEL_COL_WIDTH,
         parent: QtWidgets.QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -107,7 +108,7 @@ class _AnimatedSettingRow(QtWidgets.QWidget):
         if label:
             lbl = QtWidgets.QLabel(label, self)
             lbl.setFixedWidth(label_width)
-            lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
+            lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter)
             self._lay.addWidget(lbl)
         if field is not None:
             self._lay.addWidget(field, 1)
@@ -199,7 +200,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
         root.setContentsMargins(18, 14, 18, 14)
         root.setSpacing(12)
 
-        # Clean header (no redundant CLI preview, Auto-Apply checkbox, Validate, or Apply buttons)
+        # Clean header (no redundant CLI preview, Auto-saved badge, or Validate/Apply buttons)
         hdr = QtWidgets.QHBoxLayout()
         title_col = QtWidgets.QVBoxLayout()
         title_col.setSpacing(2)
@@ -210,9 +211,6 @@ class ConfigStudioPage(QtWidgets.QWidget):
         title_col.addWidget(title)
         title_col.addWidget(sub)
         hdr.addLayout(title_col, 1)
-
-        self.save_status_badge = PillBadge("Auto-saved", self._tokens, tone="ok", parent=self)
-        hdr.addWidget(self.save_status_badge, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
         root.addLayout(hdr)
 
         # Two-pane outline + full-width scrollable content
@@ -276,6 +274,27 @@ class ConfigStudioPage(QtWidgets.QWidget):
         split.addWidget(self.scroll_area, 1)
         root.addLayout(split, 1)
 
+    @staticmethod
+    def _make_form_layout() -> QtWidgets.QFormLayout:
+        form = QtWidgets.QFormLayout()
+        form.setHorizontalSpacing(10)
+        form.setVerticalSpacing(10)
+        form.setLabelAlignment(QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter)
+        form.setFormAlignment(QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignTop)
+        return form
+
+    @staticmethod
+    def _add_form_row(
+        form: QtWidgets.QFormLayout,
+        label_text: str,
+        field: QtWidgets.QWidget | QtWidgets.QLayout,
+        parent: QtWidgets.QWidget,
+    ) -> None:
+        lbl = QtWidgets.QLabel(label_text, parent)
+        lbl.setFixedWidth(LABEL_COL_WIDTH)
+        lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter)
+        form.addRow(lbl, field)
+
     def _make_segmented(
         self, options: tuple[tuple[str, str], ...], parent: QtWidgets.QWidget | None = None
     ) -> SegmentedControl:
@@ -286,10 +305,9 @@ class ConfigStudioPage(QtWidgets.QWidget):
     def _build_appearance_section(self) -> QtWidgets.QWidget:
         card = CardFrame(
             "Appearance",
-            "Theme, typography scale, motion, tray behavior, and developer tools.",
+            "Theme, typography scale, motion, startup behavior, tray, and developer tools.",
         )
-        form = QtWidgets.QFormLayout()
-        form.setSpacing(10)
+        form = self._make_form_layout()
 
         self.theme_seg = self._make_segmented(THEME_OPTIONS, card)
         cap_field(self.theme_seg, 380)
@@ -307,32 +325,31 @@ class ConfigStudioPage(QtWidgets.QWidget):
         for code, lbl in LANGUAGE_LABELS:
             self.language_combo.addItem(lbl, code)
 
-        form.addRow("Theme:", self.theme_seg)
-        form.addRow("Interface Language:", self.language_combo)
-        form.addRow("UI Font Size:", self.font_size_combo)
-        form.addRow("Refresh Interval:", self.telemetry_combo)
+        self._add_form_row(form, "Theme:", self.theme_seg, card)
+        self._add_form_row(form, "Interface Language:", self.language_combo, card)
+        self._add_form_row(form, "UI Font Size:", self.font_size_combo, card)
+        self._add_form_row(form, "Refresh Interval:", self.telemetry_combo, card)
         card.body_layout.addLayout(form)
 
         toggles = QtWidgets.QGridLayout()
         toggles.setHorizontalSpacing(24)
         toggles.setVerticalSpacing(8)
-        self.reduce_motion_chk = AnimatedCheckBox("Reduce UI animations", card, motion=self._motion)
-        self.smooth_scroll_chk = AnimatedCheckBox(
-            "Smooth mouse-wheel scrolling", card, motion=self._motion
+        self.auto_start_chk = ToggleSwitch(
+            "Start server automatically on launch", card, motion=self._motion
         )
-        self.dev_mode_chk = AnimatedCheckBox("Enable Dev Mode workbench", card, motion=self._motion)
-        self.close_tray_chk = AnimatedCheckBox(
-            "Minimize to tray on window close", card, motion=self._motion
-        )
-        self.check_upd_chk = AnimatedCheckBox(
-            "Check GitHub Releases on startup", card, motion=self._motion
-        )
-        self.prerelease_chk = AnimatedCheckBox("Include pre-release builds", card, motion=self._motion)
-        toggles.addWidget(self.reduce_motion_chk, 0, 0)
-        toggles.addWidget(self.smooth_scroll_chk, 0, 1)
-        toggles.addWidget(self.dev_mode_chk, 1, 0)
-        toggles.addWidget(self.close_tray_chk, 1, 1)
-        toggles.addWidget(self.check_upd_chk, 2, 0)
+        self.auto_start_chk.setChecked(True)
+        self.reduce_motion_chk = ToggleSwitch("Reduce UI animations", card, motion=self._motion)
+        self.smooth_scroll_chk = ToggleSwitch("Smooth inertial scrolling", card, motion=self._motion)
+        self.dev_mode_chk = ToggleSwitch("Enable Dev Mode workbench", card, motion=self._motion)
+        self.close_tray_chk = ToggleSwitch("Minimize to tray on window close", card, motion=self._motion)
+        self.check_upd_chk = ToggleSwitch("Check GitHub Releases on startup", card, motion=self._motion)
+        self.prerelease_chk = ToggleSwitch("Include pre-release builds", card, motion=self._motion)
+        toggles.addWidget(self.auto_start_chk, 0, 0)
+        toggles.addWidget(self.close_tray_chk, 0, 1)
+        toggles.addWidget(self.smooth_scroll_chk, 1, 0)
+        toggles.addWidget(self.reduce_motion_chk, 1, 1)
+        toggles.addWidget(self.dev_mode_chk, 2, 0)
+        toggles.addWidget(self.check_upd_chk, 2, 1)
         t_wrap = QtWidgets.QHBoxLayout()
         t_wrap.addLayout(toggles)
         t_wrap.addStretch(1)
@@ -347,11 +364,10 @@ class ConfigStudioPage(QtWidgets.QWidget):
             "Search",
             "Choose the default matching mode for Clients and Logs search bars (you can also switch live beside each search box).",
         )
-        form = QtWidgets.QFormLayout()
-        form.setSpacing(10)
+        form = self._make_form_layout()
         self.search_mode_seg = self._make_segmented(SEARCH_MODE_OPTIONS, card)
         cap_field(self.search_mode_seg, 260)
-        form.addRow("Default Search Mode:", self.search_mode_seg)
+        self._add_form_row(form, "Default Search Mode:", self.search_mode_seg, card)
         card.body_layout.addLayout(form)
         return card
 
@@ -360,8 +376,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
             "Session Mode",
             "Active remote mode, custom page title, Live Q&A, and rehearsal pacing.",
         )
-        form = QtWidgets.QFormLayout()
-        form.setSpacing(10)
+        form = self._make_form_layout()
 
         self.mode_seg = self._make_segmented(MODE_OPTIONS, card)
         cap_field(self.mode_seg, 490)
@@ -375,14 +390,14 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self.target_min_spin.setSuffix(" min")
         cap_field(self.target_min_spin, 160)
 
-        form.addRow("Remote Mode:", self.mode_seg)
-        form.addRow("Session Title:", self.title_edit)
+        self._add_form_row(form, "Remote Mode:", self.mode_seg, card)
+        self._add_form_row(form, "Session Title:", self.title_edit, card)
         card.body_layout.addLayout(form)
 
         chk_row = QtWidgets.QHBoxLayout()
         chk_row.setSpacing(22)
-        self.qa_chk = AnimatedCheckBox(qt_text("Enable Live Audience Q&A"), card, motion=self._motion)
-        self.rehearsal_chk = AnimatedCheckBox("Enable Rehearsal timing mode", card, motion=self._motion)
+        self.qa_chk = ToggleSwitch(qt_text("Enable Live Audience Q&A"), card, motion=self._motion)
+        self.rehearsal_chk = ToggleSwitch("Enable Rehearsal timing mode", card, motion=self._motion)
         chk_row.addWidget(self.qa_chk)
         chk_row.addWidget(self.rehearsal_chk)
         chk_row.addStretch(1)
@@ -402,8 +417,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
             "Deck",
             "Load a .pptx, .odp, or .pdf deck for slide thumbnails, speaker notes, and hot-reload sync.",
         )
-        form = QtWidgets.QFormLayout()
-        form.setSpacing(10)
+        form = self._make_form_layout()
 
         deck_row = QtWidgets.QHBoxLayout()
         deck_row.setSpacing(6)
@@ -428,9 +442,9 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self.jump_mode_seg = self._make_segmented(JUMP_OPTIONS, card)
         cap_field(self.jump_mode_seg, 320)
 
-        form.addRow("Deck File:", deck_row)
-        form.addRow("Initial Slide:", self.slide_spin)
-        form.addRow("Slide Jump Method:", self.jump_mode_seg)
+        self._add_form_row(form, "Deck File:", deck_row, card)
+        self._add_form_row(form, "Initial Slide:", self.slide_spin, card)
+        self._add_form_row(form, "Slide Jump Method:", self.jump_mode_seg, card)
         card.body_layout.addLayout(form)
         return card
 
@@ -439,22 +453,19 @@ class ConfigStudioPage(QtWidgets.QWidget):
             "Display",
             "Target capture monitor, live previews, and click-through ink overlay.",
         )
-        form = QtWidgets.QFormLayout()
-        form.setSpacing(10)
+        form = self._make_form_layout()
 
         self.monitor_combo = StyledComboBox(card, min_width=130, max_width=210)
         self.monitor_combo.addItems(["auto", "primary"])
 
-        form.addRow("Target Monitor:", self.monitor_combo)
+        self._add_form_row(form, "Target Monitor:", self.monitor_combo, card)
         card.body_layout.addLayout(form)
 
         chk_row = QtWidgets.QHBoxLayout()
         chk_row.setSpacing(22)
-        self.enable_preview_chk = AnimatedCheckBox(
-            "Enable live desktop previews", card, motion=self._motion
-        )
+        self.enable_preview_chk = ToggleSwitch("Enable live desktop previews", card, motion=self._motion)
         self.enable_preview_chk.setChecked(True)
-        self.enable_overlay_chk = AnimatedCheckBox(
+        self.enable_overlay_chk = ToggleSwitch(
             "Enable screen laser and ink overlay", card, motion=self._motion
         )
         self.enable_overlay_chk.setChecked(True)
@@ -469,15 +480,14 @@ class ConfigStudioPage(QtWidgets.QWidget):
             "Security",
             "Admin authentication mode, Join PIN, admin transfer password, and custom session token.",
         )
-        form = QtWidgets.QFormLayout()
-        form.setSpacing(10)
+        form = self._make_form_layout()
 
         self.admin_mode_seg = self._make_segmented(ADMIN_AUTH_OPTIONS, card)
         cap_field(self.admin_mode_seg, 360)
 
         self.admin_pass_edit = QtWidgets.QLineEdit(card)
         self.admin_pass_edit.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
-        self.admin_pass_edit.setPlaceholderText("Required when Admin Auth = Password")
+        self.admin_pass_edit.setPlaceholderText("Enter 4+ characters to activate Password mode")
         cap_field(self.admin_pass_edit, 320)
 
         self.join_pin_edit = QtWidgets.QLineEdit(card)
@@ -501,9 +511,9 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self.token_edit.setPlaceholderText("Leave blank to keep auto-generated token")
         cap_field(self.token_edit, 320)
 
-        form.addRow("Admin Auth:", self.admin_mode_seg)
-        form.addRow("Join PIN:", self.join_pin_edit)
-        form.addRow("Session Token:", self.token_edit)
+        self._add_form_row(form, "Admin Auth:", self.admin_mode_seg, card)
+        self._add_form_row(form, "Join PIN:", self.join_pin_edit, card)
+        self._add_form_row(form, "Session Token:", self.token_edit, card)
         card.body_layout.addLayout(form)
 
         self._admin_pass_row = _AnimatedSettingRow(
@@ -512,6 +522,13 @@ class ConfigStudioPage(QtWidgets.QWidget):
             field=self.admin_pass_edit,
             parent=card,
         )
+        self._admin_pass_hint = QtWidgets.QLabel(
+            "Enter an admin password (at least 4 characters) to finish switching to Password mode.",
+            card,
+        )
+        self._admin_pass_hint.setObjectName("MutedLabel")
+        self._admin_pass_hint.setContentsMargins(LABEL_COL_WIDTH + 10, 0, 0, 2)
+        self._admin_pass_hint.setVisible(False)
         self._transfer_pass_row = _AnimatedSettingRow(
             self._motion,
             label="Transfer Password:",
@@ -525,6 +542,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
             parent=card,
         )
         card.body_layout.addWidget(self._admin_pass_row)
+        card.body_layout.addWidget(self._admin_pass_hint)
         card.body_layout.addWidget(self._transfer_pass_row)
         card.body_layout.addWidget(self._transfer_timeout_row)
         return card
@@ -534,8 +552,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
             "Room Access",
             "Single-client vs multi-client policy, persistent trusted MAC store, and reverse proxies.",
         )
-        form = QtWidgets.QFormLayout()
-        form.setSpacing(10)
+        form = self._make_form_layout()
 
         self.join_policy_combo = StyledComboBox(card, min_width=135, max_width=210)
         for key, lbl in POLICY_OPTIONS:
@@ -549,16 +566,16 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self.trusted_proxies_edit.setPlaceholderText("Comma-separated IPs/CIDRs (empty = direct LAN)")
         cap_field(self.trusted_proxies_edit, 400)
 
-        form.addRow("Trusted Proxies:", self.trusted_proxies_edit)
+        self._add_form_row(form, "Trusted Proxies:", self.trusted_proxies_edit, card)
         card.body_layout.addLayout(form)
 
         chk_row = QtWidgets.QHBoxLayout()
         chk_row.setSpacing(22)
-        self.lock_ip_chk = AnimatedCheckBox(
+        self.lock_ip_chk = ToggleSwitch(
             "Single-Client mode (lock session to first device)", card, motion=self._motion
         )
         self.lock_ip_chk.setChecked(True)
-        self.use_trust_store_chk = AnimatedCheckBox(
+        self.use_trust_store_chk = ToggleSwitch(
             "Persist trusted MAC devices on disk", card, motion=self._motion
         )
         self.use_trust_store_chk.setChecked(True)
@@ -588,8 +605,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
             "Network",
             "Bind address, port, mDNS (.local) advertisement, and automatic session firewall rules.",
         )
-        form = QtWidgets.QFormLayout()
-        form.setSpacing(10)
+        form = self._make_form_layout()
 
         self.host_edit = QtWidgets.QLineEdit(DEFAULT_HOST, card)
         cap_field(self.host_edit, 220)
@@ -600,20 +616,18 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self.mdns_name_edit = QtWidgets.QLineEdit("slider", card)
         cap_field(self.mdns_name_edit, 220)
 
-        form.addRow("Bind Host:", self.host_edit)
+        self._add_form_row(form, "Bind Host:", self.host_edit, card)
         card.body_layout.addLayout(form)
 
         toggles = QtWidgets.QGridLayout()
         toggles.setHorizontalSpacing(22)
         toggles.setVerticalSpacing(8)
-        self.random_port_chk = AnimatedCheckBox(
-            "Use randomized unused high port", card, motion=self._motion
-        )
-        self.enable_mdns_chk = AnimatedCheckBox(
+        self.random_port_chk = ToggleSwitch("Use randomized unused high port", card, motion=self._motion)
+        self.enable_mdns_chk = ToggleSwitch(
             "Enable mDNS (.local) LAN discovery", card, motion=self._motion
         )
         self.enable_mdns_chk.setChecked(False)
-        self.no_firewall_chk = AnimatedCheckBox(
+        self.no_firewall_chk = ToggleSwitch(
             "Skip automatic firewall rule check", card, motion=self._motion
         )
         toggles.addWidget(self.random_port_chk, 0, 0)
@@ -643,9 +657,10 @@ class ConfigStudioPage(QtWidgets.QWidget):
     def _build_encryption_section(self) -> QtWidgets.QWidget:
         card = CardFrame(
             "TLS Encryption",
-            "Encrypt LAN HTTP & WebSocket traffic with ephemeral or custom PEM certificates.",
+            "Encrypt LAN HTTP & WebSocket traffic with Local CA or custom PEM certificates. "
+            "Toggling TLS while the server is running takes effect after Stop Server → Start Server.",
         )
-        self.tls_chk = AnimatedCheckBox("Enable HTTPS / WSS encryption (TLS)", card, motion=self._motion)
+        self.tls_chk = ToggleSwitch("Enable HTTPS / WSS encryption (TLS)", card, motion=self._motion)
         card.body_layout.addWidget(self.tls_chk)
 
         self.tls_cert_edit = QtWidgets.QLineEdit(card)
@@ -666,8 +681,16 @@ class ConfigStudioPage(QtWidgets.QWidget):
             field=self.tls_key_edit,
             parent=card,
         )
+        self._tls_pem_hint = QtWidgets.QLabel(
+            "Provide both Certificate PEM and Private Key PEM paths to use a custom certificate.",
+            card,
+        )
+        self._tls_pem_hint.setObjectName("MutedLabel")
+        self._tls_pem_hint.setContentsMargins(LABEL_COL_WIDTH + 10, 0, 0, 2)
+        self._tls_pem_hint.setVisible(False)
         card.body_layout.addWidget(self._tls_cert_row)
         card.body_layout.addWidget(self._tls_key_row)
+        card.body_layout.addWidget(self._tls_pem_hint)
         return card
 
     def _build_privacy_section(self) -> QtWidgets.QWidget:
@@ -675,8 +698,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
             "Privacy",
             "Data purge-on-exit, public-PC zero-trace mode, input backend, and structured logging.",
         )
-        form = QtWidgets.QFormLayout()
-        form.setSpacing(10)
+        form = self._make_form_layout()
 
         self.backend_combo = StyledComboBox(card, min_width=130, max_width=200)
         self.backend_combo.addItems(list(AVAILABLE_BACKENDS))
@@ -689,27 +711,27 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self.log_file_edit.setPlaceholderText("Optional structured log file path")
         cap_field(self.log_file_edit, 420)
 
-        form.addRow("Input Backend:", self.backend_combo)
-        form.addRow("Console Log Level:", self.log_level_combo)
-        form.addRow("Log File Path:", self.log_file_edit)
+        self._add_form_row(form, "Input Backend:", self.backend_combo, card)
+        self._add_form_row(form, "Console Log Level:", self.log_level_combo, card)
+        self._add_form_row(form, "Log File Path:", self.log_file_edit, card)
         card.body_layout.addLayout(form)
 
         toggles = QtWidgets.QGridLayout()
         toggles.setHorizontalSpacing(22)
         toggles.setVerticalSpacing(8)
-        self.purge_exit_chk = AnimatedCheckBox(
+        self.purge_exit_chk = ToggleSwitch(
             qt_text("Auto-wipe Q&A, logs, and strokes on exit"),
             card,
             motion=self._motion,
         )
-        self.ephemeral_chk = AnimatedCheckBox(
+        self.ephemeral_chk = ToggleSwitch(
             "Public-PC zero-trace mode (no disk writes)", card, motion=self._motion
         )
-        self.auto_daemon_chk = AnimatedCheckBox(
+        self.auto_daemon_chk = ToggleSwitch(
             "Auto-start backend helper daemon when needed", card, motion=self._motion
         )
         self.auto_daemon_chk.setChecked(True)
-        self.trace_events_chk = AnimatedCheckBox(
+        self.trace_events_chk = ToggleSwitch(
             "Trace SSE / WebSocket events in logs", card, motion=self._motion
         )
         toggles.addWidget(self.purge_exit_chk, 0, 0)
@@ -797,7 +819,6 @@ class ConfigStudioPage(QtWidgets.QWidget):
 
     def set_theme(self, tokens: ThemeTokens) -> None:
         self._tokens = tokens
-        self.save_status_badge.set_theme(tokens)
         for seg in self._segmented_controls:
             seg.set_theme(tokens)
         self.export_bundle_btn.setIcon(get_icon("export", color=tokens.text_on_accent))
@@ -853,6 +874,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self.telemetry_combo.currentIndexChanged.connect(lambda _i: self._apply_desktop_prefs())
         self.language_combo.currentIndexChanged.connect(lambda _i: self._apply_desktop_prefs())
         for p_chk in (
+            self.auto_start_chk,
             self.reduce_motion_chk,
             self.smooth_scroll_chk,
             self.dev_mode_chk,
@@ -864,7 +886,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
 
         # Conditional visibility with smooth expand/collapse animations
         self.rehearsal_chk.toggled.connect(lambda _v: self._sync_dynamic_rows(animate=True))
-        self.admin_mode_seg.selectionChanged.connect(lambda _k: self._sync_dynamic_rows(animate=True))
+        self.admin_mode_seg.selectionChanged.connect(self._on_admin_mode_changed)
         self.lock_ip_chk.toggled.connect(lambda _v: self._sync_dynamic_rows(animate=True))
         self.use_trust_store_chk.toggled.connect(lambda _v: self._sync_dynamic_rows(animate=True))
         self.random_port_chk.toggled.connect(lambda _v: self._sync_dynamic_rows(animate=True))
@@ -872,11 +894,10 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self.tls_chk.toggled.connect(lambda _v: self._sync_dynamic_rows(animate=True))
         self.check_upd_chk.toggled.connect(lambda _v: self._sync_dynamic_rows(animate=True))
 
-        # Live server controls apply immediately (segmented / combos / checkboxes) or debounced (text / spin)
+        # Live server controls apply immediately (segmented / combos / switches) or debounced (text / spin)
         for seg in (
             self.mode_seg,
             self.jump_mode_seg,
-            self.admin_mode_seg,
         ):
             seg.selectionChanged.connect(lambda _k: self._schedule_auto_apply(immediate=True))
         for combo in (
@@ -923,6 +944,20 @@ class ConfigStudioPage(QtWidgets.QWidget):
         ):
             edit.editingFinished.connect(lambda: self._schedule_auto_apply(immediate=False))
 
+    def _on_admin_mode_changed(self, key: str) -> None:
+        self._sync_dynamic_rows(animate=True)
+        if self._loading:
+            return
+        if key == "password":
+            opts = self._options_for_validation()
+            if not opts.get("admin_password"):
+                # Reveal and focus the password field without firing a premature error toast
+                self._admin_pass_hint.setVisible(True)
+                QtCore.QTimer.singleShot(185, self.admin_pass_edit.setFocus)
+                return
+        self._admin_pass_hint.setVisible(False)
+        self._schedule_auto_apply(immediate=True)
+
     def _schedule_auto_apply(self, *, immediate: bool) -> None:
         if self._loading:
             return
@@ -930,8 +965,6 @@ class ConfigStudioPage(QtWidgets.QWidget):
             self._auto_apply_timer.stop()
             self._apply_live(silent_ok=True)
             return
-        self.save_status_badge.setText("Applying…")
-        self.save_status_badge.apply_tone("info", self._tokens)
         self._auto_apply_timer.start(320)
 
     def _apply_live_auto(self) -> None:
@@ -945,6 +978,8 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self._target_min_row.set_revealed(self.rehearsal_chk.isChecked(), animate=anim)
         is_pw = (self.admin_mode_seg.current_key() or "first") == "password"
         self._admin_pass_row.set_revealed(is_pw, animate=anim)
+        if not is_pw:
+            self._admin_pass_hint.setVisible(False)
         self._transfer_pass_row.set_revealed(not is_pw, animate=anim)
         self._transfer_timeout_row.set_revealed(not is_pw, animate=anim)
         self._join_policy_row.set_revealed(not self.lock_ip_chk.isChecked(), animate=anim)
@@ -954,6 +989,8 @@ class ConfigStudioPage(QtWidgets.QWidget):
         tls_on = self.tls_chk.isChecked()
         self._tls_cert_row.set_revealed(tls_on, animate=anim)
         self._tls_key_row.set_revealed(tls_on, animate=anim)
+        if not tls_on:
+            self._tls_pem_hint.setVisible(False)
 
     def sync_preferences_from_app(self) -> None:
         if self._get_prefs is None:
@@ -973,6 +1010,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
             l_idx = self.language_combo.findData(prefs.language)
             if l_idx >= 0:
                 self.language_combo.setCurrentIndex(l_idx)
+            self.auto_start_chk.setChecked(prefs.auto_start_server)
             self.reduce_motion_chk.setChecked(prefs.reduce_motion)
             self.smooth_scroll_chk.setChecked(prefs.smooth_scrolling)
             self.dev_mode_chk.setChecked(prefs.dev_mode)
@@ -1004,12 +1042,11 @@ class ConfigStudioPage(QtWidgets.QWidget):
             include_prerelease=self.prerelease_chk.isChecked(),
             telemetry_interval_ms=interval,
             auto_apply_settings=True,
+            auto_start_server=self.auto_start_chk.isChecked(),
             default_search_mode=search_mode,
             language=lang,
         ).normalized()
         self._on_apply_prefs(prefs)
-        self.save_status_badge.setText("Auto-saved")
-        self.save_status_badge.apply_tone("ok", self._tokens)
 
     def load_from_backend(self) -> None:
         """Populate form fields from active runtime configuration."""
@@ -1127,30 +1164,40 @@ class ConfigStudioPage(QtWidgets.QWidget):
 
     def _apply_live(self, *, silent_ok: bool = False) -> None:
         opts = self._options_for_validation()
+        # Defer premature validation while user is mid-entry on conditional fields
+        if opts.get("admin_mode") == "password" and not opts.get("admin_password"):
+            self._admin_pass_hint.setVisible(True)
+            return
+        self._admin_pass_hint.setVisible(False)
+        if bool(opts.get("tls_cert")) != bool(opts.get("tls_key")):
+            self._tls_pem_hint.setVisible(True)
+            return
+        self._tls_pem_hint.setVisible(False)
         try:
             build_config_from_gui_options(opts)
         except (ConfigError, ValueError) as exc:
-            self.save_status_badge.setText("Invalid setting")
-            self.save_status_badge.apply_tone("err", self._tokens)
-            self._notify(f"Validation error: {exc}", "err")
+            self._notify(f"Validation Error: {exc}", "err")
             return
         backend = self._get_backend()
         try:
             res = backend.apply_live_config(opts)
         except Exception as exc:
-            self.save_status_badge.setText("Apply error")
-            self.save_status_badge.apply_tone("err", self._tokens)
-            self._notify(f"Apply error: {exc}", "err")
+            self._notify(f"Apply Error: {exc}", "err")
             return
         self._on_mutated()
         rebound = bool(res.get("rebound")) if isinstance(res, dict) else False
-        self.save_status_badge.setText("Rebound · Saved" if rebound else "Auto-saved")
-        self.save_status_badge.apply_tone("ok", self._tokens)
-        if not silent_ok or rebound:
+        restart_req = bool(res.get("restart_required")) if isinstance(res, dict) else False
+        if restart_req:
+            reason = str(
+                res.get("restart_reason")
+                or "TLS change saved. Stop and Start Server to apply encryption changes."
+            )
+            self._notify(f"TLS Restart Required: {reason}", "warn")
+        elif not silent_ok or rebound:
             self._notify(
-                "Applied live changes and rebound server listener seamlessly."
+                "Listener Rebound: Applied live changes and rebound server listener seamlessly."
                 if rebound
-                else "Settings saved & applied live.",
+                else "Settings Saved: Changes applied live.",
                 "ok",
             )
 

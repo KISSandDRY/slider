@@ -756,8 +756,11 @@ class QtGuiOffscreenCockpitTests(unittest.TestCase):
             self.assertFalse(win.hdr_status.isVisible())  # No redundant Online pill
             self.assertIn("Up ", win.sb_uptime.text())
             self.assertIn("Input:", win.sb_backend.text())
-            self.assertFalse(win.page_home.enable_tls_btn.isHidden())
-            self.assertEqual(win.page_home.tls_badge.text(), "HTTP")
+            # TLS info row removed below QR; icon-only lock sits on TopBar right end; disabled mDNS hidden
+            self.assertFalse(hasattr(win.page_home, "tls_badge"))
+            self.assertFalse(hasattr(win.page_home, "enable_tls_btn"))
+            self.assertEqual(win.tls_lock_btn.text(), "")
+            self.assertTrue(win.page_home._mdns_row_widget.isHidden())
             self.assertTrue(win.page_reports.stage_seg._fit_content)
             self.assertTrue(win.page_dev.dev_seg._fit_content)
             win.toggle_sidebar()
@@ -1479,6 +1482,83 @@ class QtGuiOffscreenCockpitTests(unittest.TestCase):
             # Inertial SmoothScrollFilter walks ancestor chain from child widget to QScrollArea
             found_area = win._scroll_filter._find_scroll_area(cfg_page.title_edit)
             self.assertIs(found_area, cfg_page.scroll_area)
+
+            # Verify ToggleSwitch replacement (AnimatedCheckBox kept intact in widgets.py)
+            from slider.qt_gui.widgets import AnimatedCheckBox, ToggleSwitch
+
+            self.assertIsInstance(cfg_page.auto_start_chk, ToggleSwitch)
+            self.assertIsInstance(cfg_page.tls_chk, ToggleSwitch)
+            self.assertIsInstance(win.page_home.kick_chk, ToggleSwitch)
+            self.assertTrue(issubclass(AnimatedCheckBox, QtWidgets.QCheckBox))
+            self.assertFalse(hasattr(cfg_page, "save_status_badge"))
+
+            # Switching Admin Auth -> Password with empty password shows inline hint, not error toast
+            prev_admin_pw = self.srv.state.config.admin_password
+            self.srv.state.config.admin_password = None
+            try:
+                toasts_before = len(win._toast._toasts)
+                cfg_page.admin_pass_edit.setText("")
+                cfg_page.admin_mode_seg.set_current("first", emit=False)
+                cfg_page.admin_mode_seg.set_current("password", emit=True)
+                QtWidgets.QApplication.processEvents()
+                self.assertEqual(len(win._toast._toasts), toasts_before)
+                self.assertFalse(cfg_page._admin_pass_hint.isHidden())
+            finally:
+                self.srv.state.config.admin_password = prev_admin_pw
+
+            # Titled ToastManager splits title + body cleanly
+            win.show_toast("Validation Error: Password must be at least 4 characters.", kind="err")
+            self.assertGreater(len(win._toast._toasts), 0)
+            toast_frame = win._toast._toasts[-1]
+            labels = [lbl.text() for lbl in toast_frame.findChildren(QtWidgets.QLabel)]
+            self.assertIn("Validation Error", labels)
+            self.assertIn("Password must be at least 4 characters.", labels)
+
+            # Ctrl+K closes CommandPaletteDialog cleanly
+            from PySide6 import QtGui
+
+            from slider.qt_gui.palette import CommandPaletteDialog, PaletteAction
+
+            pal_dlg = CommandPaletteDialog(
+                [PaletteAction("Test", "General", "", lambda: None)],
+                motion=win._motion,
+                parent=win,
+            )
+            pal_dlg.show()
+            QtWidgets.QApplication.processEvents()
+            ev_ctrl_k = QtGui.QKeyEvent(
+                QtCore.QEvent.Type.KeyPress,
+                QtCore.Qt.Key.Key_K,
+                QtCore.Qt.KeyboardModifier.ControlModifier,
+            )
+            pal_dlg.keyPressEvent(ev_ctrl_k)
+            self.assertEqual(pal_dlg.result(), QtWidgets.QDialog.DialogCode.Rejected)
+
+            # Unified SmoothScrollFilter handles Wayland pixelDelta mouse wheel & phased touchpad inertia
+            vbar = cfg_page.scroll_area.verticalScrollBar()
+            vbar.setRange(0, 1000)
+            vbar.setValue(0)
+            wheel_ev = QtGui.QWheelEvent(
+                QtCore.QPointF(10.0, 10.0),
+                QtCore.QPointF(10.0, 10.0),
+                QtCore.QPoint(0, -40),  # Wayland populates pixelDelta even on mouse wheels
+                QtCore.QPoint(0, -120),
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+                QtCore.Qt.ScrollPhase.NoScrollPhase,
+                False,
+            )
+            consumed = win._scroll_filter.eventFilter(cfg_page.title_edit, wheel_ev)
+            self.assertTrue(consumed)
+            win._scroll_filter._tick()
+            self.assertGreater(vbar.value(), 0)
+
+            # auto_start_server preference round-trip
+            from slider.qt_gui.theme import GuiPreferences
+
+            p_off = GuiPreferences(auto_start_server=False).normalized()
+            self.assertFalse(p_off.auto_start_server)
+            self.assertTrue(GuiPreferences().auto_start_server)
         finally:
             win._force_quit = True
             win._poll_timer.stop()

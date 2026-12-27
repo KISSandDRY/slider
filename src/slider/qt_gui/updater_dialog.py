@@ -21,7 +21,7 @@ from ..updates import (
 from .animations import AnimatedProgressBar, MotionConfig, animate_dialog_entrance
 from .dialogs import center_on_parent
 from .icons import qt_text
-from .widgets import AnimatedCheckBox, configure_table_headers
+from .widgets import ToggleSwitch, configure_table_headers
 
 
 class UpdaterDialog(QtWidgets.QDialog):
@@ -75,7 +75,7 @@ class UpdaterDialog(QtWidgets.QDialog):
         title_col.addWidget(cur)
         hdr.addLayout(title_col, 1)
 
-        self.pre_chk = AnimatedCheckBox("Include pre-releases", motion=self._motion, parent=container)
+        self.pre_chk = ToggleSwitch("Include pre-releases", motion=self._motion, parent=container)
         self.pre_chk.setChecked(self._include_prerelease)
         self.check_btn = QtWidgets.QPushButton("Check Now", container)
         self.check_btn.setObjectName("PrimaryBtn")

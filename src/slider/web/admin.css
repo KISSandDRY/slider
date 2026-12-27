@@ -149,7 +149,20 @@
 }
 
 .admin-tabs .seg-btn {
-  flex: 1;
+  flex: 1 1 auto;
+  white-space: nowrap;
+}
+
+@media (max-width: 520px) {
+  .admin-tabs {
+    padding: 3px;
+    gap: 2px;
+  }
+
+  .admin-tabs .seg-btn {
+    padding: 7px 6px;
+    font-size: 0.78rem;
+  }
 }
 
 .admin-cards {
@@ -515,7 +528,7 @@
 
 .device-actions-compact .custom-select-wrap {
   width: auto;
-  min-width: 118px;
+  min-width: 0;
 }
 
 .device-actions-compact .custom-select-trigger {
@@ -523,6 +536,41 @@
   height: 34px;
   padding: 4px 10px;
   font-size: 0.78rem;
+  gap: 6px;
+}
+
+.device-actions-compact .client-menu-trigger.warn {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn-text);
+}
+
+.device-actions-compact .client-menu-trigger.danger {
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+  color: var(--danger-text);
+}
+
+.device-actions-compact .client-action-btn {
+  min-height: 34px;
+  height: 34px;
+  padding: 4px 11px;
+  font-size: 0.78rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+@media (max-width: 520px) {
+  .device-actions-compact {
+    gap: 6px;
+  }
+
+  .device-actions-compact .custom-select-trigger,
+  .device-actions-compact .client-action-btn {
+    padding: 4px 9px;
+    font-size: 0.76rem;
+  }
 }
 
 .client-role-select {
@@ -872,12 +920,28 @@
   box-sizing: border-box;
 }
 
+.clients-sort-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: 0 0 auto;
+}
+
+.clients-sort-label {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
 .client-sort-select {
-  min-width: 145px;
+  min-width: 122px;
 }
 
 .admin-quality-bar {
-  flex: 1 1 200px;
+  flex: 0 1 250px;
+  width: min(250px, 100%);
+  min-width: 185px;
   min-height: 38px;
   padding: 4px 12px;
   border-radius: 999px;
@@ -886,16 +950,18 @@
   display: inline-flex;
   align-items: center;
   gap: 10px;
-  transition: opacity 160ms ease, border-color 160ms ease;
+  transition: opacity 160ms ease, border-color 160ms ease, filter 160ms ease;
 }
 
 .admin-quality-bar.is-auto {
-  opacity: 0.65;
+  opacity: 0.58;
+  filter: grayscale(0.45);
 }
 
 .admin-quality-bar .admin-quality-slider {
-  flex: 1;
-  min-width: 100px;
+  flex: 1 1 110px;
+  min-width: 96px;
+  max-width: 145px;
   accent-color: var(--accent);
 }
 
@@ -904,7 +970,8 @@
   font-weight: 700;
   font-variant-numeric: tabular-nums;
   color: var(--accent-text);
-  min-width: 68px;
+  min-width: 66px;
+  white-space: nowrap;
   text-align: right;
 }
 

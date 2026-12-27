@@ -23,14 +23,13 @@ from .dialogs import JoinPinDialog
 from .icons import get_icon, qt_text, render_qr_matrix_to_pixmap
 from .theme import ThemeTokens
 from .widgets import (
-    AnimatedCheckBox,
     CardFrame,
     ElidedLabel,
     MetricTile,
-    PillBadge,
     SegmentedControl,
     StyledComboBox,
     TogglePillButton,
+    ToggleSwitch,
     confirm_danger,
 )
 
@@ -356,48 +355,21 @@ class SessionHomePage(QtWidgets.QWidget):
             url_row.addWidget(w, 1 if w is self.url_label else 0)
         info_lay.addLayout(url_row)
 
-        mdns_row = QtWidgets.QHBoxLayout()
+        self._mdns_row_widget = QtWidgets.QWidget(info_box)
+        mdns_row = QtWidgets.QHBoxLayout(self._mdns_row_widget)
+        mdns_row.setContentsMargins(0, 0, 0, 0)
         mdns_row.setSpacing(6)
-        self.mdns_label = ElidedLabel("mDNS: inactive", parent=info_box)
+        self.mdns_label = ElidedLabel("", parent=self._mdns_row_widget)
         self.mdns_label.setObjectName("MutedLabel")
-        self.copy_mdns_btn = QtWidgets.QPushButton("Copy .local", info_box)
+        self.copy_mdns_btn = QtWidgets.QPushButton("Copy .local", self._mdns_row_widget)
         self.copy_mdns_btn.setObjectName("ChipBtn")
         self.copy_mdns_btn.setFixedHeight(32)
         self.copy_mdns_btn.setIcon(get_icon("copy", color=self._tokens.text))
         self.copy_mdns_btn.clicked.connect(self._copy_mdns_url)
         mdns_row.addWidget(self.mdns_label, 1)
         mdns_row.addWidget(self.copy_mdns_btn)
-        info_lay.addLayout(mdns_row)
-
-        tls_row = QtWidgets.QHBoxLayout()
-        tls_row.setSpacing(8)
-        self.tls_badge = PillBadge("HTTP", self._tokens, tone="warn", parent=info_box)
-        self.tls_fp_label = ElidedLabel("Unencrypted LAN session", parent=info_box)
-        self.tls_fp_label.setObjectName("MutedLabel")
-        self.enable_tls_btn = QtWidgets.QPushButton("Enable TLS", info_box)
-        self.enable_tls_btn.setObjectName("ChipBtn")
-        self.enable_tls_btn.setFixedHeight(32)
-        self.enable_tls_btn.setIcon(get_icon("shield", color=self._tokens.accent_text))
-        self.enable_tls_btn.clicked.connect(lambda: self._on_quick_tls_toggled(True))
-        self.inspect_tls_btn = QtWidgets.QPushButton("Inspect Cert", info_box)
-        self.inspect_tls_btn.setObjectName("ChipBtn")
-        self.inspect_tls_btn.setFixedHeight(32)
-        self.inspect_tls_btn.setIcon(get_icon("lock", color=self._tokens.ok))
-        self.inspect_tls_btn.setVisible(False)
-        self.inspect_tls_btn.clicked.connect(
-            lambda _c=False: self._on_inspect_tls() if self._on_inspect_tls else None
-        )
-        self.copy_tls_btn = QtWidgets.QPushButton("Copy SHA-256", info_box)
-        self.copy_tls_btn.setObjectName("ChipBtn")
-        self.copy_tls_btn.setFixedHeight(32)
-        self.copy_tls_btn.setVisible(False)
-        self.copy_tls_btn.clicked.connect(self._copy_tls_fp)
-        tls_row.addWidget(self.tls_badge, 0)
-        tls_row.addWidget(self.tls_fp_label, 1)
-        tls_row.addWidget(self.enable_tls_btn, 0)
-        tls_row.addWidget(self.inspect_tls_btn, 0)
-        tls_row.addWidget(self.copy_tls_btn, 0)
-        info_lay.addLayout(tls_row)
+        self._mdns_row_widget.setVisible(False)
+        info_lay.addWidget(self._mdns_row_widget)
 
         self.qr_card.body_layout.addWidget(info_box)
         self.qr_card.body_layout.addStretch(1)
@@ -530,9 +502,7 @@ class SessionHomePage(QtWidgets.QWidget):
         self.rotate_btn.setMinimumHeight(34)
         self.rotate_btn.setIcon(get_icon("refresh", color=self._tokens.text))
         self.rotate_btn.clicked.connect(self._rotate_token)
-        self.kick_chk = AnimatedCheckBox(
-            "Kick existing guests immediately", sec_box, motion=self._motion
-        )
+        self.kick_chk = ToggleSwitch("Kick existing guests immediately", sec_box, motion=self._motion)
         rot_row.addWidget(self.rotate_btn)
         rot_row.addWidget(self.kick_chk)
         rot_row.addStretch(1)
@@ -592,11 +562,9 @@ class SessionHomePage(QtWidgets.QWidget):
         self._tokens = tokens
         for seg in (self.role_seg, self.mode_seg, self.room_mode_seg, self.policy_seg):
             seg.set_theme(tokens)
-        self.tls_badge.set_theme(tokens)
         self.copy_url_btn.setIcon(get_icon("copy", color=tokens.text))
         self.copy_mdns_btn.setIcon(get_icon("copy", color=tokens.text))
         self.open_url_btn.setIcon(get_icon("open", color=tokens.text))
-        self.enable_tls_btn.setIcon(get_icon("shield", color=tokens.accent_text))
         self.full_settings_btn.setIcon(get_icon("settings", color=tokens.text))
         self.rotate_btn.setIcon(get_icon("refresh", color=tokens.text))
         self.pin_btn.setIcon(
@@ -698,24 +666,9 @@ class SessionHomePage(QtWidgets.QWidget):
             self.quick_rehearsal_chk.setChecked(bool(reh_obj.get("enabled", False)))
 
             mdns_url = str(urls.get("mdns") or "")
-            self.mdns_label.setText(f"mDNS: {mdns_url}" if mdns_url else "mDNS: disabled / unavailable")
-            self.copy_mdns_btn.setVisible(bool(mdns_url))
-
-            fp = str(urls.get("tls_sha256") or "")
-            if is_tls:
-                self.tls_badge.setText("HTTPS · TLS")
-                self.tls_badge.apply_tone("ok", self._tokens)
-                self.tls_fp_label.setText(f"SHA-256: {fp}" if fp else "Encrypted LAN transport")
-                self.enable_tls_btn.setVisible(False)
-                self.inspect_tls_btn.setVisible(True)
-                self.copy_tls_btn.setVisible(bool(fp))
-            else:
-                self.tls_badge.setText("HTTP")
-                self.tls_badge.apply_tone("warn", self._tokens)
-                self.tls_fp_label.setText("Unencrypted LAN session")
-                self.enable_tls_btn.setVisible(True)
-                self.inspect_tls_btn.setVisible(False)
-                self.copy_tls_btn.setVisible(False)
+            if mdns_url:
+                self.mdns_label.setText(f"mDNS: {mdns_url}")
+            self._mdns_row_widget.setVisible(bool(mdns_url))
 
             self._update_active_qr()
         finally:
@@ -855,9 +808,21 @@ class SessionHomePage(QtWidgets.QWidget):
         if self._syncing:
             return
 
-        def _done(_r: Any) -> None:
+        def _done(res: Any) -> None:
             self._on_mutated()
-            self._notify("HTTPS / TLS enabled live." if checked else "Switched back to HTTP.", "ok")
+            if isinstance(res, dict) and res.get("restart_required"):
+                reason = str(
+                    res.get("restart_reason")
+                    or "TLS change saved. Stop and Start Server to apply encryption changes."
+                )
+                self._notify(f"TLS Restart Required: {reason}", "warn")
+            else:
+                self._notify(
+                    "TLS Encryption: HTTPS / TLS enabled."
+                    if checked
+                    else "TLS Encryption: HTTP mode saved.",
+                    "ok",
+                )
 
         self._runner.submit(
             lambda: self._get_backend().apply_live_config({"tls": bool(checked)}),

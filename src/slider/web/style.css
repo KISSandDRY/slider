@@ -874,9 +874,30 @@
 }
 
 .custom-select-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
   font-size: 0.72rem;
   color: var(--muted);
   flex-shrink: 0;
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), color var(--dur-fast) ease;
+}
+
+.custom-select-chevron svg {
+  width: 14px;
+  height: 14px;
+  display: block;
+}
+
+.custom-select-trigger[aria-expanded="true"] .custom-select-chevron {
+  transform: rotate(180deg);
+  color: var(--accent-text);
+}
+
+.custom-select-trigger[aria-expanded="true"] {
+  border-color: var(--accent-border);
 }
 
 .custom-select-menu {
@@ -925,6 +946,23 @@
   background: var(--accent-soft);
   color: var(--accent-text);
   font-weight: 600;
+}
+
+.custom-select-option.is-warn {
+  color: var(--warn-text);
+}
+
+.custom-select-option.is-danger {
+  color: var(--danger-text);
+}
+
+.custom-select-option.is-trust {
+  color: var(--info-text);
+}
+
+.custom-select-option:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
 }
 
 .settings-sheet {

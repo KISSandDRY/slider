@@ -374,12 +374,14 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         self.hdr_status.setVisible(False)
         self.hdr_access = PillBadge("Single-Client", self._tokens, tone="neutral", parent=bar)
 
-        self.tls_lock_btn = QtWidgets.QPushButton("TLS", bar)
-        self.tls_lock_btn.setObjectName("ChipBtn")
-        self.tls_lock_btn.setFixedHeight(30)
+        self.tls_lock_btn = QtWidgets.QPushButton("", bar)
+        self.tls_lock_btn.setObjectName("GhostBtn")
+        self.tls_lock_btn.setFixedSize(36, 36)
         self.tls_lock_btn.setIcon(get_icon("lock", color=self._tokens.ok))
-        self.tls_lock_btn.setIconSize(QtCore.QSize(14, 14))
-        self.tls_lock_btn.setToolTip("Inspect LAN TLS certificate & SHA-256 fingerprint")
+        self.tls_lock_btn.setIconSize(QtCore.QSize(20, 20))
+        self.tls_lock_btn.setToolTip(
+            "TLS encrypted (HTTPS/WSS) — click to inspect certificate & encryption details"
+        )
         self.tls_lock_btn.setVisible(False)
         self.tls_lock_btn.clicked.connect(self.open_tls_cert_dialog)
 
@@ -392,7 +394,6 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         row.addWidget(self.hdr_mode)
         row.addWidget(self.hdr_status)
         row.addWidget(self.hdr_access)
-        row.addWidget(self.tls_lock_btn)
         row.addWidget(self.busy_spinner)
         row.addStretch(1)
 
@@ -446,6 +447,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             self.detach_btn,
             self.reconnect_btn,
             self.stop_btn,
+            self.tls_lock_btn,
         ):
             row.addWidget(w)
         return bar
@@ -991,8 +993,8 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             self.page_dev.on_activated()
         self.refresh_now()
 
-    def show_toast(self, message: str, kind: str = "info") -> None:
-        self._toast.show_toast(message, kind=kind)
+    def show_toast(self, message: str, kind: str = "info", title: str | None = None) -> None:
+        self._toast.show_toast(message, kind=kind, title=title)
 
     def toggle_sidebar(self) -> None:
         want = not self.nav_rail.is_collapsed

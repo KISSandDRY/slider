@@ -1823,6 +1823,171 @@ class AnimatedCheckBox(QtWidgets.QCheckBox):
         painter.end()
 
 
+class ToggleSwitch(QtWidgets.QCheckBox):
+    """Animated pill Toggle Switch (QCheckBox-compatible) with smooth thumb slide & hover glow."""
+
+    _TRACK_W = 40.0
+    _TRACK_H = 22.0
+    _THUMB_D = 16.0
+
+    def __init__(
+        self,
+        text: str = "",
+        parent: QtWidgets.QWidget | None = None,
+        *,
+        motion: MotionConfig | None = None,
+    ) -> None:
+        super().__init__(text, parent)
+        self._motion = motion or MotionConfig()
+        self._hover_val = 0.0
+        self._thumb_pos = 1.0 if self.isChecked() else 0.0
+        self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.setMinimumHeight(28)
+
+        self._hover_anim = QtCore.QPropertyAnimation(self, b"hoverProgress", self)
+        self._hover_anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+        self._thumb_anim = QtCore.QPropertyAnimation(self, b"thumbPos", self)
+        self._thumb_anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+        self.toggled.connect(self._animate_thumb)
+
+    def _get_hover(self) -> float:
+        return self._hover_val
+
+    def _set_hover(self, v: float) -> None:
+        self._hover_val = float(v)
+        self.update()
+
+    hoverProgress = QtCore.Property(float, _get_hover, _set_hover)
+
+    def _get_thumb(self) -> float:
+        return self._thumb_pos
+
+    def _set_thumb(self, v: float) -> None:
+        self._thumb_pos = float(v)
+        self.update()
+
+    thumbPos = QtCore.Property(float, _get_thumb, _set_thumb)
+
+    def _animate_thumb(self, checked: bool) -> None:
+        target = 1.0 if checked else 0.0
+        dur = self._motion.duration(180)
+        self._thumb_anim.stop()
+        if dur <= 0:
+            self._thumb_pos = target
+            self.update()
+            return
+        self._thumb_anim.setDuration(dur)
+        self._thumb_anim.setStartValue(self._thumb_pos)
+        self._thumb_anim.setEndValue(target)
+        self._thumb_anim.start()
+
+    def sizeHint(self) -> QtCore.QSize:
+        fm = self.fontMetrics()
+        label = self.text().replace("&&", "&")
+        tw = fm.horizontalAdvance(label) + (14 if label else 0)
+        return QtCore.QSize(int(self._TRACK_W + 8 + tw), max(28, fm.height() + 8))
+
+    def hitButton(self, pos: QtCore.QPoint) -> bool:
+        return bool(self.rect().contains(pos))
+
+    def enterEvent(self, event: QtGui.QEnterEvent) -> None:
+        dur = self._motion.duration(140)
+        self._hover_anim.stop()
+        if dur <= 0:
+            self._hover_val = 1.0
+            self.update()
+        else:
+            self._hover_anim.setDuration(dur)
+            self._hover_anim.setStartValue(self._hover_val)
+            self._hover_anim.setEndValue(1.0)
+            self._hover_anim.start()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QtCore.QEvent) -> None:
+        dur = self._motion.duration(160)
+        self._hover_anim.stop()
+        if dur <= 0:
+            self._hover_val = 0.0
+            self.update()
+        else:
+            self._hover_anim.setDuration(dur)
+            self._hover_anim.setStartValue(self._hover_val)
+            self._hover_anim.setEndValue(0.0)
+            self._hover_anim.start()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        pal = self.palette()
+        accent = pal.color(QtGui.QPalette.ColorRole.Highlight)
+        bg_well = pal.color(QtGui.QPalette.ColorRole.Base)
+        text_col = pal.color(QtGui.QPalette.ColorRole.Text)
+        if not self.isEnabled():
+            text_col.setAlpha(120)
+
+        t = max(0.0, min(1.0, self._thumb_pos))
+        track_y = (self.height() - self._TRACK_H) / 2.0
+        track_rect = QtCore.QRectF(3.0, track_y, self._TRACK_W, self._TRACK_H)
+        radius = self._TRACK_H / 2.0
+
+        # Subtle hover halo around track
+        if self._hover_val > 0.01 and self.isEnabled():
+            halo = QtGui.QColor(accent)
+            halo.setAlphaF(0.22 * self._hover_val)
+            painter.setPen(QtCore.Qt.PenStyle.NoPen)
+            painter.setBrush(halo)
+            painter.drawRoundedRect(
+                track_rect.adjusted(-2.5, -2.5, 2.5, 2.5), radius + 2.5, radius + 2.5
+            )
+
+        # Interpolated pill track fill + crisp border
+        off_fill = AnimatedCheckBox._mix_color(bg_well, text_col, 0.10 + 0.06 * self._hover_val)
+        track_fill = AnimatedCheckBox._mix_color(off_fill, accent, t)
+        idle_bd = QtGui.QColor(text_col)
+        idle_bd.setAlpha(90)
+        border_col = AnimatedCheckBox._mix_color(idle_bd, accent, max(t, self._hover_val))
+        painter.setPen(QtGui.QPen(border_col, 1.3))
+        painter.setBrush(track_fill)
+        painter.drawRoundedRect(track_rect, radius, radius)
+
+        # Sliding circular thumb with subtle travel shadow
+        pad = (self._TRACK_H - self._THUMB_D) / 2.0
+        travel = self._TRACK_W - self._THUMB_D - (pad * 2.0)
+        thumb_x = track_rect.left() + pad + (travel * t)
+        thumb_y = track_rect.top() + pad
+        thumb_rect = QtCore.QRectF(thumb_x, thumb_y, self._THUMB_D, self._THUMB_D)
+        shadow = QtGui.QColor(0, 0, 0, 55)
+        painter.setPen(QtCore.Qt.PenStyle.NoPen)
+        painter.setBrush(shadow)
+        painter.drawEllipse(thumb_rect.translated(0.0, 1.0))
+
+        thumb_col = (
+            QtGui.QColor("#ffffff")
+            if t > 0.35
+            else AnimatedCheckBox._mix_color(
+                QtGui.QColor("#cbd5e1"), QtGui.QColor("#ffffff"), 0.5 + 0.5 * self._hover_val
+            )
+        )
+        if not self.isEnabled():
+            thumb_col.setAlpha(150)
+        painter.setBrush(thumb_col)
+        painter.drawEllipse(thumb_rect)
+
+        # Label text
+        display_text = self.text().replace("&&", "&")
+        if display_text:
+            painter.setPen(text_col)
+            text_x = track_rect.right() + 10.0
+            text_rect = QtCore.QRectF(text_x, 0.0, max(10.0, self.width() - text_x - 2.0), self.height())
+            painter.drawText(
+                text_rect,
+                int(QtCore.Qt.AlignmentFlag.AlignVCenter | QtCore.Qt.AlignmentFlag.AlignLeft),
+                display_text,
+            )
+        painter.end()
+
+
 class CardFrame(QtWidgets.QFrame):
     """Consistent 12px-radius hairline card container with optional header."""
 

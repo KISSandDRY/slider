@@ -866,6 +866,9 @@ export function createAdminController({
       const val = Number.parseInt(adminQualitySlider.value, 10) || 75;
       currentQualityValue = val;
       currentQualityAuto = false;
+      if (adminQualityBarEl) {
+        adminQualityBarEl.classList.remove("is-auto");
+      }
       if (adminQualityValEl) {
         adminQualityValEl.textContent = `${val}%`;
       }

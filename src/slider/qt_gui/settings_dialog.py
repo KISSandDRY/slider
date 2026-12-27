@@ -9,7 +9,7 @@ from PySide6 import QtCore, QtWidgets
 from .i18n import LANGUAGE_LABELS
 from .icons import qt_text
 from .theme import GuiPreferences
-from .widgets import AnimatedCheckBox, StyledComboBox, StyledSpinBox
+from .widgets import StyledComboBox, StyledSpinBox, ToggleSwitch
 
 
 class SettingsDialog(QtWidgets.QDialog):
@@ -70,24 +70,24 @@ class SettingsDialog(QtWidgets.QDialog):
         form.addRow("Telemetry Refresh Rate:", self.interval_spin)
         lay.addLayout(form)
 
-        self.reduce_motion_chk = AnimatedCheckBox(
+        self.reduce_motion_chk = ToggleSwitch(
             "Reduce animations (instant transitions, static status dot)"
         )
         self.reduce_motion_chk.setChecked(self._prefs.reduce_motion)
 
-        self.smooth_scroll_chk = AnimatedCheckBox("Smooth mouse-wheel scrolling")
+        self.smooth_scroll_chk = ToggleSwitch("Smooth inertial scrolling")
         self.smooth_scroll_chk.setChecked(self._prefs.smooth_scrolling)
 
-        self.dev_mode_chk = AnimatedCheckBox(qt_text("Enable Dev Mode & Host Workbench page"))
+        self.dev_mode_chk = ToggleSwitch(qt_text("Enable Dev Mode & Host Workbench page"))
         self.dev_mode_chk.setChecked(self._prefs.dev_mode)
 
-        self.close_tray_chk = AnimatedCheckBox("Minimize to system tray when closing the window")
+        self.close_tray_chk = ToggleSwitch("Minimize to system tray when closing the window")
         self.close_tray_chk.setChecked(self._prefs.close_to_tray)
 
-        self.updates_chk = AnimatedCheckBox("Opt in to checking GitHub Releases on startup")
+        self.updates_chk = ToggleSwitch("Opt in to checking GitHub Releases on startup")
         self.updates_chk.setChecked(self._prefs.check_updates_opt_in)
 
-        self.prerelease_chk = AnimatedCheckBox("Include pre-release versions when checking updates")
+        self.prerelease_chk = ToggleSwitch("Include pre-release versions when checking updates")
         self.prerelease_chk.setChecked(self._prefs.include_prerelease)
 
         for chk in (

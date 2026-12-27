@@ -493,7 +493,31 @@ class ToastManager(QtCore.QObject):
     def set_theme(self, tokens: ThemeTokens) -> None:
         self._tokens = tokens
 
-    def show_toast(self, message: str, *, kind: str = "info", duration_ms: int = 3200) -> None:
+    @staticmethod
+    def _split_title_body(message: str, kind: str, explicit_title: str | None) -> tuple[str, str]:
+        defaults = {
+            "ok": "Done",
+            "warn": "Notice",
+            "err": "Error",
+            "info": "Status",
+        }
+        if explicit_title:
+            return explicit_title, message
+        raw = (message or "").strip()
+        if ": " in raw:
+            prefix, rest = raw.split(": ", 1)
+            if 2 <= len(prefix) <= 32 and "\n" not in prefix and not prefix.startswith("http"):
+                return prefix.strip(), rest.strip()
+        return defaults.get(kind, "Notice"), raw
+
+    def show_toast(
+        self,
+        message: str,
+        *,
+        kind: str = "info",
+        title: str | None = None,
+        duration_ms: int = 3800,
+    ) -> None:
         accent_map = {
             "ok": self._tokens.ok,
             "warn": self._tokens.warn,
@@ -501,39 +525,52 @@ class ToastManager(QtCore.QObject):
             "info": self._tokens.accent,
         }
         stripe_col = accent_map.get(kind, self._tokens.accent)
+        resolved_title, resolved_body = self._split_title_body(message, kind, title)
         frame = QtWidgets.QFrame(self._host)
         frame.setObjectName("ToastFrame")
 
         row = QtWidgets.QHBoxLayout(frame)
-        row.setContentsMargins(10, 8, 8, 8)
-        row.setSpacing(10)
+        row.setContentsMargins(14, 12, 12, 12)
+        row.setSpacing(12)
 
         stripe = QtWidgets.QFrame(frame)
         stripe.setFixedWidth(4)
         stripe.setStyleSheet(f"background: {stripe_col}; border-radius: 2px; border: none;")
         row.addWidget(stripe)
 
-        lbl = QtWidgets.QLabel(message, frame)
-        lbl.setWordWrap(True)
-        lbl.setMaximumWidth(290)
-        row.addWidget(lbl, 1)
+        text_col = QtWidgets.QVBoxLayout()
+        text_col.setContentsMargins(0, 0, 0, 0)
+        text_col.setSpacing(4)
+
+        title_lbl = QtWidgets.QLabel(resolved_title, frame)
+        title_lbl.setStyleSheet(f"font-weight: 700; font-size: 14px; color: {self._tokens.text};")
+        title_lbl.setWordWrap(True)
+        text_col.addWidget(title_lbl)
+
+        body_lbl = QtWidgets.QLabel(resolved_body, frame)
+        body_lbl.setStyleSheet(f"font-size: 13px; color: {self._tokens.muted};")
+        body_lbl.setWordWrap(True)
+        body_lbl.setMaximumWidth(355)
+        text_col.addWidget(body_lbl)
+        row.addLayout(text_col, 1)
 
         close_btn = QtWidgets.QPushButton("", frame)
         close_btn.setObjectName("ToastCloseBtn")
         close_btn.setIcon(get_icon("close", color=self._tokens.muted))
-        close_btn.setIconSize(QtCore.QSize(13, 13))
-        close_btn.setFixedSize(24, 24)
+        close_btn.setIconSize(QtCore.QSize(14, 14))
+        close_btn.setFixedSize(26, 26)
         close_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         close_btn.setToolTip("Dismiss")
         close_btn.clicked.connect(lambda _c=False, f=frame: self._dismiss(f))
         row.addWidget(close_btn, 0, QtCore.Qt.AlignmentFlag.AlignTop)
 
         frame.adjustSize()
-        frame.setFixedWidth(min(360, max(240, frame.sizeHint().width() + 12)))
-        frame.setProperty("_slider_toast_msg", message)
+        frame.setFixedWidth(min(440, max(340, frame.sizeHint().width() + 18)))
+        dedup_key = f"{resolved_title}|{resolved_body}"
+        frame.setProperty("_slider_toast_msg", dedup_key)
         # Deduplicate identical active toasts and cap stack to 3 visible items
         for existing in list(self._toasts):
-            if str(existing.property("_slider_toast_msg") or "") == message:
+            if str(existing.property("_slider_toast_msg") or "") == dedup_key:
                 self._dismiss(existing)
         while len(self._toasts) >= 3:
             self._dismiss(self._toasts[0])
@@ -568,7 +605,7 @@ class ToastManager(QtCore.QObject):
             group.start()
             _attach_anim(frame, "_slider_toast_in", group)
 
-        QtCore.QTimer.singleShot(max(1400, duration_ms), lambda f=frame: self._dismiss(f))
+        QtCore.QTimer.singleShot(max(1800, duration_ms), lambda f=frame: self._dismiss(f))
 
     def _reposition(self) -> None:
         margin_right = 18
@@ -927,10 +964,13 @@ class _InertialBarState:
     vbar: QtWidgets.QScrollBar
     velocity: float = 0.0
     remainder: float = 0.0
+    ema_touch_vel: float = 0.0
+    decay: float = 0.87
+    gesture_active: bool = False
 
 
 class SmoothScrollFilter(QtCore.QObject):
-    """60fps inertial wheel scrolling for QScrollArea trees with native touchpad passthrough."""
+    """Unified 60fps inertial wheel & touchpad scrolling for QScrollArea trees."""
 
     def __init__(
         self,
@@ -954,18 +994,6 @@ class SmoothScrollFilter(QtCore.QObject):
             self._timer.stop()
 
     @staticmethod
-    def _is_touchpad_wheel(wheel: QtGui.QWheelEvent) -> bool:
-        if not wheel.pixelDelta().isNull():
-            return True
-        if wheel.phase() != QtCore.Qt.ScrollPhase.NoScrollPhase:
-            return True
-        if wheel.source() != QtCore.Qt.MouseEventSource.MouseEventNotSynthesized:
-            return True
-        # Sub-notch high-res angle deltas (< 60) usually come from precision touchpads
-        ay = abs(int(wheel.angleDelta().y()))
-        return 0 < ay < 60
-
-    @staticmethod
     def _find_scroll_area(watched: QtCore.QObject) -> QtWidgets.QAbstractScrollArea | None:
         w = watched if isinstance(watched, QtWidgets.QWidget) else None
         while w is not None:
@@ -985,6 +1013,8 @@ class SmoothScrollFilter(QtCore.QObject):
     def _tick(self) -> None:
         dead: list[int] = []
         for key, st in list(self._states.items()):
+            if st.gesture_active:
+                continue
             try:
                 vbar = st.vbar
                 cur = vbar.value()
@@ -1002,12 +1032,12 @@ class SmoothScrollFilter(QtCore.QObject):
                 if nxt == cur:
                     dead.append(key)
                     continue
-            st.velocity *= 0.84
+            st.velocity *= st.decay
             if abs(st.velocity) < 0.35:
                 dead.append(key)
         for key in dead:
             self._states.pop(key, None)
-        if not self._states:
+        if not self._states or all(s.gesture_active for s in self._states.values()):
             self._timer.stop()
 
     def eventFilter(self, watched: QtCore.QObject, event: QtCore.QEvent) -> bool:
@@ -1018,25 +1048,68 @@ class SmoothScrollFilter(QtCore.QObject):
         wheel = cast(QtGui.QWheelEvent, event)
         if wheel.modifiers() & QtCore.Qt.KeyboardModifier.ControlModifier:
             return False
-        if self._is_touchpad_wheel(wheel):
-            return False
-        delta_y = wheel.angleDelta().y()
-        if delta_y == 0:
-            return False
         area = self._find_scroll_area(watched)
         if area is None:
             return False
         vbar = area.verticalScrollBar()
         key = id(vbar)
-        notches = -delta_y / 120.0
-        # Impulse tuned so one wheel notch glides ~110px smoothly with momentum carry on rapid ticks
-        impulse = notches * 18.0
+        phase = wheel.phase()
+        px_y = int(wheel.pixelDelta().y())
+        ang_y = int(wheel.angleDelta().y())
+
+        # Touchpad / phased gesture scroll with smooth inertial coast on finger release
+        if phase != QtCore.Qt.ScrollPhase.NoScrollPhase:
+            st = self._states.get(key)
+            if st is None:
+                st = _InertialBarState(vbar=vbar, decay=0.90)
+                self._states[key] = st
+            if phase == QtCore.Qt.ScrollPhase.ScrollBegin:
+                st.gesture_active = True
+                st.velocity = 0.0
+                st.remainder = 0.0
+                st.ema_touch_vel = 0.0
+                wheel.accept()
+                return True
+            if phase == QtCore.Qt.ScrollPhase.ScrollUpdate:
+                dy = float(-px_y) if px_y != 0 else (-ang_y / 120.0) * 42.0
+                if dy != 0.0:
+                    st.gesture_active = True
+                    st.velocity = 0.0
+                    st.ema_touch_vel = (st.ema_touch_vel * 0.55) + (dy * 0.45)
+                    nxt = max(vbar.minimum(), min(vbar.maximum(), round(vbar.value() + dy)))
+                    vbar.setValue(nxt)
+                wheel.accept()
+                return True
+            if phase == QtCore.Qt.ScrollPhase.ScrollEnd:
+                st.gesture_active = False
+                st.decay = 0.90
+                st.velocity = max(-60.0, min(60.0, st.ema_touch_vel * 1.15))
+                st.ema_touch_vel = 0.0
+                if abs(st.velocity) >= 0.8 and not self._timer.isActive():
+                    self._timer.start()
+                wheel.accept()
+                return True
+            if phase == QtCore.Qt.ScrollPhase.ScrollMomentum:
+                # Let our inertial coast finish smoothly or absorb OS momentum delta gently
+                if not self._timer.isActive() and (px_y != 0 or ang_y != 0):
+                    dy = float(-px_y) if px_y != 0 else (-ang_y / 120.0) * 32.0
+                    nxt = max(vbar.minimum(), min(vbar.maximum(), round(vbar.value() + dy)))
+                    vbar.setValue(nxt)
+                wheel.accept()
+                return True
+
+        # Standard mouse wheel (including Wayland wl_pointer::axis_v120 where pixelDelta is also set)
+        if ang_y == 0 and px_y == 0:
+            return False
+        notches = (-ang_y / 120.0) if ang_y != 0 else (-px_y / 48.0)
+        impulse = notches * 16.5
         st = self._states.get(key)
         if st is None:
-            st = _InertialBarState(vbar=vbar, velocity=impulse, remainder=0.0)
+            st = _InertialBarState(vbar=vbar, velocity=impulse, remainder=0.0, decay=0.86)
             self._states[key] = st
         else:
-            # Reversing direction clears old momentum cleanly
+            st.gesture_active = False
+            st.decay = 0.86
             if (st.velocity > 0) != (impulse > 0):
                 st.velocity = impulse
                 st.remainder = 0.0

@@ -163,6 +163,191 @@ export function safeStorageRemove(storage, key) {
 
 let activePortalSelectClose = null;
 
+function buildChevronSpan() {
+  const chevronSpan = document.createElement("span");
+  chevronSpan.className = "custom-select-chevron";
+  chevronSpan.setAttribute("aria-hidden", "true");
+  if (typeof document.createElementNS === "function") {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2.4");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    const poly = document.createElementNS(ns, "polyline");
+    poly.setAttribute("points", "6 9 12 15 18 9");
+    svg.appendChild(poly);
+    chevronSpan.appendChild(svg);
+  } else {
+    chevronSpan.textContent = "▾";
+  }
+  return chevronSpan;
+}
+
+export function createAnimatedDropdownMenu({ label, btnClass = "", items = [], ariaLabel = "" }) {
+  const wrap = document.createElement("div");
+  wrap.className = "custom-select-wrap client-menu-wrap";
+
+  const trigger = document.createElement("button");
+  trigger.type = "button";
+  trigger.className = `custom-select-trigger client-menu-trigger ${btnClass}`.trim();
+  trigger.setAttribute("aria-haspopup", "menu");
+  trigger.setAttribute("aria-expanded", "false");
+  if (ariaLabel) {
+    trigger.setAttribute("aria-label", ariaLabel);
+  }
+  const labelSpan = document.createElement("span");
+  labelSpan.className = "custom-select-label";
+  labelSpan.textContent = label;
+  trigger.append(labelSpan, buildChevronSpan());
+  wrap.appendChild(trigger);
+
+  const menu = document.createElement("div");
+  menu.className = "custom-select-menu";
+  menu.setAttribute("role", "menu");
+  menu.hidden = true;
+
+  let isOpen = false;
+
+  function positionMenu() {
+    if (!isOpen || typeof trigger.getBoundingClientRect !== "function") {
+      return;
+    }
+    const rect = trigger.getBoundingClientRect();
+    const vw = typeof window !== "undefined" ? window.innerWidth || 360 : 360;
+    const vh = typeof window !== "undefined" ? window.innerHeight || 640 : 640;
+    const pad = 8;
+    menu.style.minWidth = `${Math.max(152, Math.round(rect.width))}px`;
+    menu.style.maxWidth = `${Math.max(180, vw - pad * 2)}px`;
+    menu.style.maxHeight = "";
+    const menuRect = menu.getBoundingClientRect();
+    const naturalH = Math.max(menuRect.height || 0, menu.scrollHeight || 0, 96);
+    const spaceBelow = Math.max(0, vh - rect.bottom - pad - 4);
+    const spaceAbove = Math.max(0, rect.top - pad - 4);
+    const openUp = spaceBelow < Math.min(260, naturalH) && spaceAbove > spaceBelow;
+    const maxH = Math.max(96, Math.min(260, openUp ? spaceAbove : spaceBelow));
+    const renderedH = Math.min(naturalH, maxH);
+    menu.style.maxHeight = `${Math.round(maxH)}px`;
+    menu.classList.toggle("is-open-up", openUp);
+    const top = openUp
+      ? Math.max(pad, rect.top - renderedH - 4)
+      : Math.min(vh - pad - renderedH, rect.bottom + 4);
+    const measuredW = Math.max(rect.width, menuRect.width || 160);
+    const left = Math.max(pad, Math.min(rect.left, vw - measuredW - pad));
+    menu.style.top = `${Math.round(top)}px`;
+    menu.style.left = `${Math.round(left)}px`;
+  }
+
+  function close({ restoreFocus = false } = {}) {
+    if (!isOpen) {
+      return;
+    }
+    isOpen = false;
+    menu.classList.remove("is-open");
+    menu.hidden = true;
+    if (menu.parentNode) {
+      menu.parentNode.removeChild(menu);
+    }
+    trigger.setAttribute("aria-expanded", "false");
+    document.removeEventListener("pointerdown", onDocPointerDown, true);
+    document.removeEventListener("keydown", onDocKeyDown, true);
+    if (typeof window !== "undefined") {
+      window.removeEventListener("resize", positionMenu);
+      window.removeEventListener("scroll", positionMenu, true);
+    }
+    if (activePortalSelectClose === close) {
+      activePortalSelectClose = null;
+    }
+    if (restoreFocus && typeof trigger.focus === "function") {
+      trigger.focus();
+    }
+  }
+
+  function onDocPointerDown(e) {
+    if (trigger.contains(e.target) || menu.contains(e.target)) {
+      return;
+    }
+    close();
+  }
+
+  function onDocKeyDown(e) {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      close({ restoreFocus: true });
+    }
+  }
+
+  function renderItems() {
+    const frag = document.createDocumentFragment();
+    for (const item of items) {
+      const mi = document.createElement("button");
+      mi.type = "button";
+      mi.className = `custom-select-option${item.tone ? ` is-${item.tone}` : ""}`;
+      mi.setAttribute("role", "menuitem");
+      mi.textContent = item.label;
+      mi.disabled = Boolean(item.disabled);
+      if (item.title) {
+        mi.title = item.title;
+      }
+      mi.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        close({ restoreFocus: true });
+        if (typeof item.onClick === "function") {
+          item.onClick(trigger);
+        }
+      });
+      frag.appendChild(mi);
+    }
+    menu.replaceChildren(frag);
+  }
+
+  function open() {
+    if (isOpen || trigger.disabled || !document.body) {
+      return;
+    }
+    if (activePortalSelectClose && activePortalSelectClose !== close) {
+      activePortalSelectClose();
+    }
+    renderItems();
+    isOpen = true;
+    activePortalSelectClose = close;
+    menu.hidden = false;
+    menu.classList.remove("is-open");
+    document.body.appendChild(menu);
+    trigger.setAttribute("aria-expanded", "true");
+    positionMenu();
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => {
+        if (isOpen) {
+          menu.classList.add("is-open");
+        }
+      });
+    } else {
+      menu.classList.add("is-open");
+    }
+    document.addEventListener("pointerdown", onDocPointerDown, true);
+    document.addEventListener("keydown", onDocKeyDown, true);
+    if (typeof window !== "undefined") {
+      window.addEventListener("resize", positionMenu);
+      window.addEventListener("scroll", positionMenu, true);
+    }
+  }
+
+  trigger.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (isOpen) {
+      close();
+    } else {
+      open();
+    }
+  });
+
+  return wrap;
+}
+
 export function enhanceSelectDropdown(selectEl) {
   if (!selectEl || typeof document === "undefined" || !document.body) {
     return { sync() {} };
@@ -196,10 +381,7 @@ export function enhanceSelectDropdown(selectEl) {
   }
   const labelSpan = document.createElement("span");
   labelSpan.className = "custom-select-label";
-  const chevronSpan = document.createElement("span");
-  chevronSpan.className = "custom-select-chevron";
-  chevronSpan.setAttribute("aria-hidden", "true");
-  chevronSpan.textContent = "▾";
+  const chevronSpan = buildChevronSpan();
   trigger.append(labelSpan, chevronSpan);
   wrap.appendChild(trigger);
 
@@ -332,10 +514,19 @@ export function enhanceSelectDropdown(selectEl) {
     isOpen = true;
     activePortalSelectClose = close;
     menu.hidden = false;
+    menu.classList.remove("is-open");
     document.body.appendChild(menu);
     trigger.setAttribute("aria-expanded", "true");
     positionMenu();
-    menu.classList.add("is-open");
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => {
+        if (isOpen) {
+          menu.classList.add("is-open");
+        }
+      });
+    } else {
+      menu.classList.add("is-open");
+    }
     document.addEventListener("pointerdown", onDocPointerDown, true);
     window.addEventListener("resize", positionMenu);
     window.addEventListener("scroll", positionMenu, true);

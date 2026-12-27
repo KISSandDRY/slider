@@ -18,11 +18,11 @@ from .icons import get_icon
 from .models import LogsListModel
 from .theme import ThemeTokens
 from .widgets import (
-    AnimatedCheckBox,
     EmptyStateWidget,
     MetricTile,
     SegmentedControl,
     StyledComboBox,
+    ToggleSwitch,
     cap_field,
     configure_table_headers,
     confirm_danger,
@@ -165,11 +165,11 @@ class LogsTelemetryPage(QtWidgets.QWidget):
         self.log_search_mode_seg.setToolTip("Switch between exact substring and fuzzy log search")
         self.log_search_mode_seg.selectionChanged.connect(lambda _k: self.reload_logs(full=True))
 
-        self.wrap_chk = AnimatedCheckBox("Wrap Lines", motion=self._motion)
+        self.wrap_chk = ToggleSwitch("Wrap Lines", motion=self._motion)
         self.wrap_chk.toggled.connect(self._on_wrap_toggled)
-        self.lock_chk = AnimatedCheckBox("Lock Latest", motion=self._motion)
+        self.lock_chk = ToggleSwitch("Lock Latest", motion=self._motion)
         self.lock_chk.setChecked(True)
-        self.trace_chk = AnimatedCheckBox("Trace SSE / WS", motion=self._motion)
+        self.trace_chk = ToggleSwitch("Trace SSE / WS", motion=self._motion)
         trace_logger = logging.getLogger("slider.trace")
         self.trace_chk.setChecked(trace_logger.level <= logging.INFO)
         self.trace_chk.setToolTip("Log live WebSocket and Server-Sent Events frames into Logs")
