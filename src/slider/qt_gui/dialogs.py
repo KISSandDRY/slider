@@ -288,7 +288,7 @@ class AboutDialog(QtWidgets.QDialog):
         form.addRow("Qt / PySide6:", QtWidgets.QLabel(cap.qt_version or "available"))
         form.addRow(
             "Telemetry Charts:",
-            QtWidgets.QLabel("pyqtgraph + numpy" if cap.has_pyqtgraph else "QPainter fallback"),
+            QtWidgets.QLabel("Native QPainter 60fps Smooth Splines"),
         )
         form.addRow(
             "Vector Icons:",

@@ -171,7 +171,6 @@ class QtGuiOffscreenCockpitTests(unittest.TestCase):
     def test_cockpit_window_navigation_themes_charts_models_and_redaction(self) -> None:
         from PySide6 import QtWidgets
 
-        from slider.qt_gui.charts import HAS_PYQTGRAPH
         from slider.qt_gui.icons import get_icon
         from slider.qt_gui.palette import CommandPaletteDialog, PaletteAction
         from slider.qt_gui.window import SliderMainWindow
@@ -205,8 +204,7 @@ class QtGuiOffscreenCockpitTests(unittest.TestCase):
             win.navigate_to("logs")
             self.assertEqual(win.stack.currentIndex(), win._page_indices["dev"])
 
-            # Verify pyqtgraph is active and charts refresh cleanly
-            self.assertTrue(HAS_PYQTGRAPH)
+            # Verify native QPainter smooth telemetry charts refresh cleanly
             snap = backend.snapshot()
             win.page_logs.refresh_telemetry(snap)
             win.page_logs.reload_logs(full=True)
@@ -250,7 +248,7 @@ class QtGuiOffscreenCockpitTests(unittest.TestCase):
             pal._execute_current()
             self.assertEqual(called, ["remote"])
 
-            # Verify PyInstaller args include pyqtgraph, numpy, qtawesome & slider.qt_gui
+            # Verify PyInstaller args include qtawesome & slider.qt_gui (without removed pyqtgraph/numpy)
             scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
             if scripts_dir not in sys.path:
                 sys.path.insert(0, scripts_dir)
@@ -262,7 +260,7 @@ class QtGuiOffscreenCockpitTests(unittest.TestCase):
                 has_dist_metadata=False,
             )
             joined = " ".join(pyi_args)
-            self.assertIn("pyqtgraph", joined)
+            self.assertNotIn("pyqtgraph", joined)
             self.assertIn("qtawesome", joined)
             self.assertIn("slider.qt_gui.window", joined)
             QtWidgets.QApplication.processEvents()
@@ -462,7 +460,12 @@ class QtGuiOffscreenCockpitTests(unittest.TestCase):
             pulse_card_feedback,
         )
         from slider.qt_gui.bridge import create_task_runner
-        from slider.qt_gui.charts import _FallbackSparkline
+        from slider.qt_gui.charts import (
+            EncodeHistogramChart,
+            FpsBandwidthChart,
+            RehearsalPacingChart,
+            RttJitterChart,
+        )
         from slider.qt_gui.models import ClientsFilterProxyModel, ClientsTableModel, LogsListModel
         from slider.qt_gui.settings_dialog import SettingsDialog
         from slider.qt_gui.updater_dialog import UpdaterDialog
@@ -571,11 +574,18 @@ class QtGuiOffscreenCockpitTests(unittest.TestCase):
         animate_qr_reveal(bar, motion)
         pulse_card_feedback(bar, motion)
         fade_in_staggered([bar, dot], motion)
-        spark = _FallbackSparkline("Test", tokens, host)
-        spark.set_values([1.0, 4.0, 2.5], bar=False)
-        spark.repaint()
-        spark.set_values([1.0, 4.0, 2.5], bar=True)
-        spark.repaint()
+        rtt_c = RttJitterChart(tokens, host, motion=motion)
+        rtt_c.update_history([{"rtt_ms": 8.0, "jitter_ms": 1.2}, {"rtt_ms": 12.0, "jitter_ms": 1.5}])
+        rtt_c.canvas.repaint()
+        fps_c = FpsBandwidthChart(tokens, host, motion=motion)
+        fps_c.update_history([{"fps": 20.0, "kbps": 150.0}, {"fps": 24.0, "kbps": 180.0}])
+        fps_c.canvas.repaint()
+        enc_c = EncodeHistogramChart(tokens, host, motion=motion)
+        enc_c.update_buckets({"lt_5ms": 5, "5_15ms": 3, "gt_60ms": 1})
+        enc_c.canvas.repaint()
+        reh_c = RehearsalPacingChart(tokens, host, motion=motion)
+        reh_c.update_slides([{"slide": 1, "seconds": 12.0}, {"slide": 2, "seconds": 25.0}])
+        reh_c.canvas.repaint()
 
         saved_prefs: list[GuiPreferences] = []
         sdlg = SettingsDialog(
@@ -795,10 +805,9 @@ class QtGuiOffscreenCockpitTests(unittest.TestCase):
             self.assertEqual(win.page_clients.search_mode_seg.current_key(), "fuzzy")
             self.assertEqual(win.page_logs.log_search_mode_seg.current_key(), "fuzzy")
 
-            # 5. pyqtgraph charts disable SI auto-prefix (no x0.001) and support latency probe
+            # 5. Native QPainter smooth telemetry charts refresh and support latency probe
             win.navigate_to("logs")
-            if win.page_logs.rtt_chart._plot is not None:
-                self.assertFalse(win.page_logs.rtt_chart._plot.getAxis("left").autoSIPrefix)
+            self.assertIsNotNone(win.page_logs.rtt_chart.canvas)
             win.page_logs._run_latency_probe()
 
             # 6. Upgraded Dev Mode Diagnostics cards + state filter + trace tail

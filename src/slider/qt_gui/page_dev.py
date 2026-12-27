@@ -469,7 +469,7 @@ class DevWorkbenchPage(QtWidgets.QWidget):
             "gui",
             f"Qt {cap.qt_version or '6'}",
             "ok" if cap.can_launch else "warn",
-            f"pyqtgraph={'yes' if cap.has_pyqtgraph else 'no'} · qtawesome={'yes' if cap.has_qtawesome else 'no'}\n"
+            f"charts=QPainter · qtawesome={'yes' if cap.has_qtawesome else 'no'}\n"
             f"pillow={'yes' if cap.has_pillow else 'no'} · httpx={'yes' if cap.has_httpx else 'no'}",
         )
         self.diag_updated_badge.setText(f"Auto · {time.strftime('%H:%M:%S')}")

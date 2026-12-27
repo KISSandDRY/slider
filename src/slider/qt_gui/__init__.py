@@ -22,7 +22,6 @@ class QtCapability:
 
     has_display: bool
     has_pyside6: bool
-    has_pyqtgraph: bool = False
     has_qtawesome: bool = False
     has_pillow: bool = False
     has_httpx: bool = False
@@ -58,10 +57,6 @@ def detect_qt_capability(
     """Detect whether PySide6 and its optional GUI helpers can run in this environment."""
     has_display = _has_desktop_display(platform=platform, env=env)
     has_pyside6 = importlib.util.find_spec("PySide6") is not None
-    has_pyqtgraph = (
-        importlib.util.find_spec("pyqtgraph") is not None
-        and importlib.util.find_spec("numpy") is not None
-    )
     has_qtawesome = importlib.util.find_spec("qtawesome") is not None
     has_pillow = importlib.util.find_spec("PIL") is not None
     has_httpx = importlib.util.find_spec("httpx") is not None
@@ -80,7 +75,6 @@ def detect_qt_capability(
     return QtCapability(
         has_display=has_display,
         has_pyside6=has_pyside6,
-        has_pyqtgraph=has_pyqtgraph,
         has_qtawesome=has_qtawesome,
         has_pillow=has_pillow,
         has_httpx=has_httpx,

@@ -213,7 +213,12 @@ class CommandPaletteDialog(QtWidgets.QDialog):
         self.query_edit.setClearButtonEnabled(True)
         self.query_edit.textChanged.connect(self._apply_filter)
         self.query_edit.returnPressed.connect(self._execute_current)
+        self.query_edit.installEventFilter(self)
         lay.addWidget(self.query_edit)
+
+        self._toggle_sc = QtGui.QShortcut(QtGui.QKeySequence("Ctrl+K"), self)
+        self._toggle_sc.setContext(QtCore.Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._toggle_sc.activated.connect(self.reject)
 
         self.list_widget = QtWidgets.QListWidget(frame)
         self.list_widget.setItemDelegate(_PaletteItemDelegate(self.list_widget))
@@ -224,7 +229,7 @@ class CommandPaletteDialog(QtWidgets.QDialog):
         self.list_widget.itemClicked.connect(lambda _it: self._execute_current())
         lay.addWidget(self.list_widget, 1)
 
-        hint = QtWidgets.QLabel("Enter run  ·  ↑↓ navigate  ·  Esc close", frame)
+        hint = QtWidgets.QLabel("Enter run  ·  ↑↓ navigate  ·  Ctrl+K / Esc close", frame)
         hint.setObjectName("MutedLabel")
         hint.setStyleSheet("font-size: 11px; padding: 0 4px;")
         lay.addWidget(hint)
@@ -254,6 +259,28 @@ class CommandPaletteDialog(QtWidgets.QDialog):
                 self.list_widget.addItem(item)
         if self._filtered:
             self.list_widget.setCurrentRow(0)
+
+    def eventFilter(self, watched: QtCore.QObject, event: QtCore.QEvent) -> bool:
+        if watched is self.query_edit and event.type() in (
+            QtCore.QEvent.Type.KeyPress,
+            QtCore.QEvent.Type.ShortcutOverride,
+        ):
+            key_ev = event
+            if isinstance(key_ev, QtGui.QKeyEvent):
+                is_ctrl_k = key_ev.key() == QtCore.Qt.Key.Key_K and bool(
+                    key_ev.modifiers() & QtCore.Qt.KeyboardModifier.ControlModifier
+                )
+                if is_ctrl_k:
+                    key_ev.accept()
+                    if event.type() == QtCore.QEvent.Type.KeyPress:
+                        self.reject()
+                    return True
+                if key_ev.key() in (QtCore.Qt.Key.Key_Down, QtCore.Qt.Key.Key_Up) and (
+                    event.type() == QtCore.QEvent.Type.KeyPress
+                ):
+                    self.keyPressEvent(key_ev)
+                    return True
+        return bool(super().eventFilter(watched, event))
 
     def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
         key = event.key()

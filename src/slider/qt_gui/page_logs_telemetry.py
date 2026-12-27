@@ -1,4 +1,4 @@
-"""Logs & Live pyqtgraph Telemetry page with local latency probe, clean axes & empty states."""
+"""Logs & Live QPainter Smooth Telemetry page with local latency probe, clean axes & empty states."""
 
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ LOG_SEARCH_MODES: tuple[tuple[str, str], ...] = (
 
 
 class LogsTelemetryPage(QtWidgets.QWidget):
-    """Combined Live Telemetry Dashboard (pyqtgraph) and Spooled Log Viewer."""
+    """Combined Live Telemetry Dashboard (native QPainter smooth charts) and Spooled Log Viewer."""
 
     def __init__(
         self,
@@ -54,6 +54,7 @@ class LogsTelemetryPage(QtWidgets.QWidget):
         self._notify = notify
         self._motion = motion or MotionConfig()
         self._last_log_seq = 0
+        self._auto_scrolling_logs = False
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -100,9 +101,9 @@ class LogsTelemetryPage(QtWidgets.QWidget):
 
         charts_grid = QtWidgets.QGridLayout()
         charts_grid.setSpacing(12)
-        self.rtt_chart = RttJitterChart(self._tokens, body)
-        self.encode_chart = EncodeHistogramChart(self._tokens, body)
-        self.fps_chart = FpsBandwidthChart(self._tokens, body)
+        self.rtt_chart = RttJitterChart(self._tokens, body, motion=self._motion)
+        self.encode_chart = EncodeHistogramChart(self._tokens, body, motion=self._motion)
+        self.fps_chart = FpsBandwidthChart(self._tokens, body, motion=self._motion)
         charts_grid.addWidget(self.rtt_chart, 0, 0)
         charts_grid.addWidget(self.encode_chart, 0, 1)
         charts_grid.addWidget(self.fps_chart, 1, 0, 1, 2)
@@ -213,10 +214,31 @@ class LogsTelemetryPage(QtWidgets.QWidget):
         self.logs_view.setFont(QtGui.QFont("JetBrains Mono, Cascadia Mono, Consolas, monospace", 10))
         self.logs_view.setHorizontalScrollMode(QtWidgets.QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.logs_view.setVerticalScrollMode(QtWidgets.QAbstractItemView.ScrollMode.ScrollPerPixel)
+        log_vbar = self.logs_view.verticalScrollBar()
+        log_vbar.valueChanged.connect(self._on_logs_scroll_changed)
+        log_vbar.sliderPressed.connect(self._on_logs_user_scroll_start)
         self.logs_stack.addWidget(self.logs_empty)
         self.logs_stack.addWidget(self.logs_view)
         lay.addWidget(self.logs_stack, 1)
         return w
+
+    def _on_logs_user_scroll_start(self) -> None:
+        if self.lock_chk.isChecked():
+            self.lock_chk.setChecked(False)
+
+    def _on_logs_scroll_changed(self, value: int) -> None:
+        if self._auto_scrolling_logs:
+            return
+        vbar = self.logs_view.verticalScrollBar()
+        if vbar.maximum() > 0 and value < (vbar.maximum() - 4) and self.lock_chk.isChecked():
+            self.lock_chk.setChecked(False)
+
+    def _scroll_logs_to_bottom(self) -> None:
+        self._auto_scrolling_logs = True
+        try:
+            self.logs_view.scrollToBottom()
+        finally:
+            self._auto_scrolling_logs = False
 
     def set_default_search_mode(self, mode: str) -> None:
         norm = normalize_search_mode(mode)
@@ -318,7 +340,7 @@ class LogsTelemetryPage(QtWidgets.QWidget):
         has_rows = self.logs_model.rowCount() > 0
         self.logs_stack.setCurrentWidget(self.logs_view if has_rows else self.logs_empty)
         if self.lock_chk.isChecked() and has_rows:
-            self.logs_view.scrollToBottom()
+            self._scroll_logs_to_bottom()
 
     def _toggle_trace(self, enabled: bool) -> None:
         logging.getLogger("slider.trace").setLevel(logging.INFO if enabled else logging.WARNING)
@@ -335,7 +357,7 @@ class LogsTelemetryPage(QtWidgets.QWidget):
             else QtCore.Qt.ScrollBarPolicy.ScrollBarAsNeeded
         )
         if self.lock_chk.isChecked():
-            self.logs_view.scrollToBottom()
+            self._scroll_logs_to_bottom()
         elif anchor_row >= 0:
             self.logs_view.scrollTo(
                 self.logs_model.index(anchor_row, 0),

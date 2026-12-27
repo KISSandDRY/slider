@@ -128,6 +128,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         self._motion = MotionConfig(reduce_motion=self._prefs.reduce_motion)
         self._runner = create_task_runner()
         self._force_quit = False
+        self._palette_dlg: CommandPaletteDialog | None = None
         self._backend_offline = False
         self._was_standby = False
         self._local_standby_op = False
@@ -1048,15 +1049,23 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             self._sb_sep3.setVisible(True)
             self.sb_endpoint.setVisible(True)
 
-        for page in (self.page_home, self.page_room, self.page_config):
+        for page in (self.page_home, self.page_room, self.page_clients, self.page_config):
             if hasattr(page, "set_layout_mode"):
                 page.set_layout_mode(mode)
         self._sync_standby_button()
 
     def open_settings(self) -> None:
-        """Navigate directly to the integrated Settings & Configuration tab (no modal popout)."""
+        """Navigate directly to the integrated Settings tab with visible scroll-to-top animation."""
+        already_on_config = self.stack.currentIndex() == self._page_indices.get("config")
         self.navigate_to("config")
-        self.page_config.show_appearance_tab()
+        if already_on_config:
+            self.page_config.show_appearance_tab()
+        else:
+            delay = self._motion.duration(185)
+            if delay > 0:
+                QtCore.QTimer.singleShot(delay, self.page_config.show_appearance_tab)
+            else:
+                self.page_config.show_appearance_tab()
 
     def _open_dev_diagnostics(self) -> None:
         self.navigate_to("dev")
@@ -1104,6 +1113,9 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         ).exec()
 
     def open_command_palette(self) -> None:
+        if self._palette_dlg is not None and self._palette_dlg.isVisible():
+            self._palette_dlg.reject()
+            return
         actions: list[PaletteAction] = [
             PaletteAction(f"Go to {label}", "Navigate", f"Ctrl+{i}", partial(self.navigate_to, key))
             for i, (key, label, _ic) in enumerate(NAV_ITEMS, start=1)
@@ -1162,12 +1174,18 @@ class SliderMainWindow(QtWidgets.QMainWindow):
                 PaletteAction("Stop Server & Quit", "Server", "", self.request_stop_and_quit),
             ]
         )
-        CommandPaletteDialog(
+        dlg = CommandPaletteDialog(
             actions,
             motion=self._motion,
             icon_color=self._tokens.muted,
             parent=self,
-        ).exec()
+        )
+        self._palette_dlg = dlg
+        try:
+            dlg.exec()
+        finally:
+            if self._palette_dlg is dlg:
+                self._palette_dlg = None
 
     def _set_policy_quick(self, policy: str) -> None:
         def _done(_r: object) -> None:
@@ -1409,6 +1427,10 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             self.showNormal()
             self.raise_()
             self.activateWindow()
+            self.status_dot.setVisible(True)
+            self.status_dot.refresh_motion()
+            self.status_dot.update()
+            QtCore.QTimer.singleShot(0, self.refresh_now)
 
     def shutdown_from_signal(self) -> None:
         """Immediate clean teardown triggered by SIGINT/SIGTERM (Ctrl+C in terminal)."""

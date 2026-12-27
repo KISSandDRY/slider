@@ -57,6 +57,18 @@ ADMIN_AUTH_OPTIONS: tuple[tuple[str, str], ...] = (
     ("password", "Password"),
 )
 
+ROOM_ACCESS_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("single", "Single-Client"),
+    ("multi", "Multi-Client"),
+)
+
+AUTO_TITLE_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("off", "Off"),
+    ("deck", "Deck"),
+    ("slide", "Slide"),
+    ("auto", "Auto"),
+)
+
 POLICY_OPTIONS: tuple[tuple[str, str], ...] = (
     ("allow", "Allow"),
     ("viewer", "Viewer"),
@@ -383,6 +395,8 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self.title_edit = QtWidgets.QLineEdit(card)
         self.title_edit.setPlaceholderText("Optional custom remote header title")
         cap_field(self.title_edit, 360)
+        self.auto_title_seg = self._make_segmented(AUTO_TITLE_OPTIONS, card)
+        cap_field(self.auto_title_seg, 380)
         self.target_min_spin = StyledDoubleSpinBox(card)
         self.target_min_spin.setRange(0.0, 360.0)
         self.target_min_spin.setSingleStep(1.0)
@@ -392,6 +406,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
 
         self._add_form_row(form, "Remote Mode:", self.mode_seg, card)
         self._add_form_row(form, "Session Title:", self.title_edit, card)
+        self._add_form_row(form, "Auto Tab Title:", self.auto_title_seg, card)
         card.body_layout.addLayout(form)
 
         chk_row = QtWidgets.QHBoxLayout()
@@ -554,6 +569,9 @@ class ConfigStudioPage(QtWidgets.QWidget):
         )
         form = self._make_form_layout()
 
+        self.room_mode_seg = self._make_segmented(ROOM_ACCESS_OPTIONS, card)
+        cap_field(self.room_mode_seg, 360)
+
         self.join_policy_combo = StyledComboBox(card, min_width=135, max_width=210)
         for key, lbl in POLICY_OPTIONS:
             self.join_policy_combo.addItem(lbl, key)
@@ -566,20 +584,16 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self.trusted_proxies_edit.setPlaceholderText("Comma-separated IPs/CIDRs (empty = direct LAN)")
         cap_field(self.trusted_proxies_edit, 400)
 
+        self._add_form_row(form, "Room Access:", self.room_mode_seg, card)
         self._add_form_row(form, "Trusted Proxies:", self.trusted_proxies_edit, card)
         card.body_layout.addLayout(form)
 
         chk_row = QtWidgets.QHBoxLayout()
         chk_row.setSpacing(22)
-        self.lock_ip_chk = ToggleSwitch(
-            "Single-Client mode (lock session to first device)", card, motion=self._motion
-        )
-        self.lock_ip_chk.setChecked(True)
         self.use_trust_store_chk = ToggleSwitch(
             "Persist trusted MAC devices on disk", card, motion=self._motion
         )
         self.use_trust_store_chk.setChecked(True)
-        chk_row.addWidget(self.lock_ip_chk)
         chk_row.addWidget(self.use_trust_store_chk)
         chk_row.addStretch(1)
         card.body_layout.addLayout(chk_row)
@@ -887,7 +901,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
         # Conditional visibility with smooth expand/collapse animations
         self.rehearsal_chk.toggled.connect(lambda _v: self._sync_dynamic_rows(animate=True))
         self.admin_mode_seg.selectionChanged.connect(self._on_admin_mode_changed)
-        self.lock_ip_chk.toggled.connect(lambda _v: self._sync_dynamic_rows(animate=True))
+        self.room_mode_seg.selectionChanged.connect(lambda _k: self._sync_dynamic_rows(animate=True))
         self.use_trust_store_chk.toggled.connect(lambda _v: self._sync_dynamic_rows(animate=True))
         self.random_port_chk.toggled.connect(lambda _v: self._sync_dynamic_rows(animate=True))
         self.enable_mdns_chk.toggled.connect(lambda _v: self._sync_dynamic_rows(animate=True))
@@ -897,7 +911,9 @@ class ConfigStudioPage(QtWidgets.QWidget):
         # Live server controls apply immediately (segmented / combos / switches) or debounced (text / spin)
         for seg in (
             self.mode_seg,
+            self.auto_title_seg,
             self.jump_mode_seg,
+            self.room_mode_seg,
         ):
             seg.selectionChanged.connect(lambda _k: self._schedule_auto_apply(immediate=True))
         for combo in (
@@ -912,7 +928,6 @@ class ConfigStudioPage(QtWidgets.QWidget):
             self.enable_overlay_chk,
             self.rehearsal_chk,
             self.qa_chk,
-            self.lock_ip_chk,
             self.use_trust_store_chk,
             self.random_port_chk,
             self.enable_mdns_chk,
@@ -982,7 +997,8 @@ class ConfigStudioPage(QtWidgets.QWidget):
             self._admin_pass_hint.setVisible(False)
         self._transfer_pass_row.set_revealed(not is_pw, animate=anim)
         self._transfer_timeout_row.set_revealed(not is_pw, animate=anim)
-        self._join_policy_row.set_revealed(not self.lock_ip_chk.isChecked(), animate=anim)
+        is_single = (self.room_mode_seg.current_key() or "single") == "single"
+        self._join_policy_row.set_revealed(not is_single, animate=anim)
         self._trust_store_row.set_revealed(self.use_trust_store_chk.isChecked(), animate=anim)
         self._port_row.set_revealed(not self.random_port_chk.isChecked(), animate=anim)
         self._mdns_name_row.set_revealed(self.enable_mdns_chk.isChecked(), animate=anim)
@@ -1056,6 +1072,10 @@ class ConfigStudioPage(QtWidgets.QWidget):
             backend = self._get_backend()
             snap = backend.snapshot()
             self.mode_seg.set_current(str(snap.get("mode") or "presentation"), emit=False)
+            self.auto_title_seg.set_current(str(snap.get("auto_title_mode") or "off"), emit=False)
+            self.room_mode_seg.set_current(
+                "single" if bool(snap.get("lock_ip", True)) else "multi", emit=False
+            )
             pol_idx = self.join_policy_combo.findData(str(snap.get("join_policy") or "allow"))
             if pol_idx >= 0:
                 self.join_policy_combo.setCurrentIndex(pol_idx)
@@ -1071,6 +1091,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
             if isinstance(backend, InProcessBackend):
                 cfg = backend.state.config
                 self.title_edit.setText(cfg.title or "")
+                self.auto_title_seg.set_current(cfg.auto_title_mode or "off", emit=False)
                 self.deck_edit.setText(cfg.deck_path or "")
                 self.slide_spin.setValue(int(cfg.initial_slide))
                 self.monitor_combo.setCurrentText(cfg.target_monitor or "auto")
@@ -1083,7 +1104,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
                 self.admin_mode_seg.set_current(cfg.admin_mode, emit=False)
                 self.join_pin_edit.setText(cfg.join_pin or "")
                 self.transfer_timeout_spin.setValue(int(cfg.transfer_timeout))
-                self.lock_ip_chk.setChecked(bool(cfg.lock_ip))
+                self.room_mode_seg.set_current("single" if cfg.lock_ip else "multi", emit=False)
                 self.use_trust_store_chk.setChecked(bool(cfg.use_trust_store))
                 self.trust_store_edit.setText(cfg.trust_store_path or "")
                 self.trusted_proxies_edit.setText(", ".join(cfg.trusted_proxies))
@@ -1112,6 +1133,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
             "config_path": self.config_file_edit.text().strip() or None,
             "mode": self.mode_seg.current_key() or "presentation",
             "title": self.title_edit.text().strip() or None,
+            "auto_title_mode": self.auto_title_seg.current_key() or "off",
             "deck_path": self.deck_edit.text().strip() or None,
             "slide": self.slide_spin.value(),
             "monitor": self.monitor_combo.currentText().strip() or "auto",
@@ -1128,7 +1150,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
             "transfer_password": self.transfer_pass_edit.text().strip() or None,
             "transfer_timeout": self.transfer_timeout_spin.value(),
             "token": self.token_edit.text().strip() or None,
-            "no_ip_lock": not self.lock_ip_chk.isChecked(),
+            "no_ip_lock": (self.room_mode_seg.current_key() or "single") != "single",
             "no_trust_store": not self.use_trust_store_chk.isChecked(),
             "trust_store_path": self.trust_store_edit.text().strip() or None,
             "trusted_proxies": proxies or None,

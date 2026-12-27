@@ -313,9 +313,6 @@ def _append_optional_pyinstaller_deps(
         qt_args, qt_hidden = collect_qt6_pyinstaller_args(os_tag, data_sep, plugins_dir=qt_plugins_dir)
         args.extend(qt_args)
         hidden_imports.extend(qt_hidden)
-    if find_spec("pyqtgraph") is not None:
-        hidden_imports.extend(["pyqtgraph", "numpy"])
-        args.extend(["--collect-submodules", "pyqtgraph"])
     if find_spec("qtawesome") is not None:
         hidden_imports.extend(["qtawesome", "qtpy"])
         args.extend(["--collect-data", "qtawesome"])
@@ -532,8 +529,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             ("pillow", "PIL"),
             ("cryptography", "cryptography"),
             ("PySide6", "PySide6"),
-            ("pyqtgraph", "pyqtgraph"),
-            ("numpy", "numpy"),
             ("qtawesome", "qtawesome"),
             ("httpx", "httpx"),
             ("packaging", "packaging"),

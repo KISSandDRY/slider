@@ -1,191 +1,530 @@
-"""High-speed pyqtgraph + numpy telemetry charts with clean axes (no x0.001 artifacts) & QPainter fallback."""
+"""Native 60fps QPainter smooth cubic-spline & animated bar telemetry charts (zero extra deps)."""
 
 from __future__ import annotations
 
-import importlib
-from typing import Any
+from dataclasses import dataclass
+import math
+from typing import Any, cast
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from .theme import ThemeTokens
-
-_np: Any = None
-_pg: Any = None
-try:
-    _np = importlib.import_module("numpy")
-    _pg = importlib.import_module("pyqtgraph")
-    HAS_PYQTGRAPH = True
-except Exception:
-    _np = None
-    _pg = None
-    HAS_PYQTGRAPH = False
+from .animations import MotionConfig
+from .theme import ThemeTokens, parse_qcolor
 
 
-class _FallbackSparkline(QtWidgets.QWidget):
-    """Lightweight QPainter fallback chart when pyqtgraph/numpy are absent."""
+@dataclass(slots=True)
+class _SeriesSpec:
+    label: str
+    color_attr: str
+    unit: str = ""
+    dashed: bool = False
+    fill: bool = False
 
-    def __init__(self, title: str, tokens: ThemeTokens, parent: QtWidgets.QWidget | None = None) -> None:
+
+def compute_monotone_cubic_points(
+    coords: list[tuple[float, float]],
+) -> list[tuple[tuple[float, float], tuple[float, float], tuple[float, float]]]:
+    """Return Fritsch-Carlson monotone cubic Bezier segments ``(c1, c2, end)`` for *coords*."""
+    n = len(coords)
+    if n < 2:
+        return []
+    if n == 2:
+        (x0, y0), (x1, y1) = coords
+        step2 = (x1 - x0) / 3.0
+        return [((x0 + step2, y0), (x1 - step2, y1), (x1, y1))]
+
+    dxs = [max(1e-4, coords[i + 1][0] - coords[i][0]) for i in range(n - 1)]
+    slope = [(coords[i + 1][1] - coords[i][1]) / dxs[i] for i in range(n - 1)]
+    tangents = [0.0] * n
+    tangents[0] = slope[0]
+    tangents[-1] = slope[-1]
+    for i in range(1, n - 1):
+        if slope[i - 1] * slope[i] <= 0.0:
+            tangents[i] = 0.0
+        else:
+            tangents[i] = 0.5 * (slope[i - 1] + slope[i])
+
+    for i in range(n - 1):
+        if abs(slope[i]) < 1e-6:
+            tangents[i] = 0.0
+            tangents[i + 1] = 0.0
+        else:
+            a = tangents[i] / slope[i]
+            b = tangents[i + 1] / slope[i]
+            mag = math.hypot(a, b)
+            if mag > 3.0:
+                tau = 3.0 / mag
+                tangents[i] = tau * a * slope[i]
+                tangents[i + 1] = tau * b * slope[i]
+
+    segs: list[tuple[tuple[float, float], tuple[float, float], tuple[float, float]]] = []
+    for i in range(n - 1):
+        step = dxs[i] / 3.0
+        x0, y0 = coords[i]
+        x1, y1 = coords[i + 1]
+        c1 = (x0 + step, y0 + tangents[i] * step)
+        c2 = (x1 - step, y1 - tangents[i + 1] * step)
+        segs.append((c1, c2, (x1, y1)))
+    return segs
+
+
+def _nice_ceiling(peak: float, min_floor: float) -> float:
+    raw = max(min_floor, peak * 1.15)
+    if raw <= 10.0:
+        return float(math.ceil(raw))
+    if raw <= 50.0:
+        return float(math.ceil(raw / 5.0) * 5)
+    if raw <= 200.0:
+        return float(math.ceil(raw / 20.0) * 20)
+    return float(math.ceil(raw / 50.0) * 50)
+
+
+class _SmoothSplineCanvas(QtWidgets.QWidget):
+    """Anti-aliased QPainter cubic-spline chart with animated draw-in, morphing, and hover pill."""
+
+    def __init__(
+        self,
+        series: tuple[_SeriesSpec, ...],
+        tokens: ThemeTokens,
+        *,
+        y_unit: str = "",
+        min_max_y: float = 10.0,
+        motion: MotionConfig | None = None,
+        parent: QtWidgets.QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
-        self._title = title
+        self._series = series
         self._tokens = tokens
-        self._series: list[float] = []
-        self._labels: list[str] = []
-        self._is_bar = False
-        self.setMinimumHeight(140)
+        self._y_unit = y_unit
+        self._min_max_y = min_max_y
+        self._motion = motion or MotionConfig()
+        self._prev_values: list[list[float]] = [[] for _ in series]
+        self._target_values: list[list[float]] = [[] for _ in series]
+        self._morph_t = 1.0
+        self._reveal_t = 0.0
+        self._has_revealed = False
+        self._hover_x: float | None = None
+
+        self.setMinimumHeight(148)
+        self.setMouseTracking(True)
+
+        self._reveal_anim = QtCore.QPropertyAnimation(self, b"revealProgress", self)
+        self._reveal_anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+
+        self._morph_anim = QtCore.QPropertyAnimation(self, b"morphProgress", self)
+        self._morph_anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+
+    def _get_reveal(self) -> float:
+        return self._reveal_t
+
+    def _set_reveal(self, val: float) -> None:
+        self._reveal_t = max(0.0, min(1.0, float(val)))
+        self.update()
+
+    revealProgress = QtCore.Property(float, _get_reveal, _set_reveal)
+
+    def _get_morph(self) -> float:
+        return self._morph_t
+
+    def _set_morph(self, val: float) -> None:
+        self._morph_t = max(0.0, min(1.0, float(val)))
+        self.update()
+
+    morphProgress = QtCore.Property(float, _get_morph, _set_morph)
 
     def set_theme(self, tokens: ThemeTokens) -> None:
         self._tokens = tokens
         self.update()
 
-    def set_values(
-        self, values: list[float], *, labels: list[str] | None = None, bar: bool = False
-    ) -> None:
-        self._series = [float(v) for v in values]
-        self._labels = list(labels or [])
-        self._is_bar = bar
+    def trigger_entrance(self) -> None:
+        if not any(self._target_values):
+            return
+        dur = self._motion.duration(420)
+        self._reveal_anim.stop()
+        if dur <= 0:
+            self._reveal_t = 1.0
+            self.update()
+            return
+        self._reveal_t = 0.0
+        self._reveal_anim.setDuration(dur)
+        self._reveal_anim.setStartValue(0.0)
+        self._reveal_anim.setEndValue(1.0)
+        self._reveal_anim.start()
+
+    def set_series_data(self, values_by_series: list[list[float]]) -> None:
+        cleaned = [
+            [max(0.0, float(v)) for v in seq if math.isfinite(float(v))] for seq in values_by_series
+        ]
+        if cleaned == self._target_values:
+            return
+        self._prev_values = [list(seq) for seq in self._interpolated_series()]
+        self._target_values = cleaned
+        has_data = any(len(seq) > 0 for seq in cleaned)
+        if has_data and not self._has_revealed:
+            self._has_revealed = True
+            self._morph_t = 1.0
+            self.trigger_entrance()
+            return
+        dur = self._motion.duration(220)
+        self._morph_anim.stop()
+        if dur <= 0 or not has_data:
+            self._morph_t = 1.0
+            self.update()
+            return
+        self._morph_t = 0.0
+        self._morph_anim.setDuration(dur)
+        self._morph_anim.setStartValue(0.0)
+        self._morph_anim.setEndValue(1.0)
+        self._morph_anim.start()
+
+    def _interpolated_series(self) -> list[list[float]]:
+        t = self._morph_t
+        out: list[list[float]] = []
+        for idx, target in enumerate(self._target_values):
+            prev = self._prev_values[idx] if idx < len(self._prev_values) else []
+            if t >= 0.999 or not prev or not target:
+                out.append(list(target))
+                continue
+            n = len(target)
+            pn = len(prev)
+            blended: list[float] = []
+            for i in range(n):
+                # Align right-most samples cleanly for rolling time-series windows
+                p_idx = pn - n + i
+                p_val = prev[max(0, min(pn - 1, p_idx))]
+                blended.append(p_val + (target[i] - p_val) * t)
+            out.append(blended)
+        return out
+
+    def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
+        self._hover_x = float(event.position().x())
         self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event: QtCore.QEvent) -> None:
+        self._hover_x = None
+        self.update()
+        super().leaveEvent(event)
+
+    def showEvent(self, event: QtGui.QShowEvent) -> None:
+        super().showEvent(event)
+        if any(self._target_values) and self._reveal_t < 0.99:
+            self.trigger_entrance()
+
+    def _color_for(self, attr: str) -> QtGui.QColor:
+        raw = str(getattr(self._tokens, attr, self._tokens.accent))
+        return cast(QtGui.QColor, parse_qcolor(raw, QtGui))
+
+    def _build_path(self, coords: list[tuple[float, float]]) -> QtGui.QPainterPath:
+        path = QtGui.QPainterPath()
+        if not coords:
+            return path
+        path.moveTo(coords[0][0], coords[0][1])
+        if len(coords) == 1:
+            return path
+        for c1, c2, end in compute_monotone_cubic_points(coords):
+            path.cubicTo(c1[0], c1[1], c2[0], c2[1], end[0], end[1])
+        return path
 
     def paintEvent(self, event: QtGui.QPaintEvent) -> None:
         p = QtGui.QPainter(self)
-        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
-        p.fillRect(self.rect(), QtGui.QColor(self._tokens.surface_well))
-        p.setPen(QtGui.QColor(self._tokens.muted))
-        p.drawText(10, 18, self._title)
-        vals = self._series
-        if not vals or max(vals) <= 0.0:
-            p.drawText(self.rect(), QtCore.Qt.AlignmentFlag.AlignCenter, "Waiting for live samples…")
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        w = float(self.width())
+        h = float(self.height())
+        if w < 40 or h < 40:
             p.end()
             return
-        mx = max(max(vals), 1.0)
-        w = max(20, self.width() - 24)
-        h = max(20, self.height() - 40)
-        ox, oy = 12.0, 26.0
-        if self._is_bar:
-            bw = w / max(1, len(vals))
-            p.setPen(QtCore.Qt.PenStyle.NoPen)
-            p.setBrush(QtGui.QColor(self._tokens.accent))
-            for i, v in enumerate(vals):
-                bh = (v / mx) * h
-                p.drawRoundedRect(
-                    QtCore.QRectF(ox + i * bw + 3, oy + h - bh, max(4.0, bw - 6), bh), 3, 3
-                )
-        else:
-            pen = QtGui.QPen(QtGui.QColor(self._tokens.accent), 2.0)
+
+        pad_l = 44.0
+        pad_r = 12.0
+        pad_t = 12.0
+        pad_b = 20.0
+        plot_w = max(20.0, w - pad_l - pad_r)
+        plot_h = max(20.0, h - pad_t - pad_b)
+        plot_rect = QtCore.QRectF(pad_l, pad_t, plot_w, plot_h)
+
+        # Subtle rounded plot well
+        bg_col = parse_qcolor(self._tokens.bg, QtGui)
+        bg_col.setAlpha(150 if self._tokens.is_dark else 210)
+        p.setPen(QtCore.Qt.PenStyle.NoPen)
+        p.setBrush(bg_col)
+        p.drawRoundedRect(plot_rect.adjusted(-4, -4, 4, 4), 8.0, 8.0)
+
+        series_vals = self._interpolated_series()
+        all_vals = [v for seq in series_vals for v in seq]
+        peak = max(all_vals) if all_vals else 0.0
+        max_y = _nice_ceiling(peak, self._min_max_y)
+
+        # Gridlines & Y-axis ticks (0%, 50%, 100%)
+        grid_col = parse_qcolor(self._tokens.border, QtGui)
+        grid_col.setAlpha(155)
+        grid_pen = QtGui.QPen(grid_col, 1.0, QtCore.Qt.PenStyle.DashLine)
+        muted_col = parse_qcolor(self._tokens.muted, QtGui)
+        tick_font = QtGui.QFont(self.font())
+        tick_font.setPixelSize(11)
+        p.setFont(tick_font)
+        for frac in (0.0, 0.5, 1.0):
+            gy = pad_t + plot_h * (1.0 - frac)
+            p.setPen(grid_pen)
+            p.drawLine(QtCore.QPointF(pad_l, gy), QtCore.QPointF(pad_l + plot_w, gy))
+            val = max_y * frac
+            lbl = f"{round(val)}{self._y_unit}" if self._y_unit else f"{round(val)}"
+            p.setPen(muted_col)
+            p.drawText(
+                QtCore.QRectF(0.0, gy - 9.0, pad_l - 6.0, 18.0),
+                QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                lbl,
+            )
+
+        max_len = max((len(seq) for seq in series_vals), default=0)
+        if max_len == 0:
+            p.setPen(muted_col)
+            p.drawText(plot_rect, QtCore.Qt.AlignmentFlag.AlignCenter, "Waiting for live samples…")
+            p.end()
+            return
+
+        # Clip to animated reveal width (left-to-right smooth entrance)
+        reveal_w = max(2.0, (plot_w + 8.0) * max(0.02, self._reveal_t))
+        p.save()
+        p.setClipRect(QtCore.QRectF(pad_l - 2.0, pad_t - 6.0, reveal_w, plot_h + 12.0))
+
+        series_coords: list[list[tuple[float, float]]] = []
+        for idx, spec in enumerate(self._series):
+            seq = series_vals[idx] if idx < len(series_vals) else []
+            if not seq:
+                series_coords.append([])
+                continue
+            n = len(seq)
+            coords: list[tuple[float, float]] = []
+            for i, val in enumerate(seq):
+                x = pad_l + (plot_w if n == 1 else (i / float(n - 1)) * plot_w)
+                clamped = max(0.0, min(max_y, val))
+                y = pad_t + plot_h - (clamped / max_y) * plot_h
+                coords.append((x, y))
+            series_coords.append(coords)
+
+            col = self._color_for(spec.color_attr)
+            line_path = self._build_path(coords)
+            if spec.fill and len(coords) >= 2:
+                area_path = QtGui.QPainterPath(line_path)
+                area_path.lineTo(coords[-1][0], pad_t + plot_h)
+                area_path.lineTo(coords[0][0], pad_t + plot_h)
+                area_path.closeSubpath()
+                grad = QtGui.QLinearGradient(0.0, pad_t, 0.0, pad_t + plot_h)
+                top_c = QtGui.QColor(col)
+                top_c.setAlpha(74 if self._tokens.is_dark else 58)
+                bot_c = QtGui.QColor(col)
+                bot_c.setAlpha(4)
+                grad.setColorAt(0.0, top_c)
+                grad.setColorAt(1.0, bot_c)
+                p.setPen(QtCore.Qt.PenStyle.NoPen)
+                p.setBrush(grad)
+                p.drawPath(area_path)
+
+            pen_style = QtCore.Qt.PenStyle.DashLine if spec.dashed else QtCore.Qt.PenStyle.SolidLine
+            pen = QtGui.QPen(col, 2.2 if not spec.dashed else 1.7, pen_style)
+            pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(QtCore.Qt.PenJoinStyle.RoundJoin)
             p.setPen(pen)
-            step = w / max(1, len(vals) - 1)
-            pts = [QtCore.QPointF(ox + i * step, oy + h - (v / mx) * h) for i, v in enumerate(vals)]
-            if len(pts) > 1:
-                p.drawPolyline(QtGui.QPolygonF(pts))
+            p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+            p.drawPath(line_path)
+
+            # Live endpoint glow dot on primary series
+            if not spec.dashed and coords:
+                lx, ly = coords[-1]
+                halo = QtGui.QColor(col)
+                halo.setAlpha(70)
+                p.setPen(QtCore.Qt.PenStyle.NoPen)
+                p.setBrush(halo)
+                p.drawEllipse(QtCore.QPointF(lx, ly), 6.0, 6.0)
+                p.setBrush(col)
+                p.drawEllipse(QtCore.QPointF(lx, ly), 3.3, 3.3)
+
+        p.restore()
+
+        # Interactive hover hairline + crisp value pill
+        if self._hover_x is not None and pad_l <= self._hover_x <= (pad_l + plot_w) and max_len >= 1:
+            frac = (self._hover_x - pad_l) / plot_w
+            sample_idx = min(max_len - 1, max(0, round(frac * (max_len - 1)))) if max_len > 1 else 0
+            hx = pad_l + (plot_w if max_len == 1 else (sample_idx / float(max_len - 1)) * plot_w)
+            hair = parse_qcolor(self._tokens.accent_border, QtGui)
+            hair.setAlpha(170)
+            p.setPen(QtGui.QPen(hair, 1.0, QtCore.Qt.PenStyle.DashLine))
+            p.drawLine(QtCore.QPointF(hx, pad_t), QtCore.QPointF(hx, pad_t + plot_h))
+
+            parts: list[str] = []
+            for idx, spec in enumerate(self._series):
+                seq = series_vals[idx] if idx < len(series_vals) else []
+                coords = series_coords[idx] if idx < len(series_coords) else []
+                if sample_idx < len(seq):
+                    parts.append(f"{spec.label}: {seq[sample_idx]:.1f}{spec.unit}")
+                    if sample_idx < len(coords):
+                        px, py = coords[sample_idx]
+                        p.setPen(QtGui.QPen(parse_qcolor(self._tokens.surface, QtGui), 1.6))
+                        p.setBrush(self._color_for(spec.color_attr))
+                        p.drawEllipse(QtCore.QPointF(px, py), 4.0, 4.0)
+            if parts:
+                tip_txt = "  ·  ".join(parts)
+                tip_font = QtGui.QFont(self.font())
+                tip_font.setPixelSize(11)
+                tip_font.setWeight(QtGui.QFont.Weight.DemiBold)
+                p.setFont(tip_font)
+                fm = QtGui.QFontMetrics(tip_font)
+                tw = fm.horizontalAdvance(tip_txt) + 16
+                th = 22
+                tx = max(pad_l + 4, min(pad_l + plot_w - tw - 4, hx - tw / 2.0))
+                ty = pad_t + 4
+                pill_rect = QtCore.QRectF(tx, ty, tw, th)
+                p.setPen(QtGui.QPen(parse_qcolor(self._tokens.border, QtGui), 1.0))
+                p.setBrush(parse_qcolor(self._tokens.surface, QtGui))
+                p.drawRoundedRect(pill_rect, 6.0, 6.0)
+                p.setPen(parse_qcolor(self._tokens.text, QtGui))
+                p.drawText(pill_rect, QtCore.Qt.AlignmentFlag.AlignCenter, tip_txt)
+
+        # Subtle X-axis sample window label
+        p.setPen(muted_col)
+        p.setFont(tick_font)
+        p.drawText(
+            QtCore.QRectF(pad_l, h - pad_b + 2, plot_w, 16.0),
+            QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter,
+            f"Last {max_len} sample{'s' if max_len != 1 else ''}",
+        )
         p.end()
 
 
-def _style_pg_plot(
-    plot_widget: Any,
-    tokens: ThemeTokens,
-    title: str,
-    y_label: str,
-    *,
-    y_floor_max: float = 50.0,
-) -> None:
-    """Apply theme colors, disable SI auto-prefix (no x0.001), and set clean non-negative Y limits."""
-    plot_widget.setBackground(tokens.surface_well)
-    plot_widget.setTitle(title, color=tokens.text, size="10pt")
-    plot_widget.setLabel("left", y_label, color=tokens.muted)
-    plot_widget.showGrid(x=True, y=True, alpha=0.2)
-    plot_widget.setMouseEnabled(x=False, y=False)
-    plot_widget.setMenuEnabled(False)
-    plot_widget.enableAutoRange(axis="y", enable=False)
-    plot_widget.setYRange(0.0, y_floor_max, padding=0.05)
-    for axis_name in ("left", "bottom"):
-        ax = plot_widget.getAxis(axis_name)
-        ax.enableAutoSIPrefix(False)
-        ax.setPen(_pg.mkPen(color=tokens.chart_grid, width=1))
-        ax.setTextPen(_pg.mkPen(color=tokens.muted))
+class _ChartCardBase(QtWidgets.QFrame):
+    """Consistent styled telemetry chart card with title, live readout badge, and legend."""
 
-
-def _make_idle_label(plot_widget: Any, text: str, tokens: ThemeTokens) -> Any:
-    item = _pg.TextItem(text, color=tokens.muted, anchor=(0.5, 0.5))
-    plot_widget.addItem(item)
-    return item
-
-
-class RttJitterChart(QtWidgets.QWidget):
-    """Live RTT (ms) + EWMA Jitter (ms) dual-curve chart with clean ms axis."""
-
-    def __init__(self, tokens: ThemeTokens, parent: QtWidgets.QWidget | None = None) -> None:
+    def __init__(
+        self,
+        title: str,
+        series: tuple[_SeriesSpec, ...],
+        tokens: ThemeTokens,
+        parent: QtWidgets.QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
+        self.setObjectName("Card")
         self._tokens = tokens
+        self._series = series
+
         lay = QtWidgets.QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        self.setMinimumHeight(185)
-        if HAS_PYQTGRAPH:
-            _pg.setConfigOptions(antialias=True)
-            self._plot = _pg.PlotWidget(self)
-            _style_pg_plot(self._plot, tokens, "RTT & EWMA Jitter", "ms", y_floor_max=50.0)
-            self._plot.setXRange(0, 30, padding=0.02)
-            self._rtt_curve = self._plot.plot(
-                pen=_pg.mkPen(color=tokens.info, width=2.2),
-                name="RTT ms",
-            )
-            self._jitter_curve = self._plot.plot(
-                pen=_pg.mkPen(color=tokens.warn, width=1.8, style=QtCore.Qt.PenStyle.DashLine),
-                name="Jitter ms",
-            )
-            self._idle_item = _make_idle_label(
-                self._plot, "Waiting for client RTT / local latency probe…", tokens
-            )
-            self._idle_item.setPos(15, 25)
-            lay.addWidget(self._plot)
-            self._fallback: _FallbackSparkline | None = None
-        else:
-            self._plot = None
-            self._idle_item = None
-            self._fallback = _FallbackSparkline("RTT & EWMA Jitter (ms)", tokens, self)
-            lay.addWidget(self._fallback)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(8)
+
+        hdr = QtWidgets.QHBoxLayout()
+        hdr.setSpacing(8)
+        self._title_lbl = QtWidgets.QLabel(title, self)
+        self._title_lbl.setObjectName("CardTitle")
+        self._readout_lbl = QtWidgets.QLabel("—", self)
+        self._readout_lbl.setObjectName("MutedLabel")
+        self._readout_lbl.setStyleSheet("font-weight: 700;")
+        hdr.addWidget(self._title_lbl, 1)
+        hdr.addWidget(self._readout_lbl)
+        lay.addLayout(hdr)
+        self._body_lay = lay
+
+        self._legend_row = QtWidgets.QHBoxLayout()
+        self._legend_row.setSpacing(14)
+        self._legend_dots: list[tuple[QtWidgets.QFrame, str]] = []
+        for spec in series:
+            dot = QtWidgets.QFrame(self)
+            dot.setFixedSize(12, 3)
+            self._legend_dots.append((dot, spec.color_attr))
+            lbl = QtWidgets.QLabel(spec.label, self)
+            lbl.setObjectName("MutedLabel")
+            lbl.setStyleSheet("font-size: 11px;")
+            item = QtWidgets.QHBoxLayout()
+            item.setSpacing(5)
+            item.addWidget(dot)
+            item.addWidget(lbl)
+            self._legend_row.addLayout(item)
+        self._legend_row.addStretch(1)
+
+    def _apply_legend_colors(self, tokens: ThemeTokens) -> None:
+        for dot, attr in self._legend_dots:
+            col = str(getattr(tokens, attr, tokens.accent))
+            dot.setStyleSheet(f"background: {col}; border-radius: 1px; border: none;")
+
+
+class RttJitterChart(_ChartCardBase):
+    """Live RTT (ms) & EWMA Jitter (ms) smooth cubic-spline chart."""
+
+    def __init__(
+        self,
+        tokens: ThemeTokens,
+        parent: QtWidgets.QWidget | None = None,
+        *,
+        motion: MotionConfig | None = None,
+    ) -> None:
+        specs = (
+            _SeriesSpec("RTT", "accent", " ms", dashed=False, fill=True),
+            _SeriesSpec("Jitter", "warn", " ms", dashed=True, fill=False),
+        )
+        super().__init__("RTT & Jitter (ms)", specs, tokens, parent)
+        self.canvas = _SmoothSplineCanvas(
+            specs, tokens, y_unit="ms", min_max_y=12.0, motion=motion, parent=self
+        )
+        self._body_lay.addWidget(self.canvas, 1)
+        self._body_lay.addLayout(self._legend_row)
+        self._apply_legend_colors(tokens)
 
     def set_theme(self, tokens: ThemeTokens) -> None:
         self._tokens = tokens
-        if self._plot is not None:
-            _style_pg_plot(self._plot, tokens, "RTT & EWMA Jitter", "ms", y_floor_max=50.0)
-            self._rtt_curve.setPen(_pg.mkPen(color=tokens.info, width=2.2))
-            self._jitter_curve.setPen(
-                _pg.mkPen(color=tokens.warn, width=1.8, style=QtCore.Qt.PenStyle.DashLine)
-            )
-            if self._idle_item is not None:
-                self._idle_item.setColor(tokens.muted)
-        elif self._fallback is not None:
-            self._fallback.set_theme(tokens)
+        self._apply_legend_colors(tokens)
+        self.canvas.set_theme(tokens)
 
     def update_history(self, history: list[dict[str, Any]]) -> None:
-        rtts = [max(0.0, float(p.get("rtt_ms") or 0.0)) for p in history]
-        jitters = [max(0.0, float(p.get("jitter_ms") or 0.0)) for p in history]
-        has_signal = any(v > 0.0 for v in rtts) or any(v > 0.0 for v in jitters)
-        if self._plot is not None and _np is not None:
-            if has_signal:
-                x = _np.arange(len(rtts), dtype=float)
-                self._rtt_curve.setData(x, _np.array(rtts, dtype=float))
-                self._jitter_curve.setData(x, _np.array(jitters, dtype=float))
-                y_max = max(25.0, max(max(rtts, default=0.0), max(jitters, default=0.0)) * 1.25)
-                self._plot.setYRange(0.0, y_max, padding=0.04)
-                self._plot.setXRange(0, max(10, len(rtts) - 1), padding=0.02)
-                if self._idle_item is not None:
-                    self._idle_item.setVisible(False)
-            else:
-                self._rtt_curve.setData([], [])
-                self._jitter_curve.setData([], [])
-                self._plot.setYRange(0.0, 50.0, padding=0.04)
-                self._plot.setXRange(0, 30, padding=0.02)
-                if self._idle_item is not None:
-                    self._idle_item.setPos(15, 25)
-                    self._idle_item.setVisible(True)
-        elif self._fallback is not None:
-            self._fallback.set_values(rtts)
+        rtts = [float(h.get("rtt_ms") or 0.0) for h in history]
+        jitters = [float(h.get("jitter_ms") or 0.0) for h in history]
+        if rtts:
+            self._readout_lbl.setText(f"{rtts[-1]:.1f} ms  ·  ±{jitters[-1]:.1f} ms")
+        else:
+            self._readout_lbl.setText("—")
+        self.canvas.set_series_data([rtts, jitters])
 
 
-class EncodeHistogramChart(QtWidgets.QWidget):
-    """PSF2 encode/diff latency bucket histogram (<5ms, 5-15ms, 15-30ms, 30-60ms, >60ms)."""
+class FpsBandwidthChart(_ChartCardBase):
+    """Live Preview FPS & Bandwidth (KB/s) smooth cubic-spline chart."""
 
-    BUCKETS: tuple[tuple[str, str], ...] = (
+    def __init__(
+        self,
+        tokens: ThemeTokens,
+        parent: QtWidgets.QWidget | None = None,
+        *,
+        motion: MotionConfig | None = None,
+    ) -> None:
+        specs = (
+            _SeriesSpec("FPS", "ok", " fps", dashed=False, fill=True),
+            _SeriesSpec("BW (KB/s ÷ 10)", "info", "", dashed=True, fill=False),
+        )
+        super().__init__("Preview FPS & Bandwidth", specs, tokens, parent)
+        self.canvas = _SmoothSplineCanvas(
+            specs, tokens, y_unit="", min_max_y=15.0, motion=motion, parent=self
+        )
+        self._body_lay.addWidget(self.canvas, 1)
+        self._body_lay.addLayout(self._legend_row)
+        self._apply_legend_colors(tokens)
+
+    def set_theme(self, tokens: ThemeTokens) -> None:
+        self._tokens = tokens
+        self._apply_legend_colors(tokens)
+        self.canvas.set_theme(tokens)
+
+    def update_history(self, history: list[dict[str, Any]]) -> None:
+        fps_vals = [float(h.get("fps") or 0.0) for h in history]
+        kbps_raw = [float(h.get("kbps") or 0.0) for h in history]
+        kbps_scaled = [v / 10.0 for v in kbps_raw]
+        if fps_vals:
+            self._readout_lbl.setText(f"{fps_vals[-1]:.1f} FPS  ·  {kbps_raw[-1]:.0f} KB/s")
+        else:
+            self._readout_lbl.setText("—")
+        self.canvas.set_series_data([fps_vals, kbps_scaled])
+
+
+class _SmoothBarCanvas(QtWidgets.QWidget):
+    """Animated rounded-bar QPainter histogram with smooth height morphing and hover state."""
+
+    _BUCKET_LABELS: tuple[tuple[str, str], ...] = (
         ("lt_5ms", "<5ms"),
         ("5_15ms", "5-15ms"),
         ("15_30ms", "15-30ms"),
@@ -193,193 +532,297 @@ class EncodeHistogramChart(QtWidgets.QWidget):
         ("gt_60ms", ">60ms"),
     )
 
-    def __init__(self, tokens: ThemeTokens, parent: QtWidgets.QWidget | None = None) -> None:
+    def __init__(
+        self,
+        tokens: ThemeTokens,
+        *,
+        motion: MotionConfig | None = None,
+        parent: QtWidgets.QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self._tokens = tokens
-        lay = QtWidgets.QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        self.setMinimumHeight(185)
-        if HAS_PYQTGRAPH:
-            self._plot = _pg.PlotWidget(self)
-            _style_pg_plot(
-                self._plot, tokens, "PSF2 Encode Latency Histogram", "frames", y_floor_max=10.0
-            )
-            ticks = [(i, lbl) for i, (_k, lbl) in enumerate(self.BUCKETS)]
-            self._plot.getAxis("bottom").setTicks([ticks])
-            self._plot.setXRange(-0.6, 4.6, padding=0.0)
-            self._brushes = [
-                _pg.mkBrush("#22c55e"),
-                _pg.mkBrush("#38bdf8"),
-                _pg.mkBrush("#f59e0b"),
-                _pg.mkBrush("#f97316"),
-                _pg.mkBrush("#ef4444"),
-            ]
-            self._bars = _pg.BarGraphItem(
-                x=list(range(5)), height=[0, 0, 0, 0, 0], width=0.58, brushes=self._brushes
-            )
-            self._plot.addItem(self._bars)
-            self._idle_item = _make_idle_label(self._plot, "No preview frames encoded yet", tokens)
-            self._idle_item.setPos(2.0, 5.0)
-            lay.addWidget(self._plot)
-            self._fallback: _FallbackSparkline | None = None
-        else:
-            self._plot = None
-            self._idle_item = None
-            self._fallback = _FallbackSparkline("PSF2 Encode Latency Histogram", tokens, self)
-            lay.addWidget(self._fallback)
+        self._motion = motion or MotionConfig()
+        self._prev_counts = [0.0] * len(self._BUCKET_LABELS)
+        self._target_counts = [0.0] * len(self._BUCKET_LABELS)
+        self._morph_t = 1.0
+        self._hover_idx = -1
+        self.setMinimumHeight(148)
+        self.setMouseTracking(True)
+
+        self._anim = QtCore.QPropertyAnimation(self, b"barMorph", self)
+        self._anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+
+    def _get_morph(self) -> float:
+        return self._morph_t
+
+    def _set_morph(self, val: float) -> None:
+        self._morph_t = max(0.0, min(1.0, float(val)))
+        self.update()
+
+    barMorph = QtCore.Property(float, _get_morph, _set_morph)
 
     def set_theme(self, tokens: ThemeTokens) -> None:
         self._tokens = tokens
-        if self._plot is not None:
-            _style_pg_plot(
-                self._plot, tokens, "PSF2 Encode Latency Histogram", "frames", y_floor_max=10.0
-            )
-            if self._idle_item is not None:
-                self._idle_item.setColor(tokens.muted)
-        elif self._fallback is not None:
-            self._fallback.set_theme(tokens)
+        self.update()
 
-    def update_buckets(self, buckets: dict[str, Any]) -> None:
-        heights = [max(0.0, float(buckets.get(key) or 0)) for key, _lbl in self.BUCKETS]
-        peak = max(heights, default=0.0)
-        if self._plot is not None:
-            self._bars.setOpts(height=heights)
-            self._plot.setYRange(0.0, max(10.0, peak * 1.25), padding=0.04)
-            if self._idle_item is not None:
-                self._idle_item.setVisible(peak <= 0.0)
-        elif self._fallback is not None:
-            self._fallback.set_values(heights, bar=True)
+    def _current_counts(self) -> list[float]:
+        t = self._morph_t
+        return [p + (tgt - p) * t for p, tgt in zip(self._prev_counts, self._target_counts, strict=True)]
 
+    def set_buckets(self, buckets: dict[str, int]) -> None:
+        nxt = [float(max(0, int(buckets.get(k, 0)))) for k, _lbl in self._BUCKET_LABELS]
+        if nxt == self._target_counts:
+            return
+        self._prev_counts = self._current_counts()
+        self._target_counts = nxt
+        dur = self._motion.duration(260)
+        self._anim.stop()
+        if dur <= 0:
+            self._morph_t = 1.0
+            self.update()
+            return
+        self._morph_t = 0.0
+        self._anim.setDuration(dur)
+        self._anim.setStartValue(0.0)
+        self._anim.setEndValue(1.0)
+        self._anim.start()
 
-class FpsBandwidthChart(QtWidgets.QWidget):
-    """Live Preview FPS and WS Backpressure/Dropped-Frames telemetry chart."""
+    def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
+        n = len(self._BUCKET_LABELS)
+        plot_w = max(1.0, float(self.width()) - 24.0)
+        rel = (float(event.position().x()) - 12.0) / plot_w
+        idx = int(rel * n) if 0.0 <= rel < 1.0 else -1
+        if idx != self._hover_idx:
+            self._hover_idx = idx
+            self.update()
+        super().mouseMoveEvent(event)
 
-    def __init__(self, tokens: ThemeTokens, parent: QtWidgets.QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._tokens = tokens
-        lay = QtWidgets.QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        self.setMinimumHeight(185)
-        if HAS_PYQTGRAPH:
-            self._plot = _pg.PlotWidget(self)
-            _style_pg_plot(self._plot, tokens, "Preview FPS & Dropped Frames", "fps", y_floor_max=30.0)
-            self._plot.setXRange(0, 30, padding=0.02)
-            self._fps_curve = self._plot.plot(
-                pen=_pg.mkPen(color=tokens.ok, width=2.2),
-                name="FPS",
-            )
-            self._drop_curve = self._plot.plot(
-                pen=_pg.mkPen(color=tokens.err, width=1.8),
-                name="Dropped",
-            )
-            self._idle_item = _make_idle_label(
-                self._plot, "Preview stream idle (0 active viewers)", tokens
-            )
-            self._idle_item.setPos(15, 15)
-            lay.addWidget(self._plot)
-            self._fallback: _FallbackSparkline | None = None
-        else:
-            self._plot = None
-            self._idle_item = None
-            self._fallback = _FallbackSparkline("Preview FPS & Dropped Frames", tokens, self)
-            lay.addWidget(self._fallback)
+    def leaveEvent(self, event: QtCore.QEvent) -> None:
+        if self._hover_idx != -1:
+            self._hover_idx = -1
+            self.update()
+        super().leaveEvent(event)
 
-    def set_theme(self, tokens: ThemeTokens) -> None:
-        self._tokens = tokens
-        if self._plot is not None:
-            _style_pg_plot(self._plot, tokens, "Preview FPS & Dropped Frames", "fps", y_floor_max=30.0)
-            self._fps_curve.setPen(_pg.mkPen(color=tokens.ok, width=2.2))
-            self._drop_curve.setPen(_pg.mkPen(color=tokens.err, width=1.8))
-            if self._idle_item is not None:
-                self._idle_item.setColor(tokens.muted)
-        elif self._fallback is not None:
-            self._fallback.set_theme(tokens)
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        w = float(self.width())
+        h = float(self.height())
+        if w < 40 or h < 40:
+            p.end()
+            return
 
-    def update_history(self, history: list[dict[str, Any]]) -> None:
-        fps = [max(0.0, float(p.get("fps") or 0.0)) for p in history]
-        drops = [
-            max(0.0, float(p.get("dropped") or p.get("backpressure") or p.get("dropped_frames") or 0.0))
-            for p in history
-        ]
-        has_signal = any(v > 0.0 for v in fps) or any(v > 0.0 for v in drops)
-        if self._plot is not None and _np is not None:
-            if has_signal:
-                x = _np.arange(len(fps), dtype=float)
-                self._fps_curve.setData(x, _np.array(fps, dtype=float))
-                self._drop_curve.setData(x, _np.array(drops, dtype=float))
-                y_max = max(15.0, max(max(fps, default=0.0), max(drops, default=0.0)) * 1.25)
-                self._plot.setYRange(0.0, y_max, padding=0.04)
-                self._plot.setXRange(0, max(10, len(fps) - 1), padding=0.02)
-                if self._idle_item is not None:
-                    self._idle_item.setVisible(False)
+        pad_x = 12.0
+        pad_t = 22.0
+        pad_b = 24.0
+        plot_w = max(20.0, w - pad_x * 2.0)
+        plot_h = max(20.0, h - pad_t - pad_b)
+
+        bg_col = parse_qcolor(self._tokens.bg, QtGui)
+        bg_col.setAlpha(150 if self._tokens.is_dark else 210)
+        p.setPen(QtCore.Qt.PenStyle.NoPen)
+        p.setBrush(bg_col)
+        p.drawRoundedRect(QtCore.QRectF(pad_x - 4, pad_t - 10, plot_w + 8, plot_h + 14), 8.0, 8.0)
+
+        counts = self._current_counts()
+        peak = max(counts, default=0.0)
+        scale_max = max(1.0, peak)
+        n = len(self._BUCKET_LABELS)
+        slot_w = plot_w / float(n)
+        bar_w = min(46.0, max(16.0, slot_w * 0.54))
+
+        lbl_font = QtGui.QFont(self.font())
+        lbl_font.setPixelSize(11)
+        cnt_font = QtGui.QFont(self.font())
+        cnt_font.setPixelSize(11)
+        cnt_font.setWeight(QtGui.QFont.Weight.DemiBold)
+
+        for idx, (_key, label) in enumerate(self._BUCKET_LABELS):
+            val = counts[idx]
+            cx = pad_x + slot_w * (idx + 0.5)
+            bx = cx - bar_w / 2.0
+            frac = (val / scale_max) if peak > 0 else 0.0
+            bh = max(4.0, frac * plot_h) if val > 0.05 else 3.0
+            by = pad_t + plot_h - bh
+
+            if idx == 4 and val > 0:
+                base_col = parse_qcolor(self._tokens.err, QtGui)
+            elif idx == 3 and val > 0:
+                base_col = parse_qcolor(self._tokens.warn, QtGui)
             else:
-                self._fps_curve.setData([], [])
-                self._drop_curve.setData([], [])
-                self._plot.setYRange(0.0, 30.0, padding=0.04)
-                self._plot.setXRange(0, 30, padding=0.02)
-                if self._idle_item is not None:
-                    self._idle_item.setPos(15, 15)
-                    self._idle_item.setVisible(True)
-        elif self._fallback is not None:
-            self._fallback.set_values(fps)
+                base_col = parse_qcolor(self._tokens.accent, QtGui)
 
+            if idx == self._hover_idx:
+                base_col = base_col.lighter(118)
+            if val <= 0.05:
+                base_col = parse_qcolor(self._tokens.border, QtGui)
+                base_col.setAlpha(170)
 
-class RehearsalPacingChart(QtWidgets.QWidget):
-    """Per-slide rehearsal duration bar chart with clean integer slide ticks."""
+            grad = QtGui.QLinearGradient(bx, by, bx, pad_t + plot_h)
+            grad.setColorAt(0.0, base_col)
+            bot = QtGui.QColor(base_col)
+            bot.setAlpha(165 if val > 0.05 else 110)
+            grad.setColorAt(1.0, bot)
 
-    def __init__(self, tokens: ThemeTokens, parent: QtWidgets.QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._tokens = tokens
-        lay = QtWidgets.QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        self.setMinimumHeight(165)
-        if HAS_PYQTGRAPH:
-            self._plot = _pg.PlotWidget(self)
-            _style_pg_plot(self._plot, tokens, "Rehearsal Time per Slide", "sec", y_floor_max=60.0)
-            self._plot.setXRange(0.4, 5.6, padding=0.0)
-            self._plot.getAxis("bottom").setTicks([[(i, f"S{i}") for i in range(1, 6)]])
-            self._bars = _pg.BarGraphItem(x=[], height=[], width=0.55, brush=_pg.mkBrush(tokens.accent))
-            self._plot.addItem(self._bars)
-            self._idle_item = _make_idle_label(
-                self._plot, "Start rehearsal to record per-slide pacing", tokens
+            p.setPen(QtCore.Qt.PenStyle.NoPen)
+            p.setBrush(grad)
+            p.drawRoundedRect(QtCore.QRectF(bx, by, bar_w, bh), 5.0, 5.0)
+
+            # Count above bar
+            p.setFont(cnt_font)
+            p.setPen(parse_qcolor(self._tokens.text if val > 0.05 else self._tokens.muted, QtGui))
+            p.drawText(
+                QtCore.QRectF(cx - slot_w / 2.0, by - 18.0, slot_w, 16.0),
+                QtCore.Qt.AlignmentFlag.AlignCenter,
+                str(round(self._target_counts[idx])),
             )
-            self._idle_item.setPos(3.0, 30.0)
-            lay.addWidget(self._plot)
-            self._fallback: _FallbackSparkline | None = None
-        else:
-            self._plot = None
-            self._idle_item = None
-            self._fallback = _FallbackSparkline("Rehearsal Time per Slide (sec)", tokens, self)
-            lay.addWidget(self._fallback)
+
+            # Bucket label below bar
+            p.setFont(lbl_font)
+            p.setPen(parse_qcolor(self._tokens.muted, QtGui))
+            p.drawText(
+                QtCore.QRectF(cx - slot_w / 2.0, pad_t + plot_h + 5.0, slot_w, 18.0),
+                QtCore.Qt.AlignmentFlag.AlignCenter,
+                label,
+            )
+
+        p.end()
+
+
+class EncodeHistogramChart(_ChartCardBase):
+    """PSF2 frame encode-latency bucket histogram rendered with native animated QPainter bars."""
+
+    def __init__(
+        self,
+        tokens: ThemeTokens,
+        parent: QtWidgets.QWidget | None = None,
+        *,
+        motion: MotionConfig | None = None,
+    ) -> None:
+        super().__init__("PSF2 Encode Latency Distribution", (), tokens, parent)
+        self.canvas = _SmoothBarCanvas(tokens, motion=motion, parent=self)
+        self._body_lay.addWidget(self.canvas, 1)
 
     def set_theme(self, tokens: ThemeTokens) -> None:
         self._tokens = tokens
-        if self._plot is not None:
-            _style_pg_plot(self._plot, tokens, "Rehearsal Time per Slide", "sec", y_floor_max=60.0)
-            self._bars.setOpts(brush=_pg.mkBrush(tokens.accent))
-            if self._idle_item is not None:
-                self._idle_item.setColor(tokens.muted)
-        elif self._fallback is not None:
-            self._fallback.set_theme(tokens)
+        self.canvas.set_theme(tokens)
+
+    def update_buckets(self, buckets: dict[str, int]) -> None:
+        total = sum(max(0, int(v)) for v in buckets.values())
+        self._readout_lbl.setText(f"{total} frames" if total > 0 else "0 frames")
+        self.canvas.set_buckets(buckets)
+
+
+class _RehearsalBarCanvas(QtWidgets.QWidget):
+    """Smooth animated QPainter per-slide duration bars for Rehearsal Pacing."""
+
+    def __init__(
+        self,
+        tokens: ThemeTokens,
+        *,
+        motion: MotionConfig | None = None,
+        parent: QtWidgets.QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._tokens = tokens
+        self._motion = motion or MotionConfig()
+        self._labels: list[str] = []
+        self._values: list[float] = []
+        self.setMinimumHeight(140)
+
+    def set_theme(self, tokens: ThemeTokens) -> None:
+        self._tokens = tokens
+        self.update()
+
+    def set_slides(self, slides: list[dict[str, Any]]) -> None:
+        self._labels = [f"S{s.get('slide', i + 1)}" for i, s in enumerate(slides[:24])]
+        self._values = [max(0.0, float(s.get("seconds") or 0.0)) for s in slides[:24]]
+        self.update()
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        w, h = float(self.width()), float(self.height())
+        if w < 40 or h < 40:
+            p.end()
+            return
+        pad_x, pad_t, pad_b = 12.0, 20.0, 22.0
+        plot_w = max(20.0, w - pad_x * 2.0)
+        plot_h = max(20.0, h - pad_t - pad_b)
+        bg_col = cast(QtGui.QColor, parse_qcolor(self._tokens.bg, QtGui))
+        bg_col.setAlpha(150 if self._tokens.is_dark else 210)
+        p.setPen(QtCore.Qt.PenStyle.NoPen)
+        p.setBrush(bg_col)
+        p.drawRoundedRect(QtCore.QRectF(pad_x - 4, pad_t - 8, plot_w + 8, plot_h + 12), 8.0, 8.0)
+
+        if not self._values:
+            p.setPen(cast(QtGui.QColor, parse_qcolor(self._tokens.muted, QtGui)))
+            p.drawText(
+                QtCore.QRectF(pad_x, pad_t, plot_w, plot_h),
+                QtCore.Qt.AlignmentFlag.AlignCenter,
+                "Start rehearsal to record per-slide pacing…",
+            )
+            p.end()
+            return
+
+        peak = max(self._values) or 1.0
+        n = len(self._values)
+        slot_w = plot_w / float(n)
+        bar_w = min(38.0, max(8.0, slot_w * 0.6))
+        font = QtGui.QFont(self.font())
+        font.setPixelSize(10)
+        p.setFont(font)
+        base_col = cast(QtGui.QColor, parse_qcolor(self._tokens.accent, QtGui))
+        muted_col = cast(QtGui.QColor, parse_qcolor(self._tokens.muted, QtGui))
+        text_col = cast(QtGui.QColor, parse_qcolor(self._tokens.text, QtGui))
+
+        for i, val in enumerate(self._values):
+            cx = pad_x + slot_w * (i + 0.5)
+            bx = cx - bar_w / 2.0
+            bh = max(4.0, (val / peak) * plot_h) if val > 0.05 else 3.0
+            by = pad_t + plot_h - bh
+            grad = QtGui.QLinearGradient(bx, by, bx, pad_t + plot_h)
+            grad.setColorAt(0.0, base_col)
+            bot = QtGui.QColor(base_col)
+            bot.setAlpha(160)
+            grad.setColorAt(1.0, bot)
+            p.setPen(QtCore.Qt.PenStyle.NoPen)
+            p.setBrush(grad)
+            p.drawRoundedRect(QtCore.QRectF(bx, by, bar_w, bh), 4.0, 4.0)
+            p.setPen(text_col)
+            p.drawText(
+                QtCore.QRectF(cx - slot_w / 2.0, by - 16.0, slot_w, 15.0),
+                QtCore.Qt.AlignmentFlag.AlignCenter,
+                f"{val:.0f}s",
+            )
+            p.setPen(muted_col)
+            p.drawText(
+                QtCore.QRectF(cx - slot_w / 2.0, pad_t + plot_h + 4.0, slot_w, 16.0),
+                QtCore.Qt.AlignmentFlag.AlignCenter,
+                self._labels[i],
+            )
+        p.end()
+
+
+class RehearsalPacingChart(_ChartCardBase):
+    """Per-slide rehearsal duration bar chart rendered with native smooth QPainter bars."""
+
+    def __init__(
+        self,
+        tokens: ThemeTokens,
+        parent: QtWidgets.QWidget | None = None,
+        *,
+        motion: MotionConfig | None = None,
+    ) -> None:
+        super().__init__("Per-Slide Rehearsal Pacing", (), tokens, parent)
+        self.canvas = _RehearsalBarCanvas(tokens, motion=motion, parent=self)
+        self._body_lay.addWidget(self.canvas, 1)
+
+    def set_theme(self, tokens: ThemeTokens) -> None:
+        self._tokens = tokens
+        self.canvas.set_theme(tokens)
 
     def update_slides(self, slides: list[dict[str, Any]]) -> None:
-        xs = [int(s.get("slide") or (i + 1)) for i, s in enumerate(slides)]
-        secs = [max(0.0, float(s.get("seconds") or s.get("total_seconds") or 0.0)) for s in slides]
-        if self._plot is not None:
-            if xs and max(secs, default=0.0) > 0.0:
-                self._bars.setOpts(x=xs, height=secs)
-                self._plot.getAxis("bottom").setTicks([[(n, f"S{n}") for n in xs]])
-                self._plot.setXRange(min(xs) - 0.6, max(xs) + 0.6, padding=0.0)
-                self._plot.setYRange(0.0, max(30.0, max(secs) * 1.25), padding=0.04)
-                if self._idle_item is not None:
-                    self._idle_item.setVisible(False)
-            else:
-                self._bars.setOpts(x=[], height=[])
-                self._plot.getAxis("bottom").setTicks([[(i, f"S{i}") for i in range(1, 6)]])
-                self._plot.setXRange(0.4, 5.6, padding=0.0)
-                self._plot.setYRange(0.0, 60.0, padding=0.04)
-                if self._idle_item is not None:
-                    self._idle_item.setPos(3.0, 30.0)
-                    self._idle_item.setVisible(True)
-        elif self._fallback is not None:
-            self._fallback.set_values(secs, bar=True)
+        total_s = sum(max(0.0, float(s.get("seconds") or 0.0)) for s in slides)
+        self._readout_lbl.setText(f"{len(slides)} slides · {total_s:.0f}s" if slides else "—")
+        self.canvas.set_slides(slides)

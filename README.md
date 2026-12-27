@@ -32,7 +32,7 @@ A lightweight, secure, cross-platform Wi-Fi remote control that turns your phone
   - Random per-session URL token verified with constant-time comparison (`secrets.compare_digest`), automatic first-device IP lock (optional `--no-ip-lock`), Origin-checked WebSockets, optional `--tls` HTTPS/WSS, and session-scoped firewall rules — see [SECURITY.md](SECURITY.md) for the full LAN threat model.
 - **PySide6 (Qt 6) Host Desktop GUI & Native System Tray (`--gui`, `pip install "slider[gui]"`):**
   - Launches directly into **Home** with horizontal role-specific QR codes (`Remote`, `Admin`, `Co-Presenter`, `Moderator`, `Viewer`, `1-Use QR`), clickable **TLS Lock** certificate inspector & direct **Enable TLS** action, live mode/access/policy/monitor controls, deduplicated KPI tiles, **Detach** & **Stop Server** controls when attached to a background daemon, and one-click **Attach to Running Server**.
-  - Includes **Stage** (read-only **Live Preview & Slide Ink Review** with variable-pressure pen/highlighter strokes + **Rehearsal Pacing & Activity Summary**, Live Q&A, Analytics, Moderation, and Scoped Reports), expandable in-place **Clients** cards with multi-tag, sort, fuzzy search, and Host moderation of Admin, single-page auto-saving **Settings** with 7-locale i18n (including RTL) & smooth scrolling, Dev-gated **Dev Workbench** (`pyqtgraph` + `numpy` live telemetry charts, unified **Logs** with `Trace SSE / WS`, auto-refreshing 8-card **Host Diagnostics**, redacted **Live Session State** & Raw JSON drawer), **`Ctrl+K` Command Palette**, **Dark Slate / Light / High Contrast** themes with zero-flicker animations & animated floating dropdowns, consolidated native Qt system tray (`QSystemTrayIcon`), and opt-in **GitHub Releases Updater** with SHA-256 verification.
+  - Includes **Stage** (read-only **Live Preview & Slide Ink Review** with variable-pressure pen/highlighter strokes + **Rehearsal Pacing & Activity Summary**, Live Q&A, Analytics, Moderation, and Scoped Reports), expandable in-place **Clients** cards with multi-tag, sort, fuzzy search, and Host moderation of Admin, single-page auto-saving **Settings** with 7-locale i18n (including RTL) & smooth scrolling, Dev-gated **Dev Workbench** (native 60fps `QPainter` smooth spline telemetry charts, unified **Logs** with `Trace SSE / WS`, auto-refreshing 8-card **Host Diagnostics**, redacted **Live Session State** & Raw JSON drawer), **`Ctrl+K` Command Palette**, **Dark Slate / Light / High Contrast** themes with zero-flicker animations & animated floating dropdowns, consolidated native Qt system tray (`QSystemTrayIcon`), and opt-in **GitHub Releases Updater** with SHA-256 verification.
 - **Signed Local REST, Webhook & Plugin API (`/api/v1/local/*`, `--webhook`, `--webhook-secret`):**
   - Loopback-only (`127.0.0.1` / `::1`) strict HMAC-SHA256 authenticated automation endpoints (`status`, `action`, `webhooks`) plus a non-blocking signed outgoing webhook dispatcher (`on_slide_change`, `on_qa_approved`, `on_black_screen`, `on_mode_change`, `on_client_join`, `on_client_leave`, `on_rehearsal_overtime`) for Stream Deck, Home Assistant, OBS, and local scripts — see [docs/protocol.rst](docs/protocol.rst).
 - **Zero-Dependency mDNS (`slider.local`) Discovery:**
@@ -77,7 +77,7 @@ source .venv/bin/activate   # Windows PowerShell: .venv\Scripts\Activate.ps1
 pip install -e .
 
 # Optional user feature extras:
-pip install -e ".[gui]"              # PySide6 Qt 6 Desktop GUI + native Qt tray, pyqtgraph+numpy charts, qtawesome icons, httpx updater
+pip install -e ".[gui]"              # PySide6 Qt 6 Desktop GUI + native Qt tray, smooth QPainter telemetry charts, qtawesome icons, httpx updater
 pip install -e ".[preview]"          # Pillow C-speed JPEG encode/decode in preview.py
 pip install -e ".[tls]"              # cryptography in-process Local LAN CA TLS when openssl is unavailable
 pip install -e ".[full]"             # All optional desktop GUI, tray, preview, QR, and TLS features
@@ -92,7 +92,7 @@ uv sync --extra qr --extra preview --extra tls --extra gui --group dev
 #### How `pillow`, `PySide6`, and `pyproject.toml` Work Together
 
 - **`preview` (`pillow`):** In [preview.py](src/slider/preview.py), `_load_pil_image()` checks for `PIL.Image` lazily. When present, slide visual matching decodes & resizes JPEGs in-process at C speed instead of spawning `djpeg`/`ffmpeg` subprocesses per frame, and Windows `StretchBlt` captures compress directly to JPEG instead of raw BMP.
-- **`gui` (`PySide6` + `qtawesome` + `pyqtgraph` + `pillow`):** Provides both the Desktop Control GUI (`--gui`, auto-launched when opened from a file manager or app shortcut) and the consolidated native OS system tray (`QSystemTrayIcon` in [qt_gui/tray.py](src/slider/qt_gui/tray.py)).
+- **`gui` (`PySide6` + `qtawesome` + `pillow`):** Provides both the Desktop Control GUI (`--gui`, auto-launched when opened from a file manager or app shortcut) and the consolidated native OS system tray (`QSystemTrayIcon` in [qt_gui/tray.py](src/slider/qt_gui/tray.py)).
 - **`[dependency-groups]` (`dev`, `build`):** Unlike `[project].dependencies` or `[project.optional-dependencies]`, `dev` (`ruff`, `mypy`, `pytest`, `coverage`) and `build` (`pyinstaller`) are strictly development/packaging tools and are never installed on normal end-user `pip install slider` runs.
 
 ## Usage Examples
@@ -178,7 +178,7 @@ python main.py stop                       # Gracefully stop the background serve
 | Category | Flags |
 | --- | --- |
 | **Network & TLS** | `--host`, `--port`, `--random-port`, `--token`, `--tls`, `--no-tls`, `--tls-cert`, `--tls-key`, `--trust-proxy`, `--mdns`, `--no-mdns`, `--mdns-name`, `--webhook`, `--webhook-secret`, `--no-firewall-check` |
-| **Mode & Presentation** | `-m`/`--mode`, `-c`/`--config`, `--title`, `--deck`, `--slide`, `--monitor`, `--jump-mode`, `--no-preview`, `--no-overlay`, `--rehearsal`, `--target-minutes`, `--qa` |
+| **Mode & Presentation** | `-m`/`--mode`, `-c`/`--config`, `--title`, `--auto-title`, `--deck`, `--slide`, `--monitor`, `--jump-mode`, `--no-preview`, `--no-overlay`, `--rehearsal`, `--target-minutes`, `--qa` |
 | **Access & Admin** | `--no-ip-lock`, `--admin-mode first\|password`, `--admin-password`, `--join-pin`, `--require-pin`, `--join-policy allow\|viewer\|muted\|reject`, `--transfer-password`, `--transfer-timeout`, `--trust-store`, `--no-trust-store`, `--purge-on-exit`, `--zero-trace` |
 | **Interface & Daemon** | `--gui` (PySide6 Qt 6 Desktop GUI + Qt tray; auto-starts when launched outside a terminal), `--no-gui`, `--tui`, `-d`/`--background`, `--no-qr`, `--version` |
 | **Backend & Diagnostics** | `--backend`, `--no-auto-daemon`, `--doctor`, `--json` |

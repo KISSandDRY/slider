@@ -842,6 +842,7 @@ def build_config_from_gui_options(options: dict[str, Any] | None = None, **kwarg
         token=merged.get("token") or None,
         lock_ip=lock_ip_resolved,
         title=merged.get("title") or None,
+        auto_title_mode=str(merged["auto_title_mode"]) if merged.get("auto_title_mode") else None,
         mode=str(mode_val) if mode_val else None,
         backend=merged.get("backend") or None,
         auto_start_daemon=(not bool(no_auto)) if no_auto is not None else None,

@@ -393,6 +393,20 @@ class PulseStatusDot(QtWidgets.QWidget):
     def refresh_motion(self) -> None:
         self.set_state(self._state)
 
+    def hideEvent(self, event: QtGui.QHideEvent) -> None:
+        if self._anim.state() == QtCore.QAbstractAnimation.State.Running:
+            self._anim.pause()
+        super().hideEvent(event)
+
+    def showEvent(self, event: QtGui.QShowEvent) -> None:
+        super().showEvent(event)
+        self._phase = 0.0
+        if not self._motion.reduce_motion and self._state in ("online", "attached", "connecting"):
+            self._anim.stop()
+            self._anim.start()
+        self.update()
+        QtCore.QTimer.singleShot(0, self.update)
+
     def paintEvent(self, event: QtGui.QPaintEvent) -> None:
         painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
@@ -475,6 +489,112 @@ class CollapsibleDrawer(QtWidgets.QFrame):
         self._anim.start()
 
 
+class _DraggableToastFrame(QtWidgets.QFrame):
+    """Toast notification card supporting horizontal drag/flick to dismiss and hover pause."""
+
+    dismissRequested = QtCore.Signal(object, int)
+
+    def __init__(
+        self,
+        parent: QtWidgets.QWidget,
+        *,
+        motion: MotionConfig,
+        duration_ms: int,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("ToastFrame")
+        self._motion = motion
+        self._dragging = False
+        self._press_global_x = 0.0
+        self._press_ms = 0
+        self._anchor_pos = QtCore.QPoint(0, 0)
+        self._drag_dx = 0
+        self._hovered = False
+        self._timer = QtCore.QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(max(1800, int(duration_ms)))
+        self._timer.timeout.connect(self._on_timeout)
+        self._timer.start()
+
+    def set_anchor_pos(self, pos: QtCore.QPoint) -> None:
+        self._anchor_pos = QtCore.QPoint(pos)
+        if not self._dragging:
+            self.move(pos)
+
+    def _on_timeout(self) -> None:
+        if self._hovered or self._dragging:
+            self._timer.start(1400)
+            return
+        self.dismissRequested.emit(self, 0)
+
+    def enterEvent(self, event: QtGui.QEnterEvent) -> None:
+        self._hovered = True
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QtCore.QEvent) -> None:
+        self._hovered = False
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
+        if event.button() == QtCore.Qt.MouseButton.LeftButton:
+            child = self.childAt(event.position().toPoint())
+            if not isinstance(child, QtWidgets.QPushButton):
+                self._dragging = True
+                self._press_global_x = float(event.globalPosition().x())
+                self._press_ms = int(QtCore.QTime.currentTime().msecsSinceStartOfDay())
+                self._anchor_pos = self.pos()
+                self._drag_dx = 0
+                self.setCursor(QtCore.Qt.CursorShape.ClosedHandCursor)
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
+        if self._dragging:
+            dx = round(float(event.globalPosition().x()) - self._press_global_x)
+            self._drag_dx = max(-220, min(280, dx))
+            self.move(self._anchor_pos.x() + self._drag_dx, self._anchor_pos.y())
+            eff = self.graphicsEffect()
+            if not isinstance(eff, QtWidgets.QGraphicsOpacityEffect):
+                eff = QtWidgets.QGraphicsOpacityEffect(self)
+                self.setGraphicsEffect(eff)
+            eff.setOpacity(max(0.22, 1.0 - abs(self._drag_dx) / 210.0))
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QtGui.QMouseEvent) -> None:
+        if self._dragging and event.button() == QtCore.Qt.MouseButton.LeftButton:
+            self._dragging = False
+            self.unsetCursor()
+            dx = self._drag_dx
+            elapsed = max(1, int(QtCore.QTime.currentTime().msecsSinceStartOfDay()) - self._press_ms)
+            velocity = abs(dx) / float(elapsed)
+            if abs(dx) >= 78 or (abs(dx) >= 28 and velocity >= 0.45):
+                direction = 1 if dx >= 0 else -1
+                self._timer.stop()
+                self.dismissRequested.emit(self, direction)
+                event.accept()
+                return
+            # Snap smoothly back to anchor position
+            dur = self._motion.duration(160)
+            if dur <= 0:
+                self.move(self._anchor_pos)
+                _clear_effect(self)
+            else:
+                anim = QtCore.QPropertyAnimation(self, b"pos", self)
+                anim.setDuration(dur)
+                anim.setStartValue(self.pos())
+                anim.setEndValue(self._anchor_pos)
+                anim.setEasingCurve(QtCore.QEasingCurve.Type.OutBack)
+                anim.finished.connect(lambda: _clear_effect(self))
+                anim.start()
+                _attach_anim(self, "_slider_toast_snap", anim)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
 class ToastManager(QtCore.QObject):
     """Non-blocking animated toast stack anchored cleanly to the top-right corner."""
 
@@ -526,8 +646,8 @@ class ToastManager(QtCore.QObject):
         }
         stripe_col = accent_map.get(kind, self._tokens.accent)
         resolved_title, resolved_body = self._split_title_body(message, kind, title)
-        frame = QtWidgets.QFrame(self._host)
-        frame.setObjectName("ToastFrame")
+        frame = _DraggableToastFrame(self._host, motion=self._motion, duration_ms=duration_ms)
+        frame.dismissRequested.connect(lambda f, direction: self._dismiss(f, slide_dir=int(direction)))
 
         row = QtWidgets.QHBoxLayout(frame)
         row.setContentsMargins(14, 12, 12, 12)
@@ -560,7 +680,7 @@ class ToastManager(QtCore.QObject):
         close_btn.setIconSize(QtCore.QSize(14, 14))
         close_btn.setFixedSize(26, 26)
         close_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        close_btn.setToolTip("Dismiss")
+        close_btn.setToolTip("Dismiss (or drag notification)")
         close_btn.clicked.connect(lambda _c=False, f=frame: self._dismiss(f))
         row.addWidget(close_btn, 0, QtCore.Qt.AlignmentFlag.AlignTop)
 
@@ -605,8 +725,6 @@ class ToastManager(QtCore.QObject):
             group.start()
             _attach_anim(frame, "_slider_toast_in", group)
 
-        QtCore.QTimer.singleShot(max(1800, duration_ms), lambda f=frame: self._dismiss(f))
-
     def _reposition(self) -> None:
         margin_right = 18
         y = 88
@@ -614,39 +732,54 @@ class ToastManager(QtCore.QObject):
         for frame in self._toasts:
             frame.adjustSize()
             x = max(12, host_w - frame.width() - margin_right)
-            frame.move(x, y)
+            target = QtCore.QPoint(x, y)
+            if isinstance(frame, _DraggableToastFrame):
+                frame.set_anchor_pos(target)
+            else:
+                frame.move(target)
             y += frame.height() + 8
 
     def on_host_resized(self) -> None:
         self._reposition()
 
-    def _dismiss(self, frame: QtWidgets.QFrame) -> None:
+    def _dismiss(self, frame: QtWidgets.QFrame, *, slide_dir: int = 0) -> None:
         if frame not in self._toasts:
             return
         self._toasts.remove(frame)
-        dur = self._motion.duration(140)
+        dur = self._motion.duration(150)
         if dur <= 0:
             frame.hide()
             frame.deleteLater()
             self._reposition()
             return
-        effect = QtWidgets.QGraphicsOpacityEffect(frame)
-        effect.setOpacity(1.0)
-        frame.setGraphicsEffect(effect)
-        anim = QtCore.QPropertyAnimation(effect, b"opacity", frame)
-        anim.setDuration(dur)
-        anim.setStartValue(1.0)
-        anim.setEndValue(0.0)
-        anim.setEasingCurve(QtCore.QEasingCurve.Type.InQuad)
+        effect = frame.graphicsEffect()
+        if not isinstance(effect, QtWidgets.QGraphicsOpacityEffect):
+            effect = QtWidgets.QGraphicsOpacityEffect(frame)
+            effect.setOpacity(1.0)
+            frame.setGraphicsEffect(effect)
+        group = QtCore.QParallelAnimationGroup(frame)
+        fade = QtCore.QPropertyAnimation(effect, b"opacity", group)
+        fade.setDuration(dur)
+        fade.setStartValue(effect.opacity())
+        fade.setEndValue(0.0)
+        fade.setEasingCurve(QtCore.QEasingCurve.Type.InQuad)
+        group.addAnimation(fade)
+        if slide_dir != 0:
+            slide = QtCore.QPropertyAnimation(frame, b"pos", group)
+            slide.setDuration(dur)
+            slide.setStartValue(frame.pos())
+            slide.setEndValue(QtCore.QPoint(frame.x() + slide_dir * 160, frame.y()))
+            slide.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+            group.addAnimation(slide)
 
         def _finish() -> None:
             frame.hide()
             frame.deleteLater()
             self._reposition()
 
-        anim.finished.connect(_finish)
-        anim.start()
-        _attach_anim(frame, "_slider_toast_out", anim)
+        group.finished.connect(_finish)
+        group.start()
+        _attach_anim(frame, "_slider_toast_out", group)
 
 
 def animate_dialog_entrance(dialog: QtWidgets.QDialog, motion: MotionConfig) -> None:
@@ -961,16 +1094,23 @@ class SmoothHoverFilter(QtCore.QObject):
 
 @dataclass(slots=True)
 class _InertialBarState:
+    area: QtWidgets.QAbstractScrollArea
     vbar: QtWidgets.QScrollBar
     velocity: float = 0.0
     remainder: float = 0.0
     ema_touch_vel: float = 0.0
-    decay: float = 0.87
+    decay: float = 0.90
     gesture_active: bool = False
+    last_event_ms: int = 0
+    overscroll: float = 0.0
+    overscroll_vel: float = 0.0
+    applied_shift: int = 0
 
 
 class SmoothScrollFilter(QtCore.QObject):
-    """Unified 60fps inertial wheel & touchpad scrolling for QScrollArea trees."""
+    """60fps inertial wheel & touchpad scrolling with Telegram-style elastic overscroll bounce."""
+
+    _MAX_OVERSCROLL_PX = 46.0
 
     def __init__(
         self,
@@ -990,8 +1130,27 @@ class SmoothScrollFilter(QtCore.QObject):
     def set_enabled(self, enabled: bool) -> None:
         self._enabled = bool(enabled)
         if not self._enabled:
+            for st in list(self._states.values()):
+                self._apply_overscroll_shift(st, 0.0)
             self._states.clear()
             self._timer.stop()
+
+    @staticmethod
+    def _now_ms() -> int:
+        return int(QtCore.QTime.currentTime().msecsSinceStartOfDay())
+
+    @staticmethod
+    def _apply_overscroll_shift(st: _InertialBarState, offset_f: float) -> None:
+        shift = round(offset_f)
+        if shift == st.applied_shift:
+            return
+        st.applied_shift = shift
+        with contextlib.suppress(RuntimeError):
+            if isinstance(st.area, QtWidgets.QScrollArea):
+                inner = st.area.widget()
+                if inner is not None:
+                    base_y = -st.vbar.value()
+                    inner.move(inner.x(), base_y - shift)
 
     @staticmethod
     def _find_scroll_area(watched: QtCore.QObject) -> QtWidgets.QAbstractScrollArea | None:
@@ -1010,11 +1169,20 @@ class SmoothScrollFilter(QtCore.QObject):
             w = w.parentWidget()
         return None
 
+    def _absorb_boundary_overscroll(self, st: _InertialBarState, excess_dy: float) -> None:
+        if not isinstance(st.area, QtWidgets.QScrollArea):
+            return
+        resist = 1.0 / (1.0 + abs(st.overscroll) / 26.0)
+        st.overscroll = max(
+            -self._MAX_OVERSCROLL_PX,
+            min(self._MAX_OVERSCROLL_PX, st.overscroll + excess_dy * resist * 0.65),
+        )
+        self._apply_overscroll_shift(st, st.overscroll)
+
     def _tick(self) -> None:
+        now_ms = self._now_ms()
         dead: list[int] = []
         for key, st in list(self._states.items()):
-            if st.gesture_active:
-                continue
             try:
                 vbar = st.vbar
                 cur = vbar.value()
@@ -1023,22 +1191,132 @@ class SmoothScrollFilter(QtCore.QObject):
             except RuntimeError:
                 dead.append(key)
                 continue
-            step_f = st.velocity + st.remainder
-            step_i = int(step_f)
-            st.remainder = step_f - step_i
-            if step_i != 0:
-                nxt = max(lo, min(hi, cur + step_i))
-                vbar.setValue(nxt)
-                if nxt == cur:
-                    dead.append(key)
+
+            # If a Wayland touchpad omits ScrollEnd, hand off tracked EMA velocity after 65ms idle
+            if st.gesture_active:
+                if (now_ms - st.last_event_ms) >= 65:
+                    st.gesture_active = False
+                    st.decay = 0.91
+                    st.velocity = max(-72.0, min(72.0, st.ema_touch_vel * 1.25))
+                    st.ema_touch_vel = 0.0
+                else:
                     continue
-            st.velocity *= st.decay
-            if abs(st.velocity) < 0.35:
+
+            # Step 1: Inertial scroll movement + boundary impact transfer into elastic bounce
+            if abs(st.velocity) >= 0.35:
+                step_f = st.velocity + st.remainder
+                step_i = int(step_f)
+                st.remainder = step_f - step_i
+                if step_i != 0:
+                    raw_nxt = cur + step_i
+                    nxt = max(lo, min(hi, raw_nxt))
+                    if nxt != cur:
+                        vbar.setValue(nxt)
+                    overflow = raw_nxt - nxt
+                    if overflow != 0:
+                        # Convert boundary impact momentum smoothly into elastic overscroll bounce
+                        self._absorb_boundary_overscroll(st, float(overflow) * 0.9)
+                        st.overscroll_vel += float(overflow) * 0.14
+                        st.velocity *= 0.42
+                st.velocity *= st.decay
+                if abs(st.velocity) < 0.35:
+                    st.velocity = 0.0
+                    st.remainder = 0.0
+
+            # Step 2: Critically/lightly damped spring return for elastic overscroll
+            if abs(st.overscroll) > 0.25 or abs(st.overscroll_vel) > 0.25:
+                spring_force = -0.22 * st.overscroll
+                st.overscroll_vel = (st.overscroll_vel + spring_force) * 0.72
+                st.overscroll = max(
+                    -self._MAX_OVERSCROLL_PX,
+                    min(self._MAX_OVERSCROLL_PX, st.overscroll + st.overscroll_vel),
+                )
+                self._apply_overscroll_shift(st, st.overscroll)
+            elif st.overscroll != 0.0 or st.applied_shift != 0:
+                st.overscroll = 0.0
+                st.overscroll_vel = 0.0
+                self._apply_overscroll_shift(st, 0.0)
+
+            if (
+                not st.gesture_active
+                and abs(st.velocity) < 0.35
+                and abs(st.overscroll) <= 0.25
+                and abs(st.overscroll_vel) <= 0.25
+            ):
+                self._apply_overscroll_shift(st, 0.0)
                 dead.append(key)
+
         for key in dead:
             self._states.pop(key, None)
-        if not self._states or all(s.gesture_active for s in self._states.values()):
+        if not self._states:
             self._timer.stop()
+
+    @staticmethod
+    def _touchpad_delta_y(px_y: int, ang_y: int) -> float:
+        if px_y != 0:
+            # Wayland libinput often sends small high-frequency pixel deltas (1..6px); boost gently
+            mag = abs(px_y)
+            gain = 1.85 if mag <= 8 else (1.45 if mag <= 20 else 1.2)
+            return float(-px_y) * gain
+        if ang_y != 0:
+            return (-ang_y / 120.0) * 68.0
+        return 0.0
+
+    def _handle_touchpad_wheel(
+        self,
+        area: QtWidgets.QAbstractScrollArea,
+        vbar: QtWidgets.QScrollBar,
+        phase: QtCore.Qt.ScrollPhase,
+        px_y: int,
+        ang_y: int,
+        now_ms: int,
+    ) -> None:
+        key = id(vbar)
+        st = self._states.get(key)
+        if st is None:
+            st = _InertialBarState(area=area, vbar=vbar, decay=0.91, last_event_ms=now_ms)
+            self._states[key] = st
+        st.last_event_ms = now_ms
+        if phase == QtCore.Qt.ScrollPhase.ScrollBegin:
+            st.gesture_active = True
+            st.velocity = 0.0
+            st.remainder = 0.0
+            st.ema_touch_vel = 0.0
+            return
+        if phase == QtCore.Qt.ScrollPhase.ScrollEnd:
+            st.gesture_active = False
+            st.decay = 0.91
+            st.velocity = max(-72.0, min(72.0, st.ema_touch_vel * 1.25))
+            st.ema_touch_vel = 0.0
+            if not self._timer.isActive():
+                self._timer.start()
+            return
+        if phase == QtCore.Qt.ScrollPhase.ScrollMomentum:
+            dy = self._touchpad_delta_y(px_y, ang_y) * 0.65
+            if dy != 0.0:
+                st.gesture_active = False
+                st.decay = 0.91
+                st.velocity = max(-72.0, min(72.0, (st.velocity * 0.6) + dy * 0.55))
+                if not self._timer.isActive():
+                    self._timer.start()
+            return
+        dy = self._touchpad_delta_y(px_y, ang_y)
+        if dy != 0.0:
+            st.gesture_active = True
+            st.velocity = 0.0
+            st.ema_touch_vel = (st.ema_touch_vel * 0.45) + (dy * 0.55)
+            raw_nxt = vbar.value() + round(dy)
+            nxt = max(vbar.minimum(), min(vbar.maximum(), raw_nxt))
+            if nxt != vbar.value():
+                if st.overscroll != 0.0:
+                    st.overscroll = 0.0
+                    self._apply_overscroll_shift(st, 0.0)
+                vbar.setValue(nxt)
+            overflow = raw_nxt - nxt
+            if overflow != 0:
+                self._absorb_boundary_overscroll(st, float(overflow))
+            if not self._timer.isActive():
+                self._timer.start()
 
     def eventFilter(self, watched: QtCore.QObject, event: QtCore.QEvent) -> bool:
         if not self._enabled or self._motion.reduce_motion:
@@ -1052,69 +1330,46 @@ class SmoothScrollFilter(QtCore.QObject):
         if area is None:
             return False
         vbar = area.verticalScrollBar()
-        key = id(vbar)
         phase = wheel.phase()
         px_y = int(wheel.pixelDelta().y())
         ang_y = int(wheel.angleDelta().y())
+        now_ms = self._now_ms()
 
-        # Touchpad / phased gesture scroll with smooth inertial coast on finger release
-        if phase != QtCore.Qt.ScrollPhase.NoScrollPhase:
-            st = self._states.get(key)
-            if st is None:
-                st = _InertialBarState(vbar=vbar, decay=0.90)
-                self._states[key] = st
-            if phase == QtCore.Qt.ScrollPhase.ScrollBegin:
-                st.gesture_active = True
-                st.velocity = 0.0
-                st.remainder = 0.0
-                st.ema_touch_vel = 0.0
-                wheel.accept()
-                return True
-            if phase == QtCore.Qt.ScrollPhase.ScrollUpdate:
-                dy = float(-px_y) if px_y != 0 else (-ang_y / 120.0) * 42.0
-                if dy != 0.0:
-                    st.gesture_active = True
-                    st.velocity = 0.0
-                    st.ema_touch_vel = (st.ema_touch_vel * 0.55) + (dy * 0.45)
-                    nxt = max(vbar.minimum(), min(vbar.maximum(), round(vbar.value() + dy)))
-                    vbar.setValue(nxt)
-                wheel.accept()
-                return True
-            if phase == QtCore.Qt.ScrollPhase.ScrollEnd:
-                st.gesture_active = False
-                st.decay = 0.90
-                st.velocity = max(-60.0, min(60.0, st.ema_touch_vel * 1.15))
-                st.ema_touch_vel = 0.0
-                if abs(st.velocity) >= 0.8 and not self._timer.isActive():
-                    self._timer.start()
-                wheel.accept()
-                return True
-            if phase == QtCore.Qt.ScrollPhase.ScrollMomentum:
-                # Let our inertial coast finish smoothly or absorb OS momentum delta gently
-                if not self._timer.isActive() and (px_y != 0 or ang_y != 0):
-                    dy = float(-px_y) if px_y != 0 else (-ang_y / 120.0) * 32.0
-                    nxt = max(vbar.minimum(), min(vbar.maximum(), round(vbar.value() + dy)))
-                    vbar.setValue(nxt)
-                wheel.accept()
-                return True
+        is_phased = phase != QtCore.Qt.ScrollPhase.NoScrollPhase
+        is_touchpad_unphased = (not is_phased) and (
+            (px_y != 0 and (ang_y == 0 or abs(ang_y) < 120))
+            or (ang_y != 0 and (abs(ang_y) % 120) != 0 and abs(ang_y) < 120)
+        )
+        if is_phased or is_touchpad_unphased:
+            self._handle_touchpad_wheel(area, vbar, phase, px_y, ang_y, now_ms)
+            wheel.accept()
+            return True
 
-        # Standard mouse wheel (including Wayland wl_pointer::axis_v120 where pixelDelta is also set)
         if ang_y == 0 and px_y == 0:
             return False
         notches = (-ang_y / 120.0) if ang_y != 0 else (-px_y / 48.0)
-        impulse = notches * 16.5
+        impulse = notches * 18.0
+        key = id(vbar)
         st = self._states.get(key)
         if st is None:
-            st = _InertialBarState(vbar=vbar, velocity=impulse, remainder=0.0, decay=0.86)
+            st = _InertialBarState(
+                area=area,
+                vbar=vbar,
+                velocity=impulse,
+                remainder=0.0,
+                decay=0.87,
+                last_event_ms=now_ms,
+            )
             self._states[key] = st
         else:
             st.gesture_active = False
-            st.decay = 0.86
+            st.decay = 0.87
+            st.last_event_ms = now_ms
             if (st.velocity > 0) != (impulse > 0):
                 st.velocity = impulse
                 st.remainder = 0.0
             else:
-                st.velocity = max(-95.0, min(95.0, st.velocity + impulse * 0.92))
+                st.velocity = max(-98.0, min(98.0, st.velocity + impulse * 0.92))
         if not self._timer.isActive():
             self._timer.start()
         wheel.accept()

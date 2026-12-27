@@ -41,7 +41,7 @@ src/slider/
 ├── firewall.py                 # Cross-distro Linux, Windows & macOS firewall advisor
 ├── gui_qt.py                   # Lazy public facade for optional PySide6 (Qt 6) Desktop GUI
 ├── instance_lock.py            # Cross-platform OS exclusive host lock (fcntl/msvcrt) preventing duplicate servers
-├── qt_gui/                     # Modular Qt 6 GUI & native tray (theme/QSS, qtawesome icons, zero-flicker animations, pyqtgraph charts, bridge, models, pages, i18n, VS Code palette, Standby Start/Stop, Auto-Apply, updater, tray)
+├── qt_gui/                     # Modular Qt 6 GUI & native tray (theme/QSS, qtawesome icons, zero-flicker animations, smooth QPainter charts, bridge, models, pages, i18n, VS Code palette, Standby Start/Stop, Auto-Apply, updater, tray)
 ├── join_security.py            # Join PIN + per-IP backoff, token rotation grace window & 1-use QR invites
 ├── launch_mode.py              # Smart terminal vs desktop-launcher detection for CLI vs Qt GUI startup
 ├── local_api.py                # Strict HMAC-SHA256 loopback Local REST automation API (/api/v1/local/*)
