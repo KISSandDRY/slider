@@ -144,6 +144,7 @@ def _run_foreground_interface(
     hot_reload_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     standby_fns: tuple[Callable[[], dict[str, Any]], Callable[[], dict[str, Any]], Callable[[], bool]]
     | None = None,
+    start_in_standby: bool = False,
 ) -> None:
     """Run PySide6 Qt GUI, TUI, or non-interactive console serving loop."""
     use_tui = launch_mode == "tui"
@@ -168,6 +169,7 @@ def _run_foreground_interface(
             if run_server_with_qt_gui(
                 server,
                 remote_url=url,
+                start_in_standby=start_in_standby,
                 hot_reload_fn=hot_reload_fn,
                 standby_fns=standby_fns,
             ):
@@ -901,30 +903,42 @@ class _LiveRuntimeController:
         self.config.auto_start_daemon = want_auto_daemon
         applied.append("backend")
 
-    def _rebind_listener_if_needed(self, state: Any, opts: dict[str, Any], applied: list[str]) -> bool:
+    def _rebind_listener_if_needed(
+        self, state: Any, opts: dict[str, Any], applied: list[str]
+    ) -> tuple[bool, bool]:
+        """Rebind host/port if changed; save TLS changes for restart without dropping live sockets.
+
+        Returns ``(rebound, restart_required)``.
+        """
         cfg = self.config
         new_host = str(opts.get("host") or cfg.host).strip() or cfg.host
         new_random_port = bool(opts.get("random_port", cfg.random_port))
-        new_port = 0 if new_random_port else int(opts.get("port", cfg.port))
+        new_port = 0 if new_random_port else int(opts.get("port", self.actual_port))
         new_tls = bool(opts.get("tls", cfg.tls))
         new_cert = str(opts.get("tls_cert") or "").strip() or None
         new_key = str(opts.get("tls_key") or "").strip() or None
-        needs_rebind = (
+
+        tls_changed = new_tls != cfg.tls or new_cert != cfg.tls_cert or new_key != cfg.tls_key
+        addr_changed = (
             new_host != cfg.host
             or (not new_random_port and new_port != self.actual_port)
             or new_random_port != cfg.random_port
-            or new_tls != cfg.tls
-            or new_cert != cfg.tls_cert
-            or new_key != cfg.tls_key
         )
-        if not needs_rebind:
-            return False
-        cfg.host = new_host
-        cfg.port = new_port
-        cfg.random_port = new_random_port
+        if not tls_changed and not addr_changed:
+            return False, False
+
         cfg.tls = new_tls
         cfg.tls_cert = new_cert
         cfg.tls_key = new_key
+        if tls_changed and not addr_changed:
+            # Browsers cannot downgrade/upgrade an active TLS socket in-place on the same port;
+            # save the preference and let Stop Server -> Start Server apply it cleanly.
+            applied.append("tls_restart_required")
+            return False, True
+
+        cfg.host = new_host
+        cfg.port = new_port
+        cfg.random_port = new_random_port
         new_srv = SliderHTTPServer((new_host, new_port), state)
         new_display_ip = detect_local_ip() if new_host in ("0.0.0.0", "::", "") else new_host
         new_tls_session = _configure_optional_tls(cfg, new_srv, new_display_ip)
@@ -961,7 +975,7 @@ class _LiveRuntimeController:
 
         threading.Thread(target=_retire_old_listener, name="slider-retire-listener", daemon=True).start()
         applied.append("listener_rebind")
-        return True
+        return True, False
 
     def hot_reload(self, opts: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
@@ -1003,7 +1017,7 @@ class _LiveRuntimeController:
                     "standby": True,
                 }
             self._swap_backend_if_needed(state, opts, applied)
-            rebound = self._rebind_listener_if_needed(state, opts, applied)
+            rebound, restart_required = self._rebind_listener_if_needed(state, opts, applied)
             want_mdns_enabled = (
                 not bool(opts["no_mdns"])
                 if "no_mdns" in opts
@@ -1030,12 +1044,19 @@ class _LiveRuntimeController:
                     state.set_mdns_responder(None)
                 applied.append("mdns")
             state.notify_state_changed(invalidate_preview=False)
-            return {
+            out: dict[str, Any] = {
                 "ok": True,
                 "applied": applied,
                 "url": state.invite_url,
                 "rebound": rebound,
+                "restart_required": restart_required,
             }
+            if restart_required:
+                out["restart_reason"] = (
+                    "TLS setting saved. Stop and start the server to apply encryption changes "
+                    "(connected clients will need the updated HTTP/HTTPS link)."
+                )
+            return out
 
 
 def _start_input_backend(config: RemoteConfig, deck: PresentationDeck | None) -> Any | None:
@@ -1167,6 +1188,72 @@ def _handle_background_launch(args: argparse.Namespace, raw_argv: list[str]) -> 
     return launch_background_server(raw_argv, no_qr=bool(args.no_qr))
 
 
+def _activate_initial_listener(
+    *,
+    rt: _LiveRuntimeController,
+    args: argparse.Namespace,
+    config: RemoteConfig,
+    server: SliderHTTPServer,
+    backend: Any,
+    start_in_standby: bool,
+) -> str | int:
+    """Configure TLS/mDNS/session/firewall or place the server into Standby; return URL or exit code."""
+    if start_in_standby:
+        rt.is_standby = True
+        with contextlib.suppress(Exception):
+            server.close_socket_only()
+        with contextlib.suppress(Exception):
+            backend.stop()
+        scheme = "https" if (config.tls or config.tls_cert) else "http"
+        url = f"{scheme}://{format_host_for_url(rt.display_ip)}:{rt.actual_port}/{config.token}/"
+        server.state.invite_url = url
+        logger.info("Qt GUI started in Standby mode (auto_start_server=False).")
+        return url
+    try:
+        rt.tls_session = _configure_optional_tls(
+            config,
+            server,
+            rt.display_ip,
+            strict=bool(getattr(args, "tls", False) or config.tls_cert),
+        )
+    except TlsError as exc:
+        logger.error("TLS error: %s", exc)
+        print(f"TLS error: {exc}", file=sys.stderr)
+        return 2
+    scheme = "https" if server.is_tls else "http"
+    url = f"{scheme}://{format_host_for_url(rt.display_ip)}:{rt.actual_port}/{config.token}/"
+    server.state.invite_url = url
+    rt.mdns_session = _setup_optional_mdns(config, server, rt.display_ip, rt.actual_port, scheme)
+    if not config.ephemeral:
+        _persist_runtime_session(
+            server=server,
+            config=config,
+            pid=rt.pid,
+            actual_port=rt.actual_port,
+            invite_url=url,
+        )
+    candidate_fw = None if args.no_firewall_check else TemporaryFirewallPort(config.host, rt.actual_port)
+    if configure_server_firewall(candidate_fw, rt.actual_port, skip=bool(args.no_firewall_check)):
+        rt.fw_session = candidate_fw
+    logger.info(
+        "Server listening on %s (mode=%s, backend=%s, ip_lock=%s, admin=%s)",
+        mask_token_in_text(url, config.token),
+        config.mode,
+        backend.name,
+        "on" if config.lock_ip else "off",
+        config.admin_mode,
+    )
+    return url
+
+
+def _should_start_gui_in_standby(launch_mode: str, config: RemoteConfig) -> bool:
+    if launch_mode != "gui" or config.ephemeral:
+        return False
+    from .qt_gui.theme import load_gui_preferences
+
+    return not load_gui_preferences(ephemeral=False).auto_start_server
+
+
 def _main_with_parsed_args(
     args: argparse.Namespace,
     raw_argv: list[str],
@@ -1280,59 +1367,32 @@ def _main_with_parsed_args(
         if instance_lock is not None:
             instance_lock.release()
 
+    start_in_standby = _should_start_gui_in_standby(launch_mode, config)
     previous_sigterm, previous_sighup, win32_ctrl_handle = _install_stop_signals(_cleanup_once)
     try:
-        try:
-            rt.tls_session = _configure_optional_tls(
-                config,
-                server,
-                rt.display_ip,
-                strict=bool(getattr(args, "tls", False) or config.tls_cert),
-            )
-        except TlsError as exc:
-            logger.error("TLS error: %s", exc)
-            print(f"TLS error: {exc}", file=sys.stderr)
-            return 2
-
-        scheme = "https" if server.is_tls else "http"
-        url = f"{scheme}://{format_host_for_url(rt.display_ip)}:{rt.actual_port}/{config.token}/"
-        server.state.invite_url = url
-        rt.mdns_session = _setup_optional_mdns(config, server, rt.display_ip, rt.actual_port, scheme)
-        if not config.ephemeral:
-            _persist_runtime_session(
-                server=server,
-                config=config,
-                pid=rt.pid,
-                actual_port=rt.actual_port,
-                invite_url=url,
-            )
-
-        candidate_fw = (
-            None if args.no_firewall_check else TemporaryFirewallPort(config.host, rt.actual_port)
+        url_or_rc = _activate_initial_listener(
+            rt=rt,
+            args=args,
+            config=config,
+            server=server,
+            backend=backend,
+            start_in_standby=start_in_standby,
         )
-        if configure_server_firewall(candidate_fw, rt.actual_port, skip=bool(args.no_firewall_check)):
-            rt.fw_session = candidate_fw
-
-        logger.info(
-            "Server listening on %s (mode=%s, backend=%s, ip_lock=%s, admin=%s)",
-            mask_token_in_text(url, config.token),
-            config.mode,
-            backend.name,
-            "on" if config.lock_ip else "off",
-            config.admin_mode,
-        )
+        if isinstance(url_or_rc, int):
+            return url_or_rc
         _run_foreground_interface(
             args=args,
             config=config,
             server=server,
             backend_name=backend.name,
-            url=url,
+            url=url_or_rc,
             display_ip=rt.display_ip,
             tls_session=rt.tls_session,
             launch_mode=launch_mode,
             shutdown_async=rt.shutdown_async,
             hot_reload_fn=rt.hot_reload,
             standby_fns=(rt.stop_standby, rt.start_from_standby, lambda: rt.is_standby),
+            start_in_standby=start_in_standby,
         )
     except KeyboardInterrupt:
         print("\nShutting down Slider...")

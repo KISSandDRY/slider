@@ -415,6 +415,89 @@ class WebSocketTests(unittest.TestCase):
             server.server_close()
             thread.join(timeout=2)
 
+    def test_tls_ws_wake_pipe_flushes_previews_immediately_and_tls_restart_notice(self) -> None:
+        from collections import deque
+        import types
+
+        from slider.cli import _LiveRuntimeController
+        from slider.ws_handler import _wait_tls_ws_readable
+
+        # 1. TLS WS wake pipe drains queued previews in < 100ms instead of blocking 500ms
+        sock_a, sock_b = socket.socketpair()
+        wake_r, wake_w = socket.socketpair()
+        try:
+            wake_r.setblocking(False)
+            wake_w.setblocking(False)
+            sent_packets: list[bytes] = []
+            lock = threading.Lock()
+            q: deque[bytes] = deque(maxlen=2)
+            fake_handler = types.SimpleNamespace(
+                connection=sock_a,
+                rfile=types.SimpleNamespace(),
+            )
+            fake_state = types.SimpleNamespace(mode_snapshot=types.SimpleNamespace(pointer_mode=True))
+
+            def _trigger_soon() -> None:
+                time.sleep(0.015)
+                with lock:
+                    q.append(b"PSF2_FAST")
+                wake_w.send(b"\x01")
+
+            t = threading.Thread(target=_trigger_soon, daemon=True)
+            t.start()
+            t0 = time.monotonic()
+            status = _wait_tls_ws_readable(
+                fake_handler,  # type: ignore[arg-type]
+                state=fake_state,  # type: ignore[arg-type]
+                tls_preview_lock=lock,
+                tls_preview_queue=q,
+                tls_wake_r=wake_r,
+                send_frame=lambda _op, payload: sent_packets.append(payload),
+            )
+            elapsed = time.monotonic() - t0
+            t.join(timeout=1.0)
+            self.assertEqual(status, "timeout")
+            self.assertEqual(sent_packets, [b"PSF2_FAST"])
+            self.assertLess(elapsed, 0.25)
+        finally:
+            for s in (sock_a, sock_b, wake_r, wake_w):
+                s.close()
+
+        # 2. Toggling TLS live via hot_reload saves setting & reports restart_required cleanly
+        cfg = RemoteConfig(
+            host="127.0.0.1",
+            port=0,
+            token="tls-reload-tok",
+            mode="presentation",
+            lock_ip=False,
+            tls=True,
+            enable_mdns=False,
+            enable_preview=False,
+            enable_overlay=False,
+            ephemeral=True,
+        )
+        backend = MockBackend()
+        server = create_server(cfg, backend)
+        try:
+            rt = _LiveRuntimeController(
+                server=server,
+                config=cfg,
+                backend=backend,
+                actual_port=server.server_address[1],
+                display_ip="127.0.0.1",
+                pid=999999,
+                no_firewall_check=True,
+            )
+            res = rt.hot_reload({"tls": False})
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["rebound"])
+            self.assertTrue(res["restart_required"])
+            self.assertFalse(cfg.tls)
+            self.assertIn("Stop and start", res.get("restart_reason", ""))
+        finally:
+            server.state.close()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

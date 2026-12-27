@@ -52,6 +52,15 @@ class SharedSearchTests(unittest.TestCase):
         self.assertTrue(matches_query("sw 112", "Swift-Fox 192.168.0.112", fuzzy=True)[0])
         self.assertFalse(matches_query("sw 999", "Swift-Fox 192.168.0.112", fuzzy=True)[0])
 
+        # Smart word-aware FZF rejects scattered cross-word single-letter noise (e.g. 'admin' in ws_handler)
+        noisy_log = "12:01:02 [DEBUG] ws_handler: WebSocket message from 192.168.0.112 connected"
+        self.assertFalse(matches_query("admin", noisy_log, fuzzy=True)[0])
+        self.assertTrue(
+            matches_query("admin", "12:01:02 [INFO] admin_routes: role updated", fuzzy=True)[0]
+        )
+        self.assertTrue(matches_query("admn", "admin_routes: role=admin", fuzzy=True)[0])
+        self.assertTrue(matches_query("ws", "WebSocket connected", fuzzy=True)[0])
+
         # FZF extended operators & matched character positions
         ok_pre, _sc, pos_pre = fuzzy_match_with_positions("^slider", "slider.server started")
         self.assertTrue(ok_pre)

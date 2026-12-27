@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import re
+
 VALID_SEARCH_MODES: tuple[str, ...] = ("regular", "fuzzy")
 _BOUNDARY_CHARS = frozenset(" -_./:[](@\\")
+_TOKEN_RE = re.compile(r"[A-Za-z0-9_.\-]+")
 
-# FZF v2-inspired scoring weights
+# Smart word-aware FZF scoring weights
 _SCORE_MATCH = 16
 _SCORE_GAP_START = -3
 _SCORE_GAP_EXT = -1
@@ -77,29 +80,23 @@ def _dp_row_step(
     return cur_match, cur_best, cur_best_idx
 
 
-def _fuzzy_align(pattern: str, text: str) -> tuple[int, list[int]] | None:
-    """Find highest-scoring FZF-style subsequence alignment of *pattern* inside *text*."""
-    p_len = len(pattern)
+def _dp_align_segment(p_l: str, text: str) -> tuple[int, list[int]] | None:
+    """Run FZF DP alignment of lowercased *p_l* inside a bounded *text* segment."""
+    p_len = len(p_l)
     t_len = len(text)
     if p_len == 0:
         return 0, []
     if p_len > t_len:
         return None
-    p_l = pattern.lower()
     t_l = text.lower()
-
     pos = 0
-    first_positions: list[int] = []
     for ch in p_l:
         found = t_l.find(ch, pos)
         if found == -1:
             return None
-        first_positions.append(found)
         pos = found + 1
-
-    if p_len * t_len > 24000:
-        score = sum(_SCORE_MATCH + _char_bonus(text, i) for i in first_positions)
-        return score, first_positions
+    if p_len * t_len > 16000:
+        return None
 
     bonuses = [_char_bonus(text, j) for j in range(t_len)]
     neg_inf = -(10**9)
@@ -136,9 +133,136 @@ def _fuzzy_align(pattern: str, text: str) -> tuple[int, list[int]] | None:
     for i in range(p_len - 1, -1, -1):
         positions[i] = cur
         cur = parent[i][cur]
-    span = positions[-1] - positions[0] + 1
-    final_score -= min(18, max(0, span - p_len)) + min(12, t_len // 24)
     return final_score, positions
+
+
+def _is_tight_token_match(p_len: int, text: str, positions: list[int]) -> bool:
+    """Ensure an intra-token fuzzy match is tight (abbreviation/typo), not random scatter."""
+    if p_len <= 1:
+        return True
+    span = positions[-1] - positions[0] + 1
+    if span == p_len:
+        return True
+    all_runs_on_boundaries = True
+    for k, idx in enumerate(positions):
+        is_cont = k > 0 and idx == positions[k - 1] + 1
+        if not is_cont and _char_bonus(text, idx) == 0:
+            all_runs_on_boundaries = False
+        if k > 0:
+            gap = idx - positions[k - 1] - 1
+            if gap > 3 and _char_bonus(text, idx) == 0:
+                return False
+    if all_runs_on_boundaries:
+        return span <= max(p_len * 3 + 4, 14)
+    if p_len == 2:
+        return span <= 4
+    if p_len == 3:
+        return span <= 6
+    return span <= max(p_len * 2 + 4, 12)
+
+
+def _boundary_acronym_align(p_l: str, text: str, t_l: str) -> tuple[int, list[int]] | None:
+    """Match *p_l* across word/camelCase initials (e.g. ``ws`` -> ``WebSocket``, ``ar`` -> ``admin routes``)."""
+    p_len = len(p_l)
+    if p_len < 2 or p_len > 12:
+        return None
+    t_len = len(text)
+    boundary_indices = [j for j in range(t_len) if _char_bonus(text, j) > 0]
+    if len(boundary_indices) < p_len:
+        return None
+
+    # Find shortest window of boundary characters matching p_l in order
+    best: tuple[int, list[int]] | None = None
+    for start_idx, b_pos in enumerate(boundary_indices):
+        if t_l[b_pos] != p_l[0]:
+            continue
+        matched = [b_pos]
+        bi = start_idx + 1
+        for pi in range(1, p_len):
+            ch = p_l[pi]
+            # Prefer immediate next char if it continues the current word prefix, else next boundary
+            prev_p = matched[-1]
+            if prev_p + 1 < t_len and t_l[prev_p + 1] == ch and _char_bonus(text, prev_p + 1) == 0:
+                matched.append(prev_p + 1)
+                while bi < len(boundary_indices) and boundary_indices[bi] <= prev_p + 1:
+                    bi += 1
+                continue
+            found_b = -1
+            while bi < len(boundary_indices):
+                cand = boundary_indices[bi]
+                bi += 1
+                if cand - prev_p > 22:
+                    break
+                if t_l[cand] == ch:
+                    found_b = cand
+                    break
+            if found_b < 0:
+                matched = []
+                break
+            matched.append(found_b)
+        if len(matched) == p_len:
+            span = matched[-1] - matched[0] + 1
+            if span <= max(p_len * 14, 24):
+                sc = p_len * (_SCORE_MATCH + _BONUS_BOUNDARY) - min(24, span - p_len)
+                if best is None or sc > best[0]:
+                    best = (sc, matched)
+    return best
+
+
+def _fuzzy_align(pattern: str, text: str) -> tuple[int, list[int]] | None:
+    """Find highest-scoring word-aware FZF alignment of *pattern* inside *text*."""
+    p_len = len(pattern)
+    t_len = len(text)
+    if p_len == 0:
+        return 0, []
+    if p_len > t_len:
+        return None
+    p_l = pattern.lower()
+    t_l = text.lower()
+
+    # Tier 1: Contiguous case-insensitive substring (pick best boundary-aligned occurrence)
+    sub_idx = t_l.find(p_l)
+    if sub_idx != -1:
+        best_sub: tuple[int, int] | None = None
+        scan = sub_idx
+        while scan != -1:
+            b = _char_bonus(text, scan)
+            end_b = (
+                _BONUS_BOUNDARY
+                if (scan + p_len >= t_len or text[scan + p_len] in _BOUNDARY_CHARS)
+                else 0
+            )
+            sc = 120 + p_len * (_SCORE_MATCH + _BONUS_CONSECUTIVE) + b * 3 + end_b - min(12, scan // 16)
+            if best_sub is None or sc > best_sub[0]:
+                best_sub = (sc, scan)
+            scan = t_l.find(p_l, scan + 1)
+        assert best_sub is not None
+        pos_start = best_sub[1]
+        return best_sub[0], list(range(pos_start, pos_start + p_len))
+
+    # Tier 2: Tight word/identifier-scoped fuzzy match (catches typos & abbreviations inside a word)
+    best_tok: tuple[int, list[int]] | None = None
+    for m in _TOKEN_RE.finditer(text):
+        seg = m.group(0)
+        if len(seg) < p_len:
+            continue
+        aligned = _dp_align_segment(p_l, seg)
+        if aligned is None:
+            continue
+        seg_sc, seg_pos = aligned
+        if not _is_tight_token_match(p_len, seg, seg_pos):
+            continue
+        offset = m.start()
+        global_pos = [offset + idx for idx in seg_pos]
+        span = seg_pos[-1] - seg_pos[0] + 1
+        sc = seg_sc + 40 - min(20, max(0, span - p_len) * 2) - min(10, offset // 24)
+        if best_tok is None or sc > best_tok[0]:
+            best_tok = (sc, global_pos)
+    if best_tok is not None:
+        return best_tok
+
+    # Tier 3: Word-initial / camelCase acronym match (never matches scattered mid-word letters)
+    return _boundary_acronym_align(p_l, text, t_l)
 
 
 def _match_atom(atom: str, text: str, text_l: str) -> tuple[bool, int, list[int]]:

@@ -9,6 +9,7 @@ from http import HTTPStatus
 import json
 import logging
 import math
+import select
 import socket
 import ssl
 import threading
@@ -320,6 +321,43 @@ def _drain_inline_previews(
         send_frame(OP_BINARY, packet)
 
 
+def _wait_tls_ws_readable(
+    handler: RemoteRequestHandler,
+    *,
+    state: ServerState,
+    tls_preview_lock: threading.Lock,
+    tls_preview_queue: deque[bytes],
+    tls_wake_r: socket.socket | None,
+    send_frame: Callable[[int, bytes], None],
+) -> str:
+    """Wait until the TLS WS socket has readable data, waking immediately on queued previews.
+
+    Returns ``'read'`` (socket ready to read), ``'timeout'`` (no socket data yet), or ``'close'``.
+    """
+    sock = handler.connection
+    _drain_inline_previews(tls_preview_lock, tls_preview_queue, send_frame)
+    pending_fn = getattr(sock, "pending", None)
+    if callable(pending_fn):
+        with contextlib.suppress(OSError, ssl.SSLError):
+            if int(pending_fn()) > 0:
+                return "read"
+    if callable(getattr(handler.rfile, "peek", None)) and getattr(handler.rfile, "_read_buf", None):
+        return "read"
+    wait_s = 0.5 if tls_wake_r is not None else (0.012 if state.mode_snapshot.pointer_mode else 0.15)
+    watch = [sock, tls_wake_r] if tls_wake_r is not None else [sock]
+    try:
+        readable, _, _ = select.select(watch, [], [], wait_s)
+    except (OSError, ValueError):
+        return "close"
+    if tls_wake_r is not None and tls_wake_r in readable:
+        with contextlib.suppress(OSError):
+            tls_wake_r.recv(256)
+        _drain_inline_previews(tls_preview_lock, tls_preview_queue, send_frame)
+    if sock not in readable:
+        return "timeout"
+    return "read"
+
+
 def _run_ws_frame_loop(
     handler: RemoteRequestHandler,
     *,
@@ -330,6 +368,7 @@ def _run_ws_frame_loop(
     is_tls: bool,
     tls_preview_lock: threading.Lock,
     tls_preview_queue: deque[bytes],
+    tls_wake_r: socket.socket | None,
     send_frame: Callable[[int, bytes], None],
     send_json: Callable[[dict[str, Any]], None],
 ) -> None:
@@ -342,10 +381,26 @@ def _run_ws_frame_loop(
                 send_frame(OP_CLOSE, b"")
             return
         if is_tls:
-            _drain_inline_previews(tls_preview_lock, tls_preview_queue, send_frame)
-            target_timeout = 0.08 if state.mode_snapshot.pointer_mode else 0.5
+            status = _wait_tls_ws_readable(
+                handler,
+                state=state,
+                tls_preview_lock=tls_preview_lock,
+                tls_preview_queue=tls_preview_queue,
+                tls_wake_r=tls_wake_r,
+                send_frame=send_frame,
+            )
+            if status == "close":
+                return
+            if status == "timeout":
+                if (time.monotonic() - last_activity) >= 45.0:
+                    missed_pings += 1
+                    if missed_pings >= 2:
+                        return
+                    last_activity = time.monotonic()
+                    send_frame(OP_PING, b"hb")
+                continue
             with contextlib.suppress(OSError):
-                handler.connection.settimeout(target_timeout)
+                handler.connection.settimeout(10.0)
         try:
             msg_frame = read_ws_frame(handler.rfile)
         except TimeoutError:
@@ -424,13 +479,23 @@ def handle_websocket(handler: RemoteRequestHandler) -> None:
         send_frame(OP_TEXT, json.dumps(data).encode("utf-8"))
 
     # TLS SSLSockets are not thread-safe for concurrent SSL_read/SSL_write, so drain
-    # binary preview packets inline on the WS handler thread when TLS is active.
+    # binary preview packets inline on the WS handler thread woken immediately via socketpair.
     tls_preview_lock = threading.Lock()
     tls_preview_queue: deque[bytes] = deque(maxlen=MAX_WS_PREVIEW_QUEUE)
+    tls_wake_r: socket.socket | None = None
+    tls_wake_w: socket.socket | None = None
+    if is_tls:
+        with contextlib.suppress(OSError):
+            tls_wake_r, tls_wake_w = socket.socketpair()
+            tls_wake_r.setblocking(False)
+            tls_wake_w.setblocking(False)
 
     def enqueue_tls_preview(packet: bytes) -> bool:
         with tls_preview_lock:
             tls_preview_queue.append(packet)
+        if tls_wake_w is not None:
+            with contextlib.suppress(OSError):
+                tls_wake_w.send(b"\x01")
         return True
 
     if is_tls:
@@ -455,6 +520,7 @@ def handle_websocket(handler: RemoteRequestHandler) -> None:
             is_tls=is_tls,
             tls_preview_lock=tls_preview_lock,
             tls_preview_queue=tls_preview_queue,
+            tls_wake_r=tls_wake_r,
             send_frame=send_frame,
             send_json=send_json,
         )
@@ -469,6 +535,10 @@ def handle_websocket(handler: RemoteRequestHandler) -> None:
     ):
         logger.debug("WebSocket disconnected (%s)", client_ip)
     finally:
+        for wake_sock in (tls_wake_r, tls_wake_w):
+            if wake_sock is not None:
+                with contextlib.suppress(OSError):
+                    wake_sock.close()
         state.release_held_buttons(client_ip)
         state.clear_laser_if_owner(client_ip)
         state.unregister_ws(handler.connection)

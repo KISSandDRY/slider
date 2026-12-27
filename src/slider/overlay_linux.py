@@ -298,26 +298,67 @@ def _stroke_cairo_segments(
         return
 
     has_pressure = any(len(pt) >= 3 for pt in pts)
-    if not has_pressure:
-        ctx.set_line_width(base_lw)
+    if len(pts) == 2:
+        p0 = float(pts[0][2]) if len(pts[0]) >= 3 else 1.0
+        p1 = float(pts[1][2]) if len(pts[1]) >= 3 else 1.0
+        ctx.set_line_width(max(1.5, base_lw * ((p0 + p1) * 0.5)) if has_pressure else base_lw)
         ctx.new_path()
         ctx.move_to(float(pts[0][0]) * width, float(pts[0][1]) * height)
-        for pt in pts[1:]:
-            ctx.line_to(float(pt[0]) * width, float(pt[1]) * height)
+        ctx.line_to(float(pts[1][0]) * width, float(pts[1][1]) * height)
         ctx.stroke()
         return
 
-    for idx in range(len(pts) - 1):
-        a = pts[idx]
-        b = pts[idx + 1]
+    def _quad_to(x0: float, y0: float, qx: float, qy: float, x1: float, y1: float) -> None:
+        if hasattr(ctx, "curve_to"):
+            c1x = x0 + (2.0 / 3.0) * (qx - x0)
+            c1y = y0 + (2.0 / 3.0) * (qy - y0)
+            c2x = x1 + (2.0 / 3.0) * (qx - x1)
+            c2y = y1 + (2.0 / 3.0) * (qy - y1)
+            ctx.curve_to(c1x, c1y, c2x, c2y, x1, y1)
+        else:
+            ctx.line_to(x1, y1)
+
+    if not has_pressure:
+        ctx.set_line_width(base_lw)
+        ctx.new_path()
+        cur_x = float(pts[0][0]) * width
+        cur_y = float(pts[0][1]) * height
+        ctx.move_to(cur_x, cur_y)
+        for idx in range(1, len(pts) - 1):
+            qx = float(pts[idx][0]) * width
+            qy = float(pts[idx][1]) * height
+            nx = (qx + float(pts[idx + 1][0]) * width) * 0.5
+            ny = (qy + float(pts[idx + 1][1]) * height) * 0.5
+            _quad_to(cur_x, cur_y, qx, qy, nx, ny)
+            cur_x, cur_y = nx, ny
+        ctx.line_to(float(pts[-1][0]) * width, float(pts[-1][1]) * height)
+        ctx.stroke()
+        return
+
+    prev_mx = float(pts[0][0]) * width
+    prev_my = float(pts[0][1]) * height
+    for idx in range(1, len(pts)):
+        a = pts[idx - 1]
+        b = pts[idx]
         pa = float(a[2]) if len(a) >= 3 else 1.0
         pb = float(b[2]) if len(b) >= 3 else 1.0
+        qx = float(b[0]) * width
+        qy = float(b[1]) * height
+        if idx + 1 < len(pts):
+            next_mx = (qx + float(pts[idx + 1][0]) * width) * 0.5
+            next_my = (qy + float(pts[idx + 1][1]) * height) * 0.5
+        else:
+            next_mx, next_my = qx, qy
         seg_w = max(1.5, base_lw * ((pa + pb) * 0.5))
         ctx.set_line_width(seg_w)
         ctx.new_path()
-        ctx.move_to(float(a[0]) * width, float(a[1]) * height)
-        ctx.line_to(float(b[0]) * width, float(b[1]) * height)
+        ctx.move_to(prev_mx, prev_my)
+        if idx + 1 < len(pts):
+            _quad_to(prev_mx, prev_my, qx, qy, next_mx, next_my)
+        else:
+            ctx.line_to(next_mx, next_my)
         ctx.stroke()
+        prev_mx, prev_my = next_mx, next_my
 
 
 def _draw_cairo_author_pills(

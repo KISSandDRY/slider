@@ -217,6 +217,7 @@ class GuiPreferences:
     include_prerelease: bool = False
     telemetry_interval_ms: int = 750
     auto_apply_settings: bool = True
+    auto_start_server: bool = True
     default_search_mode: str = "regular"
     language: str = "en"
 
@@ -238,6 +239,7 @@ class GuiPreferences:
             include_prerelease=bool(self.include_prerelease),
             telemetry_interval_ms=interval,
             auto_apply_settings=bool(self.auto_apply_settings),
+            auto_start_server=bool(self.auto_start_server),
             default_search_mode=search_mode,
             language=lang,
         )
@@ -266,6 +268,7 @@ def load_gui_preferences(*, ephemeral: bool = False, path: Path | None = None) -
         include_prerelease=bool(raw.get("include_prerelease", False)),
         telemetry_interval_ms=int(raw.get("telemetry_interval_ms", 750)),
         auto_apply_settings=bool(raw.get("auto_apply_settings", True)),
+        auto_start_server=bool(raw.get("auto_start_server", True)),
         default_search_mode=normalize_search_mode(str(raw.get("default_search_mode") or "regular")),
         language=normalize_language(str(raw.get("language") or "en")),
     ).normalized()

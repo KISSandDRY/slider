@@ -40,4 +40,21 @@ test("search_utils.js normalizes search mode and matches regular vs fuzzy querie
     matchesSearchQuery("sw 999", "Swift-Fox 192.168.0.112", { fuzzy: true }).matched,
     false
   );
+
+  // Word-aware FZF rejects scattered cross-word single-letter noise ('admin' in ws_handler)
+  assert.equal(
+    matchesSearchQuery(
+      "admin",
+      "12:01:02 [DEBUG] ws_handler: WebSocket message from 192.168.0.112 connected",
+      { fuzzy: true }
+    ).matched,
+    false
+  );
+  assert.equal(
+    matchesSearchQuery("admin", "12:01:02 [INFO] admin_routes: role updated", { fuzzy: true })
+      .matched,
+    true
+  );
+  assert.equal(matchesSearchQuery("admn", "admin_routes", { fuzzy: true }).matched, true);
+  assert.equal(matchesSearchQuery("ws", "WebSocket connected", { fuzzy: true }).matched, true);
 });

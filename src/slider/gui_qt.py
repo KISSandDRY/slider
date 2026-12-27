@@ -199,6 +199,7 @@ def run_server_with_qt_gui(
     *,
     remote_url: str,
     start_minimized: bool = False,
+    start_in_standby: bool = False,
     hot_reload_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     standby_fns: tuple[Callable[[], dict[str, Any]], Callable[[], dict[str, Any]], Callable[[], bool]]
     | None = None,
@@ -233,8 +234,12 @@ def run_server_with_qt_gui(
         app = qt_widgets.QApplication(["slider"])
     app.setQuitOnLastWindowClosed(False)
 
-    server_thread = threading.Thread(target=server.serve_forever, name="slider-http-gui", daemon=True)
-    server_thread.start()
+    server_thread: threading.Thread | None = None
+    if not start_in_standby:
+        server_thread = threading.Thread(
+            target=server.serve_forever, name="slider-http-gui", daemon=True
+        )
+        server_thread.start()
 
     try:
         from PySide6 import QtWidgets as _real_qtw2
@@ -268,7 +273,8 @@ def run_server_with_qt_gui(
             _exec_qt_with_clean_signals(app, qt_core=qt_core, on_interrupt=window.close)
     finally:
         server.state.request_shutdown()
-        with contextlib.suppress(Exception):
-            server.shutdown()
-        server_thread.join(timeout=2.5)
+        if server_thread is not None:
+            with contextlib.suppress(Exception):
+                server.shutdown()
+            server_thread.join(timeout=2.5)
     return True

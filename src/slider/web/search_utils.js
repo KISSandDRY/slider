@@ -54,8 +54,8 @@ function charBonus(text, idx) {
   return 0;
 }
 
-function fuzzyAlign(pattern, text) {
-  const pLen = pattern.length;
+function dpAlignSegment(pL, text) {
+  const pLen = pL.length;
   const tLen = text.length;
   if (pLen === 0) {
     return { score: 0, positions: [] };
@@ -63,26 +63,17 @@ function fuzzyAlign(pattern, text) {
   if (pLen > tLen) {
     return null;
   }
-  const pL = pattern.toLowerCase();
   const tL = text.toLowerCase();
-
   let pos = 0;
-  const firstPos = new Array(pLen);
   for (let i = 0; i < pLen; i += 1) {
     const found = tL.indexOf(pL[i], pos);
     if (found === -1) {
       return null;
     }
-    firstPos[i] = found;
     pos = found + 1;
   }
-
-  if (pLen * tLen > 24000) {
-    let sc = 0;
-    for (let i = 0; i < pLen; i += 1) {
-      sc += SCORE_MATCH + charBonus(text, firstPos[i]);
-    }
-    return { score: sc, positions: firstPos };
+  if (pLen * tLen > 16000) {
+    return null;
   }
 
   const bonuses = new Array(tLen);
@@ -157,7 +148,7 @@ function fuzzyAlign(pattern, text) {
   }
 
   const endJ = prevBestIdx[tLen - 1];
-  let finalScore = prevBest[tLen - 1];
+  const finalScore = prevBest[tLen - 1];
   if (endJ < 0 || finalScore <= NEG_INF / 2) {
     return null;
   }
@@ -167,9 +158,177 @@ function fuzzyAlign(pattern, text) {
     positions[i] = cur;
     cur = parent[i][cur];
   }
-  const span = positions[pLen - 1] - positions[0] + 1;
-  finalScore -= Math.min(18, Math.max(0, span - pLen)) + Math.min(12, Math.floor(tLen / 24));
   return { score: finalScore, positions };
+}
+
+function isTightTokenMatch(pLen, text, positions) {
+  if (pLen <= 1) {
+    return true;
+  }
+  const span = positions[pLen - 1] - positions[0] + 1;
+  if (span === pLen) {
+    return true;
+  }
+  let allRunsOnBoundaries = true;
+  for (let k = 0; k < pLen; k += 1) {
+    const idx = positions[k];
+    const isCont = k > 0 && idx === positions[k - 1] + 1;
+    if (!isCont && charBonus(text, idx) === 0) {
+      allRunsOnBoundaries = false;
+    }
+    if (k > 0) {
+      const gap = idx - positions[k - 1] - 1;
+      if (gap > 3 && charBonus(text, idx) === 0) {
+        return false;
+      }
+    }
+  }
+  if (allRunsOnBoundaries) {
+    return span <= Math.max(pLen * 3 + 4, 14);
+  }
+  if (pLen === 2) {
+    return span <= 4;
+  }
+  if (pLen === 3) {
+    return span <= 6;
+  }
+  return span <= Math.max(pLen * 2 + 4, 12);
+}
+
+function boundaryAcronymAlign(pL, text, tL) {
+  const pLen = pL.length;
+  if (pLen < 2 || pLen > 12) {
+    return null;
+  }
+  const tLen = text.length;
+  const boundaryIndices = [];
+  for (let j = 0; j < tLen; j += 1) {
+    if (charBonus(text, j) > 0) {
+      boundaryIndices.push(j);
+    }
+  }
+  if (boundaryIndices.length < pLen) {
+    return null;
+  }
+  let best = null;
+  for (let startIdx = 0; startIdx < boundaryIndices.length; startIdx += 1) {
+    const bPos = boundaryIndices[startIdx];
+    if (tL[bPos] !== pL[0]) {
+      continue;
+    }
+    const matched = [bPos];
+    let bi = startIdx + 1;
+    let ok = true;
+    for (let pi = 1; pi < pLen; pi += 1) {
+      const ch = pL[pi];
+      const prevP = matched[matched.length - 1];
+      if (prevP + 1 < tLen && tL[prevP + 1] === ch && charBonus(text, prevP + 1) === 0) {
+        matched.push(prevP + 1);
+        while (bi < boundaryIndices.length && boundaryIndices[bi] <= prevP + 1) {
+          bi += 1;
+        }
+        continue;
+      }
+      let foundB = -1;
+      while (bi < boundaryIndices.length) {
+        const cand = boundaryIndices[bi];
+        bi += 1;
+        if (cand - prevP > 22) {
+          break;
+        }
+        if (tL[cand] === ch) {
+          foundB = cand;
+          break;
+        }
+      }
+      if (foundB < 0) {
+        ok = false;
+        break;
+      }
+      matched.push(foundB);
+    }
+    if (ok && matched.length === pLen) {
+      const span = matched[pLen - 1] - matched[0] + 1;
+      if (span <= Math.max(pLen * 14, 24)) {
+        const sc = pLen * (SCORE_MATCH + BONUS_BOUNDARY) - Math.min(24, span - pLen);
+        if (!best || sc > best.score) {
+          best = { score: sc, positions: matched };
+        }
+      }
+    }
+  }
+  return best;
+}
+
+function fuzzyAlign(pattern, text) {
+  const pLen = pattern.length;
+  const tLen = text.length;
+  if (pLen === 0) {
+    return { score: 0, positions: [] };
+  }
+  if (pLen > tLen) {
+    return null;
+  }
+  const pL = pattern.toLowerCase();
+  const tL = text.toLowerCase();
+
+  // Tier 1: Contiguous case-insensitive substring (prefer word-boundary occurrence)
+  let scan = tL.indexOf(pL);
+  if (scan !== -1) {
+    let bestScore = -1e9;
+    let bestStart = scan;
+    while (scan !== -1) {
+      const b = charBonus(text, scan);
+      const endB =
+        scan + pLen >= tLen || BOUNDARY_CHARS.has(text[scan + pLen]) ? BONUS_BOUNDARY : 0;
+      const sc =
+        120 +
+        pLen * (SCORE_MATCH + BONUS_CONSECUTIVE) +
+        b * 3 +
+        endB -
+        Math.min(12, Math.floor(scan / 16));
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestStart = scan;
+      }
+      scan = tL.indexOf(pL, scan + 1);
+    }
+    return {
+      score: bestScore,
+      positions: Array.from({ length: pLen }, (_, k) => bestStart + k),
+    };
+  }
+
+  // Tier 2: Tight word/identifier-scoped fuzzy match (typos & abbreviations inside a word)
+  let bestTok = null;
+  const tokenRe = /[A-Za-z0-9_.\-]+/g;
+  let m = tokenRe.exec(text);
+  while (m !== null) {
+    const seg = m[0];
+    if (seg.length >= pLen) {
+      const aligned = dpAlignSegment(pL, seg);
+      if (aligned && isTightTokenMatch(pLen, seg, aligned.positions)) {
+        const offset = m.index;
+        const globalPos = aligned.positions.map((idx) => offset + idx);
+        const span = aligned.positions[pLen - 1] - aligned.positions[0] + 1;
+        const sc =
+          aligned.score +
+          40 -
+          Math.min(20, Math.max(0, span - pLen) * 2) -
+          Math.min(10, Math.floor(offset / 24));
+        if (!bestTok || sc > bestTok.score) {
+          bestTok = { score: sc, positions: globalPos };
+        }
+      }
+    }
+    m = tokenRe.exec(text);
+  }
+  if (bestTok) {
+    return bestTok;
+  }
+
+  // Tier 3: Word-initial / camelCase acronym match (rejects scattered mid-word letters)
+  return boundaryAcronymAlign(pL, text, tL);
 }
 
 function matchAtom(rawAtom, text, textL) {

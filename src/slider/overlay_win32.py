@@ -337,10 +337,31 @@ def _draw_gdiplus_stroke(
             gdiplus.GdipSetPenStartCap(pen, LINE_CAP_ROUND)
             gdiplus.GdipSetPenEndCap(pen, LINE_CAP_ROUND)
             gdiplus.GdipSetPenLineJoin(pen, LINE_JOIN_ROUND)
-            arr = (_PointF * len(pts))(
-                *(_PointF(float(p[0]) * width, float(p[1]) * height) for p in pts)
-            )
-            gdiplus.GdipDrawLines(graphics, pen, arr, len(pts))
+            if len(pts) >= 3:
+                # Smooth midpoint quadratic Bezier subdivision (3 steps/curve) for crisp strokes
+                smooth_pts: list[_PointF] = []
+                cur_x = float(pts[0][0]) * width
+                cur_y = float(pts[0][1]) * height
+                smooth_pts.append(_PointF(cur_x, cur_y))
+                for idx in range(1, len(pts) - 1):
+                    qx = float(pts[idx][0]) * width
+                    qy = float(pts[idx][1]) * height
+                    nx = (qx + float(pts[idx + 1][0]) * width) * 0.5
+                    ny = (qy + float(pts[idx + 1][1]) * height) * 0.5
+                    for t in (1.0 / 3.0, 2.0 / 3.0, 1.0):
+                        u = 1.0 - t
+                        sx = u * u * cur_x + 2.0 * u * t * qx + t * t * nx
+                        sy = u * u * cur_y + 2.0 * u * t * qy + t * t * ny
+                        smooth_pts.append(_PointF(sx, sy))
+                    cur_x, cur_y = nx, ny
+                smooth_pts.append(_PointF(float(pts[-1][0]) * width, float(pts[-1][1]) * height))
+                arr = (_PointF * len(smooth_pts))(*smooth_pts)
+                gdiplus.GdipDrawLines(graphics, pen, arr, len(smooth_pts))
+            else:
+                arr = (_PointF * len(pts))(
+                    *(_PointF(float(p[0]) * width, float(p[1]) * height) for p in pts)
+                )
+                gdiplus.GdipDrawLines(graphics, pen, arr, len(pts))
         finally:
             gdiplus.GdipDeletePen(pen)
         return

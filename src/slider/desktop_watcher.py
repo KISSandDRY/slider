@@ -22,8 +22,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 POINTER_BOOST_WINDOW_S = 2.5
-POINTER_STREAM_INTERVAL_S = 0.05  # ~20 FPS active remote streaming
-POINTER_IDLE_STREAM_INTERVAL_S = 0.25  # 4 Hz lightweight background diff while WS client watches
+POINTER_STREAM_INTERVAL_S = 0.045  # ~22 FPS active remote streaming
+POINTER_IDLE_STREAM_INTERVAL_S = 0.10  # 10 Hz lightweight background diff while watching remote
+POINTER_SSE_FALLBACK_INTERVAL_S = 0.11  # ~9 FPS SSE-only remote fallback when WS unavailable
 POINTER_REFINE_DELAY_S = 0.35  # High-clarity JPEG refinement after touch motion settles
 
 
@@ -228,15 +229,17 @@ class DesktopWatcher:
     ) -> bool:
         if self._preview_cache is None or not self._preview_cache.enabled:
             return False
+        has_ws = self._presence.has_ws_clients()
         need_kf = force_keyframe or self._presence.needs_any_ws_keyframe()
         now_push = time.monotonic()
-        wants_sse_push = (now_push - self._last_sse_stream_push) >= 0.25
+        sse_interval = 0.35 if has_ws else POINTER_SSE_FALLBACK_INTERVAL_S
+        wants_sse_push = (now_push - self._last_sse_stream_push) >= sse_interval
         frame = self._preview_cache.capture_remote_rgb_frame(
             win,
             quality=quality,
             scale=scale,
             fast_resize=fast_resize,
-            encode_jpeg_data=need_kf or wants_sse_push or not self._presence.has_ws_clients(),
+            encode_jpeg_data=need_kf or wants_sse_push or not has_ws,
             blocking=False,
         )
         if frame is None:
@@ -275,10 +278,27 @@ class DesktopWatcher:
                 self._telemetry.record_encode(enc_ms, is_keyframe=True, packet_bytes=len(frame.data))
             self._presence.broadcast_ws_preview(frame)
 
-        if wants_sse_push and frame.data:
+        if wants_sse_push and frame.data and (sent_change or force_keyframe):
             self._last_sse_stream_push = now_push
             self._event_bus.publish("preview", {"preview_version": frame.version})
         return sent_change
+
+    def _resolve_remote_q_scale(
+        self,
+        *,
+        want_motion: bool,
+        want_refine: bool = False,
+        is_congested: bool = False,
+    ) -> tuple[int, float]:
+        if self._get_preview_params is not None:
+            return self._get_preview_params(
+                congested=is_congested, motion=want_motion and not want_refine
+            )
+        if want_refine:
+            return 80, 0.65
+        if want_motion:
+            return (50 if is_congested else 66), 0.65
+        return (62 if is_congested else 76), 0.65
 
     def _pointer_stream_loop(self) -> None:
         try:
@@ -297,70 +317,50 @@ class DesktopWatcher:
 
                 now = time.monotonic()
                 since_pointer = now - self._last_pointer_activity
-                since_visual = now - self._last_visual_change
                 active_motion = since_pointer < POINTER_BOOST_WINDOW_S
-                active_video = since_visual < POINTER_BOOST_WINDOW_S
+                active_video = (now - self._last_visual_change) < POINTER_BOOST_WINDOW_S
                 max_q, _dropped = self._presence.ws_queue_pressure()
                 congested = max_q >= 2
                 if congested and self._telemetry is not None:
                     self._telemetry.record_backpressure()
 
-                def _resolve_q_scale(
-                    *,
-                    want_motion: bool,
-                    want_refine: bool = False,
-                    is_congested: bool = congested,
-                ) -> tuple[int, float]:
-                    if self._get_preview_params is not None:
-                        q_val, sc_val = self._get_preview_params(
-                            congested=is_congested, motion=want_motion and not want_refine
-                        )
-                        return q_val, sc_val
-                    if want_refine:
-                        return 80, 0.65
-                    if want_motion:
-                        return (50 if is_congested else 66), 0.65
-                    return (62 if is_congested else 76), 0.65
-
                 if active_motion or active_video:
                     needs_refine = active_motion
                     t0 = time.monotonic()
                     win = self._window_inspector.get_active_window()
-                    q, sc = _resolve_q_scale(want_motion=True)
-                    interval = 0.08 if congested else POINTER_STREAM_INTERVAL_S
+                    q, sc = self._resolve_remote_q_scale(want_motion=True, is_congested=congested)
+                    if self._presence.has_ws_clients():
+                        interval = 0.08 if congested else POINTER_STREAM_INTERVAL_S
+                    else:
+                        interval = POINTER_SSE_FALLBACK_INTERVAL_S
                     if self._push_remote_frame(win, quality=q, scale=sc, fast_resize=congested):
                         self._last_visual_change = time.monotonic()
-                    sleep_s = max(0.016, interval - (time.monotonic() - t0))
-                    if self._stop_event.wait(sleep_s):
+                    if self._stop_event.wait(max(0.016, interval - (time.monotonic() - t0))):
                         return
                     continue
 
                 if needs_refine and since_pointer >= POINTER_REFINE_DELAY_S:
                     needs_refine = False
                     win = self._window_inspector.get_active_window()
-                    q_ref, sc_ref = _resolve_q_scale(want_motion=False, want_refine=True)
+                    q_ref, sc_ref = self._resolve_remote_q_scale(
+                        want_motion=False, want_refine=True, is_congested=congested
+                    )
                     self._push_remote_frame(
                         win, quality=q_ref, scale=sc_ref, fast_resize=False, force_keyframe=True
                     )
                     continue
 
-                # Idle background delta stream while WS clients watch remote desktop
-                if self._presence.has_ws_clients():
-                    t0 = time.monotonic()
-                    win = self._window_inspector.get_active_window()
-                    q_idle, sc_idle = _resolve_q_scale(want_motion=False)
-                    changed = self._push_remote_frame(
-                        win,
-                        quality=q_idle,
-                        scale=sc_idle,
-                        fast_resize=congested,
-                    )
-                    if changed:
-                        self._last_visual_change = time.monotonic()
-                    wait_s = max(0.05, POINTER_IDLE_STREAM_INTERVAL_S - (time.monotonic() - t0))
-                    if self._pointer_activity_event.wait(timeout=wait_s):
-                        self._pointer_activity_event.clear()
-                elif self._pointer_activity_event.wait(timeout=0.5):
+                # Idle background delta stream while any WS or SSE client watches remote desktop
+                t0 = time.monotonic()
+                win = self._window_inspector.get_active_window()
+                q_idle, sc_idle = self._resolve_remote_q_scale(want_motion=False, is_congested=congested)
+                if self._push_remote_frame(win, quality=q_idle, scale=sc_idle, fast_resize=congested):
+                    self._last_visual_change = time.monotonic()
+                idle_interval = (
+                    POINTER_IDLE_STREAM_INTERVAL_S if self._presence.has_ws_clients() else 0.18
+                )
+                wait_s = max(0.04, idle_interval - (time.monotonic() - t0))
+                if self._pointer_activity_event.wait(timeout=wait_s):
                     self._pointer_activity_event.clear()
         except Exception:
             logger.exception("Pointer preview stream loop crashed unexpectedly")

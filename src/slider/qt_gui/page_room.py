@@ -107,27 +107,51 @@ class SlideInkPreviewCanvas(QtWidgets.QFrame):
             return
         if not any(len(pt) >= 3 for pt in pts):
             target_painter.setPen(pen)
-            poly = QtGui.QPolygonF(
-                [
-                    QtCore.QPointF(
-                        ox + float(pt[0]) * stage.width(),
-                        oy + float(pt[1]) * stage.height(),
-                    )
-                    for pt in pts
-                ]
+            path = QtGui.QPainterPath(
+                QtCore.QPointF(
+                    ox + float(pts[0][0]) * stage.width(), oy + float(pts[0][1]) * stage.height()
+                )
             )
-            target_painter.drawPolyline(poly)
+            if len(pts) >= 3:
+                for idx in range(1, len(pts) - 1):
+                    qx = ox + float(pts[idx][0]) * stage.width()
+                    qy = oy + float(pts[idx][1]) * stage.height()
+                    nx = (qx + ox + float(pts[idx + 1][0]) * stage.width()) * 0.5
+                    ny = (qy + oy + float(pts[idx + 1][1]) * stage.height()) * 0.5
+                    path.quadTo(qx, qy, nx, ny)
+                path.lineTo(
+                    ox + float(pts[-1][0]) * stage.width(),
+                    oy + float(pts[-1][1]) * stage.height(),
+                )
+            else:
+                path.lineTo(
+                    ox + float(pts[1][0]) * stage.width(),
+                    oy + float(pts[1][1]) * stage.height(),
+                )
+            target_painter.drawPath(path)
             return
-        for idx in range(len(pts) - 1):
-            a, b = pts[idx], pts[idx + 1]
+        prev_mx = ox + float(pts[0][0]) * stage.width()
+        prev_my = oy + float(pts[0][1]) * stage.height()
+        for idx in range(1, len(pts)):
+            a, b = pts[idx - 1], pts[idx]
             pa = float(a[2]) if len(a) >= 3 else 1.0
             pb = float(b[2]) if len(b) >= 3 else 1.0
+            qx = ox + float(b[0]) * stage.width()
+            qy = oy + float(b[1]) * stage.height()
+            if idx + 1 < len(pts):
+                next_mx = (qx + ox + float(pts[idx + 1][0]) * stage.width()) * 0.5
+                next_my = (qy + oy + float(pts[idx + 1][1]) * stage.height()) * 0.5
+            else:
+                next_mx, next_my = qx, qy
             pen.setWidthF(max(1.4, base_w * ((pa + pb) * 0.5)))
             target_painter.setPen(pen)
-            target_painter.drawLine(
-                QtCore.QPointF(ox + float(a[0]) * stage.width(), oy + float(a[1]) * stage.height()),
-                QtCore.QPointF(ox + float(b[0]) * stage.width(), oy + float(b[1]) * stage.height()),
-            )
+            seg_path = QtGui.QPainterPath(QtCore.QPointF(prev_mx, prev_my))
+            if idx + 1 < len(pts):
+                seg_path.quadTo(qx, qy, next_mx, next_my)
+            else:
+                seg_path.lineTo(next_mx, next_my)
+            target_painter.drawPath(seg_path)
+            prev_mx, prev_my = next_mx, next_my
 
     def paintEvent(self, event: QtGui.QPaintEvent) -> None:
         super().paintEvent(event)
