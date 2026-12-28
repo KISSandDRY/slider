@@ -18,6 +18,8 @@ from .icons import get_icon, qt_text
 from .theme import DEFAULT_UI_FONT_SIZE, GuiPreferences, ThemeTokens
 from .widgets import (
     CardFrame,
+    HelpHintButton,
+    PillBadge,
     SegmentedControl,
     StyledComboBox,
     StyledDoubleSpinBox,
@@ -101,6 +103,95 @@ OUTLINE_SECTIONS: tuple[tuple[str, str], ...] = (
 )
 
 
+class _FilePickerField(QtWidgets.QWidget):
+    """Button-first file picker (no raw path text box) with filename badge & Clear button."""
+
+    pathChanged = QtCore.Signal(str)
+
+    def __init__(
+        self,
+        button_label: str,
+        tokens: ThemeTokens,
+        *,
+        on_browse: Callable[[], None],
+        empty_text: str = "None selected",
+        icon_name: str = "folder",
+        parent: QtWidgets.QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._tokens = tokens
+        self._empty_text = empty_text
+        self._icon_name = icon_name
+
+        # Hidden QLineEdit backing store preserves backward-compatible .text()/.setText() hooks
+        self.backing_edit = QtWidgets.QLineEdit(self)
+        self.backing_edit.setVisible(False)
+        self.backing_edit.textChanged.connect(self._sync_from_text)
+
+        lay = QtWidgets.QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+
+        self.browse_btn = QtWidgets.QPushButton(button_label, self)
+        self.browse_btn.setObjectName("ChipBtn")
+        self.browse_btn.setIcon(get_icon(icon_name, color=tokens.text))
+        self.browse_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.browse_btn.clicked.connect(on_browse)
+
+        self.badge = PillBadge(empty_text, tokens, tone="neutral", parent=self)
+        self.badge.setMaximumWidth(280)
+
+        self.clear_btn = QtWidgets.QPushButton("", self)
+        self.clear_btn.setObjectName("GhostBtn")
+        self.clear_btn.setFixedSize(26, 26)
+        self.clear_btn.setIcon(get_icon("close", color=tokens.muted))
+        self.clear_btn.setToolTip("Clear selected path")
+        self.clear_btn.setVisible(False)
+        self.clear_btn.clicked.connect(self.clear)
+
+        lay.addWidget(self.browse_btn)
+        lay.addWidget(self.badge)
+        lay.addWidget(self.clear_btn)
+        lay.addStretch(1)
+
+    def set_theme(self, tokens: ThemeTokens) -> None:
+        self._tokens = tokens
+        self.browse_btn.setIcon(get_icon(self._icon_name, color=tokens.text))
+        self.clear_btn.setIcon(get_icon("close", color=tokens.muted))
+        self._sync_from_text(self.backing_edit.text())
+
+    def set_path(self, path: str, *, emit: bool = True) -> None:
+        clean = (path or "").strip()
+        if clean == self.backing_edit.text().strip():
+            self._sync_from_text(clean)
+            return
+        self.backing_edit.blockSignals(not emit)
+        self.backing_edit.setText(clean)
+        self.backing_edit.blockSignals(False)
+        self._sync_from_text(clean)
+        if emit:
+            self.pathChanged.emit(clean)
+
+    def clear(self) -> None:
+        self.set_path("", emit=True)
+
+    def _sync_from_text(self, raw: str) -> None:
+        clean = (raw or "").strip()
+        if clean:
+            name = Path(clean).name or clean
+            if len(name) > 34:
+                name = "…" + name[-31:]
+            self.badge.setText(name)
+            self.badge.setToolTip(clean)
+            self.badge.apply_tone("info", self._tokens)
+            self.clear_btn.setVisible(True)
+        else:
+            self.badge.setText(self._empty_text)
+            self.badge.setToolTip("")
+            self.badge.apply_tone("neutral", self._tokens)
+            self.clear_btn.setVisible(False)
+
+
 class _AnimatedSettingRow(QtWidgets.QWidget):
     """Collapsible setting row with smooth OutCubic height animation for conditional options."""
 
@@ -110,6 +201,7 @@ class _AnimatedSettingRow(QtWidgets.QWidget):
         *,
         label: str = "",
         field: QtWidgets.QWidget | None = None,
+        hint: str = "",
         label_width: int = LABEL_COL_WIDTH,
         parent: QtWidgets.QWidget | None = None,
     ) -> None:
@@ -117,7 +209,7 @@ class _AnimatedSettingRow(QtWidgets.QWidget):
         self._motion = motion
         self._shown = True
         self._lay = QtWidgets.QHBoxLayout(self)
-        self._lay.setContentsMargins(0, 2, 0, 2)
+        self._lay.setContentsMargins(0, 4, 0, 4)
         self._lay.setSpacing(10)
         if label:
             lbl = QtWidgets.QLabel(label, self)
@@ -125,7 +217,9 @@ class _AnimatedSettingRow(QtWidgets.QWidget):
             lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter)
             self._lay.addWidget(lbl)
         if field is not None:
-            self._lay.addWidget(field, 1)
+            self._lay.addWidget(field, 0)
+        if hint:
+            self._lay.addWidget(HelpHintButton(hint, self))
         self._lay.addStretch(1)
 
         self._anim = QtCore.QPropertyAnimation(self, b"maximumHeight", self)
@@ -198,6 +292,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self._sections: dict[str, QtWidgets.QWidget] = {}
         self._outline_btns: dict[str, QtWidgets.QPushButton] = {}
         self._segmented_controls: list[SegmentedControl] = []
+        self._file_pickers: list[_FilePickerField] = []
         self._scroll_anim: QtCore.QPropertyAnimation | None = None
 
         self._auto_apply_timer = QtCore.QTimer(self)
@@ -214,8 +309,9 @@ class ConfigStudioPage(QtWidgets.QWidget):
         root.setContentsMargins(18, 14, 18, 14)
         root.setSpacing(12)
 
-        # Clean header (no redundant CLI preview, Auto-saved badge, or Validate/Apply buttons)
+        # Clean header with inline quick settings search (Ctrl+F)
         hdr = QtWidgets.QHBoxLayout()
+        hdr.setSpacing(12)
         title_col = QtWidgets.QVBoxLayout()
         title_col.setSpacing(2)
         title = QtWidgets.QLabel("Settings", self)
@@ -225,6 +321,14 @@ class ConfigStudioPage(QtWidgets.QWidget):
         title_col.addWidget(title)
         title_col.addWidget(sub)
         hdr.addLayout(title_col, 1)
+
+        self.settings_search_edit = QtWidgets.QLineEdit(self)
+        self.settings_search_edit.setPlaceholderText("Search settings… (Ctrl+F)")
+        self.settings_search_edit.setClearButtonEnabled(True)
+        self.settings_search_edit.setMinimumWidth(220)
+        self.settings_search_edit.setMaximumWidth(320)
+        self.settings_search_edit.textChanged.connect(self._filter_settings_sections)
+        hdr.addWidget(self.settings_search_edit, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
         root.addLayout(hdr)
 
         # Two-pane outline + full-width scrollable content
@@ -293,8 +397,8 @@ class ConfigStudioPage(QtWidgets.QWidget):
     @staticmethod
     def _make_form_layout() -> QtWidgets.QFormLayout:
         form = QtWidgets.QFormLayout()
-        form.setHorizontalSpacing(10)
-        form.setVerticalSpacing(10)
+        form.setHorizontalSpacing(12)
+        form.setVerticalSpacing(14)
         form.setLabelAlignment(QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter)
         form.setFormAlignment(QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignTop)
         return form
@@ -305,11 +409,25 @@ class ConfigStudioPage(QtWidgets.QWidget):
         label_text: str,
         field: QtWidgets.QWidget | QtWidgets.QLayout,
         parent: QtWidgets.QWidget,
+        *,
+        hint: str = "",
     ) -> None:
         lbl = QtWidgets.QLabel(label_text, parent)
         lbl.setFixedWidth(LABEL_COL_WIDTH)
         lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter)
-        form.addRow(lbl, field)
+        if hint:
+            wrap = QtWidgets.QHBoxLayout()
+            wrap.setContentsMargins(0, 0, 0, 0)
+            wrap.setSpacing(8)
+            if isinstance(field, QtWidgets.QLayout):
+                wrap.addLayout(field)
+            else:
+                wrap.addWidget(field)
+            wrap.addWidget(HelpHintButton(hint, parent))
+            wrap.addStretch(1)
+            form.addRow(lbl, wrap)
+        else:
+            form.addRow(lbl, field)
 
     def _make_segmented(
         self, options: tuple[tuple[str, str], ...], parent: QtWidgets.QWidget | None = None
@@ -344,7 +462,13 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self._add_form_row(form, "Theme:", self.theme_seg, card)
         self._add_form_row(form, "Interface Language:", self.language_combo, card)
         self._add_form_row(form, "UI Font Size:", self.font_size_combo, card)
-        self._add_form_row(form, "Refresh Interval:", self.telemetry_combo, card)
+        self._add_form_row(
+            form,
+            "UI Refresh Interval:",
+            self.telemetry_combo,
+            card,
+            hint="How often the Host GUI polls live telemetry, latency charts, client list, and stage status (250-2000 ms).",
+        )
         card.body_layout.addLayout(form)
 
         toggles = QtWidgets.QGridLayout()
@@ -397,7 +521,8 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self.mode_seg = self._make_segmented(MODE_OPTIONS, card)
         cap_field(self.mode_seg, 490)
         self.title_edit = QtWidgets.QLineEdit(card)
-        self.title_edit.setPlaceholderText("Optional custom remote header title")
+        self.title_edit.setPlaceholderText("Custom title (optional)")
+        self.title_edit.setMinimumWidth(240)
         cap_field(self.title_edit, 360)
         self.auto_title_combo = StyledComboBox(card, min_width=190, max_width=250)
         for key, label in AUTO_TITLE_OPTIONS:
@@ -405,7 +530,13 @@ class ConfigStudioPage(QtWidgets.QWidget):
 
         self._add_form_row(form, "Remote Mode:", self.mode_seg, card)
         self._add_form_row(form, "Session Title:", self.title_edit, card)
-        self._add_form_row(form, "Auto Tab Title:", self.auto_title_combo, card)
+        self._add_form_row(
+            form,
+            "Auto Tab Title:",
+            self.auto_title_combo,
+            card,
+            hint="Automatically updates the browser tab title on connected phones/tablets with the active deck name or current slide title.",
+        )
         card.body_layout.addLayout(form)
 
         chk_row = QtWidgets.QHBoxLayout()
@@ -454,18 +585,21 @@ class ConfigStudioPage(QtWidgets.QWidget):
             self._motion,
             label="Target Duration:",
             field=self.target_min_spin,
+            hint="Total target length for your talk; timeline segments past this limit are flagged as Overtime.",
             parent=card,
         )
         self._slide_warn_row = _AnimatedSettingRow(
             self._motion,
             label="Per-Slide Warning:",
             field=self.slide_warn_spin,
+            hint="Optional soft pacing alert when staying on a single slide longer than this many seconds.",
             parent=card,
         )
         self._wrap_up_row = _AnimatedSettingRow(
             self._motion,
             label="Wrap-Up Notice:",
             field=self.wrap_up_spin,
+            hint="Flashes a subtle wrap-up cue on the presenter phone when this many seconds remain before Target Duration.",
             parent=card,
         )
         self._freeze_qa_row = _AnimatedSettingRow(
@@ -491,17 +625,19 @@ class ConfigStudioPage(QtWidgets.QWidget):
 
         deck_row = QtWidgets.QHBoxLayout()
         deck_row.setSpacing(6)
-        self.deck_edit = QtWidgets.QLineEdit(card)
-        self.deck_edit.setPlaceholderText("Path to .pptx, .odp, or .pdf (optional)")
-        cap_field(self.deck_edit, 400)
-        browse_deck = QtWidgets.QPushButton("Browse…", card)
-        browse_deck.setObjectName("ChipBtn")
-        browse_deck.clicked.connect(self._browse_deck)
+        self._deck_picker = _FilePickerField(
+            "Browse Deck…",
+            self._tokens,
+            on_browse=self._browse_deck,
+            empty_text="Auto-discover open deck",
+            parent=card,
+        )
+        self._file_pickers.append(self._deck_picker)
+        self.deck_edit = self._deck_picker.backing_edit
         load_deck_btn = QtWidgets.QPushButton("Load Live", card)
         load_deck_btn.setObjectName("PrimaryBtn")
         load_deck_btn.clicked.connect(self._load_deck_live)
-        deck_row.addWidget(self.deck_edit, 1)
-        deck_row.addWidget(browse_deck)
+        deck_row.addWidget(self._deck_picker)
         deck_row.addWidget(load_deck_btn)
         deck_row.addStretch(1)
 
@@ -514,7 +650,13 @@ class ConfigStudioPage(QtWidgets.QWidget):
 
         self._add_form_row(form, "Deck File:", deck_row, card)
         self._add_form_row(form, "Initial Slide:", self.slide_spin, card)
-        self._add_form_row(form, "Slide Jump Method:", self.jump_mode_seg, card)
+        self._add_form_row(
+            form,
+            "Slide Jump Method:",
+            self.jump_mode_seg,
+            card,
+            hint="Digits + Enter types the slide number directly (PowerPoint/LibreOffice); Relative Steps presses Left/Right arrows.",
+        )
         card.body_layout.addLayout(form)
         return card
 
@@ -579,17 +721,20 @@ class ConfigStudioPage(QtWidgets.QWidget):
 
         self.admin_pass_edit = QtWidgets.QLineEdit(card)
         self.admin_pass_edit.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
-        self.admin_pass_edit.setPlaceholderText("Enter 4+ characters to activate Password mode")
+        self.admin_pass_edit.setPlaceholderText("4+ characters")
+        self.admin_pass_edit.setMinimumWidth(220)
         cap_field(self.admin_pass_edit, 320)
 
         self.join_pin_edit = QtWidgets.QLineEdit(card)
-        self.join_pin_edit.setPlaceholderText("4-8 char PIN (blank disables PIN)")
+        self.join_pin_edit.setPlaceholderText("4-8 chars (blank = off)")
         self.join_pin_edit.setMaxLength(8)
-        cap_field(self.join_pin_edit, 220)
+        self.join_pin_edit.setMinimumWidth(220)
+        cap_field(self.join_pin_edit, 260)
 
         self.transfer_pass_edit = QtWidgets.QLineEdit(card)
         self.transfer_pass_edit.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
-        self.transfer_pass_edit.setPlaceholderText("Optional role transfer password")
+        self.transfer_pass_edit.setPlaceholderText("Optional password")
+        self.transfer_pass_edit.setMinimumWidth(220)
         cap_field(self.transfer_pass_edit, 320)
 
         self.transfer_timeout_spin = StyledSpinBox(card)
@@ -600,18 +745,32 @@ class ConfigStudioPage(QtWidgets.QWidget):
 
         self.token_edit = QtWidgets.QLineEdit(card)
         self.token_edit.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
-        self.token_edit.setPlaceholderText("Leave blank to keep auto-generated token")
+        self.token_edit.setPlaceholderText("Auto-generated if blank")
+        self.token_edit.setMinimumWidth(240)
         cap_field(self.token_edit, 320)
 
         self._add_form_row(form, "Admin Auth:", self.admin_mode_seg, card)
-        self._add_form_row(form, "Join PIN:", self.join_pin_edit, card)
-        self._add_form_row(form, "Session Token:", self.token_edit, card)
+        self._add_form_row(
+            form,
+            "Join PIN:",
+            self.join_pin_edit,
+            card,
+            hint="Optional 4-8 character PIN required for new phones/tablets to join the room. Leave blank to disable.",
+        )
+        self._add_form_row(
+            form,
+            "Session Token:",
+            self.token_edit,
+            card,
+            hint="Custom secret URL token. Leave blank to keep Slider's cryptographically generated session token.",
+        )
         card.body_layout.addLayout(form)
 
         self._admin_pass_row = _AnimatedSettingRow(
             self._motion,
             label="Admin Password:",
             field=self.admin_pass_edit,
+            hint="Password (at least 4 characters) required to unlock the Web Admin Console in Password mode.",
             parent=card,
         )
         self._admin_pass_hint = QtWidgets.QLabel(
@@ -625,12 +784,14 @@ class ConfigStudioPage(QtWidgets.QWidget):
             self._motion,
             label="Transfer Password:",
             field=self.transfer_pass_edit,
+            hint="Optional extra password required before another device can request Admin role handoff.",
             parent=card,
         )
         self._transfer_timeout_row = _AnimatedSettingRow(
             self._motion,
             label="Transfer Timeout:",
             field=self.transfer_timeout_spin,
+            hint="Seconds the current Admin has to approve or decline an incoming Admin handoff request before it expires.",
             parent=card,
         )
         card.body_layout.addWidget(self._admin_pass_row)
@@ -653,16 +814,29 @@ class ConfigStudioPage(QtWidgets.QWidget):
         for key, lbl in POLICY_OPTIONS:
             self.join_policy_combo.addItem(lbl, key)
 
-        self.trust_store_edit = QtWidgets.QLineEdit(card)
-        self.trust_store_edit.setPlaceholderText("Default OS config path when blank")
-        cap_field(self.trust_store_edit, 400)
+        self._trust_store_picker = _FilePickerField(
+            "Choose File…",
+            self._tokens,
+            on_browse=self._browse_trust_store,
+            empty_text="Default OS config path",
+            parent=card,
+        )
+        self._file_pickers.append(self._trust_store_picker)
+        self.trust_store_edit = self._trust_store_picker.backing_edit
 
         self.trusted_proxies_edit = QtWidgets.QLineEdit(card)
-        self.trusted_proxies_edit.setPlaceholderText("Comma-separated IPs/CIDRs (empty = direct LAN)")
-        cap_field(self.trusted_proxies_edit, 400)
+        self.trusted_proxies_edit.setPlaceholderText("e.g. 127.0.0.1, 10.0.0.0/8")
+        self.trusted_proxies_edit.setMinimumWidth(260)
+        cap_field(self.trusted_proxies_edit, 380)
 
         self._add_form_row(form, "Room Access:", self.room_mode_seg, card)
-        self._add_form_row(form, "Trusted Proxies:", self.trusted_proxies_edit, card)
+        self._add_form_row(
+            form,
+            "Trusted Proxies:",
+            self.trusted_proxies_edit,
+            card,
+            hint="Optional reverse-proxy IPs/CIDRs allowed to supply X-Forwarded-For client addresses (leave blank on direct LAN).",
+        )
         card.body_layout.addLayout(form)
 
         chk_row = QtWidgets.QHBoxLayout()
@@ -684,7 +858,8 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self._trust_store_row = _AnimatedSettingRow(
             self._motion,
             label="Trust Store Path:",
-            field=self.trust_store_edit,
+            field=self._trust_store_picker,
+            hint="Optional custom JSON file for persisting trusted MAC addresses across sessions.",
             parent=card,
         )
         card.body_layout.addWidget(self._join_policy_row)
@@ -739,6 +914,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
             self._motion,
             label="mDNS Hostname:",
             field=self.mdns_name_edit,
+            hint="Advertises the server on your local Wi-Fi as http(s)://<hostname>.local when mDNS discovery is enabled.",
             parent=card,
         )
         card.body_layout.addWidget(self._port_row)
@@ -754,22 +930,40 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self.tls_chk = ToggleSwitch("Enable HTTPS / WSS encryption (TLS)", card, motion=self._motion)
         card.body_layout.addWidget(self.tls_chk)
 
-        self.tls_cert_edit = QtWidgets.QLineEdit(card)
-        self.tls_cert_edit.setPlaceholderText("Optional custom PEM certificate chain")
-        cap_field(self.tls_cert_edit, 440)
-        self.tls_key_edit = QtWidgets.QLineEdit(card)
-        self.tls_key_edit.setPlaceholderText("Optional matching PEM private key")
-        cap_field(self.tls_key_edit, 440)
+        self._tls_cert_picker = _FilePickerField(
+            "Load Cert…",
+            self._tokens,
+            on_browse=self._browse_tls_cert,
+            empty_text="Auto Local CA cert",
+            icon_name="shield",
+            parent=card,
+        )
+        self._file_pickers.append(self._tls_cert_picker)
+        self.tls_cert_edit = self._tls_cert_picker.backing_edit
+
+        self._tls_key_picker = _FilePickerField(
+            "Load Key…",
+            self._tokens,
+            on_browse=self._browse_tls_key,
+            empty_text="Auto Local CA key",
+            icon_name="key",
+            parent=card,
+        )
+        self._file_pickers.append(self._tls_key_picker)
+        self.tls_key_edit = self._tls_key_picker.backing_edit
+
         self._tls_cert_row = _AnimatedSettingRow(
             self._motion,
             label="Certificate PEM:",
-            field=self.tls_cert_edit,
+            field=self._tls_cert_picker,
+            hint="Optional custom PEM certificate chain; leave empty to use Slider's automatic Local LAN CA certificate.",
             parent=card,
         )
         self._tls_key_row = _AnimatedSettingRow(
             self._motion,
             label="Private Key PEM:",
-            field=self.tls_key_edit,
+            field=self._tls_key_picker,
+            hint="Matching PEM private key for your custom TLS certificate.",
             parent=card,
         )
         self._tls_pem_hint = QtWidgets.QLabel(
@@ -821,7 +1015,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
 
     def _build_diagnostics_section(self) -> QtWidgets.QWidget:
         card = CardFrame(
-            qt_text("Logging & Diagnostics"),
+            "Logging & Diagnostics",
             "Structured log verbosity, event tracing, and sanitized support bundles (secrets stripped).",
         )
         form = self._make_form_layout()
@@ -829,18 +1023,40 @@ class ConfigStudioPage(QtWidgets.QWidget):
         for key, lbl in LOG_LEVEL_OPTIONS:
             self.log_level_combo.addItem(lbl, key)
 
-        self.log_file_edit = QtWidgets.QLineEdit(card)
-        self.log_file_edit.setPlaceholderText("Optional structured log file path")
-        cap_field(self.log_file_edit, 420)
+        self._log_file_picker = _FilePickerField(
+            "Save Log As…",
+            self._tokens,
+            on_browse=self._browse_log_file,
+            empty_text="In-memory ring buffer only",
+            parent=card,
+        )
+        self._file_pickers.append(self._log_file_picker)
+        self.log_file_edit = self._log_file_picker.backing_edit
 
         self._add_form_row(form, "Console Log Level:", self.log_level_combo, card)
-        self._add_form_row(form, "Log File Path:", self.log_file_edit, card)
+        self._add_form_row(
+            form,
+            "Log File:",
+            self._log_file_picker,
+            card,
+            hint="Optional destination file for structured rotating server logs (secrets and tokens are always redacted).",
+        )
         card.body_layout.addLayout(form)
 
+        trace_row = QtWidgets.QHBoxLayout()
+        trace_row.setSpacing(8)
         self.trace_events_chk = ToggleSwitch(
             "Trace SSE / WebSocket events in logs", card, motion=self._motion
         )
-        card.body_layout.addWidget(self.trace_events_chk)
+        trace_row.addWidget(self.trace_events_chk)
+        trace_row.addWidget(
+            HelpHintButton(
+                "Logs real-time Server-Sent Events and WebSocket control frames for debugging connection or sync issues.",
+                card,
+            )
+        )
+        trace_row.addStretch(1)
+        card.body_layout.addLayout(trace_row)
 
         row = QtWidgets.QHBoxLayout()
         row.setSpacing(10)
@@ -871,12 +1087,15 @@ class ConfigStudioPage(QtWidgets.QWidget):
         )
         row = QtWidgets.QHBoxLayout()
         row.setSpacing(8)
-        self.config_file_edit = QtWidgets.QLineEdit(card)
-        self.config_file_edit.setPlaceholderText("Path to slider.toml or slider.json")
-        cap_field(self.config_file_edit, 400)
-        browse = QtWidgets.QPushButton("Browse…", card)
-        browse.setObjectName("ChipBtn")
-        browse.clicked.connect(self._browse_config_file)
+        self._config_file_picker = _FilePickerField(
+            "Select Config…",
+            self._tokens,
+            on_browse=self._browse_config_file,
+            empty_text="No config file selected",
+            parent=card,
+        )
+        self._file_pickers.append(self._config_file_picker)
+        self.config_file_edit = self._config_file_picker.backing_edit
         lint_btn = QtWidgets.QPushButton("Lint", card)
         lint_btn.setObjectName("ChipBtn")
         lint_btn.clicked.connect(self._run_lint)
@@ -886,7 +1105,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
         mig_btn = QtWidgets.QPushButton("Migrate (.bak)", card)
         mig_btn.setObjectName("WarnBtn")
         mig_btn.clicked.connect(lambda: self._run_migrate(dry_run=False))
-        for w in (self.config_file_edit, browse, lint_btn, dry_mig, mig_btn):
+        for w in (self._config_file_picker, lint_btn, dry_mig, mig_btn):
             row.addWidget(w)
         row.addStretch(1)
         card.body_layout.addLayout(row)
@@ -908,10 +1127,47 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self._tokens = tokens
         for seg in self._segmented_controls:
             seg.set_theme(tokens)
+        for picker in self._file_pickers:
+            picker.set_theme(tokens)
         self.export_bundle_btn.setIcon(get_icon("export", color=tokens.text_on_accent))
         apply_primary_glow(self.export_bundle_btn, tokens.accent, self._motion)
         self.copy_debug_btn.setIcon(get_icon("bug", color=tokens.text))
         self.purge_traces_btn.setIcon(get_icon("trash", color=tokens.err_text))
+
+    def focus_search(self) -> None:
+        self.settings_search_edit.setFocus()
+        self.settings_search_edit.selectAll()
+
+    def _filter_settings_sections(self, raw_query: str) -> None:
+        q = (raw_query or "").strip().lower()
+        first_match: str | None = None
+        for key, label in OUTLINE_SECTIONS:
+            sec = self._sections.get(key)
+            btn = self._outline_btns.get(key)
+            if sec is None:
+                continue
+            if not q:
+                sec.setVisible(True)
+                if btn is not None:
+                    btn.setVisible(True)
+                continue
+            parts = [label.lower(), key.lower()]
+            for child_lbl in sec.findChildren(QtWidgets.QLabel):
+                txt = child_lbl.text().strip()
+                if txt:
+                    parts.append(txt.lower())
+            for child_btn in sec.findChildren(QtWidgets.QAbstractButton):
+                txt = child_btn.text().strip()
+                if txt:
+                    parts.append(txt.lower())
+            matched = q in " ".join(parts)
+            sec.setVisible(matched)
+            if btn is not None:
+                btn.setVisible(matched)
+            if matched and first_match is None:
+                first_match = key
+        if first_match is not None:
+            self._set_active_outline(first_match)
 
     def _set_active_outline(self, key: str) -> None:
         for k, btn in self._outline_btns.items():
@@ -1033,11 +1289,16 @@ class ConfigStudioPage(QtWidgets.QWidget):
             self.trusted_proxies_edit,
             self.host_edit,
             self.mdns_name_edit,
-            self.tls_cert_edit,
-            self.tls_key_edit,
-            self.log_file_edit,
         ):
             edit.editingFinished.connect(lambda: self._schedule_auto_apply(immediate=False))
+        for picker in (
+            self._deck_picker,
+            self._trust_store_picker,
+            self._tls_cert_picker,
+            self._tls_key_picker,
+            self._log_file_picker,
+        ):
+            picker.pathChanged.connect(lambda _p: self._schedule_auto_apply(immediate=True))
 
     def _on_admin_mode_changed(self, key: str) -> None:
         self._sync_dynamic_rows(animate=True)
@@ -1327,8 +1588,43 @@ class ConfigStudioPage(QtWidgets.QWidget):
             self, "Select Slide Deck", "", "Decks (*.pptx *.odp *.pdf);;All Files (*)"
         )
         if path:
-            self.deck_edit.setText(path)
-            self._schedule_auto_apply(immediate=True)
+            self._deck_picker.set_path(path, emit=True)
+
+    def _browse_tls_cert(self) -> None:
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Load TLS Certificate PEM", "", "Certificates (*.pem *.crt *.cer);;All Files (*)"
+        )
+        if path:
+            self._tls_cert_picker.set_path(path, emit=True)
+
+    def _browse_tls_key(self) -> None:
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Load TLS Private Key PEM", "", "Private Keys (*.pem *.key);;All Files (*)"
+        )
+        if path:
+            self._tls_key_picker.set_path(path, emit=True)
+
+    def _browse_trust_store(self) -> None:
+        default_dest = self.trust_store_edit.text().strip() or "trusted_devices.json"
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            "Choose Trust Store File",
+            default_dest,
+            "JSON Files (*.json);;All Files (*)",
+        )
+        if path:
+            self._trust_store_picker.set_path(path, emit=True)
+
+    def _browse_log_file(self) -> None:
+        default_dest = self.log_file_edit.text().strip() or "slider.log"
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            "Choose Structured Log File",
+            default_dest,
+            "Log Files (*.log *.txt);;All Files (*)",
+        )
+        if path:
+            self._log_file_picker.set_path(path, emit=True)
 
     def _load_deck_live(self) -> None:
         path = self.deck_edit.text().strip()
@@ -1352,7 +1648,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
             self, "Select Config File", "", "Config (*.toml *.json);;All Files (*)"
         )
         if path:
-            self.config_file_edit.setText(path)
+            self._config_file_picker.set_path(path, emit=True)
 
     def _run_lint(self) -> None:
         raw = self.config_file_edit.text().strip()

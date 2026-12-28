@@ -146,13 +146,14 @@ class LogsTelemetryPage(QtWidgets.QWidget):
 
         bar = QtWidgets.QHBoxLayout()
         bar.setSpacing(8)
-        self.level_combo = StyledComboBox(min_width=100, max_width=135)
+        self.level_combo = StyledComboBox(min_width=96, max_width=128)
         self.level_combo.addItems(["ALL", "DEBUG", "INFO", "WARNING", "ERROR"])
         self.level_combo.currentTextChanged.connect(lambda _t: self.reload_logs(full=True))
 
         self.log_search = QtWidgets.QLineEdit()
-        self.log_search.setPlaceholderText("Filter logs by module or message…")
+        self.log_search.setPlaceholderText("Filter logs… (Ctrl+F)")
         self.log_search.setClearButtonEnabled(True)
+        self.log_search.setMinimumWidth(210)
         cap_field(self.log_search, 340)
         self.log_search.textChanged.connect(lambda _t: self.reload_logs(full=True))
 
@@ -189,15 +190,20 @@ class LogsTelemetryPage(QtWidgets.QWidget):
             self.level_combo,
             self.log_search,
             self.log_search_mode_seg,
-            self.wrap_chk,
-            self.lock_chk,
-            self.trace_chk,
         ):
             bar.addWidget(item)
         bar.addStretch(1)
         bar.addWidget(export_btn)
         bar.addWidget(clear_btn)
         lay.addLayout(bar)
+
+        toggles_row = QtWidgets.QHBoxLayout()
+        toggles_row.setSpacing(14)
+        toggles_row.addWidget(self.wrap_chk)
+        toggles_row.addWidget(self.lock_chk)
+        toggles_row.addWidget(self.trace_chk)
+        toggles_row.addStretch(1)
+        lay.addLayout(toggles_row)
 
         self.logs_stack = QtWidgets.QStackedWidget(w)
         self.logs_empty = EmptyStateWidget(

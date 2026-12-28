@@ -628,6 +628,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         self.page_logs.hide()
         self.page_clients.set_default_search_mode(self._prefs.default_search_mode)
         self.page_logs.set_default_search_mode(self._prefs.default_search_mode)
+        self.page_reports.set_default_search_mode(self._prefs.default_search_mode)
 
         mapping = [
             ("home", self.page_home),
@@ -644,6 +645,8 @@ class SliderMainWindow(QtWidgets.QMainWindow):
     def _setup_shortcuts(self) -> None:
         pal_sc = QtGui.QShortcut(QtGui.QKeySequence("Ctrl+K"), self)
         pal_sc.activated.connect(self.open_command_palette)
+        find_sc = QtGui.QShortcut(QtGui.QKeySequence(QtGui.QKeySequence.StandardKey.Find), self)
+        find_sc.activated.connect(self.focus_active_search)
         side_sc = QtGui.QShortcut(QtGui.QKeySequence("Ctrl+B"), self)
         side_sc.activated.connect(self.toggle_sidebar)
         for idx, (key, _lbl, _ic) in enumerate(NAV_ITEMS, start=1):
@@ -656,6 +659,28 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         sc_dec.activated.connect(partial(self._adjust_font_size, -1))
         sc_rst = QtGui.QShortcut(QtGui.QKeySequence("Ctrl+0"), self)
         sc_rst.activated.connect(self._reset_font_size)
+
+    def focus_active_search(self) -> bool:
+        """Focus the active page's search bar on Ctrl+F (Clients, Q&A, Moderation, Settings, Dev)."""
+        cur_idx = self.stack.currentIndex()
+        if cur_idx == self._page_indices.get("clients"):
+            self.page_clients.focus_search()
+            return True
+        if cur_idx == self._page_indices.get("room"):
+            return self.page_reports.focus_search()
+        if cur_idx == self._page_indices.get("config"):
+            self.page_config.focus_search()
+            return True
+        if cur_idx == self._page_indices.get("dev"):
+            if hasattr(self.page_logs, "log_search") and self.page_logs.log_search.isVisible():
+                self.page_logs.log_search.setFocus()
+                self.page_logs.log_search.selectAll()
+                return True
+            if hasattr(self.page_dev, "state_filter") and self.page_dev.state_filter.isVisible():
+                self.page_dev.state_filter.setFocus()
+                self.page_dev.state_filter.selectAll()
+                return True
+        return False
 
     def _setup_tray(self) -> None:
         self._tray = QtTrayController(
@@ -1246,6 +1271,8 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             self.page_clients.set_default_search_mode(prefs.default_search_mode)
         if hasattr(self.page_logs, "set_default_search_mode"):
             self.page_logs.set_default_search_mode(prefs.default_search_mode)
+        if hasattr(self.page_reports, "set_default_search_mode"):
+            self.page_reports.set_default_search_mode(prefs.default_search_mode)
         self.page_config.sync_preferences_from_app()
 
     def _set_theme_direct(self, theme_name: str) -> None:

@@ -239,9 +239,10 @@ class DevWorkbenchPage(QtWidgets.QWidget):
         bar = QtWidgets.QHBoxLayout()
         bar.setSpacing(8)
         self.state_filter = QtWidgets.QLineEdit()
-        self.state_filter.setPlaceholderText("Filter session fields (e.g. mode, mdns, telemetry, qa)…")
+        self.state_filter.setPlaceholderText("Filter fields… (Ctrl+F)")
         self.state_filter.setClearButtonEnabled(True)
-        cap_field(self.state_filter, 360)
+        self.state_filter.setMinimumWidth(220)
+        cap_field(self.state_filter, 320)
         self.state_filter.textChanged.connect(self._apply_state_filter)
 
         refresh_btn = QtWidgets.QPushButton("Refresh Snapshot")

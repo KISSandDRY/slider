@@ -84,6 +84,7 @@ class _SmoothSplineCanvas(QtWidgets.QWidget):
     """Anti-aliased 60fps QPainter cubic-spline chart with continuous smooth left-scroll streaming."""
 
     _VISIBLE_SLOTS = 30
+    _PREFIX_PAD = 8
 
     def __init__(
         self,
@@ -109,6 +110,7 @@ class _SmoothSplineCanvas(QtWidgets.QWidget):
         self._last_tick_mono: float = 0.0
         self._scroll_offset: float = 0.0
         self._scroll_rate: float = 1.0
+        self._total_samples_seen: int = 0
         self._target_max_y: float = min_max_y
         self._display_max_y: float = min_max_y
         self._reveal_t = 0.0
@@ -154,7 +156,8 @@ class _SmoothSplineCanvas(QtWidgets.QWidget):
         now = time.monotonic()
         dt = max(0.004, min(0.05, now - self._last_tick_mono)) if self._last_tick_mono > 0.0 else 0.016
         self._last_tick_mono = now
-        catchup = 1.0 + max(0.0, self._scroll_offset - 1.15) * 0.55
+        # Constant-velocity glide in [0, 1.05] matching Web Admin, with gentle catchup for backlogs
+        catchup = 1.0 + max(0.0, self._scroll_offset - 1.05) * 0.65
         step = self._scroll_rate * catchup * dt
         self._scroll_offset = max(0.0, self._scroll_offset - step)
         if abs(self._target_max_y - self._display_max_y) > 0.05:
@@ -200,7 +203,9 @@ class _SmoothSplineCanvas(QtWidgets.QWidget):
                     return k
         return 0
 
-    def _detect_sample_shift(self, cleaned: list[list[float]], timestamps: list[int] | None) -> int:
+    def _detect_sample_shift(
+        self, cleaned: list[list[float]], timestamps: list[int] | None
+    ) -> tuple[int, float | None]:
         if timestamps:
             valid_ts = [int(t) for t in timestamps if int(t) > 0]
             if valid_ts:
@@ -209,11 +214,13 @@ class _SmoothSplineCanvas(QtWidgets.QWidget):
                 self._last_ts = latest_ts
                 if prev_ts is not None and latest_ts > prev_ts:
                     newer = sum(1 for t in valid_ts if t > prev_ts)
-                    return max(1, min(6, newer))
-                return 0
+                    shift = max(1, min(6, newer))
+                    per_sample_s = (latest_ts - prev_ts) / 1000.0 / float(shift)
+                    return shift, max(0.35, min(3.0, per_sample_s))
+                return 0, None
         if cleaned and self._raw_last:
-            return self._infer_shift(self._raw_last[0], cleaned[0])
-        return 0
+            return self._infer_shift(self._raw_last[0], cleaned[0]), None
+        return 0, None
 
     def set_series_data(
         self,
@@ -229,24 +236,31 @@ class _SmoothSplineCanvas(QtWidgets.QWidget):
         ):
             return
 
-        shift = self._detect_sample_shift(cleaned, timestamps)
-        prev_visible = [list(seq) for seq in self._visible_data]
+        shift, sample_dt_s = self._detect_sample_shift(cleaned, timestamps)
+        prev_render = [list(seq) for seq in self._render_data]
+        prev_vis_len = max((len(seq) for seq in self._visible_data), default=0)
         self._raw_last = [list(seq) for seq in cleaned]
 
         slots = self._VISIBLE_SLOTS
+        pad = self._PREFIX_PAD
         next_visible: list[list[float]] = []
         next_render: list[list[float]] = []
         for idx, seq in enumerate(cleaned):
             vis = seq[-slots:] if len(seq) > slots else list(seq)
             next_visible.append(vis)
-            prefix: list[float] = []
-            if shift > 0:
-                if len(seq) > slots:
-                    start = max(0, len(seq) - slots - shift)
-                    prefix = seq[start : len(seq) - slots]
-                elif idx < len(prev_visible) and len(prev_visible[idx]) >= slots:
-                    prefix = prev_visible[idx][:shift]
-            next_render.append(prefix + vis)
+            if len(seq) > slots:
+                # Always keep a generous left-side history cushion so scroll_offset > 1 never opens a left gap
+                next_render.append(seq[-(slots + pad) :])
+            elif shift > 0 and idx < len(prev_render) and len(prev_render[idx]) >= slots:
+                overlap = max(0, len(vis) - shift)
+                prefix_end = max(0, len(prev_render[idx]) - overlap)
+                prefix = prev_render[idx][max(0, prefix_end - pad) : prefix_end]
+                next_render.append(prefix + vis)
+            elif shift == 0 and idx < len(prev_render) and len(prev_render[idx]) > len(vis):
+                prefix_len = min(pad, len(prev_render[idx]) - len(vis))
+                next_render.append(prev_render[idx][:prefix_len] + vis)
+            else:
+                next_render.append(list(vis))
 
         self._visible_data = next_visible
         self._render_data = next_render
@@ -256,9 +270,11 @@ class _SmoothSplineCanvas(QtWidgets.QWidget):
         self._target_max_y = next_max_y
 
         has_data = any(len(seq) > 0 for seq in next_render)
+        cur_vis_len = max((len(seq) for seq in next_visible), default=0)
         now_mono = time.monotonic()
         if has_data and not self._has_revealed:
             self._has_revealed = True
+            self._total_samples_seen = max((len(seq) for seq in next_render), default=0)
             self._last_shift_mono = now_mono
             self._scroll_offset = 0.0
             self._display_max_y = next_max_y
@@ -266,14 +282,32 @@ class _SmoothSplineCanvas(QtWidgets.QWidget):
             return
 
         if shift > 0 and has_data and not self._motion.is_reduced:
-            if self._last_shift_mono > 0.0:
+            self._total_samples_seen += shift
+            if sample_dt_s is not None:
+                inst_rate = max(0.4, min(2.5, 1.0 / sample_dt_s))
+                self._scroll_rate = (self._scroll_rate * 0.70) + (inst_rate * 0.30)
+            elif self._last_shift_mono > 0.0:
                 dt_s = max(0.45, min(3.0, now_mono - self._last_shift_mono))
                 inst_rate = max(0.4, min(2.5, float(shift) / dt_s))
-                self._scroll_rate = (self._scroll_rate * 0.55) + (inst_rate * 0.94 * 0.45)
+                self._scroll_rate = (self._scroll_rate * 0.65) + (inst_rate * 0.35)
             self._last_shift_mono = now_mono
-            self._scroll_offset = min(6.0, self._scroll_offset + float(shift))
+            self._scroll_offset = min(float(pad - 1), self._scroll_offset + float(shift))
             self._last_tick_mono = now_mono
             if not self._scroll_timer.isActive():
+                self._scroll_timer.start()
+            self.update()
+            return
+
+        # Keep any in-flight glide alive across non-shift refreshes unless data shrank/reset
+        if (
+            shift == 0
+            and has_data
+            and cur_vis_len >= prev_vis_len
+            and self._scroll_offset > 0.001
+            and not self._motion.is_reduced
+        ):
+            if not self._scroll_timer.isActive():
+                self._last_tick_mono = now_mono
                 self._scroll_timer.start()
             self.update()
             return
@@ -281,6 +315,8 @@ class _SmoothSplineCanvas(QtWidgets.QWidget):
         self._scroll_timer.stop()
         self._scroll_offset = 0.0
         self._display_max_y = next_max_y
+        if not has_data or cur_vis_len < prev_vis_len:
+            self._total_samples_seen = max((len(seq) for seq in next_render), default=0)
         self.update()
 
     def hideEvent(self, event: QtGui.QHideEvent) -> None:
@@ -306,20 +342,26 @@ class _SmoothSplineCanvas(QtWidgets.QWidget):
         raw = str(getattr(self._tokens, attr, self._tokens.accent))
         return cast(QtGui.QColor, parse_qcolor(raw, QtGui))
 
-    def _build_path(self, coords: list[tuple[float, float]]) -> QtGui.QPainterPath:
+    def _build_path(
+        self,
+        coords: list[tuple[float, float]],
+        segs: list[tuple[tuple[float, float], tuple[float, float], tuple[float, float]]],
+    ) -> QtGui.QPainterPath:
         path = QtGui.QPainterPath()
         if not coords:
             return path
         path.moveTo(coords[0][0], coords[0][1])
-        if len(coords) == 1:
-            return path
-        for c1, c2, end in compute_monotone_cubic_points(coords):
+        for c1, c2, end in segs:
             path.cubicTo(c1[0], c1[1], c2[0], c2[1], end[0], end[1])
         return path
 
     @staticmethod
-    def _y_at_edge(coords: list[tuple[float, float]], edge_x: float) -> tuple[float, float]:
-        """Return ``(x, y)`` where the plotted polyline meets *edge_x* for a smooth live dot."""
+    def _y_at_edge(
+        coords: list[tuple[float, float]],
+        segs: list[tuple[tuple[float, float], tuple[float, float], tuple[float, float]]],
+        edge_x: float,
+    ) -> tuple[float, float]:
+        """Return exact ``(x, y)`` where the monotone cubic spline crosses *edge_x*."""
         if not coords:
             return edge_x, 0.0
         if len(coords) == 1 or coords[-1][0] <= edge_x:
@@ -328,6 +370,31 @@ class _SmoothSplineCanvas(QtWidgets.QWidget):
             x0, y0 = coords[i]
             x1, y1 = coords[i + 1]
             if x0 <= edge_x <= x1 and (x1 - x0) > 1e-4:
+                if i < len(segs):
+                    (c1x, c1y), (c2x, c2y), _end = segs[i]
+                    lo, hi = 0.0, 1.0
+                    for _ in range(14):
+                        mid = 0.5 * (lo + hi)
+                        mt = 1.0 - mid
+                        bx = (
+                            mt * mt * mt * x0
+                            + 3.0 * mt * mt * mid * c1x
+                            + 3.0 * mt * mid * mid * c2x
+                            + mid * mid * mid * x1
+                        )
+                        if bx < edge_x:
+                            lo = mid
+                        else:
+                            hi = mid
+                    t = 0.5 * (lo + hi)
+                    mt = 1.0 - t
+                    by = (
+                        mt * mt * mt * y0
+                        + 3.0 * mt * mt * t * c1y
+                        + 3.0 * mt * t * t * c2y
+                        + t * t * t * y1
+                    )
+                    return edge_x, by
                 t = (edge_x - x0) / (x1 - x0)
                 return edge_x, y0 + (y1 - y0) * t
         return coords[-1]
@@ -411,7 +478,8 @@ class _SmoothSplineCanvas(QtWidgets.QWidget):
             series_coords.append(coords)
 
             col = self._color_for(spec.color_attr)
-            line_path = self._build_path(coords)
+            segs = compute_monotone_cubic_points(coords)
+            line_path = self._build_path(coords, segs)
             if spec.fill and len(coords) >= 2:
                 area_path = QtGui.QPainterPath(line_path)
                 area_path.lineTo(coords[-1][0], pad_t + plot_h)
@@ -428,8 +496,12 @@ class _SmoothSplineCanvas(QtWidgets.QWidget):
                 p.setBrush(grad)
                 p.drawPath(area_path)
 
-            pen_style = QtCore.Qt.PenStyle.DashLine if spec.dashed else QtCore.Qt.PenStyle.SolidLine
-            pen = QtGui.QPen(col, 2.2 if not spec.dashed else 1.7, pen_style)
+            pen_w = 1.7 if spec.dashed else 2.2
+            pen = QtGui.QPen(col, pen_w)
+            if spec.dashed:
+                pen.setDashPattern([5.0, 4.0])
+                idx0 = max(0, self._total_samples_seen - n)
+                pen.setDashOffset((idx0 * step_x / pen_w) % 9.0)
             pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
             pen.setJoinStyle(QtCore.Qt.PenJoinStyle.RoundJoin)
             p.setPen(pen)
@@ -437,7 +509,7 @@ class _SmoothSplineCanvas(QtWidgets.QWidget):
             p.drawPath(line_path)
 
             if not spec.dashed and coords:
-                dx_edge, dy_edge = self._y_at_edge(coords, right_edge)
+                dx_edge, dy_edge = self._y_at_edge(coords, segs, right_edge)
                 primary_dots.append((col, dx_edge, dy_edge))
 
         p.restore()
