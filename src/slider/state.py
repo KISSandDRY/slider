@@ -197,6 +197,7 @@ class ServerState:
     tls_ca_cert_path: Path | None = None
     ctl_secret: str = ""
     on_shutdown_requested: Callable[[], None] | None = None
+    shutdown_enters_standby: bool = field(default=False, init=False)
     on_hot_reload_requested: Callable[[dict[str, Any]], dict[str, Any]] | None = None
     on_token_rotated: Callable[[str, str], None] | None = None
     _media_playing: bool = field(default=False, init=False)
@@ -1133,10 +1134,12 @@ class ServerState:
     def set_client_paint_blocked(
         self, target_ip: str, blocked: bool, *, caller_is_host: bool = False
     ) -> bool:
+        clean = target_ip.strip()
         res = self.access.set_client_paint_blocked(target_ip, blocked, caller_is_host=caller_is_host)
         self.moderation_log.record(
             "paint_block" if res else "paint_unblock",
-            target_ip=target_ip,
+            target_ip=clean,
+            target_name=self.get_client_display_name(clean) if clean else "",
             detail="Drawing blocked by admin" if res else "Drawing restored by admin",
         )
         self.notify_state_changed(invalidate_preview=False)
@@ -1149,6 +1152,11 @@ class ServerState:
             if self.overlay is not None and self.overlay.can_render:
                 self.overlay.push_snapshot(self.annotations.snapshot())
             self.event_bus.publish("annotation", snap)
+            self.moderation_log.record(
+                "delete_stroke",
+                target_name=f"Slide {slide_key}" if slide_key else "Active slide",
+                detail=f"Removed stroke {stroke_id[:16]}",
+            )
             self.notify_state_changed(invalidate_preview=False)
         return deleted
 
@@ -2124,6 +2132,23 @@ class ServerState:
         )
         should_broadcast = broadcast and op_broadcast
         active_key = self.annotations.active_slide_key
+        if self.rehearsal.enabled and op in (
+            "begin",
+            "append",
+            "end",
+            "erase",
+            "undo",
+            "clear_slide",
+            "clear_client",
+        ):
+            eff_key = key_str or active_key
+            rec_slide = self.presentation.current_slide if self.presentation is not None else 1
+            if ":" in eff_key:
+                tail = eff_key.rsplit(":", 1)[1]
+                if tail.isdigit():
+                    rec_slide = max(1, int(tail))
+            rec_snap = self.annotations.snapshot(eff_key)
+            self.rehearsal.record_slide_strokes(rec_slide, list(rec_snap.get("strokes") or []))
         targets_active = key_str is None or key_str == active_key
         wants_overlay = bool(
             self.overlay is not None
@@ -2149,6 +2174,38 @@ class ServerState:
 
     def get_annotations_snapshot(self, slide_key: str | None = None) -> dict[str, Any]:
         return self.annotations.snapshot(slide_key)
+
+    def get_slide_review_data(self, slide_num: int | None = None) -> dict[str, Any]:
+        """Return slide thumbnail, title, and recorded/live ink drawings for Stage review."""
+        pres = self.presentation
+        target_slide = max(1, int(slide_num or (pres.current_slide if pres is not None else 1) or 1))
+        deck = pres.deck if pres is not None else None
+        thumb: bytes | None = None
+        title = ""
+        total_slides = int(pres.total_slides or 0) if pres is not None else 0
+        if deck is not None:
+            total_slides = max(total_slides, int(deck.total_slides or 0))
+            if 1 <= target_slide <= deck.total_slides:
+                raw_thumb = deck.get_thumbnail_bytes(target_slide)
+                if raw_thumb:
+                    thumb = bytes(raw_thumb)
+                slides_meta = getattr(deck, "slides", None) or ()
+                if target_slide - 1 < len(slides_meta):
+                    title = str(getattr(slides_meta[target_slide - 1], "title", "") or "")
+        deck_id = int(getattr(pres, "deck_id", 0) or 0) if pres is not None else 0
+        live_strokes, ann_count = self.annotations.strokes_for_slide(
+            target_slide, preferred_deck_id=deck_id
+        )
+        strokes = live_strokes if live_strokes else self.rehearsal.get_slide_strokes(target_slide)
+        annotated_slides = max(ann_count, self.rehearsal.annotated_slide_count())
+        return {
+            "slide": target_slide,
+            "total_slides": total_slides,
+            "title": title,
+            "thumbnail": thumb,
+            "strokes": strokes,
+            "annotated_slides": annotated_slides,
+        }
 
     def _current_total_slides(self) -> int | None:
         return self.presentation.total_slides if self.presentation is not None else None
@@ -2758,6 +2815,8 @@ class ServerState:
             payload["overlay"] = self.overlay.status_dict()
         payload["rehearsal"] = self.get_rehearsal_snapshot()
         payload["qa"] = self.get_qa_snapshot(include_client_ids=True, include_pending=True)
-        payload["moderation_count"] = len(self.moderation_log.snapshot())
+        mod_events = self.moderation_log.snapshot()
+        payload["moderation_count"] = len(mod_events)
+        payload["moderation_events"] = list(reversed(mod_events))[:200]
         payload["selected_monitor"] = self.selected_monitor
         return payload

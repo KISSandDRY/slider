@@ -586,7 +586,7 @@ export function createPresenterController({
     fallbackPollTimer = null;
   }
 
-  function openSlidesModal(triggerEl, pane = "slides") {
+  function openSlidesModal(triggerEl, pane = null) {
     if (!presentationHud || !isPresenting) {
       return;
     }

@@ -192,6 +192,32 @@ def handle_admin_get(
         )
     elif tail == ("reports", "export"):
         _get_admin_report_export(handler, query, send_body=send_body)
+    elif tail == ("stage", "slide-review"):
+        import base64
+
+        qs = parse_qs(query, keep_blank_values=False)
+        raw_slide = (qs.get("slide") or [""])[0].strip()
+        slide_arg = int(raw_slide) if raw_slide.isdigit() else None
+        data = state.get_slide_review_data(slide_arg)
+        thumb_bytes = data.get("thumbnail")
+        thumb_b64 = (
+            base64.b64encode(bytes(thumb_bytes)).decode("ascii")
+            if isinstance(thumb_bytes, (bytes, bytearray)) and thumb_bytes
+            else ""
+        )
+        handler._send_json(
+            HTTPStatus.OK,
+            {
+                "ok": True,
+                "slide": data["slide"],
+                "total_slides": data["total_slides"],
+                "title": data["title"],
+                "thumbnail_b64": thumb_b64,
+                "strokes": data["strokes"],
+                "annotated_slides": data["annotated_slides"],
+            },
+            send_body=send_body,
+        )
     elif tail == ("debug-bundle",):
         raw_zip = create_debug_bundle_bytes(
             live_state=state,
@@ -838,7 +864,8 @@ def _post_simple_admin_route(
     if key == ("logs", "clear"):
         handler._send_json(HTTPStatus.OK, {"ok": True, "cleared": state.log_buffer.clear()})
     elif key == ("shutdown",):
-        handler._send_json(HTTPStatus.OK, {"ok": True, "stopping": True})
+        enters_standby = bool(getattr(state, "shutdown_enters_standby", False))
+        handler._send_json(HTTPStatus.OK, {"ok": True, "stopping": True, "standby": enters_standby})
         state.request_shutdown()
     elif key == ("ip-lock", "release"):
         prev = state.release_ip_lock()

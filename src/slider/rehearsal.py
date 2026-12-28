@@ -53,6 +53,7 @@ class RehearsalTracker:
         self._slide_titles: dict[int, str] = {}
         self._timeline: list[dict[str, Any]] = []
         self._segments: list[dict[str, Any]] = []
+        self._slide_strokes: dict[int, list[dict[str, Any]]] = {}
         self._segment_kind: str = "slide"
         self._segment_start_elapsed_s: float = 0.0
 
@@ -213,6 +214,7 @@ class RehearsalTracker:
             self._slide_visits.clear()
             self._timeline.clear()
             self._segments.clear()
+            self._slide_strokes.clear()
             self._segment_kind = "slide"
             self._segment_start_elapsed_s = 0.0
             if restart:
@@ -226,6 +228,26 @@ class RehearsalTracker:
                 self._paused = False
                 self._slide_started_at = None
         return self.snapshot()
+
+    def record_slide_strokes(self, slide_num: int, strokes: list[dict[str, Any]]) -> None:
+        """Archive a snapshot of drawings made on *slide_num* during rehearsal for Stage replay."""
+        target = max(1, int(slide_num))
+        copied = [dict(s) for s in strokes if isinstance(s, dict)]
+        with self._lock:
+            if copied:
+                self._slide_strokes[target] = copied
+            elif target in self._slide_strokes and not self._running:
+                self._slide_strokes.pop(target, None)
+
+    def get_slide_strokes(self, slide_num: int) -> list[dict[str, Any]]:
+        """Return recorded rehearsal drawings for *slide_num*."""
+        target = max(1, int(slide_num))
+        with self._lock:
+            return [dict(s) for s in self._slide_strokes.get(target, ())]
+
+    def annotated_slide_count(self) -> int:
+        with self._lock:
+            return len(self._slide_strokes)
 
     def set_target_minutes(self, target_minutes: float | None) -> dict[str, Any]:
         """Update (or clear with ``None``) the target talk duration in minutes."""

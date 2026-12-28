@@ -628,6 +628,40 @@ class AnnotationState:
             self._strokes_version += 1
         return migrated
 
+    def strokes_for_slide(
+        self, slide_num: int, *, preferred_deck_id: int = 0
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Return strokes for *slide_num*, preferring *preferred_deck_id* with deck-switch fallback."""
+        target = max(1, int(slide_num))
+        preferred_key = make_slide_key(preferred_deck_id, target)
+        suffix = f":{target}"
+        with self._lock:
+            annotated_total = len(self._slides)
+            items = self._slides.get(preferred_key)
+            if not items:
+                # Fallback if deck was closed/opened/reloaded (e.g. "1:7" vs "0:7")
+                for key in reversed(list(self._slides.keys())):
+                    if key.endswith(suffix) and self._slides[key]:
+                        items = self._slides[key]
+                        break
+            if not items:
+                return [], annotated_total
+            return (
+                [
+                    {
+                        "id": s["id"],
+                        "tool": s["tool"],
+                        "color": s["color"],
+                        "width": s["width"],
+                        "points": [pt[:] for pt in s["points"]],
+                        "client_id": s.get("client_id", ""),
+                        "client_name": s.get("client_name", ""),
+                    }
+                    for s in items
+                ],
+                annotated_total,
+            )
+
     def clear_slide(self, slide_key: str | None = None) -> bool:
         """Clear all strokes on *slide_key* while preserving other slides' ink."""
         with self._lock:

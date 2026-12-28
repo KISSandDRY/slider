@@ -1007,8 +1007,8 @@ export function createAdminController({
       const next = !currentRehearsalEnabled;
       postAdmin(
         "rehearsal",
-        { action: next ? "start" : "disable" },
-        next ? "Rehearsal mode started" : "Rehearsal mode stopped",
+        { action: next ? "enable" : "disable" },
+        next ? "Rehearsal armed — configure target & press Start when ready" : "Rehearsal disabled",
         adminRehearsalToggleBtn
       );
     });

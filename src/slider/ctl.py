@@ -375,8 +375,8 @@ class LoopbackControlClient:
         dest.write_bytes(raw)
         return dest
 
-    def shutdown(self) -> None:
-        self._request_json("POST", "api/admin/shutdown", body={})
+    def shutdown(self) -> dict[str, Any]:
+        return self._request_json("POST", "api/admin/shutdown", body={})
 
 
 class HttpDaemonSource:
@@ -919,10 +919,24 @@ def _ctl_stop(
     stream: IO[str],
     err_stream: IO[str],
 ) -> int:
+    entered_standby = False
     try:
-        client.shutdown()
+        resp = client.shutdown()
+        entered_standby = bool(isinstance(resp, dict) and resp.get("standby"))
     except ControlError:
         terminate_pid(sess.pid)
+
+    if entered_standby:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            cur = read_session_file(path=session_path)
+            if cur is None or cur.pid != sess.pid:
+                break
+            time.sleep(0.08)
+        remove_session_if_pid(sess.pid, path=session_path)
+        print(f"Stopped Slider server (PID {sess.pid}; GUI kept open in Standby).", file=stream)
+        return 0
+
     for wait_s, should_signal in ((5.0, False), (2.0, True)):
         if should_signal and is_pid_alive(sess.pid):
             terminate_pid(sess.pid)
@@ -978,13 +992,18 @@ def _dispatch_ctl_command(
         if run_tui_loop(src, silence_logging=False):
             print("Detached from Slider.", file=stream)
         else:
-            # User stopped the daemon from inside the attached TUI: wait briefly and clean up session file.
+            # User stopped the server from inside the attached TUI: wait briefly for exit or standby.
             deadline = time.monotonic() + 4.0
             while is_pid_alive(sess.pid) and time.monotonic() < deadline:
-                time.sleep(0.1)
+                cur = read_session_file(path=session_path)
+                if cur is None or cur.pid != sess.pid:
+                    break
+                time.sleep(0.08)
             if not is_pid_alive(sess.pid):
                 remove_session_if_pid(sess.pid, path=session_path)
-            print(f"Stopped Slider (PID {sess.pid}).", file=stream)
+                print(f"Stopped Slider (PID {sess.pid}).", file=stream)
+            else:
+                print(f"Stopped Slider server (PID {sess.pid}; GUI kept open in Standby).", file=stream)
     elif args.command == "stop":
         return _ctl_stop(client, sess, session_path=session_path, stream=stream, err_stream=err_stream)
     return 0

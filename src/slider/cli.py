@@ -152,6 +152,7 @@ def _run_foreground_interface(
         if not getattr(args, "gui", False):
             hide_own_win32_console_window()
         prev_shutdown_cb = server.state.on_shutdown_requested
+        prev_standby_flag = server.state.shutdown_enters_standby
         if standby_fns is not None:
             stop_standby_cb = standby_fns[0]
 
@@ -165,6 +166,7 @@ def _run_foreground_interface(
                 threading.Thread(target=_worker, name="slider-gui-external-stop", daemon=True).start()
 
             server.state.on_shutdown_requested = _gui_external_stop
+            server.state.shutdown_enters_standby = True
         try:
             if run_server_with_qt_gui(
                 server,
@@ -176,6 +178,7 @@ def _run_foreground_interface(
                 return
         finally:
             server.state.on_shutdown_requested = prev_shutdown_cb
+            server.state.shutdown_enters_standby = prev_standby_flag
         print(
             "[GUI] PySide6 unavailable; falling back to terminal mode (`pip install 'slider[gui]'`).",
             file=sys.stderr,

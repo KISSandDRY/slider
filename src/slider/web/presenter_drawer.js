@@ -12,6 +12,7 @@ import { t } from "./i18n.js";
 
 const NOTES_FONT_KEY = "slider_notes_font_rem";
 const NOTES_OLED_KEY = "slider_notes_oled";
+const DRAWER_PANE_KEY = "slider_drawer_pane";
 
 export function extractNoteCues(text) {
   if (!text) {
@@ -78,7 +79,11 @@ export function createPresenterDrawerController({
   const deckOpenHintEl = document.getElementById("deck-open-hint");
   const jumpModeDropdown = enhanceSelectDropdown(jumpModeSelect);
 
-  let activeDrawerPane = "slides";
+  const initialPane = safeStorageGet(
+    typeof sessionStorage !== "undefined" ? sessionStorage : null,
+    DRAWER_PANE_KEY
+  );
+  let activeDrawerPane = initialPane === "notes" ? "notes" : "slides";
   let lastDeckId = 0;
   let lastNoteKey = "";
   let lastStageNoteKey = "";
@@ -182,6 +187,11 @@ export function createPresenterDrawerController({
 
   function setDrawerPane(pane) {
     activeDrawerPane = pane === "notes" ? "notes" : "slides";
+    safeStorageSet(
+      typeof sessionStorage !== "undefined" ? sessionStorage : null,
+      DRAWER_PANE_KEY,
+      activeDrawerPane
+    );
     if (slidesModal) {
       slidesModal.setAttribute(
         "aria-labelledby",
@@ -395,17 +405,20 @@ export function createPresenterDrawerController({
       jumpModeDropdown.sync();
     }
     if (!slidesModal.hidden) {
+      syncNotesUi(state);
       renderSlidesGrid(state);
     }
   }
 
-  function open(triggerEl, latestState, pane = "slides") {
-    setDrawerPane(pane);
+  function open(triggerEl, latestState, pane = null) {
+    const targetPane = pane === "slides" || pane === "notes" ? pane : activeDrawerPane;
+    setDrawerPane(targetPane);
     syncNotesUi(latestState);
     openModal(slidesModal, triggerEl);
     if (latestState) {
       const doRender = () => {
         renderSlidesGrid(latestState);
+        syncNotesUi(latestState);
       };
       if (typeof requestAnimationFrame === "function") {
         requestAnimationFrame(doRender);

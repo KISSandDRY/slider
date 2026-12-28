@@ -915,7 +915,8 @@ const presenterCtrl = createPresenterController({
     if (state && state.client_ip) {
       lastKnownClientIp = state.client_ip;
     }
-    currentPresentationPhase = (state && state.presentation_phase) || "";
+    currentPresentationPhase =
+      (state && state.presentation_phase) || (state && state.is_presenting ? "presenting" : "idle");
     syncBlankAvailability();
     syncHostStudioState(state);
     if (state && state.clipboard_enabled !== undefined) {
@@ -932,6 +933,8 @@ const presenterCtrl = createPresenterController({
         role !== "viewer" && (state.is_admin || (paintEnabled && !paintBlocked))
       );
       syncDrawButtonVisibility(canPaintNow);
+    } else {
+      syncDrawButtonVisibility();
     }
     if (state && typeof state.media_playing === "boolean") {
       setMediaPlayingState(state.media_playing);
@@ -1802,19 +1805,30 @@ function syncSettingsVisibility(config) {
   setHidden("settings-handoff-group", !showHandoff);
 }
 
+function isSlideshowPresenting() {
+  return currentPresentationPhase === "presenting";
+}
+
 function syncDrawButtonVisibility(canPaintNow) {
   if (!lastRenderedConfig) {
     return;
   }
   const prev = lastRenderedConfig.can_paint !== false;
-  lastRenderedConfig.can_paint = Boolean(canPaintNow);
-  if (!canPaintNow && annotateCtrl && annotateCtrl.isOpen()) {
-    annotateCtrl.close();
-    showToast("Slide drawing was disabled by admin");
-  }
+  const effectiveCanPaint =
+    canPaintNow === undefined ? prev : Boolean(canPaintNow);
+  lastRenderedConfig.can_paint = effectiveCanPaint;
   const isPres = Boolean(lastRenderedConfig.presentation_hud && !lastRenderedConfig.pointer_mode);
   const isViewer = (lastRenderedConfig.client_role || "") === "viewer";
-  const shouldShow = Boolean(isPres && !isViewer && canPaintNow);
+  const inSlideshow = isSlideshowPresenting();
+  const shouldShow = Boolean(isPres && !isViewer && effectiveCanPaint && inSlideshow);
+  if (!shouldShow && annotateCtrl && annotateCtrl.isOpen()) {
+    annotateCtrl.close();
+    showToast(
+      !effectiveCanPaint
+        ? "Slide drawing was disabled by admin"
+        : "Slideshow inactive — drawing paused"
+    );
+  }
   const existingBtn = document.getElementById("annotate-open-btn");
   if (existingBtn) {
     existingBtn.hidden = !shouldShow;
@@ -1824,7 +1838,7 @@ function syncDrawButtonVisibility(canPaintNow) {
       compactWrap.appendChild(makeAnnotateToggleButton());
     }
   }
-  if (prev !== Boolean(canPaintNow)) {
+  if (prev !== effectiveCanPaint) {
     syncSettingsVisibility(lastRenderedConfig);
   }
 }
@@ -1926,7 +1940,10 @@ function renderControls(config) {
     config.presentation_hud && !config.pointer_mode && isMobileTouchDevice()
   );
   const showAnnotateBtn = Boolean(
-    config.presentation_hud && !config.pointer_mode && config.can_paint !== false
+    config.presentation_hud &&
+      !config.pointer_mode &&
+      config.can_paint !== false &&
+      isSlideshowPresenting()
   );
 
   if (large.length > 0) {
