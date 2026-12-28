@@ -6,6 +6,33 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-12-28
+
+### Added
+- **Persistent Local LAN CA TLS by Default:** Enabled HTTPS/WSS by default via an auto-generated persistent Local LAN Certificate Authority (`tls.py`) with clickable TLS certificate/fingerprint inspection dialogs in the Qt 6 GUI and Web Admin Console, clear trust-store setup guidance, custom `--tls-cert`/`--tls-key` support, and `--no-tls` opt-out.
+- **Native 60 FPS `QPainter` Telemetry Charts & Smooth Web Charts:** Replaced `pyqtgraph`/`numpy` in the Qt 6 Host GUI with zero-flicker custom `QPainter` smooth spline charts (`qt_gui/charts.py`) and upgraded Web Admin Console charts (`web/admin_charts.js`) with continuous right-to-left scrolling and non-wrapping metric readouts.
+- **Stage & Pacing Video-Player Timeline & Ink Replay:** Reworked the Qt 6 **Stage** tab (`qt_gui/page_room.py`) into an integrated media-player experience featuring live slide preview, color-coded per-slide dwell segments, blended overtime indicators, target-duration markers, live playback scrubber, and recorded Slide Paint drawing replay alongside redesigned **Live Q&A** moderation cards and an interactive **Moderation** activity feed.
+- **Reworked Clients, Settings & Search Across GUI, Web & TUI:**
+  - Upgraded Qt 6 **Clients** to a clean full-width list with role-colored left accent borders, animated inline role/mute selectors, and multi-tag filtering; added `Ctrl+F` search focus across tabs and toggleable `Ctrl+K` Command Palette.
+  - Added conditional dynamic Settings controls, file/folder browse pickers (replacing raw path inputs for decks, logs, and PEM certs), contextual rounded `(?)` help tooltips, and an optional auto-start server toggle.
+  - Added word-aware smart FZF fuzzy search (`fuzzy_match`) with Web Admin log highlighting across Web, TUI, and Qt 6 GUI, plus Live Q&A search.
+  - Added TUI Room Access & mode-contextual Controls with live search, and short memorable animal client names (`Fox`, `Otter`, `Hawk`, ...).
+- **Web Remote, Slide Paint, Auto Tab Title & Full 7-Locale i18n:**
+  - Added an **Eraser** brush, delta stroke streaming, per-client Miro-style live drawing labels (hidden for the drawing author), and a responsive Slide Paint moderation panel (side-by-side on tablets/desktops, vertical on phones) with unblocking support.
+  - Added automatic browser tab title updates (`--auto-title`: `off | deck | slide | auto`) and live tab favicon badges for connection status and Q&A activity.
+  - Reworked Web Admin **Server Overview** into organized semantic sub-blocks (`Live Session & Stage`, `Host & Network`, `Room & Moderation`), moved `Share QR` cleanly next to `← Remote`, and structured **LAN Diagnostics & Telemetry** into a clean 4-tile summary grid.
+  - Completed comprehensive 7-locale i18n coverage (`en`, `uk`, `es`, `fr`, `de`, `ja`, `ar` RTL) across both the Web UI (`web/i18n.js`) and Qt 6 Host GUI (`qt_gui/i18n.py`).
+- **Host-Authoritative RBAC & Daemon/GUI Lifecycle Sync:** Authorized Host CLI, TUI, Qt GUI, and Local Studio to ban, mute, or kick any remote client (including remote Admin); reworked `slider --gui -d` to launch the daemon quietly and attach the GUI; updated `slider stop` to transition the running Qt GUI cleanly into Standby instead of quitting it.
+
+### Changed
+- **Qt-Only System Tray & CLI Cleanup:** Consolidated the desktop system tray cleanly on PySide6 `QSystemTrayIcon` (removing legacy `pystray`/AppIndicator tray modules), removed the obsolete `--no-tui`/`--plain` flag, defaulted host audio streaming to active on clients when enabled by host, and defaulted Rehearsal mode to armed-before-start so presenters can configure target duration before timing starts.
+- **README Overhaul & Real Screenshots:** Replaced the outdated, bloated `README.md` (removing all legacy "zero-dependency" claims) with a concise, scannable guide featuring genuine live screenshots captured directly from the running Qt 6 Host GUI and Chromium Web UI (`docs/screenshots/`).
+
+### Fixed
+- **Performance & Streaming:** Fixed the 1 FPS TLS remote preview stall and WebSocket input unresponsiveness under sustained load, improved fast-stroke drawing smoothness, fixed Direct Touch tap-to-click cursor positioning, and eliminated zoomed minimap corner over-scrolling and preview-in-preview flicker.
+- **Wayland Touchpad Inertia & Qt 6 Polish:** Fixed Wayland/Sway touchpad kinetic inertial scrolling (`ScrollBegin`/`ScrollUpdate`/`ScrollEnd` fling velocity tracking), fixed top menu bar clipping and submenu dismissal, fixed dimmed child dialogs, spinbox hover artifacts, accidental wheel changes on dropdowns, clipped input placeholders, tray green-dot status sync, and double-click launching from Linux file managers (Thunar).
+- **Web UI & Security Hardening:** Blocked muted clients from submitting Q&A questions, upvotes, or reactions; deduplicated offline reconnect toasts; synced Paint availability and Admin role-transfer UI changes live without page reloads; remembered active Slides/Notes drawer tab; hid Paint when no presentation is open; made the mobile keyboard sheet swipe-to-close; and unified animated dropdown controls and preview quality slider styling across Admin and client views.
+
 ## [2.0.1] - 2026-12-26
 
 ### Fixed
