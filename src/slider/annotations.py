@@ -431,6 +431,118 @@ class AnnotationState:
                         return True
             return False
 
+    @staticmethod
+    def _point_hits_eraser(
+        px: float,
+        py: float,
+        eraser_pts: list[list[float]],
+        r_sq: float,
+    ) -> bool:
+        if len(eraser_pts) == 1:
+            dx = px - eraser_pts[0][0]
+            dy = py - eraser_pts[0][1]
+            return (dx * dx + dy * dy) <= r_sq
+        for i in range(len(eraser_pts) - 1):
+            ax, ay = eraser_pts[i][0], eraser_pts[i][1]
+            bx, by = eraser_pts[i + 1][0], eraser_pts[i + 1][1]
+            abx = bx - ax
+            aby = by - ay
+            ab_len_sq = abx * abx + aby * aby
+            if ab_len_sq <= 1e-12:
+                dx = px - ax
+                dy = py - ay
+            else:
+                t = max(0.0, min(1.0, ((px - ax) * abx + (py - ay) * aby) / ab_len_sq))
+                dx = px - (ax + t * abx)
+                dy = py - (ay + t * aby)
+            if (dx * dx + dy * dy) <= r_sq:
+                return True
+        return False
+
+    def erase_at(
+        self,
+        points: Sequence[Sequence[float]],
+        *,
+        radius: float = 0.032,
+        slide_key: str | None = None,
+        client_id: str | None = None,
+    ) -> tuple[bool, int]:
+        """Partially erase/split strokes intersecting the eraser polyline *points* within *radius*.
+
+        When *client_id* is provided (non-admin caller), only strokes authored by that client
+        are eligible to be erased. Returns ``(changed, affected_strokes)``.
+        """
+        eraser_pts = sanitize_points(points, limit=MAX_BATCH_POINTS)
+        if not eraser_pts:
+            return False, 0
+        try:
+            rad = float(radius)
+        except (TypeError, ValueError):
+            rad = 0.032
+        if not math.isfinite(rad):
+            rad = 0.032
+        rad = min(0.08, max(0.008, rad))
+
+        with self._lock:
+            key = self._resolve_slide_key(slide_key)
+            strokes = self._slides.get(key)
+            if not strokes:
+                return False, 0
+            next_strokes: list[dict[str, Any]] = []
+            affected = 0
+            old_total = 0
+            new_total = 0
+            for stroke in strokes:
+                pts: list[list[float]] = stroke["points"]
+                old_total += len(pts)
+                if client_id is not None and stroke.get("client_id") != client_id:
+                    next_strokes.append(stroke)
+                    new_total += len(pts)
+                    continue
+                eff_r = rad + float(stroke.get("width") or 0.005) * 0.5
+                r_sq = eff_r * eff_r
+                runs: list[list[list[float]]] = []
+                cur_run: list[list[float]] = []
+                any_hit = False
+                for pt in pts:
+                    if self._point_hits_eraser(float(pt[0]), float(pt[1]), eraser_pts, r_sq):
+                        any_hit = True
+                        if cur_run:
+                            runs.append(cur_run)
+                            cur_run = []
+                    else:
+                        cur_run.append(pt)
+                if cur_run:
+                    runs.append(cur_run)
+                if not any_hit:
+                    next_strokes.append(stroke)
+                    new_total += len(pts)
+                    continue
+                affected += 1
+                # Filter single-point scraps only when a multi-point stroke was eroded away
+                surviving = [r for r in runs if len(r) >= 2 or len(pts) == 1]
+                for idx_r, seg_pts in enumerate(surviving):
+                    if len(next_strokes) >= MAX_STROKES_PER_SLIDE:
+                        break
+                    child = dict(stroke)
+                    child["id"] = (
+                        stroke["id"] if idx_r == 0 and len(surviving) == 1 else uuid.uuid4().hex[:12]
+                    )
+                    child["points"] = seg_pts
+                    next_strokes.append(child)
+                    new_total += len(seg_pts)
+
+            if affected == 0:
+                return False, 0
+            self._total_points = max(0, self._total_points - old_total + new_total)
+            if next_strokes:
+                self._slides[key] = next_strokes
+            else:
+                self._slides.pop(key, None)
+            self._version += 1
+            self._strokes_version += 1
+            return True, affected
+
     def clear_client(self, client_id: str) -> int:
         """Wipe all strokes authored by *client_id* across every slide; return removed count."""
         cid = client_id.strip()

@@ -39,9 +39,9 @@ export function extractStylusPressure(e) {
 }
 
 const SIZE_LEVELS = [
-  { id: "S", pen: 0.0035, highlighter: 0.02, laser: 0.7, dotCls: "size-dot-sm" },
-  { id: "M", pen: 0.006, highlighter: 0.032, laser: 1.0, dotCls: "size-dot-md" },
-  { id: "L", pen: 0.011, highlighter: 0.048, laser: 1.5, dotCls: "size-dot-lg" },
+  { id: "S", pen: 0.0035, highlighter: 0.02, eraser: 0.018, laser: 0.7, dotCls: "size-dot-sm" },
+  { id: "M", pen: 0.006, highlighter: 0.032, eraser: 0.032, laser: 1.0, dotCls: "size-dot-md" },
+  { id: "L", pen: 0.011, highlighter: 0.048, eraser: 0.055, laser: 1.5, dotCls: "size-dot-lg" },
 ];
 
 const TOOL_META = {
@@ -56,11 +56,104 @@ const TOOL_META = {
       "m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4",
     ],
   },
+  eraser: {
+    label: "Eraser",
+    paths: [
+      "m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21",
+      "M22 21H7",
+      "m5 11 9 9",
+    ],
+  },
   laser: {
     label: "Laser",
     paths: ["M12 4a8 8 0 1 0 0 16 8 8 0 0 0 0-16Z", "M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6Z"],
   },
 };
+
+function pointHitsEraserPolyline(px, py, eraserPts, rSq) {
+  if (eraserPts.length === 1) {
+    const dx = px - eraserPts[0][0];
+    const dy = py - eraserPts[0][1];
+    return dx * dx + dy * dy <= rSq;
+  }
+  for (let i = 0; i < eraserPts.length - 1; i += 1) {
+    const ax = eraserPts[i][0];
+    const ay = eraserPts[i][1];
+    const bx = eraserPts[i + 1][0];
+    const by = eraserPts[i + 1][1];
+    const abx = bx - ax;
+    const aby = by - ay;
+    const abLenSq = abx * abx + aby * aby;
+    let dx;
+    let dy;
+    if (abLenSq <= 1e-12) {
+      dx = px - ax;
+      dy = py - ay;
+    } else {
+      const t = Math.max(0, Math.min(1, ((px - ax) * abx + (py - ay) * aby) / abLenSq));
+      dx = px - (ax + t * abx);
+      dy = py - (ay + t * aby);
+    }
+    if (dx * dx + dy * dy <= rSq) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function eraseStrokesAt(strokeList, eraserPts, radius, { selfIp = "", allowAll = true } = {}) {
+  if (!Array.isArray(strokeList) || strokeList.length === 0 || !Array.isArray(eraserPts) || eraserPts.length === 0) {
+    return { strokes: strokeList || [], changed: false };
+  }
+  const rad = Math.min(0.08, Math.max(0.008, Number(radius) || 0.032));
+  const next = [];
+  let changed = false;
+  let splitSeq = 0;
+  for (let i = 0; i < strokeList.length; i += 1) {
+    const s = strokeList[i];
+    const pts = Array.isArray(s.points) ? s.points : [];
+    const author = String(s.author || s.client_id || "");
+    if (!allowAll && selfIp && author && author !== selfIp) {
+      next.push(s);
+      continue;
+    }
+    const effR = rad + (Number(s.width) || 0.005) * 0.5;
+    const rSq = effR * effR;
+    const runs = [];
+    let cur = [];
+    let anyHit = false;
+    for (let j = 0; j < pts.length; j += 1) {
+      const pt = pts[j];
+      if (pointHitsEraserPolyline(pt[0], pt[1], eraserPts, rSq)) {
+        anyHit = true;
+        if (cur.length > 0) {
+          runs.push(cur);
+          cur = [];
+        }
+      } else {
+        cur.push(pt);
+      }
+    }
+    if (cur.length > 0) {
+      runs.push(cur);
+    }
+    if (!anyHit) {
+      next.push(s);
+      continue;
+    }
+    changed = true;
+    const surviving = runs.filter((r) => r.length >= 2 || pts.length === 1);
+    for (let k = 0; k < surviving.length; k += 1) {
+      splitSeq += 1;
+      next.push({
+        ...s,
+        id: surviving.length === 1 ? s.id : `${s.id}_e${splitSeq}`,
+        points: surviving[k],
+      });
+    }
+  }
+  return { strokes: next, changed };
+}
 
 function renderToolIconSvg(target, paths) {
   if (!target) return;
@@ -282,6 +375,9 @@ export function createAnnotateController({
   let activeStrokeId = null;
   let activeStrokeStartedAt = 0;
   let pendingPoints = [];
+  let pendingErasePoints = [];
+  let eraseFlushTimer = null;
+  let eraserCursor = null;
   let flushTimer = null;
   let lastLaserSentAt = 0;
   let strokeSeq = 0;
@@ -681,6 +777,21 @@ export function createAnnotateController({
       }
     }
     renderLaserDot(ctx, w, h, scale);
+    if (activeTool === "eraser" && eraserCursor) {
+      const rPx = Math.max(8, eraserRadiusForSize(sizeIdx) * scale);
+      ctx.save();
+      ctx.strokeStyle = isLightThemeActive() ? "rgba(15, 23, 42, 0.72)" : "rgba(248, 250, 252, 0.85)";
+      ctx.fillStyle = "rgba(148, 163, 184, 0.16)";
+      ctx.lineWidth = 1.6;
+      if (typeof ctx.setLineDash === "function") {
+        ctx.setLineDash([4, 3]);
+      }
+      ctx.beginPath();
+      ctx.arc(eraserCursor[0] * w, eraserCursor[1] * h, rPx, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
     drawFloatingAuthorTags(ctx, activeDrawers, w, h, scale, getSelfIp());
   }
 
@@ -778,6 +889,21 @@ export function createAnnotateController({
       }
     }
     renderLaserDot(ctx, w, h, scale);
+    if (activeTool === "eraser" && eraserCursor) {
+      const rPx = Math.max(8, eraserRadiusForSize(sizeIdx) * scale);
+      ctx.save();
+      ctx.strokeStyle = isLightThemeActive() ? "rgba(15, 23, 42, 0.72)" : "rgba(248, 250, 252, 0.85)";
+      ctx.fillStyle = "rgba(148, 163, 184, 0.16)";
+      ctx.lineWidth = 1.6;
+      if (typeof ctx.setLineDash === "function") {
+        ctx.setLineDash([4, 3]);
+      }
+      ctx.beginPath();
+      ctx.arc(eraserCursor[0] * w, eraserCursor[1] * h, rPx, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
     drawFloatingAuthorTags(ctx, activeDrawers, w, h, scale, getSelfIp());
   }
 
@@ -876,6 +1002,39 @@ export function createAnnotateController({
     );
   }
 
+  function eraserRadiusForSize(idx) {
+    const level = SIZE_LEVELS[idx] || SIZE_LEVELS[1];
+    return level.eraser || 0.032;
+  }
+
+  function flushPendingErase() {
+    if (eraseFlushTimer !== null) {
+      clearTimeout(eraseFlushTimer);
+      eraseFlushTimer = null;
+    }
+    if (pendingErasePoints.length === 0) {
+      return;
+    }
+    const batch = pendingErasePoints;
+    pendingErasePoints = [];
+    sendAnnotate(
+      {
+        op: "erase",
+        slide_key: currentSlideKey,
+        radius: eraserRadiusForSize(sizeIdx),
+        points: batch,
+      },
+      { fast: true }
+    );
+  }
+
+  function scheduleEraseFlush() {
+    if (eraseFlushTimer !== null) {
+      return;
+    }
+    eraseFlushTimer = setTimeout(flushPendingErase, 24);
+  }
+
   function schedulePointFlush() {
     if (flushTimer !== null) {
       return;
@@ -920,13 +1079,24 @@ export function createAnnotateController({
       sizePreviewEl.className = `size-dot ${level.dotCls}`;
     }
     if (sizeAnchorEl) {
-      const hideManualSize = Boolean(stylusPressureEnabled && activeTool !== "laser");
+      const hideManualSize = Boolean(
+        stylusPressureEnabled && activeTool !== "laser" && activeTool !== "eraser"
+      );
       sizeAnchorEl.hidden = hideManualSize;
       if (hideManualSize) {
         const sizePop = document.getElementById("annotate-size-popover");
         if (sizePop) {
           sizePop.hidden = true;
         }
+      }
+    }
+    const colorToggleEl = document.getElementById("annotate-color-toggle");
+    if (colorToggleEl && colorToggleEl.parentElement) {
+      const hideColor = activeTool === "eraser";
+      colorToggleEl.parentElement.hidden = hideColor;
+      if (hideColor) {
+        const colPop = document.getElementById("annotate-color-popover");
+        if (colPop) colPop.hidden = true;
       }
     }
     if (settingsStylusPressureBtn) {
@@ -1120,13 +1290,16 @@ export function createAnnotateController({
   }
 
   function setTool(tool) {
-    if (tool !== "laser" && tool !== "pen" && tool !== "highlighter") {
+    if (tool !== "laser" && tool !== "pen" && tool !== "highlighter" && tool !== "eraser") {
       return;
     }
     if (activePointerId !== null) {
       finishPointer();
     }
     activeTool = tool;
+    if (tool !== "eraser") {
+      eraserCursor = null;
+    }
     if (tool === "highlighter" && activeColor === "#ef4444") {
       activeColor = "#facc15";
     }
@@ -1470,6 +1643,21 @@ export function createAnnotateController({
       sendLaser(true, pt[0], pt[1]);
       return;
     }
+    if (activeTool === "eraser") {
+      eraserCursor = pt;
+      pendingErasePoints = [pt];
+      const res = eraseStrokesAt(strokes, [pt], eraserRadiusForSize(sizeIdx), {
+        selfIp: getSelfIp(),
+        allowAll: Boolean(checkAdmin()),
+      });
+      if (res.changed) {
+        strokes = res.strokes;
+        invalidateCommittedLayer();
+      }
+      scheduleDraw();
+      scheduleEraseFlush();
+      return;
+    }
     strokeSeq += 1;
     const sid = `s${Date.now().toString(36)}_${strokeSeq}`;
     activeStrokeId = sid;
@@ -1526,6 +1714,39 @@ export function createAnnotateController({
       const pt = transformViewportPoint(e.clientX, e.clientY, stageRect, vp);
       if (pt) {
         sendLaser(true, pt[0], pt[1]);
+      }
+      return;
+    }
+    if (activeTool === "eraser") {
+      const rawEr =
+        typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents() : null;
+      const erSamples = rawEr && rawEr.length > 0 ? rawEr : [e];
+      const batch = eraserCursor ? [eraserCursor] : [];
+      for (let i = 0; i < erSamples.length; i += 1) {
+        const pt = transformViewportPoint(erSamples[i].clientX, erSamples[i].clientY, stageRect, vp);
+        if (!pt) continue;
+        const prev = batch.length > 0 ? batch[batch.length - 1] : null;
+        if (!prev || Math.hypot(pt[0] - prev[0], pt[1] - prev[1]) >= 0.002) {
+          batch.push(pt);
+          pendingErasePoints.push(pt);
+        }
+        eraserCursor = pt;
+      }
+      if (batch.length > 0) {
+        const res = eraseStrokesAt(strokes, batch, eraserRadiusForSize(sizeIdx), {
+          selfIp: getSelfIp(),
+          allowAll: Boolean(checkAdmin()),
+        });
+        if (res.changed) {
+          strokes = res.strokes;
+          invalidateCommittedLayer();
+        }
+        scheduleDraw();
+        if (pendingErasePoints.length >= 16) {
+          flushPendingErase();
+        } else {
+          scheduleEraseFlush();
+        }
       }
       return;
     }
@@ -1607,6 +1828,12 @@ export function createAnnotateController({
     activePointerId = null;
     if (activeTool === "laser") {
       sendLaser(false);
+      return;
+    }
+    if (activeTool === "eraser") {
+      flushPendingErase();
+      eraserCursor = null;
+      scheduleDraw();
       return;
     }
     flushPendingPoints();

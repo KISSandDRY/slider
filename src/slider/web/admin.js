@@ -170,6 +170,8 @@ export function createAdminController({
   let lastStatusLayoutKey = "";
   let lastTrustedSig = "";
   let adminPollInFlight = false;
+  let adminConnDown = false;
+  let lastAdminHttpErr = "";
   const activeClientFilters = new Set();
 
   const savedTab = safeStorageGet(typeof sessionStorage !== "undefined" ? sessionStorage : null, ADMIN_TAB_KEY);
@@ -758,15 +760,25 @@ export function createAdminController({
             adminRawEl.textContent = "";
           }
         } else {
-          showToast(data.error || `HTTP ${resp.status}`);
+          const errText = data.error || `HTTP ${resp.status}`;
+          if (errText !== lastAdminHttpErr) {
+            lastAdminHttpErr = errText;
+            showToast(errText);
+          }
         }
         return;
+      }
+      lastAdminHttpErr = "";
+      if (adminConnDown) {
+        adminConnDown = false;
+        showToast("Reconnected to server");
       }
       renderAdminState(data);
     } catch (_) {
       if (!adminStatusCardsEl.children.length) {
         adminStatusCardsEl.textContent = "Failed to fetch admin telemetry.";
-      } else {
+      } else if (!adminConnDown) {
+        adminConnDown = true;
         showToast("Connection hiccup — retrying…");
       }
     } finally {
@@ -1550,8 +1562,9 @@ export function createAdminController({
     confirmModalElement: modals.confirmModalElement,
     refreshIfOpen() {
       if (checkAdminRoute() && isCurrentAdmin) {
-        loadAdminState({ includeLogs: activeAdminTab === "logs" });
+        return loadAdminState({ includeLogs: activeAdminTab === "logs" });
       }
+      return Promise.resolve();
     },
   };
 }

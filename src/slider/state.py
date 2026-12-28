@@ -1749,14 +1749,30 @@ class ServerState:
         applied: list[str] = []
         self._apply_live_session_fields(opts, applied)
         self._apply_live_security_fields(opts, applied)
-        if opts.get("rehearsal"):
-            target_m = opts.get("target_minutes")
-            self.control_rehearsal(
-                "start",
-                target_minutes=float(target_m) if target_m is not None else None,
-                has_target=target_m is not None,
-            )
+        if "rehearsal" in opts:
+            want_reh = bool(opts.get("rehearsal"))
+            self.config.rehearsal_mode = want_reh
+            self.control_rehearsal("enable" if want_reh else "disable")
             applied.append("rehearsal")
+        has_reh_cfg = any(
+            k in opts
+            for k in ("target_minutes", "slide_warn_seconds", "wrap_up_seconds", "freeze_during_qa")
+        )
+        if has_reh_cfg:
+            target_m = opts.get("target_minutes")
+            sw_s = opts.get("slide_warn_seconds")
+            wu_s = opts.get("wrap_up_seconds")
+            fr_qa = opts.get("freeze_during_qa")
+            self.control_rehearsal(
+                "configure",
+                target_minutes=float(target_m) if isinstance(target_m, (int, float)) else None,
+                has_target="target_minutes" in opts,
+                slide_warn_seconds=float(sw_s) if isinstance(sw_s, (int, float)) else None,
+                has_slide_warn="slide_warn_seconds" in opts,
+                wrap_up_seconds=float(wu_s) if isinstance(wu_s, (int, float)) else None,
+                freeze_during_qa=bool(fr_qa) if fr_qa is not None else None,
+            )
+            applied.append("rehearsal_config")
         if opts.get("token"):
             custom_tok = str(opts["token"]).strip()
             if custom_tok and custom_tok != self.config.token:
@@ -1926,7 +1942,11 @@ class ServerState:
     def _on_slide_observed(
         self, deck_id: int, current_slide: int, slide_title: str, is_presenting: bool
     ) -> None:
-        if is_presenting or self.rehearsal.running:
+        if self.rehearsal.running:
+            self.rehearsal.on_presentation_phase_change(
+                is_presenting, slide_num=current_slide, title=slide_title
+            )
+        if is_presenting:
             self.rehearsal.on_slide_change(current_slide, title=slide_title)
         key = make_slide_key(deck_id, current_slide)
         prev_had = self.annotations.has_active_content()
@@ -2032,6 +2052,16 @@ class ServerState:
                 "points": list(raw_pts) if isinstance(raw_pts, list | tuple) else [],
                 "active_drawers": self.annotations.active_drawers_snapshot(),
             }, bcast
+        if op == "erase":
+            raw_pts = payload.get("points") or []
+            radius = payload.get("radius", 0.032)
+            changed, _affected = self.annotations.erase_at(
+                raw_pts if isinstance(raw_pts, list | tuple) else [],
+                radius=float(radius) if isinstance(radius, int | float) else 0.032,
+                slide_key=key_str,
+                client_id=None if is_admin else client_ip,
+            )
+            return None, changed
         if op == "end":
             return None, True
         if op == "undo":

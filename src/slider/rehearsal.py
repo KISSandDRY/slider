@@ -52,6 +52,9 @@ class RehearsalTracker:
         self._slide_visits: dict[int, int] = {self._current_slide: 1} if self._running else {}
         self._slide_titles: dict[int, str] = {}
         self._timeline: list[dict[str, Any]] = []
+        self._segments: list[dict[str, Any]] = []
+        self._segment_kind: str = "slide"
+        self._segment_start_elapsed_s: float = 0.0
 
     @staticmethod
     def _validate_slide_warn(seconds: float | None) -> float | None:
@@ -89,12 +92,36 @@ class RehearsalTracker:
         with self._lock:
             return self._running and not self._paused
 
-    def _commit_active_segment_locked(self, now: float) -> None:
+    def _commit_active_segment_locked(self, now: float, *, close_segment: bool = True) -> float:
         if not self._running or self._paused or self._slide_started_at is None:
-            return
+            return 0.0
         delta = max(0.0, now - self._slide_started_at)
-        self._slide_times[self._current_slide] = self._slide_times.get(self._current_slide, 0.0) + delta
+        if self._segment_kind == "slide":
+            self._slide_times[self._current_slide] = (
+                self._slide_times.get(self._current_slide, 0.0) + delta
+            )
+        if close_segment and delta >= 0.05:
+            if len(self._segments) >= MAX_TIMELINE_ENTRIES:
+                del self._segments[0]
+            start_s = self._segment_start_elapsed_s
+            end_s = start_s + delta
+            self._segments.append(
+                {
+                    "slide": self._current_slide if self._segment_kind == "slide" else None,
+                    "title": (
+                        self._slide_titles.get(self._current_slide, "")
+                        if self._segment_kind == "slide"
+                        else "Not Presenting"
+                    ),
+                    "start_s": round(start_s, 2),
+                    "end_s": round(end_s, 2),
+                    "duration_s": round(delta, 2),
+                    "kind": self._segment_kind,
+                }
+            )
+            self._segment_start_elapsed_s = end_s
         self._slide_started_at = now
+        return delta
 
     def start(
         self,
@@ -185,6 +212,9 @@ class RehearsalTracker:
             self._slide_times.clear()
             self._slide_visits.clear()
             self._timeline.clear()
+            self._segments.clear()
+            self._segment_kind = "slide"
+            self._segment_start_elapsed_s = 0.0
             if restart:
                 self._enabled = True
                 self._running = True
@@ -246,6 +276,30 @@ class RehearsalTracker:
                     self._slide_started_at = now
         return self.snapshot()
 
+    def on_presentation_phase_change(
+        self,
+        presenting: bool,
+        *,
+        slide_num: int | None = None,
+        title: str = "",
+    ) -> bool:
+        """Record transitions between presenting slides and non-presenting/idle gaps."""
+        now = float(self._clock())
+        target_kind = "slide" if presenting else "idle"
+        with self._lock:
+            if slide_num is not None and slide_num >= 1 and title:
+                self._slide_titles[int(slide_num)] = title[:120]
+            if not self._running or self._paused or self._qa_frozen:
+                return False
+            if target_kind == self._segment_kind:
+                return False
+            self._commit_active_segment_locked(now)
+            self._segment_kind = target_kind
+            if target_kind == "slide" and slide_num is not None and slide_num >= 1:
+                self._current_slide = int(slide_num)
+            self._slide_started_at = now
+            return True
+
     def on_slide_change(self, slide_num: int, *, title: str = "") -> bool:
         """Record a slide transition if rehearsal timing is active; return True if updated."""
         target = max(1, int(slide_num))
@@ -253,23 +307,22 @@ class RehearsalTracker:
         with self._lock:
             if title:
                 self._slide_titles[target] = title[:120]
-            if target == self._current_slide:
+            if target == self._current_slide and self._segment_kind == "slide":
                 return False
             if self._running and not self._paused:
                 prev_slide = self._current_slide
-                prev_elapsed = (
-                    max(0.0, now - self._slide_started_at) if self._slide_started_at is not None else 0.0
-                )
-                self._commit_active_segment_locked(now)
-                if len(self._timeline) >= MAX_TIMELINE_ENTRIES:
-                    del self._timeline[0]
-                self._timeline.append(
-                    {
-                        "from_slide": prev_slide,
-                        "to_slide": target,
-                        "duration_s": round(prev_elapsed, 2),
-                    }
-                )
+                prev_elapsed = self._commit_active_segment_locked(now)
+                if self._segment_kind == "slide" and target != prev_slide:
+                    if len(self._timeline) >= MAX_TIMELINE_ENTRIES:
+                        del self._timeline[0]
+                    self._timeline.append(
+                        {
+                            "from_slide": prev_slide,
+                            "to_slide": target,
+                            "duration_s": round(prev_elapsed, 2),
+                        }
+                    )
+                self._segment_kind = "slide"
                 self._slide_visits[target] = self._slide_visits.get(target, 0) + 1
                 self._slide_started_at = now
             self._current_slide = target
@@ -312,6 +365,8 @@ class RehearsalTracker:
             visits = dict(self._slide_visits)
             titles = dict(self._slide_titles)
             live_seg = 0.0
+            segments = [dict(seg) for seg in self._segments]
+            timeline_end_s = self._segment_start_elapsed_s
             if (
                 self._running
                 and not self._paused
@@ -319,7 +374,25 @@ class RehearsalTracker:
                 and self._slide_started_at is not None
             ):
                 live_seg = max(0.0, now - self._slide_started_at)
-                times[self._current_slide] = times.get(self._current_slide, 0.0) + live_seg
+                if self._segment_kind == "slide":
+                    times[self._current_slide] = times.get(self._current_slide, 0.0) + live_seg
+                if live_seg >= 0.05:
+                    segments.append(
+                        {
+                            "slide": self._current_slide if self._segment_kind == "slide" else None,
+                            "title": (
+                                titles.get(self._current_slide, "")
+                                if self._segment_kind == "slide"
+                                else "Not Presenting"
+                            ),
+                            "start_s": round(timeline_end_s, 2),
+                            "end_s": round(timeline_end_s + live_seg, 2),
+                            "duration_s": round(live_seg, 2),
+                            "kind": self._segment_kind,
+                            "live": True,
+                        }
+                    )
+                    timeline_end_s += live_seg
             elapsed_s = sum(times.values())
             cur_slide = self._current_slide
             cur_slide_total = times.get(cur_slide, 0.0)
@@ -396,6 +469,8 @@ class RehearsalTracker:
             "slowest_slide": slowest,
             "transitions": transitions,
             "slides": rows,
+            "segments": segments,
+            "timeline_total_s": round(max(timeline_end_s, elapsed_s), 2),
         }
 
     def export_csv(self, *, total_slides: int | None = None) -> str:
