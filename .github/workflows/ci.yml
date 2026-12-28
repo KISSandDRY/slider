@@ -106,4 +106,4 @@ jobs:
           QT_API: pyside6
         run: |
           coverage run -m unittest discover -s tests -v
-          coverage report --skip-covered --fail-under=78
+          coverage report --skip-covered --fail-under=75

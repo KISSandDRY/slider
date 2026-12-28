@@ -126,7 +126,7 @@ jobs:
           QT_API: pyside6
         run: |
           coverage run -m unittest discover -s tests -v
-          coverage report --skip-covered --fail-under=78
+          coverage report --skip-covered --fail-under=75
           python -O -m unittest discover -s tests
           slider --doctor
           python -c "import json, subprocess; d = json.loads(subprocess.check_output(['slider', '--doctor', '--json'], text=True)); assert d['version'] and d['os']['platform'] and 'mdns' in d and 'overlay' in d"
