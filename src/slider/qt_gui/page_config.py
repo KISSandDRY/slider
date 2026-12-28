@@ -87,8 +87,10 @@ OUTLINE_SECTIONS: tuple[tuple[str, str], ...] = (
     ("appearance", "Appearance"),
     ("search", "Search"),
     ("session", "Session Mode"),
+    ("rehearsal", "Rehearsal"),
     ("deck", "Deck"),
     ("display", "Display"),
+    ("input", "Input Backend"),
     ("security", "Security"),
     ("access", "Room Access"),
     ("network", "Network"),
@@ -231,7 +233,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
 
         self.outline_frame = QtWidgets.QFrame(self)
         self.outline_frame.setObjectName("SettingsOutline")
-        self.outline_frame.setFixedWidth(174)
+        self.outline_frame.setFixedWidth(182)
         out_lay = QtWidgets.QVBoxLayout(self.outline_frame)
         out_lay.setContentsMargins(8, 10, 8, 10)
         out_lay.setSpacing(3)
@@ -266,8 +268,10 @@ class ConfigStudioPage(QtWidgets.QWidget):
             ("appearance", self._build_appearance_section),
             ("search", self._build_search_section),
             ("session", self._build_session_section),
+            ("rehearsal", self._build_rehearsal_section),
             ("deck", self._build_deck_section),
             ("display", self._build_display_section),
+            ("input", self._build_input_section),
             ("security", self._build_security_section),
             ("access", self._build_access_section),
             ("network", self._build_network_section),
@@ -386,7 +390,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
     def _build_session_section(self) -> QtWidgets.QWidget:
         card = CardFrame(
             "Session Mode",
-            "Active remote mode, custom page title, Live Q&A, and rehearsal pacing.",
+            "Active remote mode, custom page title, browser tab title behavior, and Live Audience Q&A.",
         )
         form = self._make_form_layout()
 
@@ -398,12 +402,6 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self.auto_title_combo = StyledComboBox(card, min_width=190, max_width=250)
         for key, label in AUTO_TITLE_OPTIONS:
             self.auto_title_combo.addItem(label, key)
-        self.target_min_spin = StyledDoubleSpinBox(card)
-        self.target_min_spin.setRange(0.0, 360.0)
-        self.target_min_spin.setSingleStep(1.0)
-        self.target_min_spin.setSpecialValueText("No target")
-        self.target_min_spin.setSuffix(" min")
-        cap_field(self.target_min_spin, 160)
 
         self._add_form_row(form, "Remote Mode:", self.mode_seg, card)
         self._add_form_row(form, "Session Title:", self.title_edit, card)
@@ -413,19 +411,75 @@ class ConfigStudioPage(QtWidgets.QWidget):
         chk_row = QtWidgets.QHBoxLayout()
         chk_row.setSpacing(22)
         self.qa_chk = ToggleSwitch(qt_text("Enable Live Audience Q&A"), card, motion=self._motion)
-        self.rehearsal_chk = ToggleSwitch("Enable Rehearsal timing mode", card, motion=self._motion)
         chk_row.addWidget(self.qa_chk)
-        chk_row.addWidget(self.rehearsal_chk)
         chk_row.addStretch(1)
         card.body_layout.addLayout(chk_row)
+        return card
+
+    def _build_rehearsal_section(self) -> QtWidgets.QWidget:
+        card = CardFrame(
+            "Rehearsal",
+            "Configure target talk duration, per-slide soft warnings, wrap-up threshold, and Q&A timer freeze. "
+            "Start or pause live rehearsal tracking from the Web Admin Console on your client device.",
+        )
+        self.rehearsal_chk = ToggleSwitch("Enable Rehearsal timing mode", card, motion=self._motion)
+        card.body_layout.addWidget(self.rehearsal_chk)
+
+        self.target_min_spin = StyledDoubleSpinBox(card)
+        self.target_min_spin.setRange(0.0, 360.0)
+        self.target_min_spin.setSingleStep(1.0)
+        self.target_min_spin.setSpecialValueText("No target")
+        self.target_min_spin.setSuffix(" min")
+        cap_field(self.target_min_spin, 160)
+
+        self.slide_warn_spin = StyledSpinBox(card)
+        self.slide_warn_spin.setRange(0, 3600)
+        self.slide_warn_spin.setSingleStep(15)
+        self.slide_warn_spin.setSpecialValueText("Off")
+        self.slide_warn_spin.setSuffix(" s")
+        cap_field(self.slide_warn_spin, 160)
+
+        self.wrap_up_spin = StyledSpinBox(card)
+        self.wrap_up_spin.setRange(10, 600)
+        self.wrap_up_spin.setSingleStep(10)
+        self.wrap_up_spin.setValue(60)
+        self.wrap_up_spin.setSuffix(" s")
+        cap_field(self.wrap_up_spin, 160)
+
+        self.freeze_qa_chk = ToggleSwitch(
+            qt_text("Freeze rehearsal timer during Q&A"), card, motion=self._motion
+        )
 
         self._target_min_row = _AnimatedSettingRow(
             self._motion,
-            label="Rehearsal Target:",
+            label="Target Duration:",
             field=self.target_min_spin,
             parent=card,
         )
-        card.body_layout.addWidget(self._target_min_row)
+        self._slide_warn_row = _AnimatedSettingRow(
+            self._motion,
+            label="Per-Slide Warning:",
+            field=self.slide_warn_spin,
+            parent=card,
+        )
+        self._wrap_up_row = _AnimatedSettingRow(
+            self._motion,
+            label="Wrap-Up Notice:",
+            field=self.wrap_up_spin,
+            parent=card,
+        )
+        self._freeze_qa_row = _AnimatedSettingRow(
+            self._motion,
+            field=self.freeze_qa_chk,
+            parent=card,
+        )
+        for row in (
+            self._target_min_row,
+            self._slide_warn_row,
+            self._wrap_up_row,
+            self._freeze_qa_row,
+        ):
+            card.body_layout.addWidget(row)
         return card
 
     def _build_deck_section(self) -> QtWidgets.QWidget:
@@ -487,6 +541,28 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self.enable_overlay_chk.setChecked(True)
         chk_row.addWidget(self.enable_preview_chk)
         chk_row.addWidget(self.enable_overlay_chk)
+        chk_row.addStretch(1)
+        card.body_layout.addLayout(chk_row)
+        return card
+
+    def _build_input_section(self) -> QtWidgets.QWidget:
+        card = CardFrame(
+            "Input Backend",
+            "OS keyboard/mouse injection driver and automatic Linux helper daemon management.",
+        )
+        form = self._make_form_layout()
+        self.backend_combo = StyledComboBox(card, min_width=140, max_width=210)
+        self.backend_combo.addItems(list(AVAILABLE_BACKENDS))
+        self._add_form_row(form, "Input Backend:", self.backend_combo, card)
+        card.body_layout.addLayout(form)
+
+        chk_row = QtWidgets.QHBoxLayout()
+        chk_row.setSpacing(22)
+        self.auto_daemon_chk = ToggleSwitch(
+            "Auto-start backend helper daemon when needed", card, motion=self._motion
+        )
+        self.auto_daemon_chk.setChecked(True)
+        chk_row.addWidget(self.auto_daemon_chk)
         chk_row.addStretch(1)
         card.body_layout.addLayout(chk_row)
         return card
@@ -711,26 +787,8 @@ class ConfigStudioPage(QtWidgets.QWidget):
     def _build_privacy_section(self) -> QtWidgets.QWidget:
         card = CardFrame(
             "Privacy",
-            "Data purge-on-exit, public-PC zero-trace mode, input backend, and structured logging.",
+            "Data auto-purge on exit, public-PC zero-trace mode, and complete local trace erasure.",
         )
-        form = self._make_form_layout()
-
-        self.backend_combo = StyledComboBox(card, min_width=130, max_width=200)
-        self.backend_combo.addItems(list(AVAILABLE_BACKENDS))
-
-        self.log_level_combo = StyledComboBox(card, min_width=135, max_width=210)
-        for key, lbl in LOG_LEVEL_OPTIONS:
-            self.log_level_combo.addItem(lbl, key)
-
-        self.log_file_edit = QtWidgets.QLineEdit(card)
-        self.log_file_edit.setPlaceholderText("Optional structured log file path")
-        cap_field(self.log_file_edit, 420)
-
-        self._add_form_row(form, "Input Backend:", self.backend_combo, card)
-        self._add_form_row(form, "Console Log Level:", self.log_level_combo, card)
-        self._add_form_row(form, "Log File Path:", self.log_file_edit, card)
-        card.body_layout.addLayout(form)
-
         toggles = QtWidgets.QGridLayout()
         toggles.setHorizontalSpacing(22)
         toggles.setVerticalSpacing(8)
@@ -742,28 +800,48 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self.ephemeral_chk = ToggleSwitch(
             "Public-PC zero-trace mode (no disk writes)", card, motion=self._motion
         )
-        self.auto_daemon_chk = ToggleSwitch(
-            "Auto-start backend helper daemon when needed", card, motion=self._motion
-        )
-        self.auto_daemon_chk.setChecked(True)
-        self.trace_events_chk = ToggleSwitch(
-            "Trace SSE / WebSocket events in logs", card, motion=self._motion
-        )
         toggles.addWidget(self.purge_exit_chk, 0, 0)
         toggles.addWidget(self.ephemeral_chk, 0, 1)
-        toggles.addWidget(self.auto_daemon_chk, 1, 0)
-        toggles.addWidget(self.trace_events_chk, 1, 1)
         t_wrap = QtWidgets.QHBoxLayout()
         t_wrap.addLayout(toggles)
         t_wrap.addStretch(1)
         card.body_layout.addLayout(t_wrap)
+
+        act_row = QtWidgets.QHBoxLayout()
+        act_row.setSpacing(10)
+        self.purge_traces_btn = QtWidgets.QPushButton("Purge Local Traces", card)
+        self.purge_traces_btn.setObjectName("DangerBtn")
+        self.purge_traces_btn.setIcon(get_icon("trash", color=self._tokens.err_text))
+        if self._on_purge_traces is not None:
+            self.purge_traces_btn.clicked.connect(self._on_purge_traces)
+        act_row.addWidget(self.purge_traces_btn)
+        act_row.addStretch(1)
+        card.body_layout.addLayout(act_row)
         return card
 
     def _build_diagnostics_section(self) -> QtWidgets.QWidget:
         card = CardFrame(
-            "Diagnostics",
-            "Export sanitized support bundles (secrets stripped) or erase all local Slider traces from this computer.",
+            qt_text("Logging & Diagnostics"),
+            "Structured log verbosity, event tracing, and sanitized support bundles (secrets stripped).",
         )
+        form = self._make_form_layout()
+        self.log_level_combo = StyledComboBox(card, min_width=135, max_width=210)
+        for key, lbl in LOG_LEVEL_OPTIONS:
+            self.log_level_combo.addItem(lbl, key)
+
+        self.log_file_edit = QtWidgets.QLineEdit(card)
+        self.log_file_edit.setPlaceholderText("Optional structured log file path")
+        cap_field(self.log_file_edit, 420)
+
+        self._add_form_row(form, "Console Log Level:", self.log_level_combo, card)
+        self._add_form_row(form, "Log File Path:", self.log_file_edit, card)
+        card.body_layout.addLayout(form)
+
+        self.trace_events_chk = ToggleSwitch(
+            "Trace SSE / WebSocket events in logs", card, motion=self._motion
+        )
+        card.body_layout.addWidget(self.trace_events_chk)
+
         row = QtWidgets.QHBoxLayout()
         row.setSpacing(10)
 
@@ -780,13 +858,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
         if self._on_copy_debug is not None:
             self.copy_debug_btn.clicked.connect(self._on_copy_debug)
 
-        self.purge_traces_btn = QtWidgets.QPushButton("Purge Local Traces", card)
-        self.purge_traces_btn.setObjectName("DangerBtn")
-        self.purge_traces_btn.setIcon(get_icon("trash", color=self._tokens.err_text))
-        if self._on_purge_traces is not None:
-            self.purge_traces_btn.clicked.connect(self._on_purge_traces)
-
-        for btn in (self.export_bundle_btn, self.copy_debug_btn, self.purge_traces_btn):
+        for btn in (self.export_bundle_btn, self.copy_debug_btn):
             row.addWidget(btn)
         row.addStretch(1)
         card.body_layout.addLayout(row)
@@ -928,6 +1000,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
             self.enable_preview_chk,
             self.enable_overlay_chk,
             self.rehearsal_chk,
+            self.freeze_qa_chk,
             self.qa_chk,
             self.use_trust_store_chk,
             self.random_port_chk,
@@ -940,7 +1013,13 @@ class ConfigStudioPage(QtWidgets.QWidget):
             self.trace_events_chk,
         ):
             chk.toggled.connect(lambda _v: self._schedule_auto_apply(immediate=True))
-        for spin in (self.slide_spin, self.port_spin, self.transfer_timeout_spin):
+        for spin in (
+            self.slide_spin,
+            self.port_spin,
+            self.transfer_timeout_spin,
+            self.slide_warn_spin,
+            self.wrap_up_spin,
+        ):
             spin.valueChanged.connect(lambda _v: self._schedule_auto_apply(immediate=False))
         self.target_min_spin.valueChanged.connect(lambda _v: self._schedule_auto_apply(immediate=False))
         for edit in (
@@ -991,7 +1070,11 @@ class ConfigStudioPage(QtWidgets.QWidget):
     def _sync_dynamic_rows(self, *, animate: bool = True) -> None:
         anim = animate and not self._loading
         self._prerelease_row.set_revealed(self.check_upd_chk.isChecked(), animate=anim)
-        self._target_min_row.set_revealed(self.rehearsal_chk.isChecked(), animate=anim)
+        reh_on = self.rehearsal_chk.isChecked()
+        self._target_min_row.set_revealed(reh_on, animate=anim)
+        self._slide_warn_row.set_revealed(reh_on, animate=anim)
+        self._wrap_up_row.set_revealed(reh_on, animate=anim)
+        self._freeze_qa_row.set_revealed(reh_on, animate=anim)
         is_pw = (self.admin_mode_seg.current_key() or "first") == "password"
         self._admin_pass_row.set_revealed(is_pw, animate=anim)
         if not is_pw:
@@ -1104,7 +1187,13 @@ class ConfigStudioPage(QtWidgets.QWidget):
                 self.enable_preview_chk.setChecked(cfg.enable_preview)
                 self.enable_overlay_chk.setChecked(cfg.enable_overlay)
                 self.rehearsal_chk.setChecked(cfg.rehearsal_mode)
-                self.target_min_spin.setValue(float(cfg.target_minutes or 0.0))
+                reh_snap = backend.state.rehearsal.snapshot()
+                self.target_min_spin.setValue(
+                    float(reh_snap.get("target_minutes") or cfg.target_minutes or 0.0)
+                )
+                self.slide_warn_spin.setValue(int(reh_snap.get("slide_warn_seconds") or 0))
+                self.wrap_up_spin.setValue(int(reh_snap.get("wrap_up_seconds") or 60))
+                self.freeze_qa_chk.setChecked(bool(reh_snap.get("freeze_during_qa")))
                 self.qa_chk.setChecked(cfg.qa_enabled)
                 self.admin_mode_seg.set_current(cfg.admin_mode, emit=False)
                 self.join_pin_edit.setText(cfg.join_pin or "")
@@ -1147,6 +1236,11 @@ class ConfigStudioPage(QtWidgets.QWidget):
             "no_overlay": not self.enable_overlay_chk.isChecked(),
             "rehearsal": self.rehearsal_chk.isChecked(),
             "target_minutes": target_min if target_min >= 0.5 else None,
+            "slide_warn_seconds": (
+                float(self.slide_warn_spin.value()) if self.slide_warn_spin.value() >= 10 else None
+            ),
+            "wrap_up_seconds": float(self.wrap_up_spin.value()),
+            "freeze_during_qa": self.freeze_qa_chk.isChecked(),
             "qa": self.qa_chk.isChecked(),
             "join_policy": str(self.join_policy_combo.currentData() or "allow"),
             "admin_mode": self.admin_mode_seg.current_key() or "first",

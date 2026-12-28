@@ -292,7 +292,7 @@ class V23QtGuiTests(unittest.TestCase):
         segs = compute_monotone_cubic_points([(0.0, 10.0), (50.0, 80.0), (100.0, 20.0)])
         self.assertEqual(len(segs), 2)
 
-        cfg = RemoteConfig(host="127.0.0.1", port=0, token="qt-v23-tok", lock_ip=True)
+        cfg = RemoteConfig(host="127.0.0.1", port=0, token="qt-v23-tok", lock_ip=True, ephemeral=True)
         srv = create_server(cfg, MockBackend())
         thread = start_http_server(srv)
         backend = InProcessBackend(srv, remote_url="http://127.0.0.1/qt-v23-tok/")
@@ -363,7 +363,7 @@ class V23QtGuiTests(unittest.TestCase):
             card = win.page_clients.client_cards[0]
             self.assertFalse(hasattr(card, "_role_apply_btn"))
             self.assertEqual(card._os_badge.text(), "Android/Chrome")
-            self.assertEqual(card._mute_btn.text(), "Mute ▾")
+            self.assertEqual(card._mute_combo.currentText(), "Mute")
             self.assertEqual(win.page_clients.sort_combo.itemText(0), "Last Active")
 
             # 6. Logs auto-disable Lock Latest on manual upward scroll
@@ -392,20 +392,30 @@ class V23QtGuiTests(unittest.TestCase):
             toast.dismissRequested.emit(toast, 1)
             self.assertEqual(len(tm._toasts), 0)
 
-            # 8. SmoothScrollFilter preserves strong kinetic fling even with lift-off brake tail
+            # 8. SmoothScrollFilter handles standard wheel / Windows precision wheel & passes native phased pads
+            self._app.setProperty("slider_reduce_motion", False)
             ssf = SmoothScrollFilter(MotionConfig(reduce_motion=False), enabled=True, parent=win)
-            self.assertGreater(abs(ssf._touchpad_delta_y(4, 0)), 4.0)
-            self.assertGreater(abs(ssf._touchpad_delta_y(0, 30)), 10.0)
-            fling_samples = [
-                (100.0, 20.0),
-                (108.0, 26.0),
-                (116.0, 30.0),
-                (124.0, 24.0),
-                (134.0, 2.0),  # libinput lift-off tail
-                (142.0, 1.0),  # libinput lift-off tail
-            ]
-            fling_vel = ssf._compute_fling_velocity(fling_samples, 146.0)
-            self.assertGreater(fling_vel, 35.0)
+            self.assertTrue(ssf._enabled)
+            scroll_area = QtWidgets.QScrollArea(win)
+            inner = QtWidgets.QWidget()
+            inner.setMinimumHeight(2000)
+            scroll_area.setWidget(inner)
+            scroll_area.resize(300, 200)
+            scroll_area.show()
+            QtWidgets.QApplication.processEvents()
+            w_ev = QtGui.QWheelEvent(
+                QtCore.QPointF(50, 50),
+                QtCore.QPointF(50, 50),
+                QtCore.QPoint(0, 0),
+                QtCore.QPoint(0, -60),
+                QtCore.Qt.MouseButton.NoButton,
+                QtCore.Qt.KeyboardModifier.NoModifier,
+                QtCore.Qt.ScrollPhase.NoScrollPhase,
+                False,
+            )
+            self.assertTrue(ssf.eventFilter(scroll_area.viewport(), w_ev))
+            self.assertTrue(ssf._timer.isActive())
+            ssf.set_enabled(False)
 
             # 9. Smooth QPainter chart streams continuously to the left on new timestamped samples
             chart = win.page_logs.rtt_chart

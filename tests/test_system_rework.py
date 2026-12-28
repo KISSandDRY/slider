@@ -337,7 +337,7 @@ class SystemReworkQtCockpitTests(unittest.TestCase):
             )
             self.assertFalse(win.nav_rail._buttons["dev"].isVisible())
             self.assertEqual(win.page_dev.tabs.count(), 4)
-            self.assertGreaterEqual(win.page_reports.tabs.count(), 5)
+            self.assertEqual(win.page_reports.tabs.count(), 4)
 
             # Home has animated segmented controls for Mode & Room Access and larger vertical-rail QR
             self.assertEqual(win.page_home.room_mode_seg.current_key(), "single")
@@ -413,7 +413,8 @@ class SystemReworkQtCockpitTests(unittest.TestCase):
             self.assertIsInstance(win.page_home.quick_mdns_chk, TogglePillButton)
             self.assertFalse(hasattr(win.page_room, "slide_spin"))
             self.assertFalse(hasattr(win.page_room, "jump_btn"))
-            self.assertEqual(win.page_room.rehearsal_toggle_btn.text(), "Start")
+            self.assertFalse(hasattr(win.page_room, "rehearsal_toggle_btn"))
+            self.assertEqual(win.page_room.play_btn.text(), "Play")
             self.assertEqual(win.page_clients.mute_all_btn.text(), "Mute All")
             self.assertIsInstance(win.page_config.join_policy_combo, StyledComboBox)
             self.assertIsInstance(win.page_config.log_level_combo, StyledComboBox)

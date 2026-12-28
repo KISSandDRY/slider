@@ -10,7 +10,6 @@ from PySide6 import QtCore, QtWidgets
 
 from .animations import AnimatedStackedWidget, MotionConfig
 from .bridge import CockpitBackend
-from .charts import RehearsalPacingChart
 from .icons import get_icon, qt_text
 from .theme import ThemeTokens
 from .widgets import (
@@ -56,10 +55,9 @@ class ReportsQaPage(QtWidgets.QWidget):
         title.setObjectName("PageTitle")
         root.addWidget(title)
 
-        self._tab_keys: list[str] = ["qa", "rehearsal", "moderation", "reports"]
+        self._tab_keys: list[str] = ["qa", "moderation", "reports"]
         self._tab_labels: list[str] = [
             qt_text("Live Q&A"),
-            "Analytics",
             "Moderation",
             "Reports",
         ]
@@ -69,7 +67,6 @@ class ReportsQaPage(QtWidgets.QWidget):
 
         self._pages_stack = AnimatedStackedWidget(self._motion, self)
         self._pages_stack.addWidget(self._build_qa_tab())
-        self._pages_stack.addWidget(self._build_rehearsal_tab())
         self._pages_stack.addWidget(self._build_moderation_tab())
         self._pages_stack.addWidget(self._build_exporter_tab())
         root.addWidget(self._pages_stack, 1)
@@ -156,38 +153,6 @@ class ReportsQaPage(QtWidgets.QWidget):
         self.qa_stack.addWidget(self.qa_empty)
         self.qa_stack.addWidget(self.qa_table)
         lay.addWidget(self.qa_stack, 1)
-        return w
-
-    def _build_rehearsal_tab(self) -> QtWidgets.QWidget:
-        w = QtWidgets.QWidget()
-        lay = QtWidgets.QVBoxLayout(w)
-        lay.setSpacing(10)
-
-        self.reh_chart = RehearsalPacingChart(self._tokens, w)
-        lay.addWidget(self.reh_chart)
-
-        self.reh_stack = QtWidgets.QStackedWidget(w)
-        self.reh_empty = EmptyStateWidget(
-            "play",
-            "No Rehearsal Timing Recorded",
-            "Start a rehearsal session to record time spent per slide and spot pacing bottlenecks.",
-            self._tokens,
-            action_label="Start Rehearsal",
-            on_action=self._start_rehearsal_quick,
-            parent=self.reh_stack,
-        )
-        self.reh_table = QtWidgets.QTableWidget(0, 4, self.reh_stack)
-        self.reh_table.setHorizontalHeaderLabels(["Slide", "Visits", "Total (s)", "Status"])
-        configure_table_headers(
-            self.reh_table.horizontalHeader(),
-            stretch_col=3,
-            initial_widths={0: 110, 1: 80, 2: 105},
-        )
-        self.reh_table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.reh_table.verticalHeader().setVisible(False)
-        self.reh_stack.addWidget(self.reh_empty)
-        self.reh_stack.addWidget(self.reh_table)
-        lay.addWidget(self.reh_stack, 1)
         return w
 
     def _build_moderation_tab(self) -> QtWidgets.QWidget:
@@ -284,9 +249,7 @@ class ReportsQaPage(QtWidgets.QWidget):
             self.stage_seg.set_theme(tokens)
         if hasattr(self, "_copy_report_btn"):
             self._copy_report_btn.setIcon(get_icon("copy", color=tokens.text))
-        self.reh_chart.set_theme(tokens)
         self.qa_empty.set_theme(tokens)
-        self.reh_empty.set_theme(tokens)
         self.mod_empty.set_theme(tokens)
 
     def _enable_qa_quick(self) -> None:
@@ -296,17 +259,6 @@ class ReportsQaPage(QtWidgets.QWidget):
 
         self._runner.submit(
             lambda: self._get_backend().set_qa_enabled(True),
-            on_done=_done,
-            on_error=lambda e: self._notify(e, "err"),
-        )
-
-    def _start_rehearsal_quick(self) -> None:
-        def _done(_r: Any) -> None:
-            self._on_mutated()
-            self._notify("Rehearsal timer started.", "ok")
-
-        self._runner.submit(
-            lambda: self._get_backend().control_rehearsal("start"),
             on_done=_done,
             on_error=lambda e: self._notify(e, "err"),
         )
@@ -347,21 +299,6 @@ class ReportsQaPage(QtWidgets.QWidget):
                 if col == 0:
                     item.setData(QtCore.Qt.ItemDataRole.UserRole, qid)
                 self.qa_table.setItem(r, col, item)
-
-        reh = snapshot.get("rehearsal") or {}
-        slides = [s for s in (reh.get("slides") or []) if isinstance(s, dict)]
-        self.reh_chart.update_slides(slides)
-        self.reh_stack.setCurrentWidget(self.reh_table if slides else self.reh_empty)
-        self.reh_table.setRowCount(len(slides))
-        for r, s in enumerate(slides):
-            vals = [
-                f"Slide {s.get('slide', r + 1)}",
-                str(s.get("visits", 1)),
-                f"{float(s.get('seconds') or s.get('total_seconds') or 0.0):.1f}s",
-                "Overtime" if s.get("overtime") else "On pace",
-            ]
-            for col, text in enumerate(vals):
-                self.reh_table.setItem(r, col, QtWidgets.QTableWidgetItem(text))
 
         events = [e for e in (snapshot.get("moderation_events") or []) if isinstance(e, dict)]
         self.mod_stack.setCurrentWidget(self.mod_table if events else self.mod_empty)

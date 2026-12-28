@@ -106,9 +106,9 @@ class _SmoothSplineCanvas(QtWidgets.QWidget):
         self._raw_last: list[list[float]] = [[] for _ in series]
         self._last_ts: int | None = None
         self._last_shift_mono: float = 0.0
+        self._last_tick_mono: float = 0.0
         self._scroll_offset: float = 0.0
-        self._scroll_start: float = 0.0
-        self._start_max_y: float = min_max_y
+        self._scroll_rate: float = 1.0
         self._target_max_y: float = min_max_y
         self._display_max_y: float = min_max_y
         self._reveal_t = 0.0
@@ -121,8 +121,9 @@ class _SmoothSplineCanvas(QtWidgets.QWidget):
         self._reveal_anim = QtCore.QPropertyAnimation(self, b"revealProgress", self)
         self._reveal_anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
 
-        self._scroll_anim = QtCore.QPropertyAnimation(self, b"scrollOffset", self)
-        self._scroll_anim.setEasingCurve(QtCore.QEasingCurve.Type.Linear)
+        self._scroll_timer = QtCore.QTimer(self)
+        self._scroll_timer.setInterval(16)
+        self._scroll_timer.timeout.connect(self._on_scroll_tick)
 
     def _get_reveal(self) -> float:
         return self._reveal_t
@@ -133,19 +134,38 @@ class _SmoothSplineCanvas(QtWidgets.QWidget):
 
     revealProgress = QtCore.Property(float, _get_reveal, _set_reveal)
 
-    def _get_scroll_offset(self) -> float:
-        return self._scroll_offset
+    def refresh_motion(self) -> None:
+        """Immediately halt continuous stream animation when Reduce UI animations is enabled."""
+        if self._motion.is_reduced:
+            self._scroll_timer.stop()
+            self._reveal_anim.stop()
+            self._scroll_offset = 0.0
+            self._reveal_t = 1.0 if self._has_revealed else self._reveal_t
+            self._display_max_y = self._target_max_y
+            self.update()
 
-    def _set_scroll_offset(self, val: float) -> None:
-        self._scroll_offset = max(0.0, float(val))
-        if self._scroll_start > 1e-4:
-            u = 1.0 - min(1.0, self._scroll_offset / self._scroll_start)
-            self._display_max_y = self._start_max_y + (self._target_max_y - self._start_max_y) * u
+    def _on_scroll_tick(self) -> None:
+        if self._motion.is_reduced or not self.isVisible():
+            self._scroll_timer.stop()
+            self._scroll_offset = 0.0
+            self._display_max_y = self._target_max_y
+            self.update()
+            return
+        now = time.monotonic()
+        dt = max(0.004, min(0.05, now - self._last_tick_mono)) if self._last_tick_mono > 0.0 else 0.016
+        self._last_tick_mono = now
+        catchup = 1.0 + max(0.0, self._scroll_offset - 1.15) * 0.55
+        step = self._scroll_rate * catchup * dt
+        self._scroll_offset = max(0.0, self._scroll_offset - step)
+        if abs(self._target_max_y - self._display_max_y) > 0.05:
+            self._display_max_y += (self._target_max_y - self._display_max_y) * min(1.0, dt * 6.5)
         else:
             self._display_max_y = self._target_max_y
+        if self._scroll_offset <= 0.001 and abs(self._target_max_y - self._display_max_y) <= 0.05:
+            self._scroll_offset = 0.0
+            self._display_max_y = self._target_max_y
+            self._scroll_timer.stop()
         self.update()
-
-    scrollOffset = QtCore.Property(float, _get_scroll_offset, _set_scroll_offset)
 
     def set_theme(self, tokens: ThemeTokens) -> None:
         self._tokens = tokens
@@ -233,7 +253,6 @@ class _SmoothSplineCanvas(QtWidgets.QWidget):
 
         all_vals = [v for seq in next_visible for v in seq]
         next_max_y = _nice_ceiling(max(all_vals) if all_vals else 0.0, self._min_max_y)
-        self._start_max_y = self._display_max_y if self._has_revealed else next_max_y
         self._target_max_y = next_max_y
 
         has_data = any(len(seq) > 0 for seq in next_render)
@@ -242,33 +261,31 @@ class _SmoothSplineCanvas(QtWidgets.QWidget):
             self._has_revealed = True
             self._last_shift_mono = now_mono
             self._scroll_offset = 0.0
-            self._scroll_start = 0.0
             self._display_max_y = next_max_y
             self.trigger_entrance()
             return
 
-        if shift > 0 and has_data and not self._motion.reduce_motion:
-            elapsed_ms = (
-                int((now_mono - self._last_shift_mono) * 1000.0) if self._last_shift_mono > 0.0 else 980
-            )
+        if shift > 0 and has_data and not self._motion.is_reduced:
+            if self._last_shift_mono > 0.0:
+                dt_s = max(0.45, min(3.0, now_mono - self._last_shift_mono))
+                inst_rate = max(0.4, min(2.5, float(shift) / dt_s))
+                self._scroll_rate = (self._scroll_rate * 0.55) + (inst_rate * 0.94 * 0.45)
             self._last_shift_mono = now_mono
-            dur = self._motion.duration(max(420, min(2100, elapsed_ms)))
-            self._scroll_anim.stop()
-            if dur > 0:
-                start_off = min(6.0, float(shift) + self._scroll_offset)
-                self._scroll_start = start_off
-                self._scroll_offset = start_off
-                self._scroll_anim.setDuration(dur)
-                self._scroll_anim.setStartValue(start_off)
-                self._scroll_anim.setEndValue(0.0)
-                self._scroll_anim.start()
-                return
+            self._scroll_offset = min(6.0, self._scroll_offset + float(shift))
+            self._last_tick_mono = now_mono
+            if not self._scroll_timer.isActive():
+                self._scroll_timer.start()
+            self.update()
+            return
 
-        self._scroll_anim.stop()
+        self._scroll_timer.stop()
         self._scroll_offset = 0.0
-        self._scroll_start = 0.0
         self._display_max_y = next_max_y
         self.update()
+
+    def hideEvent(self, event: QtGui.QHideEvent) -> None:
+        self._scroll_timer.stop()
+        super().hideEvent(event)
 
     def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
         self._hover_x = float(event.position().x())

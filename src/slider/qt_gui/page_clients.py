@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import contextlib
 from typing import Any
 
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -14,7 +15,6 @@ from .icons import get_icon
 from .models import ClientsFilterProxyModel, ClientsTableModel
 from .theme import ThemeTokens, parse_qcolor
 from .widgets import (
-    AnimatedMenu,
     CardFrame,
     EmptyStateWidget,
     FlowContainer,
@@ -192,7 +192,6 @@ class ClientCardWidget(QtWidgets.QFrame):
         self._hover_progress = 0.0
         self.setObjectName("ClientCard")
         self.setProperty("selected", self._expanded)
-        self.setMaximumWidth(580)
         self.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Expanding,
             QtWidgets.QSizePolicy.Policy.Maximum,
@@ -202,15 +201,15 @@ class ClientCardWidget(QtWidgets.QFrame):
         self._hover_anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
 
         root = QtWidgets.QVBoxLayout(self)
-        root.setContentsMargins(14, 11, 14, 11)
-        root.setSpacing(7)
+        root.setContentsMargins(14, 10, 14, 10)
+        root.setSpacing(6)
 
-        # Header row (clickable to expand/collapse inline details)
+        # Compact full-width list row header (clickable to expand/collapse inline actions)
         self._header_wrap = QtWidgets.QWidget(self)
         self._header_wrap.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         hdr = QtWidgets.QHBoxLayout(self._header_wrap)
         hdr.setContentsMargins(0, 0, 0, 0)
-        hdr.setSpacing(7)
+        hdr.setSpacing(8)
 
         self._dot = _StatusDot(tokens.ok, self._header_wrap)
         self._dev_icon = QtWidgets.QLabel(self._header_wrap)
@@ -219,6 +218,23 @@ class ClientCardWidget(QtWidgets.QFrame):
         self._name_lbl.setObjectName("CardTitle")
         self._ip_lbl = QtWidgets.QLabel("", self._header_wrap)
         self._ip_lbl.setObjectName("MonoLabel")
+
+        self._role_badge = PillBadge("Presenter", tokens, tone="ok", parent=self._header_wrap)
+        self._os_badge = PillBadge("Browser", tokens, tone="neutral", parent=self._header_wrap)
+        self._transport_badge = PillBadge("WS", tokens, tone="ok", parent=self._header_wrap)
+        self._trusted_badge = PillBadge("Trusted", tokens, tone="info", parent=self._header_wrap)
+        self._muted_badge = PillBadge("Muted", tokens, tone="warn", parent=self._header_wrap)
+        self._banned_badge = PillBadge("Banned", tokens, tone="err", parent=self._header_wrap)
+        self._paint_blk_badge = PillBadge("No Draw", tokens, tone="warn", parent=self._header_wrap)
+
+        self._meta_lbl = QtWidgets.QLabel("", self._header_wrap)
+        self._meta_lbl.setObjectName("MutedLabel")
+        self._mac_help_btn = QtWidgets.QPushButton("?", self._header_wrap)
+        self._mac_help_btn.setObjectName("GhostBtn")
+        self._mac_help_btn.setFixedSize(22, 22)
+        self._mac_help_btn.setToolTip(
+            "MAC addresses are only visible on the same Layer-2 LAN subnet; routers, VPNs, or OS privacy settings hide remote MACs."
+        )
 
         self._expand_btn = QtWidgets.QPushButton("Details", self._header_wrap)
         self._expand_btn.setObjectName("GhostBtn")
@@ -232,19 +248,6 @@ class ClientCardWidget(QtWidgets.QFrame):
         hdr.addWidget(self._dev_icon)
         hdr.addWidget(self._name_lbl)
         hdr.addWidget(self._ip_lbl)
-        hdr.addStretch(1)
-        hdr.addWidget(self._expand_btn)
-        root.addWidget(self._header_wrap)
-
-        # Badges strip shown directly on collapsed card (Role, OS/Browser, Transport, Flags)
-        badges_flow = FlowContainer(h_spacing=5, v_spacing=4, parent=self)
-        self._role_badge = PillBadge("Presenter", tokens, tone="ok", parent=badges_flow)
-        self._os_badge = PillBadge("Browser", tokens, tone="neutral", parent=badges_flow)
-        self._transport_badge = PillBadge("WS", tokens, tone="ok", parent=badges_flow)
-        self._trusted_badge = PillBadge("Trusted", tokens, tone="info", parent=badges_flow)
-        self._muted_badge = PillBadge("Muted", tokens, tone="warn", parent=badges_flow)
-        self._banned_badge = PillBadge("Banned", tokens, tone="err", parent=badges_flow)
-        self._paint_blk_badge = PillBadge("No Draw", tokens, tone="warn", parent=badges_flow)
         for badge in (
             self._role_badge,
             self._os_badge,
@@ -254,25 +257,12 @@ class ClientCardWidget(QtWidgets.QFrame):
             self._banned_badge,
             self._paint_blk_badge,
         ):
-            badges_flow.add_widget(badge)
-        root.addWidget(badges_flow)
-
-        # Compact metadata summary row + MAC ? tooltip
-        meta_row = QtWidgets.QHBoxLayout()
-        meta_row.setContentsMargins(0, 0, 0, 0)
-        meta_row.setSpacing(6)
-        self._meta_lbl = QtWidgets.QLabel("", self)
-        self._meta_lbl.setObjectName("MutedLabel")
-        self._meta_lbl.setWordWrap(True)
-        self._mac_help_btn = QtWidgets.QPushButton("?", self)
-        self._mac_help_btn.setObjectName("GhostBtn")
-        self._mac_help_btn.setFixedSize(22, 22)
-        self._mac_help_btn.setToolTip(
-            "MAC addresses are only visible on the same Layer-2 LAN subnet; routers, VPNs, or OS privacy settings hide remote MACs."
-        )
-        meta_row.addWidget(self._meta_lbl, 1)
-        meta_row.addWidget(self._mac_help_btn)
-        root.addLayout(meta_row)
+            hdr.addWidget(badge)
+        hdr.addStretch(1)
+        hdr.addWidget(self._meta_lbl)
+        hdr.addWidget(self._mac_help_btn)
+        hdr.addWidget(self._expand_btn)
+        root.addWidget(self._header_wrap)
 
         # Animated inline expandable details & Host action tray
         self._details_wrap = QtWidgets.QWidget(self)
@@ -298,29 +288,18 @@ class ClientCardWidget(QtWidgets.QFrame):
         self._actions_wrap = QtWidgets.QWidget(self._details_wrap)
         act_flow = FlowContainer(h_spacing=6, v_spacing=6, parent=self._actions_wrap)
 
-        self._role_combo = StyledComboBox(self._actions_wrap, min_width=116, max_width=142)
+        self._role_combo = StyledComboBox(self._actions_wrap, min_width=118, max_width=146)
         self._role_combo.addItem("Presenter", "presenter")
         self._role_combo.addItem("Moderator", "moderator")
         self._role_combo.addItem("Viewer", "viewer")
         self._role_combo.setToolTip("Select a role to apply immediately")
         self._role_combo.currentIndexChanged.connect(self._on_role_selected)
 
-        # Unified Mute dropdown menu (Web Admin parity: Unmute or Mute indefinitely / 2m / 5m)
-        self._mute_btn = QtWidgets.QPushButton("Mute ▾", self._actions_wrap)
-        self._mute_btn.setObjectName("WarnBtn")
-        self._mute_btn.setFixedHeight(30)
-        self._mute_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        self._mute_btn.clicked.connect(self._on_mute_button_clicked)
-        self._mute_menu = AnimatedMenu("", self._mute_btn)
-        self._mute_menu.addAction(
-            "Mute indefinitely", lambda: self.muteRequested.emit(self.client_ip, None)
-        )
-        self._mute_menu.addAction(
-            "Mute for 2 minutes", lambda: self.muteRequested.emit(self.client_ip, 120.0)
-        )
-        self._mute_menu.addAction(
-            "Mute for 5 minutes", lambda: self.muteRequested.emit(self.client_ip, 300.0)
-        )
+        # Animated StyledComboBox Mute dropdown (same smooth floating popup as Role selector)
+        self._mute_combo = StyledComboBox(self._actions_wrap, min_width=136, max_width=176)
+        self._mute_combo.setToolTip("Mute or unmute this client")
+        self._mute_combo.currentIndexChanged.connect(self._on_mute_selected)
+        self._populate_mute_combo(muted=False, mute_rem=0)
 
         self._kick_btn = QtWidgets.QPushButton("Kick", self._actions_wrap)
         self._kick_btn.setObjectName("WarnBtn")
@@ -362,7 +341,7 @@ class ClientCardWidget(QtWidgets.QFrame):
 
         for w in (
             self._role_combo,
-            self._mute_btn,
+            self._mute_combo,
             self._kick_btn,
             self._ban_btn,
             self._clear_paints_btn,
@@ -436,12 +415,46 @@ class ClientCardWidget(QtWidgets.QFrame):
         if role_val != cur_role:
             self.roleChanged.emit(self.client_ip, role_val)
 
-    def _on_mute_button_clicked(self) -> None:
-        if bool(self._client.get("muted")):
-            self.muteRequested.emit(self.client_ip, None)
+    def _populate_mute_combo(self, *, muted: bool, mute_rem: int) -> None:
+        self._mute_combo.blockSignals(True)
+        self._mute_combo.clear()
+        if muted:
+            if mute_rem > 0:
+                mins, secs = divmod(mute_rem, 60)
+                rem = f"{mins}m {secs:02d}s" if mins > 0 else f"{secs}s"
+                self._mute_combo.addItem(f"Muted · {rem}", "__noop__")
+            else:
+                self._mute_combo.addItem("Muted", "__noop__")
+            self._mute_combo.addItem("Unmute", "unmute")
+            self._mute_combo.addItem("Mute 2 min", "120")
+            self._mute_combo.addItem("Mute 5 min", "300")
+            self._mute_combo.addItem("Mute 15 min", "900")
+        else:
+            self._mute_combo.addItem("Mute", "__noop__")
+            self._mute_combo.addItem("Mute indefinitely", "indef")
+            self._mute_combo.addItem("Mute 2 min", "120")
+            self._mute_combo.addItem("Mute 5 min", "300")
+            self._mute_combo.addItem("Mute 15 min", "900")
+        self._mute_combo.setCurrentIndex(0)
+        self._mute_combo.blockSignals(False)
+
+    def _on_mute_selected(self, index: int) -> None:
+        action = str(self._mute_combo.itemData(index) or "__noop__")
+        if action == "__noop__":
             return
-        pos = self._mute_btn.mapToGlobal(QtCore.QPoint(0, self._mute_btn.height() + 4))
-        self._mute_menu.popup(pos)
+        self._mute_combo.blockSignals(True)
+        self._mute_combo.setCurrentIndex(0)
+        self._mute_combo.blockSignals(False)
+        if action == "unmute":
+            if bool(self._client.get("muted")):
+                self.muteRequested.emit(self.client_ip, None)
+            return
+        if action == "indef":
+            if not bool(self._client.get("muted")):
+                self.muteRequested.emit(self.client_ip, None)
+            return
+        with contextlib.suppress(ValueError):
+            self.muteRequested.emit(self.client_ip, float(action))
 
     def _on_expand_anim_finished(self) -> None:
         if self._expanded:
@@ -613,7 +626,7 @@ class ClientCardWidget(QtWidgets.QFrame):
             if role_idx >= 0:
                 self._role_combo.setCurrentIndex(role_idx)
             self._role_combo.blockSignals(False)
-            self._mute_btn.setText("Unmute" if is_muted else "Mute ▾")
+            self._populate_mute_combo(muted=is_muted, mute_rem=mute_rem)
             self._ban_btn.setText("Unban" if is_banned else "Ban")
             self._clear_paints_btn.setVisible(strokes > 0)
             self._clear_paints_btn.setText(f"Clear Paints ({strokes})")
@@ -767,10 +780,9 @@ class ClientsTrustPage(QtWidgets.QWidget):
         self._cards_outer_lay = QtWidgets.QVBoxLayout(self._cards_body)
         self._cards_outer_lay.setContentsMargins(0, 2, 4, 4)
         self._cards_outer_lay.setSpacing(8)
-        self._cards_lay = QtWidgets.QGridLayout()
+        self._cards_lay = QtWidgets.QVBoxLayout()
         self._cards_lay.setContentsMargins(0, 0, 0, 0)
-        self._cards_lay.setHorizontalSpacing(10)
-        self._cards_lay.setVerticalSpacing(10)
+        self._cards_lay.setSpacing(8)
         self._no_match_lbl = QtWidgets.QLabel(
             "No clients match the current search query or filter tags.", self._cards_body
         )
@@ -877,10 +889,8 @@ class ClientsTrustPage(QtWidgets.QWidget):
         self._sync_client_cards()
 
     def set_layout_mode(self, mode: str) -> None:
-        want_cols = 2 if mode == "wide" else 1
-        if want_cols != self._grid_cols:
-            self._grid_cols = want_cols
-            self._sync_client_cards()
+        self._grid_cols = 1
+        _ = mode
 
     def set_theme(self, tokens: ThemeTokens) -> None:
         self._tokens = tokens
@@ -1020,9 +1030,6 @@ class ClientsTrustPage(QtWidgets.QWidget):
 
         self._no_match_lbl.setVisible(len(ordered) == 0)
         new_cards_list: list[ClientCardWidget] = []
-        cols = max(1, self._grid_cols)
-        for c_idx in range(2):
-            self._cards_lay.setColumnStretch(c_idx, 1 if c_idx < cols else 0)
         for pos, client in enumerate(ordered):
             ip = str(client.get("ip") or "")
             existing = self._cards_by_ip.get(ip)
@@ -1047,8 +1054,7 @@ class ClientsTrustPage(QtWidgets.QWidget):
             else:
                 card = existing
                 card.update_client(client, self._tokens)
-            row_i, col_i = divmod(pos, cols)
-            self._cards_lay.addWidget(card, row_i, col_i, QtCore.Qt.AlignmentFlag.AlignTop)
+            self._cards_lay.insertWidget(pos, card)
             card.setVisible(True)
             new_cards_list.append(card)
 

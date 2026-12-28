@@ -126,6 +126,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             app, self._prefs.theme, QtGui, font_size=self._prefs.ui_font_size
         )
         self._motion = MotionConfig(reduce_motion=self._prefs.reduce_motion)
+        app.setProperty("slider_reduce_motion", bool(self._prefs.reduce_motion))
         self._runner = create_task_runner()
         self._force_quit = False
         self._palette_dlg: CommandPaletteDialog | None = None
@@ -1221,10 +1222,18 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         save_gui_preferences(prefs, ephemeral=self._backend.is_ephemeral)
         self._motion.reduce_motion = prefs.reduce_motion
         self._scroll_filter.set_enabled(prefs.smooth_scrolling)
+        self._scroll_filter.refresh_motion()
         app = QtWidgets.QApplication.instance()
         if app is not None:
             app.setProperty("slider_reduce_motion", bool(prefs.reduce_motion))
+        if prefs.reduce_motion:
+            self._hover_filter.cancel_all()
         self.status_dot.refresh_motion()
+        if hasattr(self.page_logs, "rtt_chart"):
+            self.page_logs.rtt_chart.canvas.refresh_motion()
+            self.page_logs.fps_chart.canvas.refresh_motion()
+        if hasattr(self.page_room, "refresh_motion"):
+            self.page_room.refresh_motion()
         self._poll_timer.setInterval(prefs.telemetry_interval_ms)
         self._sync_dev_mode_visibility(prefs.dev_mode)
         if not prefs.dev_mode and self.stack.currentIndex() == self._page_indices["dev"]:
