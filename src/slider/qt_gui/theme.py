@@ -533,6 +533,22 @@ QPushButton#GhostBtn {{
     border: {bw}px solid transparent;
     padding: 6px 10px;
 }}
+QPushButton#HelpHintBtn {{
+    background: {tokens.surface_2};
+    color: {tokens.muted};
+    border: {bw}px solid {tokens.border_strong};
+    border-radius: 12px;
+    padding: 0px;
+    min-height: 0px;
+    min-width: 0px;
+    font-size: 12px;
+    font-weight: 700;
+}}
+QPushButton#HelpHintBtn:hover {{
+    background: {tokens.accent_soft};
+    color: {tokens.accent_text};
+    border-color: {tokens.accent_border};
+}}
 QPushButton#NavItemBtn {{
     background: transparent;
     border: none;

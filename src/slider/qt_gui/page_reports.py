@@ -1,30 +1,521 @@
-"""Q&A Moderation, Rehearsal Analytics, Moderation Audit & Scoped Report Exporter page."""
+"""Q&A Moderation Cards, User-Friendly Moderation Activity Feed & Scoped Report Exporter page."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 
+from .._search import matches_query, normalize_search_mode
 from .animations import AnimatedStackedWidget, MotionConfig
 from .bridge import CockpitBackend
 from .icons import get_icon, qt_text
-from .theme import ThemeTokens
+from .theme import ThemeTokens, parse_qcolor
 from .widgets import (
     CardFrame,
     EmptyStateWidget,
+    FlowContainer,
+    PillBadge,
     SegmentedControl,
     SegmentedTabsAdapter,
     StyledComboBox,
     ToggleSwitch,
-    configure_table_headers,
 )
+
+_QA_SEARCH_MODES: tuple[tuple[str, str], ...] = (
+    ("regular", "Regular"),
+    ("fuzzy", "Fuzzy"),
+)
+
+_QA_FILTER_CHIPS: tuple[tuple[str, str], ...] = (
+    ("all", "All"),
+    ("pending", "Pending"),
+    ("approved", "Approved"),
+    ("pinned", "Pinned"),
+    ("answered", "Answered"),
+    ("declined", "Declined"),
+)
+
+_MOD_CATEGORIES: tuple[tuple[str, str], ...] = (
+    ("all", "All"),
+    ("clients", "Clients"),
+    ("paint", "Paint"),
+    ("qa", "Q&A"),
+    ("security", "Security"),
+)
+
+# (friendly_label, tone, icon_name, category)
+_MOD_ACTION_META: dict[str, tuple[str, str, str, str]] = {
+    "mute": ("Muted", "warn", "mute", "clients"),
+    "unmute": ("Unmuted", "ok", "audio", "clients"),
+    "mute_all": ("Muted All", "warn", "mute", "clients"),
+    "unmute_all": ("Unmuted All", "ok", "audio", "clients"),
+    "ban": ("Banned", "err", "ban", "clients"),
+    "unban": ("Unbanned", "ok", "check", "clients"),
+    "kick": ("Kicked", "warn", "close", "clients"),
+    "role_change": ("Role Changed", "accent", "clients", "clients"),
+    "clear_paints": ("Paints Cleared", "purple", "eraser", "paint"),
+    "delete_stroke": ("Stroke Removed", "purple", "eraser", "paint"),
+    "paint_block": ("Drawing Blocked", "warn", "paint", "paint"),
+    "paint_unblock": ("Drawing Allowed", "ok", "paint", "paint"),
+    "panic_clear_overlay": ("Overlay Cleared", "err", "eraser", "paint"),
+    "qa_approve": ("Q&A Approved", "ok", "check", "qa"),
+    "qa_decline": ("Q&A Declined", "err", "close", "qa"),
+    "qa_pin": ("Q&A Pinned", "accent", "pin", "qa"),
+    "qa_unpin": ("Q&A Unpinned", "neutral", "pin", "qa"),
+    "qa_answer": ("Q&A Answered", "info", "ok", "qa"),
+    "qa_dismiss": ("Q&A Dismissed", "neutral", "trash", "qa"),
+    "qa_merge": ("Q&A Merged", "info", "info", "qa"),
+    "pin_enabled": ("Join PIN On", "accent", "lock", "security"),
+    "pin_disabled": ("Join PIN Off", "neutral", "lock", "security"),
+    "token_rotated": ("Link Rotated", "accent", "key", "security"),
+}
+
+
+def _format_mod_time(raw_ts: Any) -> str:
+    txt = str(raw_ts or "").strip()
+    if not txt:
+        return "—"
+    try:
+        dt = datetime.fromisoformat(txt.replace("Z", "+00:00"))
+        local_dt = dt.astimezone()
+        return local_dt.strftime("%H:%M:%S")
+    except ValueError:
+        return txt[-8:] if len(txt) >= 8 else txt
+
+
+def _describe_mod_action(action: str) -> tuple[str, str, str, str]:
+    key = (action or "").strip().lower()
+    if key in _MOD_ACTION_META:
+        return _MOD_ACTION_META[key]
+    if key.startswith("qa_"):
+        return (key.replace("_", " ").title(), "info", "help", "qa")
+    if "paint" in key or "stroke" in key or "overlay" in key:
+        return (key.replace("_", " ").title(), "purple", "paint", "paint")
+    if "pin" in key or "token" in key:
+        return (key.replace("_", " ").title(), "accent", "shield", "security")
+    return (key.replace("_", " ").title() or "Event", "neutral", "shield", "clients")
+
+
+def _format_mod_detail(detail: str) -> str:
+    txt = (detail or "").strip()
+    if not txt:
+        return ""
+    if txt.startswith("removed="):
+        n = txt.split("=", 1)[1].strip()
+        return f"Removed {n} stroke{'s' if n != '1' else ''}"
+    if txt.startswith("duration="):
+        raw = txt.split("=", 1)[1].rstrip("s").strip()
+        try:
+            sec = int(raw)
+            if sec >= 60 and sec % 60 == 0:
+                return f"For {sec // 60} min"
+            return f"For {sec}s"
+        except ValueError:
+            return txt
+    return txt
+
+
+def _qa_status_spec(status: str, pinned: bool, tokens: ThemeTokens) -> tuple[str, str, str]:
+    """Return ``(label, tone, border_hex)`` for a Q&A question card."""
+    st = (status or "approved").strip().lower()
+    if pinned and st not in ("answered", "declined"):
+        return ("Pinned", "accent", tokens.accent_hover if tokens.is_dark else tokens.accent)
+    if st == "pending":
+        return ("Pending", "warn", tokens.warn)
+    if st == "approved":
+        return ("Approved", "ok", tokens.ok)
+    if st == "answered":
+        return ("Answered", "info", tokens.info)
+    if st == "declined":
+        return ("Declined", "err", tokens.err)
+    return (st.capitalize(), "neutral", tokens.border_strong)
+
+
+class QaQuestionCard(QtWidgets.QFrame):
+    """Animated, in-place updatable Q&A moderation card with contextual inline actions."""
+
+    actionRequested = QtCore.Signal(str, str)  # (question_id, action)
+
+    def __init__(
+        self,
+        question: dict[str, Any],
+        tokens: ThemeTokens,
+        motion: MotionConfig,
+        parent: QtWidgets.QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._q = dict(question)
+        self._tokens = tokens
+        self._motion = motion
+        self._hover_t = 0.0
+        self._last_sig: tuple[Any, ...] = ()
+        self._border_hex = tokens.border
+        self.setObjectName("Card")
+        self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Maximum)
+
+        self._hover_anim = QtCore.QPropertyAnimation(self, b"hoverProgress", self)
+        self._hover_anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+
+        outer = QtWidgets.QHBoxLayout(self)
+        outer.setContentsMargins(12, 10, 12, 10)
+        outer.setSpacing(12)
+
+        # Left upvote counter badge column
+        self._vote_box = QtWidgets.QFrame(self)
+        self._vote_box.setFixedWidth(52)
+        self._vote_box.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Fixed, QtWidgets.QSizePolicy.Policy.Maximum
+        )
+        v_lay = QtWidgets.QVBoxLayout(self._vote_box)
+        v_lay.setContentsMargins(4, 6, 4, 6)
+        v_lay.setSpacing(1)
+        self._vote_icon = QtWidgets.QLabel(self._vote_box)
+        self._vote_icon.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self._vote_lbl = QtWidgets.QLabel("0", self._vote_box)
+        self._vote_lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self._vote_lbl.setObjectName("CardTitle")
+        v_lay.addWidget(self._vote_icon)
+        v_lay.addWidget(self._vote_lbl)
+        outer.addWidget(self._vote_box, 0, QtCore.Qt.AlignmentFlag.AlignTop)
+
+        # Center question text + metadata chips + contextual inline action row
+        center = QtWidgets.QVBoxLayout()
+        center.setContentsMargins(0, 0, 0, 0)
+        center.setSpacing(6)
+
+        self._text_lbl = QtWidgets.QLabel("", self)
+        self._text_lbl.setWordWrap(True)
+        self._text_lbl.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
+        center.addWidget(self._text_lbl)
+
+        meta_row = QtWidgets.QHBoxLayout()
+        meta_row.setContentsMargins(0, 0, 0, 0)
+        meta_row.setSpacing(6)
+        self._status_badge = PillBadge("Pending", tokens, tone="warn", parent=self)
+        self._author_badge = PillBadge("Guest", tokens, tone="neutral", parent=self)
+        self._slide_badge = PillBadge("Slide 1", tokens, tone="info", parent=self)
+        self._tag_badge = PillBadge("", tokens, tone="purple", parent=self)
+        meta_row.addWidget(self._status_badge)
+        meta_row.addWidget(self._author_badge)
+        meta_row.addWidget(self._slide_badge)
+        meta_row.addWidget(self._tag_badge)
+        meta_row.addStretch(1)
+        center.addLayout(meta_row)
+
+        act_row = QtWidgets.QHBoxLayout()
+        act_row.setContentsMargins(0, 2, 0, 0)
+        act_row.setSpacing(6)
+        self._btn_approve = QtWidgets.QPushButton("Approve", self)
+        self._btn_approve.setObjectName("PrimaryBtn")
+        self._btn_approve.setFixedHeight(28)
+        self._btn_approve.clicked.connect(lambda _c=False: self._emit("approve"))
+
+        self._btn_decline = QtWidgets.QPushButton("Decline", self)
+        self._btn_decline.setObjectName("DangerBtn")
+        self._btn_decline.setFixedHeight(28)
+        self._btn_decline.clicked.connect(lambda _c=False: self._emit("decline"))
+
+        self._btn_pin = QtWidgets.QPushButton("Pin", self)
+        self._btn_pin.setObjectName("ChipBtn")
+        self._btn_pin.setFixedHeight(28)
+        self._btn_pin.clicked.connect(lambda _c=False: self._emit("pin"))
+
+        self._btn_answer = QtWidgets.QPushButton("Mark Answered", self)
+        self._btn_answer.setObjectName("PrimaryBtn")
+        self._btn_answer.setFixedHeight(28)
+        self._btn_answer.clicked.connect(lambda _c=False: self._emit("answer"))
+
+        self._btn_dismiss = QtWidgets.QPushButton("Dismiss", self)
+        self._btn_dismiss.setObjectName("GhostBtn")
+        self._btn_dismiss.setFixedHeight(28)
+        self._btn_dismiss.clicked.connect(lambda _c=False: self._emit("dismiss"))
+
+        for btn in (
+            self._btn_approve,
+            self._btn_decline,
+            self._btn_pin,
+            self._btn_answer,
+            self._btn_dismiss,
+        ):
+            act_row.addWidget(btn)
+        act_row.addStretch(1)
+        center.addLayout(act_row)
+        outer.addLayout(center, 1)
+
+        self.update_question(question, tokens)
+
+    def _get_hover(self) -> float:
+        return self._hover_t
+
+    def _set_hover(self, v: float) -> None:
+        self._hover_t = max(0.0, min(1.0, float(v)))
+        self.update()
+
+    hoverProgress = QtCore.Property(float, _get_hover, _set_hover)
+
+    @property
+    def question_id(self) -> str:
+        return str(self._q.get("id") or "")
+
+    def _emit(self, action: str) -> None:
+        qid = self.question_id
+        if qid:
+            self.actionRequested.emit(qid, action)
+
+    def _animate_hover(self, entering: bool) -> None:
+        target = 1.0 if entering else 0.0
+        dur = self._motion.duration(130 if entering else 160)
+        self._hover_anim.stop()
+        if dur <= 0:
+            self._hover_t = target
+            self.update()
+            return
+        self._hover_anim.setDuration(dur)
+        self._hover_anim.setStartValue(self._hover_t)
+        self._hover_anim.setEndValue(target)
+        self._hover_anim.start()
+
+    def enterEvent(self, event: QtGui.QEnterEvent) -> None:
+        self._animate_hover(True)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QtCore.QEvent) -> None:
+        self._animate_hover(False)
+        super().leaveEvent(event)
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        super().paintEvent(event)
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        base = parse_qcolor(self._border_hex, QtGui)
+        rect = QtCore.QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75)
+        if self._hover_t > 0.01:
+            fill = QtGui.QColor(base)
+            fill.setAlpha(round((18 if self._tokens.is_dark else 12) * self._hover_t))
+            p.setBrush(fill)
+        else:
+            p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+        rest_a = 95 if self._tokens.is_dark else 85
+        bd = QtGui.QColor(base)
+        bd.setAlpha(min(255, rest_a + round((220 - rest_a) * self._hover_t)))
+        p.setPen(QtGui.QPen(bd, 1.2 + 0.35 * self._hover_t))
+        p.drawRoundedRect(rect, 12.0, 12.0)
+        p.end()
+
+    def set_theme(self, tokens: ThemeTokens) -> None:
+        self._tokens = tokens
+        self._last_sig = ()
+        self.update_question(self._q, tokens)
+
+    def update_question(self, question: dict[str, Any], tokens: ThemeTokens | None = None) -> None:
+        if tokens is not None:
+            self._tokens = tokens
+        self._q = dict(question)
+        tk = self._tokens
+        status = str(
+            question.get("status") or ("answered" if question.get("answered") else "approved")
+        ).lower()
+        pinned = bool(question.get("pinned"))
+        votes = int(question.get("upvotes", question.get("votes", 0)) or 0)
+        author = str(question.get("author") or "Anonymous").strip()
+        tags = [str(t).strip() for t in (question.get("tags") or []) if str(t).strip()]
+        if not tags and question.get("tag"):
+            tags = [str(question["tag"]).strip()]
+        tag_str = ", ".join(tags)
+        slide_val = question.get("slide_num") or question.get("slide")
+        text = str(question.get("text") or "").strip()
+
+        sig = (status, pinned, votes, author, tag_str, slide_val, text, tk.name)
+        if sig == self._last_sig:
+            return
+        self._last_sig = sig
+
+        lbl, tone, border_hex = _qa_status_spec(status, pinned, tk)
+        self._border_hex = border_hex
+
+        self._vote_lbl.setText(str(votes))
+        vote_accent = tk.accent_text if (pinned or votes >= 3) else tk.text
+        self._vote_icon.setPixmap(get_icon("upvote", color=vote_accent).pixmap(14, 14))
+        self._vote_box.setStyleSheet(
+            f"background: {tk.accent_soft if (pinned or votes >= 3) else tk.surface_well};"
+            f"border: 1px solid {tk.accent_border if (pinned or votes >= 3) else tk.border};"
+            f"border-radius: 10px;"
+        )
+
+        self._text_lbl.setText(text)
+        self._status_badge.setText(lbl)
+        self._status_badge.apply_tone(tone, tk)
+        self._author_badge.setText(author)
+        self._author_badge.apply_tone("neutral", tk)
+
+        has_slide = slide_val is not None and str(slide_val).strip() not in ("", "-", "0")
+        self._slide_badge.setVisible(has_slide)
+        if has_slide:
+            self._slide_badge.setText(f"Slide {slide_val}")
+            self._slide_badge.apply_tone("info", tk)
+
+        self._tag_badge.setVisible(bool(tag_str))
+        if tag_str:
+            self._tag_badge.setText(f"#{tag_str}")
+            self._tag_badge.apply_tone("purple", tk)
+
+        # Contextual actions tailored to current question state
+        is_pending = status == "pending"
+        is_answered = status == "answered"
+        is_declined = status == "declined"
+        self._btn_approve.setVisible(is_pending)
+        self._btn_decline.setVisible(is_pending)
+        self._btn_pin.setVisible(not is_pending and not is_answered and not is_declined)
+        self._btn_pin.setText("Unpin" if pinned else "Pin")
+        self._btn_answer.setVisible(not is_pending and not is_answered and not is_declined)
+        self._btn_dismiss.setVisible(True)
+
+        self._btn_approve.setIcon(get_icon("check", color=tk.text_on_accent))
+        self._btn_decline.setIcon(get_icon("close", color=tk.err_text))
+        self._btn_pin.setIcon(get_icon("pin", color=tk.accent_text if pinned else tk.text))
+        self._btn_answer.setIcon(get_icon("ok", color=tk.text_on_accent))
+        self._btn_dismiss.setIcon(get_icon("trash", color=tk.muted))
+        self.update()
+
+
+class ModerationEventCard(QtWidgets.QFrame):
+    """Compact, human-readable activity row for the Moderation feed."""
+
+    def __init__(
+        self,
+        event: dict[str, Any],
+        tokens: ThemeTokens,
+        motion: MotionConfig,
+        parent: QtWidgets.QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._tokens = tokens
+        self._motion = motion
+        self._hover_t = 0.0
+        self.setObjectName("Card")
+        self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Maximum)
+        self._hover_anim = QtCore.QPropertyAnimation(self, b"hoverProgress", self)
+        self._hover_anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+
+        lay = QtWidgets.QHBoxLayout(self)
+        lay.setContentsMargins(12, 8, 12, 8)
+        lay.setSpacing(10)
+
+        ts_txt = _format_mod_time(event.get("ts") or event.get("time") or event.get("timestamp"))
+        action_raw = str(event.get("action") or "")
+        label, tone, icon_name, _cat = _describe_mod_action(action_raw)
+        target_name = str(event.get("target_name") or "").strip()
+        target_ip = str(event.get("target_ip") or event.get("target") or "").strip()
+        if target_name and target_ip and target_name.lower() != target_ip.lower():
+            target_str = f"{target_name} ({target_ip})"
+        else:
+            target_str = target_name or target_ip or "Session"
+        detail_str = _format_mod_detail(str(event.get("detail") or event.get("reason") or ""))
+
+        self._time_lbl = QtWidgets.QLabel(ts_txt, self)
+        self._time_lbl.setObjectName("MonoLabel")
+        self._time_lbl.setFixedWidth(68)
+
+        self._icon_lbl = QtWidgets.QLabel(self)
+        self._icon_lbl.setFixedSize(18, 18)
+        self._icon_name = icon_name
+        self._tone = tone
+
+        self._badge = PillBadge(label, tokens, tone=tone, parent=self)
+
+        self._target_lbl = QtWidgets.QLabel(target_str, self)
+        self._target_lbl.setObjectName("CardTitle")
+
+        self._detail_lbl = QtWidgets.QLabel(detail_str, self)
+        self._detail_lbl.setObjectName("MutedLabel")
+        self._detail_lbl.setVisible(bool(detail_str))
+
+        lay.addWidget(self._time_lbl)
+        lay.addWidget(self._icon_lbl)
+        lay.addWidget(self._badge)
+        lay.addWidget(self._target_lbl)
+        if detail_str:
+            lay.addWidget(self._detail_lbl, 1)
+        else:
+            lay.addStretch(1)
+
+        self._apply_icon_color()
+
+    def _get_hover(self) -> float:
+        return self._hover_t
+
+    def _set_hover(self, v: float) -> None:
+        self._hover_t = max(0.0, min(1.0, float(v)))
+        self.update()
+
+    hoverProgress = QtCore.Property(float, _get_hover, _set_hover)
+
+    def _apply_icon_color(self) -> None:
+        tk = self._tokens
+        tone_colors = {
+            "ok": tk.ok_text,
+            "warn": tk.warn_text,
+            "err": tk.err_text,
+            "info": tk.info_text,
+            "accent": tk.accent_text,
+            "purple": "#d8b4fe" if tk.is_dark else "#6b21a8",
+            "neutral": tk.muted,
+        }
+        col = tone_colors.get(self._tone, tk.muted)
+        self._icon_lbl.setPixmap(get_icon(self._icon_name, color=col).pixmap(16, 16))
+
+    def set_theme(self, tokens: ThemeTokens) -> None:
+        self._tokens = tokens
+        self._badge.set_theme(tokens)
+        self._apply_icon_color()
+        self.update()
+
+    def enterEvent(self, event: QtGui.QEnterEvent) -> None:
+        dur = self._motion.duration(120)
+        self._hover_anim.stop()
+        if dur <= 0:
+            self._hover_t = 1.0
+            self.update()
+        else:
+            self._hover_anim.setDuration(dur)
+            self._hover_anim.setStartValue(self._hover_t)
+            self._hover_anim.setEndValue(1.0)
+            self._hover_anim.start()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QtCore.QEvent) -> None:
+        dur = self._motion.duration(150)
+        self._hover_anim.stop()
+        if dur <= 0:
+            self._hover_t = 0.0
+            self.update()
+        else:
+            self._hover_anim.setDuration(dur)
+            self._hover_anim.setStartValue(self._hover_t)
+            self._hover_anim.setEndValue(0.0)
+            self._hover_anim.start()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        super().paintEvent(event)
+        if self._hover_t <= 0.01:
+            return
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        bd = parse_qcolor(self._tokens.accent_border, QtGui)
+        bd.setAlpha(round(160 * self._hover_t))
+        p.setPen(QtGui.QPen(bd, 1.1))
+        p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(QtCore.QRectF(self.rect()).adjusted(0.6, 0.6, -0.6, -0.6), 12.0, 12.0)
+        p.end()
 
 
 class ReportsQaPage(QtWidgets.QWidget):
-    """Unified Q&A moderation queue, rehearsal breakdown, audit log & MD/JSON/CSV report exporter."""
+    """Unified Stage workbench: Stage & Pacing, Live Q&A cards, Moderation feed & Report exporter."""
 
     def __init__(
         self,
@@ -44,6 +535,20 @@ class ReportsQaPage(QtWidgets.QWidget):
         self._notify = notify
         self._on_mutated = on_state_mutated
         self._motion = motion or MotionConfig()
+
+        self._qa_enabled = False
+        self._qa_filter = "all"
+        self._qa_filter_btns: dict[str, QtWidgets.QPushButton] = {}
+        self._qa_cards_by_id: dict[str, QaQuestionCard] = {}
+        self.qa_cards: list[QaQuestionCard] = []
+        self._last_qa_items: list[dict[str, Any]] = []
+
+        self._mod_category = "all"
+        self._mod_filter_btns: dict[str, QtWidgets.QPushButton] = {}
+        self.mod_cards: list[ModerationEventCard] = []
+        self._last_mod_events: list[dict[str, Any]] = []
+        self._last_mod_sig: tuple[Any, ...] = ()
+
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -107,25 +612,57 @@ class ReportsQaPage(QtWidgets.QWidget):
     def _build_qa_tab(self) -> QtWidgets.QWidget:
         w = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(w)
+        lay.setContentsMargins(0, 4, 0, 4)
         lay.setSpacing(10)
 
         top = QtWidgets.QHBoxLayout()
-        top.setSpacing(6)
-        self.qa_summary = QtWidgets.QLabel("Q&A Disabled · 0 questions")
+        top.setSpacing(10)
+        self.qa_search_edit = QtWidgets.QLineEdit(w)
+        self.qa_search_edit.setPlaceholderText("Search Q&A… (Ctrl+F)")
+        self.qa_search_edit.setClearButtonEnabled(True)
+        self.qa_search_edit.setMinimumWidth(220)
+        self.qa_search_edit.setMaximumWidth(320)
+        self.qa_search_edit.textChanged.connect(lambda _t: self._sync_qa_cards())
+
+        self.qa_search_mode_seg = SegmentedControl(
+            _QA_SEARCH_MODES,
+            self._motion,
+            self._tokens,
+            w,
+            compact=True,
+        )
+        self.qa_search_mode_seg.setToolTip(
+            "Switch between exact substring and FZF-style fuzzy Q&A search"
+        )
+        self.qa_search_mode_seg.selectionChanged.connect(lambda _k: self._sync_qa_cards())
+
+        self.qa_summary = QtWidgets.QLabel("Q&A Disabled · 0 questions", w)
         self.qa_summary.setObjectName("MutedLabel")
-        top.addWidget(self.qa_summary, 1)
-        for label, act in (
-            ("Approve", "approve"),
-            ("Decline", "decline"),
-            ("Pin", "pin"),
-            ("Mark Answered", "answer"),
-            ("Dismiss", "dismiss"),
-        ):
-            btn = QtWidgets.QPushButton(label)
-            btn.setObjectName("ChipBtn")
-            btn.clicked.connect(lambda _c=False, a=act: self._moderate_selected_qa(a))
-            top.addWidget(btn)
+
+        self.qa_toggle_btn = QtWidgets.QPushButton(qt_text("Disable Q&A"), w)
+        self.qa_toggle_btn.setObjectName("ChipBtn")
+        self.qa_toggle_btn.setFixedHeight(32)
+        self.qa_toggle_btn.setVisible(False)
+        self.qa_toggle_btn.clicked.connect(self._toggle_qa_enabled)
+
+        top.addWidget(self.qa_search_edit)
+        top.addWidget(self.qa_search_mode_seg)
+        top.addWidget(self.qa_summary)
+        top.addStretch(1)
+        top.addWidget(self.qa_toggle_btn)
         lay.addLayout(top)
+
+        chips_host = FlowContainer(h_spacing=6, v_spacing=6, parent=w)
+        for key, label in _QA_FILTER_CHIPS:
+            chip = QtWidgets.QPushButton(qt_text(label), chips_host)
+            chip.setObjectName("FilterChip")
+            chip.setCheckable(True)
+            chip.setChecked(key == "all")
+            chip.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+            chip.clicked.connect(lambda _c=False, k=key: self._set_qa_filter(k))
+            self._qa_filter_btns[key] = chip
+            chips_host.add_widget(chip)
+        lay.addWidget(chips_host)
 
         self.qa_stack = QtWidgets.QStackedWidget(w)
         self.qa_empty = EmptyStateWidget(
@@ -137,46 +674,97 @@ class ReportsQaPage(QtWidgets.QWidget):
             on_action=self._enable_qa_quick,
             parent=self.qa_stack,
         )
-        self.qa_table = QtWidgets.QTableWidget(0, 6, self.qa_stack)
-        self.qa_table.setHorizontalHeaderLabels(
-            ["Status", "Votes", "Author", "Tag", "Slide", "Question"]
-        )
-        configure_table_headers(
-            self.qa_table.horizontalHeader(),
-            stretch_col=5,
-            initial_widths={0: 95, 1: 68, 2: 120, 3: 90, 4: 68},
-        )
-        self.qa_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
-        self.qa_table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
-        self.qa_table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.qa_table.verticalHeader().setVisible(False)
+
+        self.qa_scroll = QtWidgets.QScrollArea(self.qa_stack)
+        self.qa_scroll.setWidgetResizable(True)
+        self.qa_scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        self._qa_body = QtWidgets.QWidget(self.qa_scroll)
+        qa_outer = QtWidgets.QVBoxLayout(self._qa_body)
+        qa_outer.setContentsMargins(0, 2, 4, 4)
+        qa_outer.setSpacing(8)
+        self._qa_no_match = QtWidgets.QLabel("No questions match the current filter.", self._qa_body)
+        self._qa_no_match.setObjectName("MutedLabel")
+        self._qa_no_match.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self._qa_no_match.setContentsMargins(0, 24, 0, 24)
+        self._qa_no_match.setVisible(False)
+        self._qa_cards_lay = QtWidgets.QVBoxLayout()
+        self._qa_cards_lay.setContentsMargins(0, 0, 0, 0)
+        self._qa_cards_lay.setSpacing(8)
+        qa_outer.addWidget(self._qa_no_match)
+        qa_outer.addLayout(self._qa_cards_lay)
+        qa_outer.addStretch(1)
+        self.qa_scroll.setWidget(self._qa_body)
+
         self.qa_stack.addWidget(self.qa_empty)
-        self.qa_stack.addWidget(self.qa_table)
+        self.qa_stack.addWidget(self.qa_scroll)
         lay.addWidget(self.qa_stack, 1)
         return w
 
     def _build_moderation_tab(self) -> QtWidgets.QWidget:
         w = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(w)
+        lay.setContentsMargins(0, 4, 0, 4)
+        lay.setSpacing(10)
+
+        top = QtWidgets.QHBoxLayout()
+        top.setSpacing(10)
+        self.mod_search_edit = QtWidgets.QLineEdit(w)
+        self.mod_search_edit.setPlaceholderText("Filter events… (Ctrl+F)")
+        self.mod_search_edit.setClearButtonEnabled(True)
+        self.mod_search_edit.setMinimumWidth(220)
+        self.mod_search_edit.setMaximumWidth(320)
+        self.mod_search_edit.textChanged.connect(lambda _t: self._rebuild_mod_cards(force=True))
+
+        chips_host = FlowContainer(h_spacing=6, v_spacing=6, parent=w)
+        for key, label in _MOD_CATEGORIES:
+            chip = QtWidgets.QPushButton(qt_text(label), chips_host)
+            chip.setObjectName("FilterChip")
+            chip.setCheckable(True)
+            chip.setChecked(key == "all")
+            chip.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+            chip.clicked.connect(lambda _c=False, k=key: self._set_mod_category(k))
+            self._mod_filter_btns[key] = chip
+            chips_host.add_widget(chip)
+
+        self.mod_count_lbl = QtWidgets.QLabel("0 events", w)
+        self.mod_count_lbl.setObjectName("MutedLabel")
+
+        top.addWidget(self.mod_search_edit)
+        top.addWidget(chips_host, 1)
+        top.addWidget(self.mod_count_lbl)
+        lay.addLayout(top)
+
         self.mod_stack = QtWidgets.QStackedWidget(w)
         self.mod_empty = EmptyStateWidget(
             "shield",
             "No Moderation Events Recorded",
-            "Client mutes, bans, role changes, paint wipes, and Q&A triage actions are audited here automatically.",
+            "Client mutes, bans, role changes, paint wipes, and Q&A triage actions appear here automatically.",
             self._tokens,
             parent=self.mod_stack,
         )
-        self.mod_table = QtWidgets.QTableWidget(0, 4, self.mod_stack)
-        self.mod_table.setHorizontalHeaderLabels(["Time", "Action", "Target", "Details"])
-        configure_table_headers(
-            self.mod_table.horizontalHeader(),
-            stretch_col=3,
-            initial_widths={0: 110, 1: 120, 2: 140},
-        )
-        self.mod_table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.mod_table.verticalHeader().setVisible(False)
+
+        self.mod_scroll = QtWidgets.QScrollArea(self.mod_stack)
+        self.mod_scroll.setWidgetResizable(True)
+        self.mod_scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        self._mod_body = QtWidgets.QWidget(self.mod_scroll)
+        mod_outer = QtWidgets.QVBoxLayout(self._mod_body)
+        mod_outer.setContentsMargins(0, 2, 4, 4)
+        mod_outer.setSpacing(6)
+        self._mod_no_match = QtWidgets.QLabel("No moderation events match this filter.", self._mod_body)
+        self._mod_no_match.setObjectName("MutedLabel")
+        self._mod_no_match.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self._mod_no_match.setContentsMargins(0, 24, 0, 24)
+        self._mod_no_match.setVisible(False)
+        self._mod_cards_lay = QtWidgets.QVBoxLayout()
+        self._mod_cards_lay.setContentsMargins(0, 0, 0, 0)
+        self._mod_cards_lay.setSpacing(6)
+        mod_outer.addWidget(self._mod_no_match)
+        mod_outer.addLayout(self._mod_cards_lay)
+        mod_outer.addStretch(1)
+        self.mod_scroll.setWidget(self._mod_body)
+
         self.mod_stack.addWidget(self.mod_empty)
-        self.mod_stack.addWidget(self.mod_table)
+        self.mod_stack.addWidget(self.mod_scroll)
         lay.addWidget(self.mod_stack, 1)
         return w
 
@@ -217,8 +805,8 @@ class ReportsQaPage(QtWidgets.QWidget):
 
         prev_hdr = QtWidgets.QHBoxLayout()
         prev_hdr.setSpacing(8)
-        prev_lbl = QtWidgets.QLabel("REPORT PREVIEW", card)
-        prev_lbl.setObjectName("SectionEyebrow")
+        prev_lbl = QtWidgets.QLabel("Report Preview", card)
+        prev_lbl.setObjectName("CardTitle")
         preview_btn = QtWidgets.QPushButton("Generate Preview", card)
         preview_btn.setObjectName("ChipBtn")
         preview_btn.setMinimumHeight(34)
@@ -243,14 +831,54 @@ class ReportsQaPage(QtWidgets.QWidget):
         lay.addWidget(card, 1)
         return w
 
+    def focus_search(self) -> bool:
+        """Focus the search input of the currently active Stage sub-tab (for Ctrl+F)."""
+        cur_idx = self._pages_stack.currentIndex()
+        if 0 <= cur_idx < len(self._tab_keys):
+            key = self._tab_keys[cur_idx]
+            if key == "qa":
+                self.qa_search_edit.setFocus()
+                self.qa_search_edit.selectAll()
+                return True
+            if key == "moderation":
+                self.mod_search_edit.setFocus()
+                self.mod_search_edit.selectAll()
+                return True
+        return False
+
+    def set_default_search_mode(self, mode: str) -> None:
+        norm = normalize_search_mode(mode)
+        if self.qa_search_mode_seg.current_key() != norm:
+            self.qa_search_mode_seg.set_current(norm, emit=False)
+            self._sync_qa_cards()
+
     def set_theme(self, tokens: ThemeTokens) -> None:
         self._tokens = tokens
         if hasattr(self, "stage_seg"):
             self.stage_seg.set_theme(tokens)
+        if hasattr(self, "qa_search_mode_seg"):
+            self.qa_search_mode_seg.set_theme(tokens)
         if hasattr(self, "_copy_report_btn"):
             self._copy_report_btn.setIcon(get_icon("copy", color=tokens.text))
         self.qa_empty.set_theme(tokens)
         self.mod_empty.set_theme(tokens)
+        for card in self._qa_cards_by_id.values():
+            card.set_theme(tokens)
+        for row in self.mod_cards:
+            row.set_theme(tokens)
+
+    def _toggle_qa_enabled(self) -> None:
+        want = not self._qa_enabled
+
+        def _done(_r: Any) -> None:
+            self._on_mutated()
+            self._notify(f"Live Audience Q&A {'enabled' if want else 'disabled'}.", "ok")
+
+        self._runner.submit(
+            lambda: self._get_backend().set_qa_enabled(want),
+            on_done=_done,
+            on_error=lambda e: self._notify(e, "err"),
+        )
 
     def _enable_qa_quick(self) -> None:
         def _done(_r: Any) -> None:
@@ -262,6 +890,164 @@ class ReportsQaPage(QtWidgets.QWidget):
             on_done=_done,
             on_error=lambda e: self._notify(e, "err"),
         )
+
+    def _set_qa_filter(self, key: str) -> None:
+        self._qa_filter = key
+        for k, btn in self._qa_filter_btns.items():
+            btn.setChecked(k == key)
+        self._sync_qa_cards()
+
+    def _set_mod_category(self, key: str) -> None:
+        self._mod_category = key
+        for k, btn in self._mod_filter_btns.items():
+            btn.setChecked(k == key)
+        self._rebuild_mod_cards(force=True)
+
+    def _sync_qa_cards(self) -> None:
+        items = self._last_qa_items
+        if not items:
+            for card in self._qa_cards_by_id.values():
+                card.setVisible(False)
+            self.qa_cards.clear()
+            self._qa_no_match.setVisible(False)
+            self.qa_stack.setCurrentWidget(self.qa_empty)
+            return
+
+        query = self.qa_search_edit.text().strip()
+        fuzzy = self.qa_search_mode_seg.current_key() == "fuzzy"
+        scored: list[tuple[int, dict[str, Any]]] = []
+        for q in items:
+            st = str(q.get("status") or ("answered" if q.get("answered") else "approved")).lower()
+            pinned = bool(q.get("pinned"))
+            if self._qa_filter == "pinned":
+                if not pinned:
+                    continue
+            elif self._qa_filter != "all" and st != self._qa_filter:
+                continue
+            score = 0
+            if query:
+                slide_val = q.get("slide_num") or q.get("slide")
+                slide_tok = f"slide {slide_val}" if slide_val else ""
+                hay = " ".join(
+                    (
+                        str(q.get("text") or ""),
+                        str(q.get("author") or ""),
+                        " ".join(str(t) for t in (q.get("tags") or [])),
+                        str(q.get("tag") or ""),
+                        slide_tok,
+                    )
+                )
+                ok, score = matches_query(query, hay, fuzzy=fuzzy)
+                if not ok:
+                    continue
+            scored.append((score, q))
+
+        # Sort: When fuzzy-searching, prioritize relevance score; otherwise Pending -> Pinned -> Votes desc
+        def _qa_sort_key(pair: tuple[int, dict[str, Any]]) -> tuple[int, int, int, int]:
+            sc, q = pair
+            st = str(q.get("status") or "approved").lower()
+            rank = 0 if st == "pending" else (1 if q.get("pinned") else (2 if st == "approved" else 3))
+            votes = int(q.get("upvotes", q.get("votes", 0)) or 0)
+            rel = -sc if (fuzzy and query) else 0
+            return (rel, rank, -votes, 0)
+
+        scored.sort(key=_qa_sort_key)
+        filtered = [q for _sc, q in scored]
+
+        all_ids = {str(q.get("id") or "") for q in items if q.get("id")}
+        for stale_id in [qid for qid in self._qa_cards_by_id if qid not in all_ids]:
+            card = self._qa_cards_by_id.pop(stale_id)
+            self._qa_cards_lay.removeWidget(card)
+            card.hide()
+            card.deleteLater()
+
+        visible_ids = {str(q.get("id") or "") for q in filtered}
+        for qid, card in self._qa_cards_by_id.items():
+            if qid not in visible_ids:
+                card.setVisible(False)
+
+        self._qa_no_match.setVisible(len(filtered) == 0)
+        ordered_cards: list[QaQuestionCard] = []
+        for pos, q in enumerate(filtered):
+            qid = str(q.get("id") or f"idx-{pos}")
+            existing = self._qa_cards_by_id.get(qid)
+            if existing is None:
+                qa_card = QaQuestionCard(q, self._tokens, self._motion, parent=self._qa_body)
+                qa_card.actionRequested.connect(self._moderate_qa_card)
+                self._qa_cards_by_id[qid] = qa_card
+            else:
+                qa_card = existing
+                qa_card.update_question(q, self._tokens)
+            self._qa_cards_lay.insertWidget(pos, qa_card)
+            qa_card.setVisible(True)
+            ordered_cards.append(qa_card)
+
+        self.qa_cards = ordered_cards
+        self.qa_stack.setCurrentWidget(self.qa_scroll)
+
+    def _rebuild_mod_cards(self, *, force: bool = False) -> None:
+        events = self._last_mod_events
+        query = self.mod_search_edit.text().strip().lower()
+        sig = (
+            self._mod_category,
+            query,
+            len(events),
+            tuple(
+                (str(e.get("ts") or ""), str(e.get("action") or ""), str(e.get("target_ip") or ""))
+                for e in events[:25]
+            ),
+            self._tokens.name,
+        )
+        if not force and sig == self._last_mod_sig:
+            return
+        self._last_mod_sig = sig
+
+        self.mod_count_lbl.setText(f"{len(events)} event{'s' if len(events) != 1 else ''}")
+        if not events:
+            while self._mod_cards_lay.count():
+                item = self._mod_cards_lay.takeAt(0)
+                w = item.widget() if item is not None else None
+                if w is not None:
+                    w.hide()
+                    w.deleteLater()
+            self.mod_cards.clear()
+            self._mod_no_match.setVisible(False)
+            self.mod_stack.setCurrentWidget(self.mod_empty)
+            return
+
+        filtered: list[dict[str, Any]] = []
+        for ev in events:
+            label, _tone, _icon, cat = _describe_mod_action(str(ev.get("action") or ""))
+            if self._mod_category != "all" and cat != self._mod_category:
+                continue
+            if query:
+                hay = " ".join(
+                    (
+                        label,
+                        str(ev.get("action") or ""),
+                        str(ev.get("target_name") or ""),
+                        str(ev.get("target_ip") or ""),
+                        str(ev.get("detail") or ""),
+                    )
+                ).lower()
+                if query not in hay:
+                    continue
+            filtered.append(ev)
+
+        while self._mod_cards_lay.count():
+            item = self._mod_cards_lay.takeAt(0)
+            w = item.widget() if item is not None else None
+            if w is not None:
+                w.hide()
+                w.deleteLater()
+        self.mod_cards.clear()
+
+        self._mod_no_match.setVisible(len(filtered) == 0)
+        for ev in filtered[:120]:
+            row = ModerationEventCard(ev, self._tokens, self._motion, parent=self._mod_body)
+            self._mod_cards_lay.addWidget(row)
+            self.mod_cards.append(row)
+        self.mod_stack.setCurrentWidget(self.mod_scroll)
 
     def refresh(self, snapshot: dict[str, Any]) -> None:
         qa = snapshot.get("qa") or {}
@@ -277,49 +1063,28 @@ class ReportsQaPage(QtWidgets.QWidget):
             if qid and qid not in seen_ids:
                 seen_ids.add(qid)
                 deduped.append(q)
+
         qa_on = bool(qa.get("enabled"))
-        self.qa_summary.setText(f"Q&A {'Enabled' if qa_on else 'Disabled'} · {len(deduped)} question(s)")
+        self._qa_enabled = qa_on
+        pending_n = sum(1 for q in deduped if str(q.get("status") or "").lower() == "pending")
+        pend_part = f" · {pending_n} pending" if pending_n > 0 else ""
+        self.qa_summary.setText(
+            f"Q&A {'Enabled' if qa_on else 'Disabled'} · {len(deduped)} question(s){pend_part}"
+        )
+        # Hide top Enable button when disabled (the styled EmptyState CTA already handles activation)
+        self.qa_toggle_btn.setVisible(qa_on)
+        self.qa_toggle_btn.setText(qt_text("Disable Q&A"))
+
         if self.qa_empty.action_btn is not None:
             self.qa_empty.action_btn.setVisible(not qa_on)
-        self.qa_stack.setCurrentWidget(self.qa_table if deduped else self.qa_empty)
-        self.qa_table.setRowCount(len(deduped))
-        for r, q in enumerate(deduped):
-            qid = str(q.get("id") or "")
-            status = str(q.get("status") or ("pinned" if q.get("pinned") else "approved"))
-            vals = [
-                status,
-                str(q.get("upvotes", q.get("votes", 0))),
-                str(q.get("author") or "Anonymous"),
-                ", ".join(q.get("tags") or []) or str(q.get("tag") or "-"),
-                str(q.get("slide_num") or q.get("slide") or "-"),
-                str(q.get("text") or ""),
-            ]
-            for col, text in enumerate(vals):
-                item = QtWidgets.QTableWidgetItem(text)
-                if col == 0:
-                    item.setData(QtCore.Qt.ItemDataRole.UserRole, qid)
-                self.qa_table.setItem(r, col, item)
+        self._last_qa_items = deduped
+        self._sync_qa_cards()
 
         events = [e for e in (snapshot.get("moderation_events") or []) if isinstance(e, dict)]
-        self.mod_stack.setCurrentWidget(self.mod_table if events else self.mod_empty)
-        self.mod_table.setRowCount(len(events))
-        for r, ev in enumerate(events):
-            vals = [
-                str(ev.get("time") or ev.get("timestamp") or ""),
-                str(ev.get("action") or ""),
-                str(ev.get("target") or ""),
-                str(ev.get("detail") or ev.get("reason") or ""),
-            ]
-            for col, text in enumerate(vals):
-                self.mod_table.setItem(r, col, QtWidgets.QTableWidgetItem(text))
+        self._last_mod_events = events
+        self._rebuild_mod_cards(force=False)
 
-    def _moderate_selected_qa(self, action: str) -> None:
-        row = self.qa_table.currentRow()
-        if row < 0:
-            self._notify("Select a question first.", "warn")
-            return
-        item = self.qa_table.item(row, 0)
-        qid = str(item.data(QtCore.Qt.ItemDataRole.UserRole) or "") if item else ""
+    def _moderate_qa_card(self, qid: str, action: str) -> None:
         if not qid:
             return
 

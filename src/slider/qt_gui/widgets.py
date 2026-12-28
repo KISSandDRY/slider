@@ -1127,6 +1127,10 @@ class StyledSpinBox(QtWidgets.QSpinBox):
         super().__init__(parent)
         self._hovered = False
 
+    def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
+        """Ignore mouse-wheel/touchpad scroll so users never accidentally change dropdown values."""
+        event.ignore()
+
     def enterEvent(self, event: QtGui.QEnterEvent) -> None:
         self._hovered = True
         self.update()
@@ -1148,6 +1152,10 @@ class StyledDoubleSpinBox(QtWidgets.QDoubleSpinBox):
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
         self._hovered = False
+
+    def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
+        """Ignore mouse-wheel/touchpad scroll so users never accidentally change dropdown values."""
+        event.ignore()
 
     def enterEvent(self, event: QtGui.QEnterEvent) -> None:
         self._hovered = True
@@ -1493,6 +1501,7 @@ class StyledComboBox(QtWidgets.QComboBox):
         self.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToContents)
         self.setMinimumWidth(min_width)
         self.setMaximumWidth(max_width)
+        self.setMinimumHeight(36)
         self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Maximum, QtWidgets.QSizePolicy.Policy.Fixed)
         self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         self._hovered = False
@@ -1566,6 +1575,10 @@ class StyledComboBox(QtWidgets.QComboBox):
         self._last_popup_closed = time.monotonic()
         self._animate_chevron(False)
 
+    def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
+        """Ignore mouse-wheel/touchpad scroll so users never accidentally change dropdown values."""
+        event.ignore()
+
     def enterEvent(self, event: QtGui.QEnterEvent) -> None:
         self._hovered = True
         self.update()
@@ -1605,6 +1618,68 @@ class StyledComboBox(QtWidgets.QComboBox):
         )
         painter.restore()
         painter.end()
+
+
+class HelpHintButton(QtWidgets.QPushButton):
+    """Crisp circular '?' help badge with rounded surface background & hover/click popover."""
+
+    def __init__(
+        self,
+        hint_text: str,
+        parent: QtWidgets.QWidget | None = None,
+    ) -> None:
+        super().__init__("", parent)
+        self._hint_text = hint_text
+        self._hovered = False
+        self.setObjectName("HelpHintBtn")
+        self.setFixedSize(24, 24)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Fixed, QtWidgets.QSizePolicy.Policy.Fixed)
+        self.setCursor(QtCore.Qt.CursorShape.WhatsThisCursor)
+        self.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        self.setToolTip(hint_text)
+        self.clicked.connect(self._show_hint_popover)
+
+    def enterEvent(self, event: QtGui.QEnterEvent) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QtCore.QEvent) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        pal = self.palette()
+        r = QtCore.QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0)
+        if self._hovered:
+            bg = QtGui.QColor(pal.color(QtGui.QPalette.ColorRole.Highlight))
+            bg.setAlpha(48)
+            bd = QtGui.QColor(pal.color(QtGui.QPalette.ColorRole.Highlight))
+            bd.setAlpha(200)
+            fg = QtGui.QColor(pal.color(QtGui.QPalette.ColorRole.Highlight)).lighter(135)
+        else:
+            bg = QtGui.QColor(pal.color(QtGui.QPalette.ColorRole.Button))
+            bd = QtGui.QColor(pal.color(QtGui.QPalette.ColorRole.WindowText))
+            bd.setAlpha(58)
+            fg = QtGui.QColor(pal.color(QtGui.QPalette.ColorRole.WindowText))
+            fg.setAlpha(185)
+        p.setBrush(bg)
+        p.setPen(QtGui.QPen(bd, 1.15))
+        p.drawEllipse(r)
+        f = QtGui.QFont(self.font())
+        f.setPixelSize(12)
+        f.setWeight(QtGui.QFont.Weight.Bold)
+        p.setFont(f)
+        p.setPen(fg)
+        p.drawText(r, int(QtCore.Qt.AlignmentFlag.AlignCenter), "?")
+        p.end()
+
+    def _show_hint_popover(self) -> None:
+        pos = self.mapToGlobal(QtCore.QPoint(self.width() // 2, self.height() + 4))
+        QtWidgets.QToolTip.showText(pos, self._hint_text, self)
 
 
 class TogglePillButton(QtWidgets.QPushButton):
@@ -1698,6 +1773,10 @@ class AnimatedCheckBox(QtWidgets.QCheckBox):
         self._pop_anim.setStartValue(0.35 if checked else self._pop_scale)
         self._pop_anim.setEndValue(1.0 if checked else 0.0)
         self._pop_anim.start()
+
+    def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
+        """Ignore mouse-wheel/touchpad scroll so users never accidentally change dropdown values."""
+        event.ignore()
 
     def enterEvent(self, event: QtGui.QEnterEvent) -> None:
         dur = self._motion.duration(140)
@@ -1889,6 +1968,10 @@ class ToggleSwitch(QtWidgets.QCheckBox):
 
     def hitButton(self, pos: QtCore.QPoint) -> bool:
         return bool(self.rect().contains(pos))
+
+    def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
+        """Ignore mouse-wheel/touchpad scroll so users never accidentally change dropdown values."""
+        event.ignore()
 
     def enterEvent(self, event: QtGui.QEnterEvent) -> None:
         dur = self._motion.duration(140)
@@ -2091,6 +2174,11 @@ class PillBadge(QtWidgets.QLabel):
             "err": (t.err_bg, t.err_border, t.err_text),
             "info": (t.info_bg, t.info_border, t.info_text),
             "accent": (t.accent_soft, t.accent_border, t.accent_text),
+            "purple": (
+                "rgba(168, 85, 247, 0.18)" if t.is_dark else "rgba(126, 34, 206, 0.11)",
+                "rgba(192, 132, 252, 0.48)" if t.is_dark else "rgba(126, 34, 206, 0.38)",
+                "#d8b4fe" if t.is_dark else "#6b21a8",
+            ),
             "neutral": (t.surface_2, t.border, t.muted),
         }
         bg, bd, fg = tones.get(tone, tones["neutral"])

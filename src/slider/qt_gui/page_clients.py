@@ -69,6 +69,28 @@ _ROLE_ORDER: dict[str, int] = {
 }
 
 
+def role_visual_spec(role: str, tokens: ThemeTokens) -> tuple[str, str, str, str]:
+    """Return ``(tone_key, border_hex, soft_bg_rgba, text_hex)`` for a client role."""
+    clean = (role or "presenter").strip().lower()
+    if clean in ("host", "admin"):
+        return (
+            "accent",
+            tokens.accent_hover if tokens.is_dark else tokens.accent,
+            tokens.accent_soft,
+            tokens.accent_text,
+        )
+    if clean == "moderator":
+        return (
+            "purple",
+            "#c084fc" if tokens.is_dark else "#7e22ce",
+            "rgba(168, 85, 247, 0.16)" if tokens.is_dark else "rgba(126, 34, 206, 0.10)",
+            "#d8b4fe" if tokens.is_dark else "#6b21a8",
+        )
+    if clean == "viewer":
+        return ("info", tokens.info, tokens.info_bg, tokens.info_text)
+    return ("ok", tokens.ok, tokens.ok_bg, tokens.ok_text)
+
+
 def format_duration_human(raw_seconds: Any) -> str:
     """Format elapsed seconds into concise human durations (e.g. ``31m 40s ago``)."""
     if raw_seconds is None:
@@ -392,19 +414,40 @@ class ClientCardWidget(QtWidgets.QFrame):
         self._animate_hover(False)
         super().leaveEvent(event)
 
+    def _effective_role_key(self) -> str:
+        role = str(self._client.get("role") or "presenter").lower()
+        if bool(self._client.get("is_host")) or role == "host":
+            return "host"
+        if bool(self._client.get("is_admin")) or role == "admin":
+            return "admin"
+        return role
+
     def paintEvent(self, event: QtGui.QPaintEvent) -> None:
         super().paintEvent(event)
-        if self._hover_progress <= 0.01:
-            return
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
-        fill = parse_qcolor(self._tokens.accent, QtGui)
-        fill.setAlpha(round(16 * self._hover_progress))
-        bd = parse_qcolor(self._tokens.accent_border, QtGui)
-        bd.setAlpha(round(190 * self._hover_progress))
-        p.setBrush(fill)
-        p.setPen(QtGui.QPen(bd, 1.2))
-        p.drawRoundedRect(QtCore.QRectF(self.rect()).adjusted(0.6, 0.6, -0.6, -0.6), 12.0, 12.0)
+        _tone, border_hex, _soft_bg, _text_hex = role_visual_spec(
+            self._effective_role_key(), self._tokens
+        )
+        base_col = parse_qcolor(border_hex, QtGui)
+        rect = QtCore.QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75)
+
+        # Subtle role-tinted hover wash (kept low alpha so row text stays high-contrast)
+        if self._hover_progress > 0.01:
+            fill = QtGui.QColor(base_col)
+            fill.setAlpha(round((8 if self._tokens.is_dark else 6) * self._hover_progress))
+            p.setBrush(fill)
+        else:
+            p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+
+        # Crisp full rounded role border: visible at rest, brightens on hover or selection
+        rest_alpha = 195 if self._expanded else (115 if self._tokens.is_dark else 105)
+        hover_boost = round((235 - rest_alpha) * self._hover_progress)
+        bd = QtGui.QColor(base_col)
+        bd.setAlpha(min(255, rest_alpha + hover_boost))
+        pen_w = 1.6 if self._expanded else (1.25 + 0.35 * self._hover_progress)
+        p.setPen(QtGui.QPen(bd, pen_w))
+        p.drawRoundedRect(rect, 12.0, 12.0)
         p.end()
 
     def _on_role_selected(self, index: int) -> None:
@@ -568,11 +611,12 @@ class ClientCardWidget(QtWidgets.QFrame):
         self._ip_lbl.setVisible(bool(ip and ip != name))
 
         role_lbl = "Host" if is_host else ("Admin" if is_admin else role.capitalize())
-        role_tone = (
-            "accent" if (is_admin or is_host) else ("info" if role in ("moderator", "viewer") else "ok")
+        role_tone, _rb, _rs, _rt = role_visual_spec(
+            "host" if is_host else ("admin" if is_admin else role), tk
         )
         self._role_badge.setText(role_lbl)
         self._role_badge.apply_tone(role_tone, tk)
+        self.update()
         device_str = str(client.get("device") or "").strip()
         self._os_badge.setVisible(bool(device_str))
         if device_str:
@@ -754,6 +798,7 @@ class ClientsTrustPage(QtWidgets.QWidget):
             chip.clicked.connect(lambda _c=False, k=key: self._toggle_filter_tag(k))
             self._filter_buttons[key] = chip
             chips_host.add_widget(chip)
+        self._apply_role_chip_styles()
         root.addWidget(chips_host)
 
         # Model + Proxy (kept for clean filtering & test compatibility)
@@ -892,10 +937,33 @@ class ClientsTrustPage(QtWidgets.QWidget):
         self._grid_cols = 1
         _ = mode
 
+    def _apply_role_chip_styles(self) -> None:
+        """Apply matching role border & active tint styles to role filter tag chips."""
+        tk = self._tokens
+        bw = tk.border_width
+        for role_key in ("admin", "moderator", "presenter", "viewer"):
+            btn = self._filter_buttons.get(role_key)
+            if btn is None:
+                continue
+            _tone, border_hex, soft_bg, text_hex = role_visual_spec(role_key, tk)
+            bd = parse_qcolor(border_hex, QtGui)
+            rest_bd = f"rgba({bd.red()}, {bd.green()}, {bd.blue()}, {0.48 if tk.is_dark else 0.42})"
+            hover_bd = f"rgba({bd.red()}, {bd.green()}, {bd.blue()}, 0.85)"
+            btn.setStyleSheet(
+                f"QPushButton#FilterChip {{ border: {bw}px solid {rest_bd}; color: {text_hex}; }}"
+                f"QPushButton#FilterChip:hover {{ border-color: {hover_bd}; background: {soft_bg}; }}"
+                f"QPushButton#FilterChip:checked {{ background: {soft_bg}; border-color: {border_hex}; color: {text_hex}; }}"
+            )
+
+    def focus_search(self) -> None:
+        self.search_edit.setFocus()
+        self.search_edit.selectAll()
+
     def set_theme(self, tokens: ThemeTokens) -> None:
         self._tokens = tokens
         self.search_mode_seg.set_theme(tokens)
         self.clients_empty.set_theme(tokens)
+        self._apply_role_chip_styles()
         for card in self._cards_by_ip.values():
             card.set_theme(tokens)
 

@@ -189,10 +189,10 @@ class V24QtGuiTests(unittest.TestCase):
             self.assertTrue(win.page_room._review_idle)
             self.assertFalse(win.page_room._follow_live)
 
-            # Clicking Play starts playback and updates button to Stop
+            # Clicking Play starts playback and updates button to Pause
             win.page_room._toggle_playback()
             self.assertTrue(win.page_room._playing)
-            self.assertEqual(win.page_room.play_btn.text(), "Stop")
+            self.assertEqual(win.page_room.play_btn.text(), "Pause")
             win.page_room._toggle_playback()
             self.assertFalse(win.page_room._playing)
 

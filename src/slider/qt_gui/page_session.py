@@ -857,12 +857,17 @@ class SessionHomePage(QtWidgets.QWidget):
     def _on_quick_rehearsal_toggled(self, checked: bool) -> None:
         if self._syncing:
             return
-        act = "start" if checked else "disable"
+        act = "enable" if checked else "disable"
         self._runner.submit(
             lambda: self._get_backend().control_rehearsal(act),
             on_done=lambda _r: (
                 self._on_mutated(),
-                self._notify("Rehearsal started." if checked else "Rehearsal stopped.", "info"),
+                self._notify(
+                    "Rehearsal enabled — configure target & press Start when ready."
+                    if checked
+                    else "Rehearsal disabled.",
+                    "info",
+                ),
             ),
             on_error=lambda e: self._notify(e, "err"),
         )

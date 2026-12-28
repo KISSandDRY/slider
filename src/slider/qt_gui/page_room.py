@@ -15,7 +15,6 @@ from .charts import compute_monotone_cubic_points
 from .icons import get_icon
 from .theme import ThemeTokens, parse_qcolor
 from .widgets import (
-    CardFrame,
     ElidedLabel,
     PillBadge,
     TogglePillButton,
@@ -50,8 +49,246 @@ def _fmt_duration_short(seconds: float) -> str:
     return f"{mins}m {rem:02d}s" if rem else f"{mins}m"
 
 
+class _RotatingChevron(QtWidgets.QWidget):
+    """Smoothly rotating dropdown chevron indicator (0 deg closed -> 180 deg open)."""
+
+    def __init__(self, tokens: ThemeTokens, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._tokens = tokens
+        self._angle = 0.0
+        self.setFixedSize(16, 16)
+
+    def _get_angle(self) -> float:
+        return self._angle
+
+    def _set_angle(self, val: float) -> None:
+        self._angle = float(val)
+        self.update()
+
+    angle = QtCore.Property(float, _get_angle, _set_angle)
+
+    def set_theme(self, tokens: ThemeTokens) -> None:
+        self._tokens = tokens
+        self.update()
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        cx = self.width() / 2.0
+        cy = self.height() / 2.0
+        p.translate(cx, cy)
+        p.rotate(self._angle)
+        pen = QtGui.QPen(parse_qcolor(self._tokens.muted, QtGui), 1.8)
+        pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(QtCore.Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        path = QtGui.QPainterPath()
+        path.moveTo(-4.0, -2.0)
+        path.lineTo(0.0, 2.2)
+        path.lineTo(4.0, -2.0)
+        p.drawPath(path)
+        p.end()
+
+
+class _AnimatedLiveMonitorBar(QtWidgets.QFrame):
+    """Separate animated collapsible Live Host Monitor drawer for multi-monitor/live use."""
+
+    def __init__(
+        self,
+        tokens: ThemeTokens,
+        motion: MotionConfig,
+        parent: QtWidgets.QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._tokens = tokens
+        self._motion = motion
+        self._expanded = False
+        self._manual_override: bool | None = None
+        self._hover_t = 0.0
+        self.setObjectName("Card")
+        self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Maximum)
+
+        root = QtWidgets.QVBoxLayout(self)
+        root.setContentsMargins(12, 8, 12, 8)
+        root.setSpacing(0)
+
+        self._hdr = QtWidgets.QWidget(self)
+        self._hdr.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        hdr_lay = QtWidgets.QHBoxLayout(self._hdr)
+        hdr_lay.setContentsMargins(0, 0, 0, 0)
+        hdr_lay.setSpacing(8)
+
+        self._title_lbl = QtWidgets.QLabel("Live Monitor", self._hdr)
+        self._title_lbl.setObjectName("CardTitle")
+        self.phase_badge = PillBadge("Idle", tokens, tone="neutral", parent=self._hdr)
+        self.diff_badge = PillBadge("No Deck Reload", tokens, tone="neutral", parent=self._hdr)
+        self.diff_badge.setVisible(False)
+        self._hint_lbl = ElidedLabel("Host deck & active window detector", parent=self._hdr)
+        self._hint_lbl.setObjectName("MutedLabel")
+        self._chevron = _RotatingChevron(tokens, self._hdr)
+
+        hdr_lay.addWidget(self._title_lbl)
+        hdr_lay.addWidget(self.phase_badge)
+        hdr_lay.addWidget(self.diff_badge)
+        hdr_lay.addSpacing(4)
+        hdr_lay.addWidget(self._hint_lbl, 1)
+        hdr_lay.addWidget(self._chevron)
+        root.addWidget(self._hdr)
+
+        self._drawer = QtWidgets.QWidget(self)
+        self._drawer.setMaximumHeight(0)
+        dr_lay = QtWidgets.QVBoxLayout(self._drawer)
+        dr_lay.setContentsMargins(0, 8, 0, 2)
+        dr_lay.setSpacing(6)
+
+        self._sep = QtWidgets.QFrame(self._drawer)
+        self._sep.setFrameShape(QtWidgets.QFrame.Shape.HLine)
+        self._sep.setStyleSheet(f"background: {tokens.border}; max-height: 1px; border: none;")
+        dr_lay.addWidget(self._sep)
+
+        info_row = QtWidgets.QHBoxLayout()
+        info_row.setSpacing(14)
+        self.deck_lbl = ElidedLabel("Deck: auto-discovery active", parent=self._drawer)
+        self.deck_lbl.setObjectName("MutedLabel")
+        self.window_lbl = ElidedLabel("Active window: none detected", parent=self._drawer)
+        self.window_lbl.setObjectName("MutedLabel")
+        info_row.addWidget(self.deck_lbl, 1)
+        info_row.addWidget(self.window_lbl, 1)
+        dr_lay.addLayout(info_row)
+        root.addWidget(self._drawer)
+
+        self._height_anim = QtCore.QPropertyAnimation(self._drawer, b"maximumHeight", self)
+        self._height_anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+        self._height_anim.finished.connect(self._on_anim_done)
+
+        self._chev_anim = QtCore.QPropertyAnimation(self._chevron, b"angle", self)
+        self._chev_anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+
+        self._hover_anim = QtCore.QPropertyAnimation(self, b"hoverProgress", self)
+        self._hover_anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+
+    def _get_hover(self) -> float:
+        return self._hover_t
+
+    def _set_hover(self, val: float) -> None:
+        self._hover_t = max(0.0, min(1.0, float(val)))
+        self.update()
+
+    hoverProgress = QtCore.Property(float, _get_hover, _set_hover)
+
+    @property
+    def is_expanded(self) -> bool:
+        return self._expanded
+
+    def _on_anim_done(self) -> None:
+        if self._expanded:
+            self._drawer.setMaximumHeight(16777215)
+
+    def set_expanded(self, expanded: bool, *, user_initiated: bool = False) -> None:
+        want = bool(expanded)
+        if user_initiated:
+            self._manual_override = want
+        if want == self._expanded:
+            return
+        self._expanded = want
+        dur = self._motion.duration(180)
+        target_h = max(36, self._drawer.sizeHint().height()) if want else 0
+        target_ang = 180.0 if want else 0.0
+        self._height_anim.stop()
+        self._chev_anim.stop()
+        if dur <= 0:
+            self._drawer.setMaximumHeight(16777215 if want else 0)
+            self._chevron._set_angle(target_ang)
+        else:
+            start_h = self._drawer.height() if not want else 0
+            self._height_anim.setDuration(dur)
+            self._height_anim.setStartValue(start_h)
+            self._height_anim.setEndValue(target_h)
+            self._height_anim.start()
+
+            self._chev_anim.setDuration(dur)
+            self._chev_anim.setStartValue(self._chevron._get_angle())
+            self._chev_anim.setEndValue(target_ang)
+            self._chev_anim.start()
+
+    def sync_live_phase(self, phase: str, deck_text: str, win_text: str) -> None:
+        self.deck_lbl.setText(deck_text)
+        self.window_lbl.setText(win_text)
+        is_live = phase in ("presenting", "deck_open")
+        self._hint_lbl.setText(
+            deck_text if is_live else "Expand to view host deck & active window status"
+        )
+        if self._manual_override is None:
+            self.set_expanded(is_live, user_initiated=False)
+
+    def set_theme(self, tokens: ThemeTokens) -> None:
+        self._tokens = tokens
+        self.phase_badge.set_theme(tokens)
+        self.diff_badge.set_theme(tokens)
+        self._chevron.set_theme(tokens)
+        self._sep.setStyleSheet(f"background: {tokens.border}; max-height: 1px; border: none;")
+        self.update()
+
+    def refresh_motion(self) -> None:
+        if self._motion.is_reduced:
+            self._height_anim.stop()
+            self._chev_anim.stop()
+            self._hover_anim.stop()
+            self._drawer.setMaximumHeight(16777215 if self._expanded else 0)
+            self._chevron._set_angle(180.0 if self._expanded else 0.0)
+
+    def enterEvent(self, event: QtGui.QEnterEvent) -> None:
+        dur = self._motion.duration(130)
+        self._hover_anim.stop()
+        if dur <= 0:
+            self._hover_t = 1.0
+            self.update()
+        else:
+            self._hover_anim.setDuration(dur)
+            self._hover_anim.setStartValue(self._hover_t)
+            self._hover_anim.setEndValue(1.0)
+            self._hover_anim.start()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QtCore.QEvent) -> None:
+        dur = self._motion.duration(160)
+        self._hover_anim.stop()
+        if dur <= 0:
+            self._hover_t = 0.0
+            self.update()
+        else:
+            self._hover_anim.setDuration(dur)
+            self._hover_anim.setStartValue(self._hover_t)
+            self._hover_anim.setEndValue(0.0)
+            self._hover_anim.start()
+        super().leaveEvent(event)
+
+    def mouseReleaseEvent(self, event: QtGui.QMouseEvent) -> None:
+        if event.button() == QtCore.Qt.MouseButton.LeftButton and self._hdr.geometry().contains(
+            event.position().toPoint()
+        ):
+            self.set_expanded(not self._expanded, user_initiated=True)
+            return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        super().paintEvent(event)
+        if self._hover_t <= 0.01:
+            return
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        bd = parse_qcolor(self._tokens.accent_border, QtGui)
+        bd.setAlpha(round(160 * self._hover_t))
+        p.setPen(QtGui.QPen(bd, 1.1))
+        p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(QtCore.QRectF(self.rect()).adjusted(0.6, 0.6, -0.6, -0.6), 12.0, 12.0)
+        p.end()
+
+
 class SlideInkPreviewCanvas(QtWidgets.QFrame):
-    """Read-only 16:9 slide viewport compositing variable-pressure ink with subtle crossfade."""
+    """Theater 16:9 slide viewport with ink compositing, YouTube-style top-left title & click-to-play."""
+
+    clicked = QtCore.Signal()
 
     def __init__(
         self,
@@ -65,18 +302,30 @@ class SlideInkPreviewCanvas(QtWidgets.QFrame):
         self._pixmap: QtGui.QPixmap | None = None
         self._prev_pixmap: QtGui.QPixmap | None = None
         self._fade_t = 1.0
+        self._hover_t = 0.0
+        self._pulse_t = 0.0
+        self._pulse_playing = False
         self._strokes: list[dict[str, Any]] = []
         self._slide_num = 1
+        self._total_slides = 0
         self._slide_title = ""
+        self._subtitle = ""
         self._is_idle_gap = False
-        self.setObjectName("SubCard")
-        self.setMinimumHeight(205)
+        self.setMinimumHeight(230)
+        self.setMouseTracking(True)
+        self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         self.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding
         )
 
         self._fade_anim = QtCore.QPropertyAnimation(self, b"fadeProgress", self)
         self._fade_anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+
+        self._hover_anim = QtCore.QPropertyAnimation(self, b"hoverProgress", self)
+        self._hover_anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+
+        self._pulse_anim = QtCore.QPropertyAnimation(self, b"pulseProgress", self)
+        self._pulse_anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
 
     def _get_fade(self) -> float:
         return self._fade_t
@@ -89,16 +338,83 @@ class SlideInkPreviewCanvas(QtWidgets.QFrame):
 
     fadeProgress = QtCore.Property(float, _get_fade, _set_fade)
 
+    def _get_hover(self) -> float:
+        return self._hover_t
+
+    def _set_hover(self, val: float) -> None:
+        self._hover_t = max(0.0, min(1.0, float(val)))
+        self.update()
+
+    hoverProgress = QtCore.Property(float, _get_hover, _set_hover)
+
+    def _get_pulse(self) -> float:
+        return self._pulse_t
+
+    def _set_pulse(self, val: float) -> None:
+        self._pulse_t = max(0.0, min(1.0, float(val)))
+        self.update()
+
+    pulseProgress = QtCore.Property(float, _get_pulse, _set_pulse)
+
+    def flash_playback_feedback(self, playing: bool) -> None:
+        """Show a brief YouTube-style center play/pause badge pulse when toggling playback."""
+        self._pulse_playing = bool(playing)
+        dur = self._motion.duration(340)
+        self._pulse_anim.stop()
+        if dur <= 0:
+            self._pulse_t = 0.0
+            return
+        self._pulse_t = 1.0
+        self._pulse_anim.setDuration(dur)
+        self._pulse_anim.setStartValue(1.0)
+        self._pulse_anim.setEndValue(0.0)
+        self._pulse_anim.start()
+
     def refresh_motion(self) -> None:
         if self._motion.is_reduced:
             self._fade_anim.stop()
+            self._hover_anim.stop()
+            self._pulse_anim.stop()
             self._fade_t = 1.0
+            self._pulse_t = 0.0
             self._prev_pixmap = None
             self.update()
 
     def set_theme(self, tokens: ThemeTokens) -> None:
         self._tokens = tokens
         self.update()
+
+    def enterEvent(self, event: QtGui.QEnterEvent) -> None:
+        dur = self._motion.duration(150)
+        self._hover_anim.stop()
+        if dur <= 0:
+            self._hover_t = 1.0
+            self.update()
+        else:
+            self._hover_anim.setDuration(dur)
+            self._hover_anim.setStartValue(self._hover_t)
+            self._hover_anim.setEndValue(1.0)
+            self._hover_anim.start()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QtCore.QEvent) -> None:
+        dur = self._motion.duration(200)
+        self._hover_anim.stop()
+        if dur <= 0:
+            self._hover_t = 0.0
+            self.update()
+        else:
+            self._hover_anim.setDuration(dur)
+            self._hover_anim.setStartValue(self._hover_t)
+            self._hover_anim.setEndValue(0.0)
+            self._hover_anim.start()
+        super().leaveEvent(event)
+
+    def mouseReleaseEvent(self, event: QtGui.QMouseEvent) -> None:
+        if event.button() == QtCore.Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+            return
+        super().mouseReleaseEvent(event)
 
     def set_content(
         self,
@@ -108,11 +424,15 @@ class SlideInkPreviewCanvas(QtWidgets.QFrame):
         thumbnail: bytes | None,
         strokes: list[dict[str, Any]],
         is_idle_gap: bool = False,
+        subtitle: str = "",
+        total_slides: int = 0,
     ) -> None:
         slide_changed = int(slide_num) != self._slide_num or bool(is_idle_gap) != self._is_idle_gap
         old_pix = self._pixmap
         self._slide_num = max(1, int(slide_num))
+        self._total_slides = max(0, int(total_slides))
         self._slide_title = title
+        self._subtitle = subtitle
         self._strokes = list(strokes)
         self._is_idle_gap = bool(is_idle_gap)
         if thumbnail:
@@ -137,9 +457,14 @@ class SlideInkPreviewCanvas(QtWidgets.QFrame):
             self.update()
 
     def _compute_stage_rect(self) -> QtCore.QRectF:
-        pad = 12.0
+        pad_x = 12.0
+        pad_top = 60.0
+        pad_bot = 8.0
         avail = QtCore.QRectF(
-            pad, pad, max(40.0, self.width() - pad * 2), max(40.0, self.height() - pad * 2)
+            pad_x,
+            pad_top,
+            max(40.0, self.width() - pad_x * 2),
+            max(40.0, self.height() - pad_top - pad_bot),
         )
         if self._pixmap is not None and not self._pixmap.isNull():
             pw = float(self._pixmap.width())
@@ -228,22 +553,83 @@ class SlideInkPreviewCanvas(QtWidgets.QFrame):
             target_painter.drawPath(seg_path)
             prev_mx, prev_my = next_mx, next_my
 
+    def _draw_top_left_title_overlay(
+        self, painter: QtGui.QPainter, bounds: QtCore.QRectF, stroke_reserve: float
+    ) -> None:
+        """Render YouTube-style top-left slide title & pacing subtitle over a soft top scrim."""
+        if self._is_idle_gap:
+            heading = "Not Presenting"
+            sub = "Slideshow paused or inactive at this point"
+        else:
+            tot_part = f"/{self._total_slides}" if self._total_slides > 0 else ""
+            slide_tag = f"Slide {self._slide_num}{tot_part}"
+            heading = f"{slide_tag}  ·  {self._slide_title}" if self._slide_title else slide_tag
+            sub = self._subtitle
+
+        scrim_h = 68.0 if sub else 46.0
+        scrim_rect = QtCore.QRectF(bounds.left(), bounds.top(), bounds.width(), scrim_h)
+        grad = QtGui.QLinearGradient(0.0, scrim_rect.top(), 0.0, scrim_rect.bottom())
+        top_alpha = round(185 + 38 * self._hover_t)
+        mid_alpha = round(98 + 28 * self._hover_t)
+        grad.setColorAt(0.0, QtGui.QColor(8, 10, 15, top_alpha))
+        grad.setColorAt(0.62, QtGui.QColor(8, 10, 15, mid_alpha))
+        grad.setColorAt(1.0, QtGui.QColor(8, 10, 15, 0))
+        painter.setPen(QtCore.Qt.PenStyle.NoPen)
+        painter.setBrush(grad)
+        painter.drawRect(scrim_rect)
+
+        max_text_w = max(80.0, bounds.width() - 28.0 - stroke_reserve)
+        title_font = QtGui.QFont(self.font())
+        title_font.setPixelSize(16)
+        title_font.setWeight(QtGui.QFont.Weight.DemiBold)
+        fm_title = QtGui.QFontMetrics(title_font)
+        elided_title = fm_title.elidedText(
+            heading, QtCore.Qt.TextElideMode.ElideRight, round(max_text_w)
+        )
+        painter.setFont(title_font)
+        painter.setPen(QtGui.QColor(248, 250, 252, round(240 + 15 * self._hover_t)))
+        painter.drawText(
+            QtCore.QRectF(bounds.left() + 14.0, bounds.top() + 9.0, max_text_w, 24.0),
+            int(QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter),
+            elided_title,
+        )
+
+        if sub:
+            sub_font = QtGui.QFont(self.font())
+            sub_font.setPixelSize(13)
+            fm_sub = QtGui.QFontMetrics(sub_font)
+            elided_sub = fm_sub.elidedText(sub, QtCore.Qt.TextElideMode.ElideRight, round(max_text_w))
+            painter.setFont(sub_font)
+            painter.setPen(QtGui.QColor(203, 213, 225, round(205 + 40 * self._hover_t)))
+            painter.drawText(
+                QtCore.QRectF(bounds.left() + 14.0, bounds.top() + 34.0, max_text_w, 19.0),
+                int(QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter),
+                elided_sub,
+            )
+
     def paintEvent(self, event: QtGui.QPaintEvent) -> None:
-        super().paintEvent(event)
         painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
         painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
 
-        stage = self._compute_stage_rect()
-        clip = QtGui.QPainterPath()
-        clip.addRoundedRect(stage, 8.0, 8.0)
+        full_rect = QtCore.QRectF(self.rect())
+        # Cinema dark letterbox backdrop seamlessly blended into the Theater Player Frame
+        cinema_bg = QtGui.QColor("#07090d" if self._tokens.is_dark else "#0f172a")
+        outer_clip = QtGui.QPainterPath()
+        outer_clip.addRoundedRect(full_rect, 11.0, 11.0)
         painter.save()
-        painter.setClipPath(clip)
+        painter.setClipPath(outer_clip)
+        painter.fillRect(full_rect, cinema_bg)
+
+        stage = self._compute_stage_rect()
+        stage_clip = QtGui.QPainterPath()
+        stage_clip.addRoundedRect(stage, 8.0, 8.0)
+        painter.save()
+        painter.setClipPath(stage_clip)
 
         if self._is_idle_gap:
-            bg = QtGui.QColor("#1e293b" if self._tokens.is_dark else "#e2e8f0")
-            painter.fillRect(stage, bg)
-            painter.setPen(QtGui.QColor(self._tokens.muted))
+            painter.fillRect(stage, QtGui.QColor("#1e293b"))
+            painter.setPen(QtGui.QColor("#94a3b8"))
             painter.drawText(
                 stage.adjusted(16, 12, -16, -12),
                 int(QtCore.Qt.AlignmentFlag.AlignCenter | QtCore.Qt.TextFlag.TextWordWrap),
@@ -259,9 +645,8 @@ class SlideInkPreviewCanvas(QtWidgets.QFrame):
             else:
                 painter.drawPixmap(stage.toRect(), self._pixmap)
         else:
-            bg = QtGui.QColor(self._tokens.surface_well)
-            painter.fillRect(stage, bg)
-            painter.setPen(QtGui.QColor(self._tokens.muted))
+            painter.fillRect(stage, QtGui.QColor("#111622"))
+            painter.setPen(QtGui.QColor("#94a3b8"))
             caption = (
                 f"Slide {self._slide_num}" + (f" · {self._slide_title}" if self._slide_title else "")
                 if self._strokes
@@ -311,29 +696,64 @@ class SlideInkPreviewCanvas(QtWidgets.QFrame):
 
         painter.restore()
 
-        bd = QtGui.QColor(self._tokens.border_strong)
-        painter.setPen(QtGui.QPen(bd, 1.0))
-        painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
-        painter.drawRoundedRect(stage, 8.0, 8.0)
+        stroke_reserve = 0.0
+        drawing_tag = f"{len(self._strokes)} drawing{'s' if len(self._strokes) != 1 else ''}"
+        if self._strokes and not self._is_idle_gap:
+            pill_font = QtGui.QFont(self.font())
+            pill_font.setPixelSize(12)
+            pill_font.setWeight(QtGui.QFont.Weight.DemiBold)
+            fm = QtGui.QFontMetrics(pill_font)
+            tw = float(fm.horizontalAdvance(drawing_tag) + 20)
+            stroke_reserve = tw + 16.0
+
+        # YouTube-style top-left slide title + metadata scrim across full cinema viewport top
+        self._draw_top_left_title_overlay(painter, full_rect, stroke_reserve)
 
         if self._strokes and not self._is_idle_gap:
-            tag = f"{len(self._strokes)} stroke{'s' if len(self._strokes) != 1 else ''}"
-            fm = QtGui.QFontMetrics(self.font())
-            tw = fm.horizontalAdvance(tag) + 18
-            pill = QtCore.QRectF(stage.right() - tw - 8, stage.top() + 8, float(tw), 22.0)
-            pill_bg = QtGui.QColor(self._tokens.bg)
-            pill_bg.setAlpha(205)
-            painter.setPen(QtGui.QPen(QtGui.QColor(self._tokens.accent_border), 1.0))
-            painter.setBrush(pill_bg)
-            painter.drawRoundedRect(pill, 11.0, 11.0)
-            painter.setPen(QtGui.QColor(self._tokens.accent_text))
-            painter.drawText(pill, int(QtCore.Qt.AlignmentFlag.AlignCenter), tag)
+            pill_font = QtGui.QFont(self.font())
+            pill_font.setPixelSize(12)
+            pill_font.setWeight(QtGui.QFont.Weight.DemiBold)
+            painter.setFont(pill_font)
+            fm = QtGui.QFontMetrics(pill_font)
+            tw = float(fm.horizontalAdvance(drawing_tag) + 20)
+            pill = QtCore.QRectF(full_rect.right() - tw - 12.0, full_rect.top() + 12.0, tw, 24.0)
+            painter.setPen(QtGui.QPen(parse_qcolor(self._tokens.accent_border, QtGui), 1.0))
+            painter.setBrush(QtGui.QColor(15, 23, 42, 210))
+            painter.drawRoundedRect(pill, 12.0, 12.0)
+            painter.setPen(parse_qcolor(self._tokens.accent_text, QtGui))
+            painter.drawText(pill, int(QtCore.Qt.AlignmentFlag.AlignCenter), drawing_tag)
 
+        # Brief YouTube-style center playback pulse icon
+        if self._pulse_t > 0.02:
+            scale = 0.85 + 0.35 * (1.0 - self._pulse_t)
+            r = 26.0 * scale
+            cx, cy = full_rect.center().x(), full_rect.center().y()
+            painter.save()
+            painter.setOpacity(self._pulse_t * 0.9)
+            painter.setPen(QtCore.Qt.PenStyle.NoPen)
+            painter.setBrush(QtGui.QColor(15, 23, 42, 200))
+            painter.drawEllipse(QtCore.QPointF(cx, cy), r, r)
+            painter.setBrush(QtGui.QColor("#f8fafc"))
+            if self._pulse_playing:
+                tri = QtGui.QPainterPath()
+                tri.moveTo(cx - 5.5 * scale, cy - 8.5 * scale)
+                tri.lineTo(cx + 9.5 * scale, cy)
+                tri.lineTo(cx - 5.5 * scale, cy + 8.5 * scale)
+                tri.closeSubpath()
+                painter.drawPath(tri)
+            else:
+                bw = 4.2 * scale
+                bh = 15.0 * scale
+                painter.drawRoundedRect(QtCore.QRectF(cx - bw * 1.6, cy - bh / 2.0, bw, bh), 1.5, 1.5)
+                painter.drawRoundedRect(QtCore.QRectF(cx + bw * 0.6, cy - bh / 2.0, bw, bh), 1.5, 1.5)
+            painter.restore()
+
+        painter.restore()
         painter.end()
 
 
 class RehearsalTimelineTrack(QtWidgets.QWidget):
-    """Video-player-style segmented timeline with pacing sparkline, overtime tint & hover tooltip."""
+    """Video-player timeline with pacing sparkline, slide+red overtime hatch & chapter hover lift."""
 
     scrubbed = QtCore.Signal(float)
 
@@ -355,7 +775,7 @@ class RehearsalTimelineTrack(QtWidgets.QWidget):
         self._hover_alpha = 0.0
         self._thumb_scale = 0.0
 
-        self.setMinimumHeight(112)
+        self.setMinimumHeight(98)
         self.setMouseTracking(True)
         self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
 
@@ -422,13 +842,13 @@ class RehearsalTimelineTrack(QtWidgets.QWidget):
         return max(1.0, base)
 
     def _track_rect(self) -> QtCore.QRectF:
-        pad_x = 14.0
+        pad_x = 12.0
         w = max(40.0, float(self.width()) - pad_x * 2)
-        return QtCore.QRectF(pad_x, 68.0, w, 18.0)
+        return QtCore.QRectF(pad_x, 58.0, w, 16.0)
 
     def _spark_rect(self) -> QtCore.QRectF:
         tr = self._track_rect()
-        return QtCore.QRectF(tr.left(), 28.0, tr.width(), 34.0)
+        return QtCore.QRectF(tr.left(), 24.0, tr.width(), 30.0)
 
     def _x_to_seconds(self, x: float) -> float:
         tr = self._track_rect()
@@ -451,13 +871,48 @@ class RehearsalTimelineTrack(QtWidgets.QWidget):
             else self._segments[0]
         )
 
-    def _color_for_segment(self, seg: dict[str, Any], *, overtime: bool) -> QtGui.QColor:
-        if overtime:
-            return QtGui.QColor("#ef4444" if self._tokens.is_dark else "#dc2626")
+    def _color_for_segment(self, seg: dict[str, Any], *, overtime: bool = False) -> QtGui.QColor:
+        """Preserve each slide's unique palette color; blend a subtle red tint when in overtime."""
         if str(seg.get("kind") or "slide") == "idle" or seg.get("slide") is None:
-            return QtGui.QColor("#334155" if self._tokens.is_dark else "#94a3b8")
-        slide_num = max(1, int(seg.get("slide") or 1))
-        return QtGui.QColor(_SLIDE_PALETTE[(slide_num - 1) % len(_SLIDE_PALETTE)])
+            base = QtGui.QColor("#334155" if self._tokens.is_dark else "#64748b")
+        else:
+            slide_num = max(1, int(seg.get("slide") or 1))
+            base = QtGui.QColor(_SLIDE_PALETTE[(slide_num - 1) % len(_SLIDE_PALETTE)])
+        if overtime:
+            # Blend 22% red into the slide color so the slide hue remains distinct alongside overtime cue
+            red = QtGui.QColor("#ef4444")
+            r = round(base.red() * 0.78 + red.red() * 0.22)
+            g = round(base.green() * 0.78 + red.green() * 0.22)
+            b = round(base.blue() * 0.78 + red.blue() * 0.22)
+            return QtGui.QColor(r, g, b)
+        return base
+
+    @staticmethod
+    def _draw_overtime_overlay(
+        p: QtGui.QPainter,
+        rect: QtCore.QRectF,
+        *,
+        watched: bool,
+    ) -> None:
+        """Paint crisp diagonal red stripes + bright red top rail over overtime slide slices."""
+        p.save()
+        p.setClipRect(rect)
+        # Diagonal translucent red hatch
+        stripe_col = QtGui.QColor(239, 68, 68, 138 if watched else 72)
+        p.setPen(QtGui.QPen(stripe_col, 2.0))
+        step = 7.0
+        h = rect.height()
+        x = rect.left() - h
+        while x < rect.right() + h:
+            p.drawLine(
+                QtCore.QPointF(x, rect.bottom() + 1.0),
+                QtCore.QPointF(x + h + 2.0, rect.top() - 1.0),
+            )
+            x += step
+        # Crisp red top warning rail
+        rail_col = QtGui.QColor(239, 68, 68, 240 if watched else 135)
+        p.fillRect(QtCore.QRectF(rect.left(), rect.top(), rect.width(), 3.0), rail_col)
+        p.restore()
 
     def _animate_hover_state(self, active: bool) -> None:
         target = 1.0 if active else 0.0
@@ -559,9 +1014,8 @@ class RehearsalTimelineTrack(QtWidgets.QWidget):
         area.lineTo(coords[0][0], spark.bottom())
         area.closeSubpath()
 
-        accent = parse_qcolor(self._tokens.accent, QtGui)
-        # Left of playhead = active vivid spline; right = dimmed spline
-        for is_left, alpha_mul in ((True, 1.0), (False, 0.34)):
+        accent = parse_qcolor(self._tokens.accent_hover, QtGui)
+        for is_left, alpha_mul in ((True, 1.0), (False, 0.32)):
             p.save()
             if is_left:
                 p.setClipRect(
@@ -580,7 +1034,7 @@ class RehearsalTimelineTrack(QtWidgets.QWidget):
                 )
             grad = QtGui.QLinearGradient(0.0, spark.top(), 0.0, spark.bottom())
             c_top = QtGui.QColor(accent)
-            c_top.setAlpha(round(56 * alpha_mul))
+            c_top.setAlpha(round(52 * alpha_mul))
             c_bot = QtGui.QColor(accent)
             c_bot.setAlpha(4)
             grad.setColorAt(0.0, c_top)
@@ -590,8 +1044,8 @@ class RehearsalTimelineTrack(QtWidgets.QWidget):
             p.drawPath(area)
 
             line_col = QtGui.QColor(accent)
-            line_col.setAlpha(round(220 * alpha_mul))
-            pen = QtGui.QPen(line_col, 1.8)
+            line_col.setAlpha(round(210 * alpha_mul))
+            pen = QtGui.QPen(line_col, 1.7)
             pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
             p.setPen(pen)
             p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
@@ -622,16 +1076,14 @@ class RehearsalTimelineTrack(QtWidgets.QWidget):
         else:
             s_num = int(seg.get("slide") or 1)
             s_title = str(seg.get("title") or "").strip()
-            head = f"Slide {s_num}" + (f" · {s_title[:22]}" if s_title else "")
+            head = f"Slide {s_num}" + (f" · {s_title[:24]}" if s_title else "")
         tip = f"{head}  ·  {_fmt_mmss(hover_s)}  ({dur_txt})" + ("  ·  OVERTIME" if is_over else "")
 
         p.save()
         p.setOpacity(self._hover_alpha)
-        # Subtle vertical hover hairline
-        hair = parse_qcolor(self._tokens.text, QtGui)
-        hair.setAlpha(110)
+        hair = QtGui.QColor(248, 250, 252, 115)
         p.setPen(QtGui.QPen(hair, 1.0, QtCore.Qt.PenStyle.DashLine))
-        p.drawLine(QtCore.QPointF(hx, 26.0), QtCore.QPointF(hx, tr.bottom() + 2.0))
+        p.drawLine(QtCore.QPointF(hx, 23.0), QtCore.QPointF(hx, tr.bottom() + 2.0))
 
         tip_font = QtGui.QFont(self.font())
         tip_font.setPixelSize(11)
@@ -639,19 +1091,15 @@ class RehearsalTimelineTrack(QtWidgets.QWidget):
         p.setFont(tip_font)
         fm = QtGui.QFontMetrics(tip_font)
         tw = fm.horizontalAdvance(tip) + 18.0
-        th = 22.0
+        th = 21.0
         tx = max(tr.left(), min(tr.right() - tw, hx - tw / 2.0))
-        ty = 2.0
+        ty = 1.0
         pill = QtCore.QRectF(tx, ty, tw, th)
         bd_col = QtGui.QColor("#ef4444") if is_over else parse_qcolor(self._tokens.border_strong, QtGui)
         p.setPen(QtGui.QPen(bd_col, 1.0))
-        p.setBrush(parse_qcolor(self._tokens.surface, QtGui))
+        p.setBrush(QtGui.QColor("#111622"))
         p.drawRoundedRect(pill, 6.0, 6.0)
-        p.setPen(
-            QtGui.QColor("#fca5a5" if self._tokens.is_dark else "#b91c1c")
-            if is_over
-            else parse_qcolor(self._tokens.text, QtGui)
-        )
+        p.setPen(QtGui.QColor("#fca5a5" if is_over else "#f1f5f9"))
         p.drawText(pill, int(QtCore.Qt.AlignmentFlag.AlignCenter), tip)
         p.restore()
 
@@ -663,46 +1111,45 @@ class RehearsalTimelineTrack(QtWidgets.QWidget):
         scale_s = self._scale_seconds()
         play_x = tr.left() + (min(self._playhead_s, scale_s) / scale_s) * tr.width()
 
-        # Subtle background well behind sparkline + track
-        well = QtCore.QRectF(tr.left() - 6.0, 24.0, tr.width() + 12.0, 68.0)
-        well_bg = parse_qcolor(self._tokens.bg, QtGui)
-        well_bg.setAlpha(155 if self._tokens.is_dark else 210)
-        p.setPen(QtGui.QPen(parse_qcolor(self._tokens.border, QtGui), 1.0))
-        p.setBrush(well_bg)
-        p.drawRoundedRect(well, 10.0, 10.0)
-
-        # Base empty track groove
+        # Subtle dark groove inside integrated player dock
         track_clip = QtGui.QPainterPath()
-        track_clip.addRoundedRect(tr, 9.0, 9.0)
-        groove = parse_qcolor(self._tokens.surface_well, QtGui)
+        track_clip.addRoundedRect(tr, 8.0, 8.0)
         p.setPen(QtCore.Qt.PenStyle.NoPen)
-        p.setBrush(groove)
+        p.setBrush(QtGui.QColor("#161b26"))
         p.drawPath(track_clip)
 
         if not self._segments or self._total_s <= 0.0:
-            p.setPen(parse_qcolor(self._tokens.muted, QtGui))
+            p.setPen(QtGui.QColor("#94a3b8"))
             f = QtGui.QFont(self.font())
             f.setPixelSize(11)
             p.setFont(f)
             p.drawText(
-                QtCore.QRectF(tr.left(), 30.0, tr.width(), 56.0),
+                QtCore.QRectF(tr.left(), 26.0, tr.width(), 52.0),
                 int(QtCore.Qt.AlignmentFlag.AlignCenter),
                 "Start Rehearsal from Web Admin Console on your client device to record the interactive pacing timeline.",
             )
             p.end()
             return
 
-        # 1. Integrated smooth pacing sparkline inside timeline well
+        # 1. Integrated pacing sparkline
         self._draw_pacing_sparkline(p, spark, scale_s, play_x)
 
         # 2. Multi-colored segmented track (watched left = vivid, unwatched right = dimmed)
+        #    Overtime preserves slide color AND layers crisp diagonal red hatch + top red rail.
         hovered_seg = (
             self.segment_at(self._x_to_seconds(self._hover_x)) if self._hover_x is not None else None
         )
-        p.save()
-        p.setClipPath(track_clip)
+        lift_px = 2.5 * self._hover_alpha
         for seg in self._segments:
             is_hov = hovered_seg is seg and self._hover_alpha > 0.05
+            seg_rect_top = tr.top() - (lift_px if is_hov else 0.0)
+            seg_rect_h = tr.height() + (lift_px if is_hov else 0.0)
+            seg_clip = QtGui.QPainterPath()
+            seg_clip.addRoundedRect(
+                QtCore.QRectF(tr.left(), seg_rect_top, tr.width(), seg_rect_h), 8.0, 8.0
+            )
+            p.save()
+            p.setClipPath(seg_clip)
             for s0, s1, is_over in self._split_overtime_slices(seg):
                 x0 = tr.left() + (s0 / scale_s) * tr.width()
                 x1 = tr.left() + (s1 / scale_s) * tr.width()
@@ -710,34 +1157,46 @@ class RehearsalTimelineTrack(QtWidgets.QWidget):
                     continue
                 base_col = self._color_for_segment(seg, overtime=is_over)
                 if is_hov:
-                    base_col = base_col.lighter(115)
-                # Split slice cleanly at playhead: left = 100% vivid, right = 34% dimmed
+                    base_col = base_col.lighter(118)
                 if x1 <= play_x:
-                    p.fillRect(QtCore.QRectF(x0, tr.top(), x1 - x0, tr.height()), base_col)
+                    r_w = QtCore.QRectF(x0, seg_rect_top, x1 - x0, seg_rect_h)
+                    p.fillRect(r_w, base_col)
+                    if is_over:
+                        self._draw_overtime_overlay(p, r_w, watched=True)
                 elif x0 >= play_x:
                     dim = QtGui.QColor(base_col)
-                    dim.setAlpha(88)
-                    p.fillRect(QtCore.QRectF(x0, tr.top(), x1 - x0, tr.height()), dim)
+                    dim.setAlpha(92)
+                    r_u = QtCore.QRectF(x0, seg_rect_top, x1 - x0, seg_rect_h)
+                    p.fillRect(r_u, dim)
+                    if is_over:
+                        self._draw_overtime_overlay(p, r_u, watched=False)
                 else:
-                    p.fillRect(QtCore.QRectF(x0, tr.top(), play_x - x0, tr.height()), base_col)
+                    r_w = QtCore.QRectF(x0, seg_rect_top, play_x - x0, seg_rect_h)
+                    p.fillRect(r_w, base_col)
+                    if is_over:
+                        self._draw_overtime_overlay(p, r_w, watched=True)
                     dim = QtGui.QColor(base_col)
-                    dim.setAlpha(88)
-                    p.fillRect(QtCore.QRectF(play_x, tr.top(), x1 - play_x, tr.height()), dim)
-            # Crisp 1px divider between segments
+                    dim.setAlpha(92)
+                    r_u = QtCore.QRectF(play_x, seg_rect_top, x1 - play_x, seg_rect_h)
+                    p.fillRect(r_u, dim)
+                    if is_over:
+                        self._draw_overtime_overlay(p, r_u, watched=False)
+            # Crisp 1.5px chapter divider between segments
             seg_end_x = tr.left() + (float(seg.get("end_s") or 0.0) / scale_s) * tr.width()
             if tr.left() + 2 < seg_end_x < tr.right() - 2:
-                div = parse_qcolor(self._tokens.bg, QtGui)
-                div.setAlpha(185)
-                p.setPen(QtGui.QPen(div, 1.2))
-                p.drawLine(QtCore.QPointF(seg_end_x, tr.top()), QtCore.QPointF(seg_end_x, tr.bottom()))
-        p.restore()
+                p.setPen(QtGui.QPen(QtGui.QColor(9, 11, 16, 210), 1.5))
+                p.drawLine(
+                    QtCore.QPointF(seg_end_x, seg_rect_top),
+                    QtCore.QPointF(seg_end_x, tr.bottom()),
+                )
+            p.restore()
 
-        # 3. Target duration vertical marker & subtle label
+        # 3. Target duration vertical marker & label
         if self._target_s is not None and self._target_s > 0.0:
             tx = tr.left() + min(1.0, self._target_s / scale_s) * tr.width()
-            t_col = QtGui.QColor("#ef4444" if self._total_s > self._target_s else self._tokens.warn)
+            t_col = QtGui.QColor("#f87171" if self._total_s > self._target_s else "#fbbf24")
             p.setPen(QtGui.QPen(t_col, 1.5, QtCore.Qt.PenStyle.DashLine))
-            p.drawLine(QtCore.QPointF(tx, 26.0), QtCore.QPointF(tx, tr.bottom() + 2.0))
+            p.drawLine(QtCore.QPointF(tx, 23.0), QtCore.QPointF(tx, tr.bottom() + 2.0))
             tf = QtGui.QFont(self.font())
             tf.setPixelSize(10)
             tf.setWeight(QtGui.QFont.Weight.DemiBold)
@@ -753,13 +1212,13 @@ class RehearsalTimelineTrack(QtWidgets.QWidget):
                 t_lbl,
             )
 
-        # 4. Playhead scrubber line + animated thumb
-        ph_col = QtGui.QColor("#ffffff" if self._tokens.is_dark else "#0f172a")
+        # 4. Playhead scrubber line + animated YouTube-style thumb
+        ph_col = QtGui.QColor("#ffffff")
         p.setPen(QtGui.QPen(ph_col, 2.0))
-        p.drawLine(QtCore.QPointF(play_x, 26.0), QtCore.QPointF(play_x, tr.bottom() + 1.0))
-        thumb_r = 6.0 + 2.5 * self._thumb_scale
-        halo = parse_qcolor(self._tokens.accent, QtGui)
-        halo.setAlpha(round(85 + 75 * self._thumb_scale))
+        p.drawLine(QtCore.QPointF(play_x, 24.0), QtCore.QPointF(play_x, tr.bottom() + 1.0))
+        thumb_r = 5.5 + 2.8 * self._thumb_scale
+        halo = parse_qcolor(self._tokens.accent_hover, QtGui)
+        halo.setAlpha(round(80 + 95 * self._thumb_scale))
         p.setPen(QtCore.Qt.PenStyle.NoPen)
         p.setBrush(halo)
         p.drawEllipse(QtCore.QPointF(play_x, tr.center().y()), thumb_r + 3.0, thumb_r + 3.0)
@@ -771,7 +1230,7 @@ class RehearsalTimelineTrack(QtWidgets.QWidget):
         rf = QtGui.QFont(self.font())
         rf.setPixelSize(10)
         p.setFont(rf)
-        p.setPen(parse_qcolor(self._tokens.muted, QtGui))
+        p.setPen(QtGui.QColor("#94a3b8"))
         p.drawText(
             QtCore.QRectF(tr.left(), tr.bottom() + 2.0, 60.0, 15.0),
             int(QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter),
@@ -789,7 +1248,7 @@ class RehearsalTimelineTrack(QtWidgets.QWidget):
 
 
 class RoomToolsPage(QtWidgets.QWidget):
-    """Unified Video-Player-Style Stage Preview, Ink Review & Rehearsal Pacing Timeline."""
+    """Unified Cinema Video-Player Stage Preview, Ink Review & Rehearsal Pacing Timeline."""
 
     _SPEED_STEPS: tuple[float, ...] = (1.0, 2.0, 4.0)
 
@@ -827,6 +1286,7 @@ class RoomToolsPage(QtWidgets.QWidget):
         self._play_timer = QtCore.QTimer(self)
         self._play_timer.setInterval(33)
         self._play_timer.timeout.connect(self._on_playback_tick)
+        self.setFocusPolicy(QtCore.Qt.FocusPolicy.ClickFocus)
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -840,129 +1300,168 @@ class RoomToolsPage(QtWidgets.QWidget):
         body = QtWidgets.QWidget()
         scroll.setWidget(body)
         root = QtWidgets.QVBoxLayout(body)
-        root.setContentsMargins(0, 6, 0, 12)
-        root.setSpacing(12)
+        root.setContentsMargins(0, 4, 0, 10)
+        root.setSpacing(10)
 
-        self._player_card = CardFrame(
-            "Stage Preview & Pacing Timeline",
-            "Inspect live slides, composited ink drawings, and scrub or replay your recorded pacing timeline.",
-        )
+        # 1. Separate Animated Collapsible Live Host Monitor (auto-opens during Presenting)
+        self.live_monitor = _AnimatedLiveMonitorBar(self._tokens, self._motion, body)
+        self.phase_badge = self.live_monitor.phase_badge
+        self.diff_badge = self.live_monitor.diff_badge
+        self.deck_lbl = self.live_monitor.deck_lbl
+        self.window_lbl = self.live_monitor.window_lbl
+        root.addWidget(self.live_monitor)
 
-        # Compact header strip: phase, deck diff, and 3 compact pacing/activity pills (no Q&A tile)
-        meta_strip = QtWidgets.QHBoxLayout()
-        meta_strip.setSpacing(8)
-        self.phase_badge = PillBadge("Idle", self._tokens, tone="neutral", parent=self._player_card)
-        self.diff_badge = PillBadge(
-            "No Deck Reload", self._tokens, tone="neutral", parent=self._player_card
-        )
-        self.diff_badge.setVisible(False)
-        self.visited_badge = PillBadge(
-            "0 visited", self._tokens, tone="neutral", parent=self._player_card
-        )
-        self.annotated_badge = PillBadge(
-            "0 annotated", self._tokens, tone="info", parent=self._player_card
-        )
-        self.pace_badge = PillBadge("No Target", self._tokens, tone="neutral", parent=self._player_card)
-        meta_strip.addWidget(self.phase_badge)
-        meta_strip.addWidget(self.diff_badge)
-        meta_strip.addStretch(1)
-        meta_strip.addWidget(self.visited_badge)
-        meta_strip.addWidget(self.annotated_badge)
-        meta_strip.addWidget(self.pace_badge)
-        self._player_card.body_layout.addLayout(meta_strip)
+        # 2. Integrated Cinema Video-Player Container (Preview + Timeline + Transport Dock)
+        self._player_card = QtWidgets.QFrame(body)
+        self._player_card.setObjectName("StagePlayerCard")
+        self._apply_player_chrome_style()
+        p_lay = QtWidgets.QVBoxLayout(self._player_card)
+        p_lay.setContentsMargins(0, 0, 0, 0)
+        p_lay.setSpacing(0)
 
-        info_row = QtWidgets.QHBoxLayout()
-        info_row.setSpacing(12)
-        self.deck_lbl = ElidedLabel("Deck: auto-discovery active", parent=self._player_card)
-        self.deck_lbl.setObjectName("MutedLabel")
-        self.window_lbl = ElidedLabel("Active window: none detected", parent=self._player_card)
-        self.window_lbl.setObjectName("MutedLabel")
-        info_row.addWidget(self.deck_lbl, 1)
-        info_row.addWidget(self.window_lbl, 1)
-        self._player_card.body_layout.addLayout(info_row)
-
-        # Large theater slide + ink preview viewport
         self.preview_canvas = SlideInkPreviewCanvas(self._tokens, self._motion, self._player_card)
-        self._player_card.body_layout.addWidget(self.preview_canvas, 1)
+        self.preview_canvas.clicked.connect(self._toggle_playback)
+        p_lay.addWidget(self.preview_canvas, 1)
 
-        # Video-player segmented timeline with integrated smooth pacing sparkline
-        self.timeline_track = RehearsalTimelineTrack(self._tokens, self._motion, self._player_card)
+        # Integrated dark player control dock fused right beneath the preview canvas
+        self._player_dock = QtWidgets.QFrame(self._player_card)
+        self._player_dock.setObjectName("StagePlayerDock")
+        dock_lay = QtWidgets.QVBoxLayout(self._player_dock)
+        dock_lay.setContentsMargins(10, 4, 10, 10)
+        dock_lay.setSpacing(6)
+
+        self.timeline_track = RehearsalTimelineTrack(self._tokens, self._motion, self._player_dock)
         self.timeline_track.scrubbed.connect(self._on_timeline_scrubbed)
-        self._player_card.body_layout.addWidget(self.timeline_track)
+        dock_lay.addWidget(self.timeline_track)
 
-        # Video-player transport bar (Play/Stop, speed, Prev/Next, timecode, target chip, Follow Live)
+        # Integrated transport row: Play/Pause, Prev/Next, Speed, Timecode, Slide, Summary Pills, Follow Live
         transport = QtWidgets.QHBoxLayout()
-        transport.setSpacing(8)
+        transport.setContentsMargins(6, 0, 6, 0)
+        transport.setSpacing(6)
 
-        self.play_btn = QtWidgets.QPushButton("Play", self._player_card)
+        self.play_btn = QtWidgets.QPushButton("Play", self._player_dock)
         self.play_btn.setObjectName("PrimaryBtn")
         self.play_btn.setFixedHeight(32)
         self.play_btn.setIcon(get_icon("play", color=self._tokens.text_on_accent))
-        self.play_btn.setToolTip("Play or stop timeline replay")
+        self.play_btn.setToolTip("Play or pause timeline replay (Space)")
         self.play_btn.clicked.connect(self._toggle_playback)
 
-        self.speed_btn = QtWidgets.QPushButton("1x", self._player_card)
+        self.prev_review_btn = QtWidgets.QPushButton("", self._player_dock)
+        self.prev_review_btn.setObjectName("ChipBtn")
+        self.prev_review_btn.setFixedSize(34, 32)
+        self.prev_review_btn.setIcon(get_icon("prev", color="#e2e8f0"))
+        self.prev_review_btn.setToolTip("Previous slide (Left Arrow)")
+        self.prev_review_btn.clicked.connect(lambda: self._step_review_slide(-1))
+
+        self.next_review_btn = QtWidgets.QPushButton("", self._player_dock)
+        self.next_review_btn.setObjectName("ChipBtn")
+        self.next_review_btn.setFixedSize(34, 32)
+        self.next_review_btn.setIcon(get_icon("next", color="#e2e8f0"))
+        self.next_review_btn.setToolTip("Next slide (Right Arrow)")
+        self.next_review_btn.clicked.connect(lambda: self._step_review_slide(1))
+
+        self.speed_btn = QtWidgets.QPushButton("1x", self._player_dock)
         self.speed_btn.setObjectName("ChipBtn")
         self.speed_btn.setFixedHeight(32)
         self.speed_btn.setFixedWidth(44)
-        self.speed_btn.setToolTip("Cycle timeline replay speed (1x / 2x / 4x)")
+        self.speed_btn.setToolTip("Cycle replay speed (1x / 2x / 4x)")
         self.speed_btn.clicked.connect(self._cycle_speed)
 
-        self.prev_review_btn = QtWidgets.QPushButton("◀ Prev", self._player_card)
-        self.prev_review_btn.setObjectName("ChipBtn")
-        self.prev_review_btn.setFixedHeight(32)
-        self.prev_review_btn.setToolTip("Inspect previous slide and its ink drawings (read-only)")
-        self.prev_review_btn.clicked.connect(lambda: self._step_review_slide(-1))
-
-        self.next_review_btn = QtWidgets.QPushButton("Next ▶", self._player_card)
-        self.next_review_btn.setObjectName("ChipBtn")
-        self.next_review_btn.setFixedHeight(32)
-        self.next_review_btn.setToolTip("Inspect next slide and its ink drawings (read-only)")
-        self.next_review_btn.clicked.connect(lambda: self._step_review_slide(1))
-
-        self.timecode_lbl = QtWidgets.QLabel("00:00 / 00:00", self._player_card)
+        self.timecode_lbl = QtWidgets.QLabel("00:00 / 00:00", self._player_dock)
         self.timecode_lbl.setObjectName("MonoLabel")
+        self.timecode_lbl.setStyleSheet("color: #e2e8f0;")
 
-        self.scrubber_lbl = QtWidgets.QLabel("Slide 1 / ?", self._player_card)
-        self.scrubber_lbl.setObjectName("MutedLabel")
+        self.scrubber_lbl = QtWidgets.QLabel("Slide 1 / ?", self._player_dock)
+        self.scrubber_lbl.setVisible(False)
 
-        self.follow_live_btn = TogglePillButton("Follow Live", self._player_card)
+        self.visited_badge = PillBadge(
+            "0 visited", self._tokens, tone="neutral", parent=self._player_dock
+        )
+        self.annotated_badge = PillBadge(
+            "0 annotated", self._tokens, tone="info", parent=self._player_dock
+        )
+        self.pace_badge = PillBadge("No Target", self._tokens, tone="neutral", parent=self._player_dock)
+
+        self.follow_live_btn = TogglePillButton("Follow Live", self._player_dock)
         self.follow_live_btn.setChecked(True)
         self.follow_live_btn.setFixedHeight(32)
-        self.follow_live_btn.setToolTip("Keep playhead locked to the presenter's live slide")
+        self.follow_live_btn.setToolTip("Keep playhead synced to the presenter's live slide")
         self.follow_live_btn.toggled.connect(self._on_follow_live_toggled)
 
         transport.addWidget(self.play_btn)
-        transport.addWidget(self.speed_btn)
         transport.addWidget(self.prev_review_btn)
         transport.addWidget(self.next_review_btn)
+        transport.addWidget(self.speed_btn)
+        transport.addSpacing(4)
         transport.addWidget(self.timecode_lbl)
-        transport.addSpacing(6)
-        transport.addWidget(self.scrubber_lbl, 1)
+        transport.addStretch(1)
+        transport.addWidget(self.visited_badge)
+        transport.addWidget(self.annotated_badge)
+        transport.addWidget(self.pace_badge)
+        transport.addSpacing(4)
         transport.addWidget(self.follow_live_btn)
-        self._player_card.body_layout.addLayout(transport)
+        dock_lay.addLayout(transport)
 
+        p_lay.addWidget(self._player_dock)
+
+        # Kept hidden as semantic data holder (displayed live inside preview's top-left YouTube overlay)
         self.slide_activity_lbl = ElidedLabel(
             "Slide 1 · Time 00:00 · Visits: 0 · 0 stroke(s)", parent=self._player_card
         )
-        self.slide_activity_lbl.setObjectName("MutedLabel")
-        self._player_card.body_layout.addWidget(self.slide_activity_lbl)
+        self.slide_activity_lbl.setVisible(False)
 
         self.toggles_card = self._player_card
         root.addWidget(self._player_card, 1)
 
+    def _apply_player_chrome_style(self) -> None:
+        tk = self._tokens
+        bw = tk.border_width
+        self._player_card.setStyleSheet(
+            f"QFrame#StagePlayerCard {{"
+            f" background: {'#07090d' if tk.is_dark else '#0f172a'};"
+            f" border: {bw}px solid {tk.border_strong};"
+            f" border-radius: 13px;"
+            f"}}"
+            f"QFrame#StagePlayerDock {{"
+            f" background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(12,16,24,230), stop:1 #0b0e15);"
+            f" border-top: 1px solid rgba(255,255,255,0.08);"
+            f" border-bottom-left-radius: 12px;"
+            f" border-bottom-right-radius: 12px;"
+            f"}}"
+        )
+
+    def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
+        key = event.key()
+        if key == QtCore.Qt.Key.Key_Space:
+            self._toggle_playback()
+            event.accept()
+            return
+        if key == QtCore.Qt.Key.Key_Left:
+            self._step_review_slide(-1)
+            event.accept()
+            return
+        if key == QtCore.Qt.Key.Key_Right:
+            self._step_review_slide(1)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     def set_layout_mode(self, mode: str) -> None:
         self._layout_mode = mode
+        compact = mode == "compact"
+        self.visited_badge.setVisible(not compact)
+        self.annotated_badge.setVisible(not compact)
 
     def refresh_motion(self) -> None:
+        self.live_monitor.refresh_motion()
         self.preview_canvas.refresh_motion()
         self.timeline_track.refresh_motion()
 
     def _sync_play_btn(self) -> None:
         if self._playing:
-            self.play_btn.setText("Stop")
+            self.play_btn.setText("Pause")
             self.play_btn.setObjectName("WarnBtn")
-            self.play_btn.setIcon(get_icon("stop", color=self._tokens.warn_text))
+            self.play_btn.setIcon(get_icon("pause", color=self._tokens.warn_text))
         else:
             self.play_btn.setText("Play")
             self.play_btn.setObjectName("PrimaryBtn")
@@ -987,6 +1486,7 @@ class RoomToolsPage(QtWidgets.QWidget):
             self._play_timer.start()
         else:
             self._play_timer.stop()
+        self.preview_canvas.flash_playback_feedback(self._playing)
         self._sync_play_btn()
 
     def _toggle_playback(self) -> None:
@@ -1049,7 +1549,6 @@ class RoomToolsPage(QtWidgets.QWidget):
             self.follow_live_btn.blockSignals(True)
             self.follow_live_btn.setChecked(False)
             self.follow_live_btn.blockSignals(False)
-        # Snap playhead to first segment matching target slide if recorded
         for seg in self.timeline_track._segments:
             if seg.get("slide") == target:
                 self._playhead_s = float(seg.get("start_s") or 0.0)
@@ -1073,13 +1572,9 @@ class RoomToolsPage(QtWidgets.QWidget):
 
     def set_theme(self, tokens: ThemeTokens) -> None:
         self._tokens = tokens
-        for badge in (
-            self.phase_badge,
-            self.diff_badge,
-            self.visited_badge,
-            self.annotated_badge,
-            self.pace_badge,
-        ):
+        self.live_monitor.set_theme(tokens)
+        self._apply_player_chrome_style()
+        for badge in (self.visited_badge, self.annotated_badge, self.pace_badge):
             badge.set_theme(tokens)
         self.preview_canvas.set_theme(tokens)
         self.timeline_track.set_theme(tokens)
@@ -1094,25 +1589,6 @@ class RoomToolsPage(QtWidgets.QWidget):
         thumb = data.get("thumbnail")
         thumb_bytes = thumb if isinstance(thumb, (bytes, bytearray)) else None
 
-        self.preview_canvas.set_content(
-            slide_num=slide_num,
-            title=title,
-            thumbnail=bytes(thumb_bytes) if thumb_bytes else None,
-            strokes=strokes,
-            is_idle_gap=self._review_idle,
-        )
-
-        total_label = str(total) if total > 0 else "?"
-        mode_tag = "Live" if (self._follow_live and slide_num == self._live_slide) else "Review"
-        self.scrubber_lbl.setText(
-            "Not Presenting (Timeline Gap)"
-            if self._review_idle
-            else f"Slide {slide_num} / {total_label} ({mode_tag})"
-        )
-        self.prev_review_btn.setEnabled(slide_num > 1)
-        upper = max(total, self._live_slide, 1)
-        self.next_review_btn.setEnabled(slide_num < upper)
-
         reh = as_dict(snapshot.get("rehearsal"))
         slides_stats = [s for s in (reh.get("slides") or []) if isinstance(s, dict)]
         stat = next((s for s in slides_stats if int(s.get("slide") or 0) == slide_num), None)
@@ -1126,13 +1602,39 @@ class RoomToolsPage(QtWidgets.QWidget):
             }
         )
         drawer_note = f" ({', '.join(drawers[:2])})" if drawers else ""
+        mode_tag = "Live" if (self._follow_live and slide_num == self._live_slide) else "Review"
+        draw_word = "drawing" if len(strokes) == 1 else "drawings"
+        subtitle = (
+            "Not presenting during this interval"
+            if self._review_idle
+            else f"{mode_tag}  ·  Time {_fmt_mmss(sec)}  ·  Visits: {visits}  ·  {len(strokes)} {draw_word}{drawer_note}"
+        )
+
+        self.preview_canvas.set_content(
+            slide_num=slide_num,
+            title=title,
+            thumbnail=bytes(thumb_bytes) if thumb_bytes else None,
+            strokes=strokes,
+            is_idle_gap=self._review_idle,
+            subtitle=subtitle,
+            total_slides=total,
+        )
+
+        total_label = str(total) if total > 0 else "?"
+        self.scrubber_lbl.setText(
+            "Gap" if self._review_idle else f"Slide {slide_num}/{total_label} · {mode_tag}"
+        )
+        self.prev_review_btn.setEnabled(slide_num > 1)
+        upper = max(total, self._live_slide, 1)
+        self.next_review_btn.setEnabled(slide_num < upper)
+
         title_prefix = f"{title} · " if title else ""
         self.slide_activity_lbl.setText(
             "Not presenting during this interval"
             if self._review_idle
             else (
                 f"{title_prefix}Time {_fmt_mmss(sec)} · Visits: {visits} · "
-                f"{len(strokes)} stroke(s){drawer_note}"
+                f"{len(strokes)} {draw_word}{drawer_note}"
             )
         )
         ann_slides = int(data.get("annotated_slides") or 0)
@@ -1184,9 +1686,8 @@ class RoomToolsPage(QtWidgets.QWidget):
 
             win_title = str(win_info.get("title") or pres.get("window_title") or "None detected")
             app_name = str(win_info.get("app_id") or pres.get("app_name") or "")
-            self.window_lbl.setText(
-                f"Active window: {win_title}" + (f" ({app_name})" if app_name else "")
-            )
+            win_text = f"Active window: {win_title}" + (f" ({app_name})" if app_name else "")
+
             slide = max(1, int(pres.get("current_slide") or 1))
             total = int(pres.get("total_slides") or 0)
             self._live_slide = slide
@@ -1198,7 +1699,8 @@ class RoomToolsPage(QtWidgets.QWidget):
 
             deck_obj = as_dict(pres.get("deck"))
             deck_name = str(deck_obj.get("title") or pres.get("deck_name") or "No deck loaded")
-            self.deck_lbl.setText(f"Deck: {deck_name} · Live Slide {slide}/{total or '?'}")
+            deck_text = f"Deck: {deck_name} · Live Slide {slide}/{total or '?'}"
+            self.live_monitor.sync_live_phase(phase, deck_text, win_text)
 
             diff_changed = pres.get("changed_slides") or []
             if diff_changed:
