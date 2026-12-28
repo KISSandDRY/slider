@@ -29,7 +29,7 @@ from .animations import (
 )
 from .bridge import CockpitBackend, DaemonBackend, InProcessBackend, as_dict, create_task_runner
 from .dialogs import AboutDialog, HelpDialog, TlsCertDialog
-from .i18n import is_rtl_language, set_gui_language, tr
+from .i18n import is_rtl_language, set_gui_language, tr, tr_text, translate_qt_tree
 from .icons import build_qt_tray_icon, get_icon, qt_text
 from .page_clients import ClientsTrustPage
 from .page_config import ConfigStudioPage
@@ -178,6 +178,8 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         self._poll_timer.start()
 
         self._apply_responsive_layout(self.width())
+        if self._prefs.language != "en":
+            translate_qt_tree(self, lang=self._prefs.language)
         self.refresh_now()
         if self._prefs.check_updates_opt_in:
             QtCore.QTimer.singleShot(1500, self._background_update_check)
@@ -799,20 +801,22 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             cert = {"sha256": str(self._last_snapshot.get("tls_sha256") or "")}
         remote = str(self._last_urls.get("remote") or "").rstrip("/")
         ca_url = f"{remote}/api/tls/ca.crt" if remote and cert.get("is_local_ca") else ""
-        TlsCertDialog(
+        dlg = TlsCertDialog(
             cert,
             self._tokens,
             self._motion,
             ca_download_url=ca_url,
             parent=self,
-        ).exec()
+        )
+        translate_qt_tree(dlg, lang=self._prefs.language)
+        dlg.exec()
 
     def _sync_standby_button(self) -> None:
         short = self._layout_mode in ("compact", "tiled")
         self.detach_btn.setVisible(not self._owned_server)
         if not self._owned_server:
             self.stop_btn.setVisible(not self._backend_offline)
-            self.stop_btn.setText("Stop" if short else tr("act_stop_server", "Stop Server"))
+            self.stop_btn.setText(tr_text("Stop") if short else tr("act_stop_server", "Stop Server"))
             self.stop_btn.setObjectName("DangerBtn")
             self.stop_btn.setIcon(get_icon("stop", color=self._tokens.err_text))
             self.stop_btn.style().unpolish(self.stop_btn)
@@ -821,11 +825,11 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         standby = bool(getattr(self._backend, "is_standby", False))
         self.stop_btn.setVisible(True)
         if standby:
-            self.stop_btn.setText("Start" if short else tr("act_start_server", "Start Server"))
+            self.stop_btn.setText(tr_text("Start") if short else tr("act_start_server", "Start Server"))
             self.stop_btn.setObjectName("PrimaryBtn")
             self.stop_btn.setIcon(get_icon("play", color=self._tokens.text_on_accent))
         else:
-            self.stop_btn.setText("Stop" if short else tr("act_stop_server", "Stop Server"))
+            self.stop_btn.setText(tr_text("Stop") if short else tr("act_stop_server", "Stop Server"))
             self.stop_btn.setObjectName("DangerBtn")
             self.stop_btn.setIcon(get_icon("stop", color=self._tokens.err_text))
         self.stop_btn.style().unpolish(self.stop_btn)
@@ -939,7 +943,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         elif not is_standby and self._was_standby:
             self._was_standby = False
         mode = str(snap.get("mode") or "presentation")
-        self.hdr_mode.setText(mode.title())
+        self.hdr_mode.setText(tr_text(mode.title()))
         if is_standby:
             self.status_dot.set_state("standby")
             self.status_dot.setToolTip("Server in Standby")
@@ -972,7 +976,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             self.hdr_access.setText(f"PIN: {pin_val}")
             self.hdr_access.apply_tone("info", self._tokens)
         elif lock_ip:
-            self.hdr_access.setText("Single-Client")
+            self.hdr_access.setText(tr_text("Single-Client"))
             self.hdr_access.apply_tone("neutral", self._tokens)
         else:
             pol = str(snap.get("join_policy") or "allow").title()
@@ -1019,6 +1023,8 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         elif key == "dev":
             self.page_dev.on_activated()
         self.refresh_now()
+        if self._prefs.language != "en":
+            translate_qt_tree(self._pages[key], lang=self._prefs.language)
 
     def show_toast(self, message: str, kind: str = "info", title: str | None = None) -> None:
         self._toast.show_toast(message, kind=kind, title=title)
@@ -1052,7 +1058,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             self._sb_sep3.setVisible(False)
             self.sb_endpoint.setVisible(False)
         elif mode == "tiled":
-            self.nav_rail.set_expanded_width(168)
+            self.nav_rail.set_expanded_width(184)
             if self._manual_rail_collapse is None:
                 self.nav_rail.set_collapsed(False)
             self.hdr_ver.setVisible(True)
@@ -1064,7 +1070,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             self._sb_sep3.setVisible(True)
             self.sb_endpoint.setVisible(True)
         else:
-            self.nav_rail.set_expanded_width(188)
+            self.nav_rail.set_expanded_width(196)
             if self._manual_rail_collapse is None:
                 self.nav_rail.set_collapsed(False)
             self.hdr_ver.setVisible(True)
@@ -1103,15 +1109,18 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             include_prerelease=self._prefs.include_prerelease,
             parent=self,
         )
+        translate_qt_tree(dlg, lang=self._prefs.language)
         dlg.exec()
 
     def open_about(self) -> None:
-        AboutDialog(
+        dlg = AboutDialog(
             self._tokens,
             self._motion,
             on_check_updates=self.open_updater,
             parent=self,
-        ).exec()
+        )
+        translate_qt_tree(dlg, lang=self._prefs.language)
+        dlg.exec()
 
     def open_github_docs(self) -> None:
         webbrowser.open(GITHUB_DOCS_URL)
@@ -1130,13 +1139,15 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         )
 
     def open_help(self) -> None:
-        HelpDialog(
+        dlg = HelpDialog(
             self._tokens,
             self._motion,
             on_open_github_docs=self.open_github_docs,
             on_open_local_docs=self.open_local_docs,
             parent=self,
-        ).exec()
+        )
+        translate_qt_tree(dlg, lang=self._prefs.language)
+        dlg.exec()
 
     def open_command_palette(self) -> None:
         if self._palette_dlg is not None and self._palette_dlg.isVisible():
@@ -1225,7 +1236,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         )
 
     def retranslate_ui(self) -> None:
-        """Apply live language & RTL updates across menus, sidebar, header, and tray."""
+        """Apply live language & RTL updates across menus, sidebar, header, pages, and tray."""
         self._applied_language = self._prefs.language
         set_gui_language(self._prefs.language)
         self._apply_layout_direction()
@@ -1237,6 +1248,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         self.reconnect_btn.setText(tr("btn_reconnect", "Reconnect"))
         self._build_menu_bar()
         self._tray.retranslate_ui()
+        translate_qt_tree(self, lang=self._prefs.language)
         self._apply_responsive_layout(self.width())
 
     def _apply_preferences(self, prefs: GuiPreferences) -> None:

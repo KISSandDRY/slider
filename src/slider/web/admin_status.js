@@ -1,4 +1,4 @@
-// Status cards, overview telemetry, and mode/join-policy controls for Admin Console
+// Status cards, grouped overview telemetry, and mode/join-policy controls for Admin Console
 
 import { el } from "./dom_utils.js";
 import { t } from "./i18n.js";
@@ -37,10 +37,10 @@ export function formatDurationHuman(rawSeconds) {
 
 function formatJumpModeLabel(mode) {
   if (mode === "digits_enter") {
-    return "Jump to # (Slides)";
+    return t("jump_mode_digits", "Jump to # (Slides)");
   }
   if (mode === "relative_steps") {
-    return "Step Arrows (PDF)";
+    return t("jump_mode_arrows", "Step Arrows (PDF)");
   }
   return formatKvValue(mode);
 }
@@ -52,13 +52,15 @@ function formatKvValue(val) {
 function makeKvGrid(pairs) {
   const grid = el("div", { className: "admin-kv-grid" });
   for (const entry of pairs) {
-    const [key, val, customTitle] = entry;
+    const [key, val, customTitle, isWide] = entry;
     const textVal = formatKvValue(val);
     const titleVal = customTitle !== undefined && customTitle !== null ? String(customTitle) : textVal;
+    const wide =
+      Boolean(isWide) || key === t("kv_title", "Title") || key === t("kv_deck", "Deck");
     grid.appendChild(
       el(
         "div",
-        { className: key === "Title" || key === "Deck" || key === "TLS SHA-256" ? "admin-kv admin-kv-wide" : "admin-kv" },
+        { className: wide ? "admin-kv admin-kv-wide" : "admin-kv" },
         el("div", { className: "admin-k", text: key }),
         el("div", { className: "admin-v", text: textVal, title: titleVal })
       )
@@ -67,15 +69,39 @@ function makeKvGrid(pairs) {
   return grid;
 }
 
+function makeGroupedBody(groups) {
+  const wrap = el("div", { className: "admin-overview-groups" });
+  for (const grp of groups) {
+    if (!grp.pairs || grp.pairs.length === 0) continue;
+    wrap.appendChild(
+      el(
+        "div",
+        { className: "admin-overview-group" },
+        el("div", { className: "admin-subblock-title", text: grp.title }),
+        makeKvGrid(grp.pairs)
+      )
+    );
+  }
+  return wrap;
+}
+
 export function updateStatusCardsInPlace(containerEl, sections, lastLayoutKey) {
   const layoutKey = sections
-    .map((s) => `${s.key}:${s.actionKeys || ""}:${s.pairs.map(([k]) => k).join("|")}`)
+    .map((s) => {
+      const grpSig = Array.isArray(s.groups)
+        ? s.groups.map((g) => `${g.key}:${g.title}:${g.pairs.map(([k]) => k).join("|")}`).join(";")
+        : s.pairs.map(([k]) => k).join("|");
+      return `${s.key}:${s.title}:${s.actionKeys || ""}:${grpSig}`;
+    })
     .join("::");
   if (layoutKey === lastLayoutKey && containerEl.children.length === sections.length) {
     sections.forEach((secSpec, idx) => {
       const secEl = containerEl.children[idx];
       const valEls = secEl.querySelectorAll(".admin-v");
-      secSpec.pairs.forEach(([_k, v, customTitle], pIdx) => {
+      const allPairs = Array.isArray(secSpec.groups)
+        ? secSpec.groups.flatMap((g) => g.pairs)
+        : secSpec.pairs;
+      allPairs.forEach(([_k, v, customTitle], pIdx) => {
         if (valEls[pIdx]) {
           const nextText = formatKvValue(v);
           const nextTitle =
@@ -97,12 +123,12 @@ export function updateStatusCardsInPlace(containerEl, sections, lastLayoutKey) {
 
   const frag = document.createDocumentFragment();
   sections.forEach((secSpec) => {
+    const body =
+      Array.isArray(secSpec.groups) && secSpec.groups.length > 0
+        ? makeGroupedBody(secSpec.groups)
+        : makeKvGrid(secSpec.pairs);
     frag.appendChild(
-      makeAdminSection(
-        secSpec.title,
-        makeKvGrid(secSpec.pairs),
-        secSpec.buildActions ? secSpec.buildActions() : null
-      )
+      makeAdminSection(secSpec.title, body, secSpec.buildActions ? secSpec.buildActions() : null)
     );
   });
   containerEl.replaceChildren(frag);
@@ -111,96 +137,15 @@ export function updateStatusCardsInPlace(containerEl, sections, lastLayoutKey) {
 
 export function buildStatusSections(data, { clientsMuted }) {
   const health = data.host_health || {};
-  const overviewPairs = [
-    [t("kv_backend", "Backend"), data.backend],
-    [t("kv_platform", "Platform"), data.platform],
-    ...(data.commit ? [["Commit", data.commit]] : []),
-    ["Admin Mode", data.admin_mode === "password" ? "Password" : "First Join"],
-    [t("kv_uptime", "Uptime"), formatDurationHuman(data.uptime_s ?? 0), `${data.uptime_s ?? 0}s`],
-    ...(typeof health.cpu_pct === "number" ? [["Host CPU", `${health.cpu_pct.toFixed(1)}%`]] : []),
-    ...(typeof health.ram_pct === "number"
-      ? [
-          [
-            "Host RAM",
-            typeof health.ram_used_gb === "number" && typeof health.ram_total_gb === "number"
-              ? `${health.ram_used_gb.toFixed(1)} / ${health.ram_total_gb.toFixed(1)} GB (${health.ram_pct.toFixed(0)}%)`
-              : `${health.ram_pct.toFixed(0)}%`,
-          ],
-        ]
-      : []),
-    ...(data.tls_sha256 ? [["TLS SHA-256", data.tls_sha256]] : []),
-    [
-      t("kv_audience_input", "Audience Input"),
-      clientsMuted ? t("filter_muted", "Muted") : t("active", "Active"),
-    ],
-    ["WS / SSE", `${data.ws_clients ?? 0} WS • ${data.sse_subscribers ?? 0} SSE`],
-    ...(data.telemetry &&
-    data.telemetry.rtt_ms &&
-    data.telemetry.rtt_ms.p50 !== null &&
-    data.telemetry.rtt_ms.p50 !== undefined
-      ? [
-          [
-            "LAN RTT (p50/p95)",
-            `${data.telemetry.rtt_ms.p50}ms / ${data.telemetry.rtt_ms.p95 ?? "—"}ms${data.telemetry.rtt_ms.jitter ? ` (±${data.telemetry.rtt_ms.jitter}ms)` : ""}`,
-          ],
-        ]
-      : []),
-    ...(data.telemetry &&
-    data.telemetry.encode_ms &&
-    data.telemetry.encode_ms.p50 !== null &&
-    data.telemetry.encode_ms.p50 !== undefined
-      ? [
-          [
-            "Encode (p50/p95)",
-            `${data.telemetry.encode_ms.p50}ms / ${data.telemetry.encode_ms.p95 ?? "—"}ms (${data.telemetry.encode_ms.avg_kb ?? 0} KB)`,
-          ],
-          ...(typeof data.telemetry.encode_ms.fps === "number" && data.mode === "remote"
-            ? [["Preview FPS", `${data.telemetry.encode_ms.fps.toFixed(1)} fps`]]
-            : []),
-        ]
-      : []),
-    ...(data.mdns
-      ? [
-          [
-            "mDNS",
-            data.mdns.active
-              ? `${data.mdns.hostname}${data.mdns.conflict_count ? ` (renamed ×${data.mdns.conflict_count})` : ""}`
-              : "Off",
-          ],
-        ]
-      : []),
-    ...(data.stage_handoff && (data.stage_handoff.active_name || data.stage_handoff.next_name)
-      ? [
-          [
-            "Stage",
-            `${data.stage_handoff.active_name || "Any presenter"}${data.stage_handoff.next_name ? ` → Next: ${data.stage_handoff.next_name}` : ""}`,
-          ],
-        ]
-      : []),
-    ...(data.security && data.security.token_rotation && data.security.token_rotation.grace_active
-      ? [["Token Grace", `${data.security.token_rotation.grace_remaining_s}s left`]]
-      : []),
-    ...(data.retention && (data.retention.ephemeral || data.retention.zero_trace || data.retention.purge_on_exit)
-      ? [
-          [
-            "Retention",
-            data.retention.ephemeral || data.retention.zero_trace
-              ? "Zero-Trace"
-              : "Purge on exit",
-          ],
-        ]
-      : []),
-    [t("kv_muted_banned", "Muted / Banned"), `${data.muted_count ?? 0} / ${data.banned_count ?? 0}`],
-    [t("kv_log_lines", "Log Lines"), data.log_count ?? 0],
-  ];
-
   const win = data.window || {};
   const pres = data.presentation || null;
+
+  // Sub-block 1: Live Session & Stage (dynamic presentation/window activity only)
+  const sessionPairs = [
+    [t("kv_uptime", "Uptime"), formatDurationHuman(data.uptime_s ?? 0), `${data.uptime_s ?? 0}s`],
+  ];
   if (win.app_id) {
-    overviewPairs.push(["Active App", win.app_id]);
-  }
-  if (win.title) {
-    overviewPairs.push(["Title", win.title]);
+    sessionPairs.push([t("kv_active_app", "Active App"), win.app_id]);
   }
   if (pres) {
     const slideText = pres.total_slides
@@ -208,45 +153,139 @@ export function buildStatusSections(data, { clientsMuted }) {
       : `${pres.current_slide}`;
     const phaseLabel =
       pres.presentation_phase === "presenting"
-        ? "Presenting"
+        ? t("phase_presenting", "Presenting")
         : pres.presentation_phase === "deck_open"
-          ? "Deck Open"
-          : "Idle";
-    overviewPairs.push(
-      ["Slide", slideText],
-      ["Slideshow", phaseLabel],
-      ["Jump Mode", formatJumpModeLabel(pres.jump_mode)],
-      ["Deck", pres.deck || "Auto / None"]
+          ? t("phase_deck_open", "Deck Open")
+          : t("phase_idle", "Idle");
+    sessionPairs.push(
+      [t("kv_slide", "Slide"), slideText],
+      [t("kv_slideshow", "Slideshow"), phaseLabel],
+      [t("kv_jump_mode", "Jump Mode"), formatJumpModeLabel(pres.jump_mode)],
+      [t("kv_deck", "Deck"), pres.deck || t("auto_none", "Auto / None"), null, true]
     );
   }
-  if (data.overlay) {
-    const ovText = data.overlay.failed
-      ? `Unavailable (${data.overlay.backend || "fallback"})`
-      : data.overlay.active
-        ? data.overlay.backend
-        : data.overlay.enabled
-          ? "Ready"
-          : "Disabled";
-    overviewPairs.push(["Screen Overlay", ovText]);
+  if (win.title) {
+    sessionPairs.push([t("kv_title", "Title"), win.title, null, true]);
+  }
+  if (data.stage_handoff && (data.stage_handoff.active_name || data.stage_handoff.next_name)) {
+    sessionPairs.push([
+      t("kv_stage", "Stage"),
+      `${data.stage_handoff.active_name || t("any_presenter", "Any presenter")}${data.stage_handoff.next_name ? ` → ${t("next_short", "Next")}: ${data.stage_handoff.next_name}` : ""}`,
+      null,
+      true,
+    ]);
   }
   if (data.rehearsal && data.rehearsal.enabled) {
     const elapsedRaw = data.rehearsal.elapsed_s ?? 0;
-    overviewPairs.push([
-      "Rehearsal",
+    sessionPairs.push([
+      t("rehearsal_label", "Rehearsal"),
       `${formatDurationHuman(elapsedRaw)} (${data.rehearsal.pace_status || "idle"})`,
       `${elapsedRaw}s`,
     ]);
   }
   if (data.qa && data.qa.enabled) {
-    overviewPairs.push(["Live Q&A", `${data.qa.open_count ?? 0} open / ${data.qa.total ?? 0} total`]);
+    sessionPairs.push([
+      t("live_qa", "Live Q&A"),
+      `${data.qa.open_count ?? 0} / ${data.qa.total ?? 0}`,
+    ]);
   }
+  if (data.overlay) {
+    const ovText = data.overlay.failed
+      ? `${t("unavailable", "Unavailable")} (${data.overlay.backend || "fallback"})`
+      : data.overlay.active
+        ? data.overlay.backend
+        : data.overlay.enabled
+          ? t("ready", "Ready")
+          : t("disabled", "Disabled");
+    sessionPairs.push([t("kv_screen_overlay", "Screen Overlay"), ovText]);
+  }
+
+  // Sub-block 2: Host & Network (live performance & transport counters)
+  const networkPairs = [];
+  if (typeof health.cpu_pct === "number") {
+    networkPairs.push([t("kv_host_cpu", "Host CPU"), `${health.cpu_pct.toFixed(1)}%`]);
+  }
+  if (typeof health.ram_pct === "number") {
+    networkPairs.push([
+      t("kv_host_ram", "Host RAM"),
+      typeof health.ram_used_gb === "number" && typeof health.ram_total_gb === "number"
+        ? `${health.ram_used_gb.toFixed(1)} / ${health.ram_total_gb.toFixed(1)} GB (${health.ram_pct.toFixed(0)}%)`
+        : `${health.ram_pct.toFixed(0)}%`,
+    ]);
+  }
+  networkPairs.push([
+    t("kv_ws_sse", "WS / SSE"),
+    `${data.ws_clients ?? 0} WS • ${data.sse_subscribers ?? 0} SSE`,
+  ]);
+  if (
+    data.telemetry &&
+    data.telemetry.rtt_ms &&
+    data.telemetry.rtt_ms.p50 !== null &&
+    data.telemetry.rtt_ms.p50 !== undefined
+  ) {
+    networkPairs.push([
+      t("kv_lan_rtt", "LAN RTT (p50/p95)"),
+      `${data.telemetry.rtt_ms.p50}ms / ${data.telemetry.rtt_ms.p95 ?? "—"}ms${data.telemetry.rtt_ms.jitter ? ` (±${data.telemetry.rtt_ms.jitter}ms)` : ""}`,
+    ]);
+  }
+  if (
+    data.telemetry &&
+    data.telemetry.encode_ms &&
+    data.telemetry.encode_ms.p50 !== null &&
+    data.telemetry.encode_ms.p50 !== undefined
+  ) {
+    networkPairs.push([
+      t("kv_encode", "Encode (p50/p95)"),
+      `${data.telemetry.encode_ms.p50}ms / ${data.telemetry.encode_ms.p95 ?? "—"}ms (${data.telemetry.encode_ms.avg_kb ?? 0} KB)`,
+    ]);
+    if (typeof data.telemetry.encode_ms.fps === "number" && data.mode === "remote") {
+      networkPairs.push([
+        t("kv_preview_fps", "Preview FPS"),
+        `${data.telemetry.encode_ms.fps.toFixed(1)} fps`,
+      ]);
+    }
+  }
+
+  // Sub-block 3: Room & Moderation (live audience / security state)
+  const roomPairs = [
+    [
+      t("kv_audience_input", "Audience Input"),
+      clientsMuted ? t("filter_muted", "Muted") : t("active", "Active"),
+    ],
+    [t("kv_muted_banned", "Muted / Banned"), `${data.muted_count ?? 0} / ${data.banned_count ?? 0}`],
+    [t("kv_log_lines", "Log Lines"), data.log_count ?? 0],
+  ];
+  if (data.security && data.security.token_rotation && data.security.token_rotation.grace_active) {
+    roomPairs.push([
+      t("kv_token_grace", "Token Grace"),
+      `${data.security.token_rotation.grace_remaining_s}s`,
+    ]);
+  }
+  if (
+    data.retention &&
+    (data.retention.ephemeral || data.retention.zero_trace || data.retention.purge_on_exit)
+  ) {
+    roomPairs.push([
+      t("kv_retention", "Retention"),
+      data.retention.ephemeral || data.retention.zero_trace
+        ? t("retention_zero_trace", "Zero-Trace")
+        : t("retention_purge_exit", "Purge on exit"),
+    ]);
+  }
+
+  const groups = [
+    { key: "session", title: t("overview_group_session", "Live Session & Stage"), pairs: sessionPairs },
+    { key: "network", title: t("overview_group_network", "Host & Network"), pairs: networkPairs },
+    { key: "room", title: t("overview_group_room", "Room & Moderation"), pairs: roomPairs },
+  ].filter((g) => g.pairs.length > 0);
 
   return [
     {
       key: "overview",
       title: t("server_overview", "Server Overview"),
       actionKeys: "",
-      pairs: overviewPairs,
+      groups,
+      pairs: groups.flatMap((g) => g.pairs),
     },
   ];
 }

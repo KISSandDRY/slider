@@ -1065,11 +1065,17 @@ export function createAnnotateController({
       });
     }
     const meta = TOOL_META[activeTool] || TOOL_META.pen;
+    const toolKeyMap = {
+      laser: "laser",
+      pen: "tool_pen",
+      highlighter: "tool_highlight",
+      eraser: "tool_eraser",
+    };
     if (toolIconEl) {
       renderToolIconSvg(toolIconEl, meta.paths);
     }
     if (toolLabelEl) {
-      toolLabelEl.textContent = meta.label;
+      toolLabelEl.textContent = t(toolKeyMap[activeTool] || "tool_pen", meta.label);
     }
     if (colorPreviewEl && colorPreviewEl.style) {
       colorPreviewEl.style.background = activeColor;
@@ -1219,7 +1225,9 @@ export function createAnnotateController({
     }
     if (modBlockBtn) {
       modBlockBtn.disabled = !selectedAuthorIp;
-      modBlockBtn.textContent = isSelectedBlocked ? "Allow Drawing" : "Block Drawing";
+      modBlockBtn.textContent = isSelectedBlocked
+        ? t("action_unblock_draw", "Allow Drawing")
+        : t("action_block_draw", "Block Drawing");
       modBlockBtn.classList.toggle("primary", isSelectedBlocked);
       modBlockBtn.classList.toggle("danger-outline", !isSelectedBlocked);
     }

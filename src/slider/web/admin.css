@@ -21,7 +21,21 @@
   gap: 10px;
 }
 
-.admin-page-bar,
+.admin-page-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.admin-page-bar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-inline-start: auto;
+}
+
 .feature-toggle-row {
   flex-wrap: wrap;
 }
@@ -194,6 +208,25 @@
   text-transform: uppercase;
   letter-spacing: 0.05em;
   color: var(--muted);
+}
+
+.admin-overview-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.admin-overview-group {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.admin-overview-group:first-child {
+  padding-top: 0;
+  border-top: none;
 }
 
 .admin-kv-grid {
@@ -1131,24 +1164,32 @@
 
 .health-chart-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: nowrap;
+  gap: 10px;
 }
 
 .health-chart-title {
-  font-size: 0.78rem;
+  font-size: 0.76rem;
   font-weight: 700;
   color: var(--muted);
   text-transform: uppercase;
   letter-spacing: 0.04em;
+  min-width: 0;
+  flex: 1 1 auto;
+  line-height: 1.25;
 }
 
 .health-chart-readout {
-  font-size: 0.96rem;
+  font-size: 0.94rem;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
   color: var(--text);
+  white-space: nowrap;
+  flex-shrink: 0;
+  text-align: right;
+  min-width: 64px;
 }
 
 .health-chart-plot {
@@ -1228,10 +1269,6 @@
   }
 }
 
-.health-chart-last-dot {
-  transition: left 260ms cubic-bezier(0.22, 1, 0.36, 1), top 260ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
 .health-hist-fill {
   transition: height 280ms cubic-bezier(0.22, 1, 0.36, 1), background-color 200ms ease;
 }
@@ -1241,7 +1278,6 @@
   .is-charts-entering .health-chart-card {
     animation: none;
   }
-  .health-chart-last-dot,
   .health-hist-fill {
     transition: none;
   }
@@ -1640,33 +1676,17 @@
   }
 
   .admin-console-panel {
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr);
-    grid-template-rows: auto minmax(0, 1fr);
-    align-items: center;
+    display: flex;
+    flex-direction: column;
     gap: 14px;
   }
 
   .admin-tabs {
-    grid-column: 1;
-    grid-row: 1;
     width: fit-content;
     min-width: 0;
   }
 
-  .admin-toolbar {
-    grid-column: 2;
-    grid-row: 1;
-    justify-content: flex-end;
-    background: none;
-    border: none;
-    padding: 0;
-    gap: 12px;
-  }
-
   .admin-tab-pane {
-    grid-column: 1 / -1;
-    grid-row: 2;
     align-self: stretch;
   }
 

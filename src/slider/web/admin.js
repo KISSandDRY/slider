@@ -339,7 +339,7 @@ export function createAdminController({
       : [];
     adminQaPendingSection.hidden = items.length === 0;
     if (adminQaPendingTitle) {
-      adminQaPendingTitle.textContent = `Pending Q&A Moderation (${items.length})`;
+      adminQaPendingTitle.textContent = `${t("pending_qa_moderation", "Pending Q&A Moderation")} (${items.length})`;
     }
     const sig = items.map((it) => `${it.id}:${it.text}:${it.author}`).join("\n");
     if (sig === lastPendingQaSig) {
@@ -361,14 +361,14 @@ export function createAdminController({
       const approveBtn = document.createElement("button");
       approveBtn.type = "button";
       approveBtn.className = "mini-btn client-action-btn primary";
-      approveBtn.textContent = "✓ Approve";
+      approveBtn.textContent = `✓ ${t("btn_approve", "Approve")}`;
       approveBtn.addEventListener("click", () =>
         postAdmin("qa/update", { id: item.id, action: "approve" }, "Question approved", approveBtn)
       );
       const declineBtn = document.createElement("button");
       declineBtn.type = "button";
       declineBtn.className = "mini-btn client-action-btn danger";
-      declineBtn.textContent = "✕ Decline";
+      declineBtn.textContent = `✕ ${t("btn_decline", "Decline")}`;
       declineBtn.addEventListener("click", () =>
         postAdmin("qa/update", { id: item.id, action: "decline" }, "Question declined", declineBtn)
       );
@@ -490,7 +490,9 @@ export function createAdminController({
     if (adminQualityAutoBtn) {
       adminQualityAutoBtn.classList.toggle("primary", currentQualityAuto);
       adminQualityAutoBtn.setAttribute("aria-pressed", String(currentQualityAuto));
-      adminQualityAutoBtn.textContent = currentQualityAuto ? "Smart Auto" : "Manual";
+      adminQualityAutoBtn.textContent = currentQualityAuto
+        ? t("smart_auto", "Smart Auto")
+        : t("manual_mode", "Manual");
     }
     if (adminQualityBarEl) {
       adminQualityBarEl.classList.toggle("is-auto", currentQualityAuto);
@@ -500,7 +502,7 @@ export function createAdminController({
     }
     if (adminQualityValEl) {
       adminQualityValEl.textContent = currentQualityAuto
-        ? `Auto (${pq.effective_quality || 75}%)`
+        ? `${t("auto_title_auto", "Auto")} (${pq.effective_quality || 75}%)`
         : `${currentQualityValue}%`;
     }
   }
@@ -514,7 +516,10 @@ export function createAdminController({
       adminAboutVersionEl.textContent = `Slider v${data.version_full || data.version || "?"}`;
     }
     if (adminAboutDetailsEl) {
-      adminAboutDetailsEl.textContent = "LAN Presentation & Desktop Remote Controller";
+      adminAboutDetailsEl.textContent = t(
+        "about_tagline",
+        "LAN Presentation & Desktop Remote Controller"
+      );
     }
     renderAboutGrid(data);
     syncPreviewQualityUi(data.preview_quality);
@@ -840,7 +845,7 @@ export function createAdminController({
   function renderAdminRoute(config) {
     isCurrentAdmin = Boolean(config.is_admin);
     adminMode = config.admin_mode || "first";
-    titleEl.textContent = "Admin Console";
+    titleEl.textContent = t("admin_console", "Admin Console");
     document.title = "Admin Console";
     hideRemoteUi();
     adminBtn.hidden = true;
@@ -1212,7 +1217,7 @@ export function createAdminController({
   function syncReportExportLinks() {
     const rFlag = reportRedactPii ? "1" : "0";
     if (adminReportRedactBtn) {
-      adminReportRedactBtn.textContent = reportRedactPii ? "Redact IP/MAC: On" : "Redact IP/MAC: Off";
+      adminReportRedactBtn.textContent = `${t("redact_ip_mac", "Redact IP/MAC")}: ${reportRedactPii ? t("on", "On") : t("off", "Off")}`;
       adminReportRedactBtn.classList.toggle("primary", reportRedactPii);
       adminReportRedactBtn.setAttribute("aria-pressed", String(reportRedactPii));
     }
@@ -1330,10 +1335,12 @@ export function createAdminController({
     if (adminRotateKickToggle) {
       adminRotateKickToggle.setAttribute("aria-pressed", String(rotateKickGuests));
       adminRotateKickToggle.classList.toggle("danger", rotateKickGuests);
-      adminRotateKickToggle.textContent = rotateKickGuests ? "Kick Guests: On" : "Kick Guests: Off";
+      adminRotateKickToggle.textContent = `${t("kick_guests", "Kick Guests")}: ${rotateKickGuests ? t("on", "On") : t("off", "Off")}`;
     }
     if (adminRotateTokenBtn) {
-      adminRotateTokenBtn.textContent = rotateKickGuests ? "Rotate Token (kick now)" : "Rotate Token (60s)";
+      adminRotateTokenBtn.textContent = rotateKickGuests
+        ? `${t("rotate_token", "Rotate Token")} (${t("action_kick", "Kick")})`
+        : `${t("rotate_token", "Rotate Token")} (60s)`;
     }
   }
 
@@ -1528,9 +1535,16 @@ export function createAdminController({
 
   if (typeof window !== "undefined") {
     window.addEventListener("slider:localechange", () => {
+      syncRotateKickUi();
+      syncReportExportLinks();
+      adminClientSortDropdown.sync();
+      if (checkAdminRoute() && titleEl) {
+        titleEl.textContent = t("admin_console", "Admin Console");
+      }
       if (lastAdminStateData && isCurrentAdmin) {
         lastStatusLayoutKey = "";
         lastTrustedSig = "";
+        lastPendingQaSig = "";
         renderAdminState(lastAdminStateData);
       }
     });

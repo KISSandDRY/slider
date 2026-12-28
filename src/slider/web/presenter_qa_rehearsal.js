@@ -1,6 +1,7 @@
 // Opt-in Rehearsal pacing analytics modal and Live Audience Q&A inbox controller
 
 import { el, isModalVisible, safeStorageGet, safeStorageSet } from "./dom_utils.js";
+import { t } from "./i18n.js";
 
 const REHEARSAL_TARGET_KEY = "slider_rehearsal_target_min";
 const MAX_QA_LEN = 1024;
@@ -156,8 +157,8 @@ export function createQaRehearsalController({
     if (rehearsalWrapupBanner) {
       rehearsalWrapupBanner.hidden = !(isWrap || isOver);
       rehearsalWrapupBanner.textContent = isOver
-        ? `Overtime +${formatDuration(elapsed.total - targetS)}`
-        : "Wrap up soon!";
+        ? `${t("overtime", "Overtime")} +${formatDuration(elapsed.total - targetS)}`
+        : t("wrap_up", "Wrap up soon!");
     }
   }
 
@@ -169,11 +170,11 @@ export function createQaRehearsalController({
     const pace = formatPaceSummary(rehearsalState);
     if (rehearsalToggleBtn) {
       if (rehearsalState.running && !rehearsalState.paused) {
-        rehearsalToggleBtn.textContent = "Pause";
+        rehearsalToggleBtn.textContent = t("btn_pause", "Pause");
       } else if (rehearsalState.paused) {
-        rehearsalToggleBtn.textContent = "Resume";
+        rehearsalToggleBtn.textContent = t("btn_resume", "Resume");
       } else {
-        rehearsalToggleBtn.textContent = "Start";
+        rehearsalToggleBtn.textContent = t("btn_start", "Start");
       }
     }
     if (!tickOnly) {
@@ -202,7 +203,7 @@ export function createQaRehearsalController({
       }
       if (rehearsalFreezeQaBtn) {
         const frz = Boolean(rehearsalState.freeze_during_qa);
-        rehearsalFreezeQaBtn.textContent = frz ? "Freeze in Q&A: On" : "Freeze in Q&A: Off";
+        rehearsalFreezeQaBtn.textContent = `${t("freeze_in_qa", "Freeze in Q&A")}: ${frz ? t("on", "On") : t("off", "Off")}`;
         rehearsalFreezeQaBtn.classList.toggle("primary", frz);
         rehearsalFreezeQaBtn.setAttribute("aria-pressed", String(frz));
       }

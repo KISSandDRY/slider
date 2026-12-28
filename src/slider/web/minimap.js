@@ -170,6 +170,7 @@ export function createZoomMinimap({
 
   let lastState = { scale: 1, tx: 0, ty: 0, containerW: 360, containerH: 220, mediaW: 0, mediaH: 0 };
   let lastDrawAt = 0;
+  let hasDrawnOnce = false;
   let dragging = false;
 
   function resolveMediaSize() {
@@ -187,10 +188,9 @@ export function createZoomMinimap({
 
   function drawThumbnail(force = false) {
     const now = typeof performance !== "undefined" ? performance.now() : Date.now();
-    if (!force && now - lastDrawAt < 180) {
+    if (!force && hasDrawnOnce && now - lastDrawAt < 180) {
       return;
     }
-    lastDrawAt = now;
     if (typeof canvas.getContext !== "function") {
       return;
     }
@@ -198,20 +198,28 @@ export function createZoomMinimap({
     if (!ctx) {
       return;
     }
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
     const nodes = typeof getSourceNodes === "function" ? getSourceNodes() : [];
+    const readyNodes = [];
     for (const src of nodes) {
-      if (!src || src.hidden) {
-        continue;
-      }
+      if (!src || src.hidden) continue;
+      if (src.complete === false) continue;
       const sw = src.naturalWidth || src.width || 0;
       const sh = src.naturalHeight || src.height || 0;
       if (sw > 0 && sh > 0) {
-        try {
-          ctx.drawImage(src, 0, 0, canvas.width, canvas.height);
-        } catch {
-          // ignore cross-origin or mid-load image errors
-        }
+        readyNodes.push(src);
+      }
+    }
+    if (readyNodes.length === 0) {
+      return;
+    }
+    lastDrawAt = now;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    for (const src of readyNodes) {
+      try {
+        ctx.drawImage(src, 0, 0, canvas.width, canvas.height);
+        hasDrawnOnce = true;
+      } catch {
+        // ignore cross-origin or mid-load image errors
       }
     }
   }
@@ -309,14 +317,26 @@ export function createZoomMinimap({
         mediaH: detected.mediaH,
       };
       const visible = (Number(scale) || 1) > 1.04;
+      const wasHidden = rootEl.hidden;
       rootEl.hidden = !visible;
       if (!visible) {
         return;
       }
+      let resized = false;
       if (detected.mediaW > 0 && detected.mediaH > 0) {
         const aspect = Math.max(0.6, Math.min(2.4, detected.mediaW / detected.mediaH));
-        canvas.width = 160;
-        canvas.height = Math.max(66, Math.min(130, Math.round(160 / aspect)));
+        const targetW = 160;
+        const targetH = Math.max(66, Math.min(130, Math.round(targetW / aspect)));
+        if (canvas.width !== targetW || canvas.height !== targetH) {
+          canvas.width = targetW;
+          canvas.height = targetH;
+          resized = true;
+        }
+        const boxH = Math.max(58, Math.min(110, Math.round(136 / aspect)));
+        const nextBoxH = `${boxH}px`;
+        if (rootEl.style.height !== nextBoxH) {
+          rootEl.style.height = nextBoxH;
+        }
       }
       const vp = computeMinimapViewport({
         scale,
@@ -332,7 +352,7 @@ export function createZoomMinimap({
       rectEl.style.top = `${vp.topPct}%`;
       rectEl.style.width = `${vp.widthPct}%`;
       rectEl.style.height = `${vp.heightPct}%`;
-      drawThumbnail(forceRedraw);
+      drawThumbnail(forceRedraw || resized || wasHidden);
     },
     hide() {
       rootEl.hidden = true;

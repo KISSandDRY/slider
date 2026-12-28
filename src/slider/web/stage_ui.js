@@ -94,9 +94,11 @@ export function createStageUiController({
   const remoteAudioBtn = document.getElementById("remote-audio-btn");
 
   const netSummaryEl = document.getElementById("settings-net-summary");
+  const netDotEl = document.getElementById("settings-net-dot");
   const testConnBtn = document.getElementById("settings-test-conn-btn");
   const testConnResultEl = document.getElementById("settings-test-conn-result");
   const telemetryPreEl = document.getElementById("settings-telemetry-pre");
+  let lastConnTestResult = null;
 
   let activeView = detectDeepLinkView(
     typeof window !== "undefined" && window.location ? window.location.pathname : "",
@@ -648,15 +650,99 @@ export function createStageUiController({
     } else {
       lastTransport = "poll";
     }
-    const labelMap = { ws: "WS", sse: "SSE", poll: "Poll" };
+    const labelMap = { ws: "WebSocket", sse: "SSE", poll: t("diag_polling", "Polling") };
     const tLabel = labelMap[lastTransport] || "LAN";
-    const rttTxt = lastRttMs !== null ? ` · ${lastRttMs}ms` : "";
+    const rttTxt = lastRttMs !== null ? ` · ${lastRttMs} ms` : "";
     if (netSummaryEl) {
-      netSummaryEl.textContent = `Transport: ${tLabel}${rttTxt}`;
+      netSummaryEl.textContent = `${tLabel}${rttTxt}`;
+    }
+    if (netDotEl) {
+      netDotEl.className = `lan-diag-dot is-${lastTransport}`;
     }
     if (typeof onNetworkStats === "function") {
       onNetworkStats({ rttMs: lastRttMs, transport: lastTransport });
     }
+  }
+
+  function renderConnTestCard(result) {
+    if (!testConnResultEl) return;
+    if (!result) {
+      testConnResultEl.hidden = true;
+      return;
+    }
+    testConnResultEl.hidden = false;
+    if (result.testing) {
+      testConnResultEl.className = "lan-diag-card is-testing";
+      testConnResultEl.replaceChildren(
+        el("span", { text: t("diag_running_probes", "Running 4× LAN latency & throughput probes…") })
+      );
+      return;
+    }
+    if (result.error) {
+      testConnResultEl.className = "lan-diag-card is-error";
+      testConnResultEl.replaceChildren(
+        el("span", { text: `${t("diag_test_failed", "Test failed")}: ${result.error}` })
+      );
+      return;
+    }
+    testConnResultEl.className = "lan-diag-card";
+    const verdictKeyMap = {
+      excellent: ["diag_excellent", "Excellent", ""],
+      good: ["diag_good", "Good", "is-good"],
+      fair: ["diag_fair", "Fair", "is-fair"],
+      degraded: ["diag_degraded", "Degraded", "is-degraded"],
+    };
+    const [vKey, vFallback, vCls] = verdictKeyMap[result.verdictKey] || verdictKeyMap.good;
+    const head = el(
+      "div",
+      { className: "lan-diag-head" },
+      el("span", { className: `lan-diag-verdict${vCls ? ` ${vCls}` : ""}`, text: t(vKey, vFallback) }),
+      el("span", {
+        className: "lan-diag-probes",
+        text: `${t("diag_probes", "Probes")}: ${result.okCount}/${result.totalProbes} · ${result.transport.toUpperCase()} v${result.protoVer}`,
+      })
+    );
+    const makeTile = (label, value, sub) =>
+      el(
+        "div",
+        { className: "lan-diag-tile" },
+        el("span", { className: "lan-diag-tile-k", text: label }),
+        el("span", { className: "lan-diag-tile-v", text: value }),
+        sub ? el("span", { className: "lan-diag-tile-sub", text: sub }) : null
+      );
+    const transportName =
+      result.transport === "ws"
+        ? "WebSocket"
+        : result.transport === "sse"
+          ? "SSE"
+          : t("diag_polling", "Polling");
+    const grid = el(
+      "div",
+      { className: "lan-diag-grid" },
+      makeTile(
+        t("diag_latency", "Latency"),
+        `${result.avgMs} ms`,
+        `${t("diag_min_max", "min")} ${result.minMs} / ${result.maxMs} ms`
+      ),
+      makeTile(
+        t("diag_jitter", "Jitter"),
+        `±${result.jitterMs} ms`,
+        result.jitterMs <= 15
+          ? t("diag_stable", "Stable link")
+          : t("diag_variable", "Variable link")
+      ),
+      makeTile(
+        t("diag_throughput", "Throughput"),
+        `${result.mbps} Mbps`,
+        t("diag_payload_probe", "24 KB LAN probe")
+      ),
+      makeTile(
+        t("diag_transport", "Transport"),
+        transportName,
+        `${t("diag_protocol", "Protocol")} v${result.protoVer}`
+      )
+    );
+    testConnResultEl.replaceChildren(head, grid);
   }
 
   let connTestCooldownUntil = 0;
@@ -691,11 +777,9 @@ export function createStageUiController({
       return;
     }
     testConnBtn.disabled = true;
-    testConnBtn.textContent = "Testing…";
-    if (testConnResultEl) {
-      testConnResultEl.hidden = false;
-      testConnResultEl.textContent = "Running 4× LAN latency & throughput probes…";
-    }
+    testConnBtn.textContent = t("diag_testing", "Testing…");
+    lastConnTestResult = { testing: true };
+    renderConnTestCard(lastConnTestResult);
     let cooldownS = 5;
     try {
       const rtts = [];
@@ -745,23 +829,32 @@ export function createStageUiController({
       if (telemetryPreEl && telData.telemetry) {
         telemetryPreEl.textContent = JSON.stringify(telData.telemetry, null, 2);
       }
-      const verdict =
+      const verdictKey =
         avgMs <= 40 && jitterMs <= 15
-          ? "Excellent"
+          ? "excellent"
           : avgMs <= 120
-            ? "Good"
+            ? "good"
             : avgMs <= 250
-              ? "Fair"
-              : "Degraded";
-      if (testConnResultEl) {
-        testConnResultEl.textContent =
-          `${verdict} · RTT ${avgMs}ms (min ${minMs} / max ${maxMs}, ±${jitterMs}ms jitter) · ` +
-          `~${mbps} Mbps · Probes ${okCount}/${totalProbes} · ${lastTransport.toUpperCase()} (v${protoVer})`;
-      }
+              ? "fair"
+              : "degraded";
+      lastConnTestResult = {
+        verdictKey,
+        avgMs,
+        minMs,
+        maxMs,
+        jitterMs,
+        mbps,
+        okCount,
+        totalProbes,
+        transport: lastTransport,
+        protoVer,
+      };
+      renderConnTestCard(lastConnTestResult);
     } catch (err) {
-      if (testConnResultEl) {
-        testConnResultEl.textContent = `Test failed: ${(err && err.message) || "Server unreachable"}`;
-      }
+      lastConnTestResult = {
+        error: (err && err.message) || t("server_unreachable", "Server unreachable"),
+      };
+      renderConnTestCard(lastConnTestResult);
     } finally {
       startConnTestCooldown(cooldownS);
     }
@@ -769,6 +862,19 @@ export function createStageUiController({
 
   if (testConnBtn) {
     testConnBtn.addEventListener("click", runConnectionTest);
+  }
+  if (typeof window !== "undefined") {
+    window.addEventListener("slider:localechange", () => {
+      updateNetworkIndicator();
+      if (lastConnTestResult) renderConnTestCard(lastConnTestResult);
+      if (latestHandoff) renderHandoff(latestHandoff);
+      if (latestState) renderConfidenceAndCaptions(latestState);
+      if (remoteAudioBtn) {
+        remoteAudioBtn.textContent = remoteAudioActive
+          ? `${t("audio_label", "Audio")}: ${t("on", "On")}`
+          : `${t("audio_label", "Audio")}: ${t("off", "Off")}`;
+      }
+    });
   }
 
   return {

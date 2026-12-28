@@ -1,6 +1,10 @@
-"""Lightweight 7-locale i18n bundle for Slider's PySide6 (Qt 6) Host GUI."""
+# ruff: noqa: RUF001
+"""Comprehensive 7-locale i18n bundle and live Qt widget translator for Slider's PySide6 GUI."""
 
 from __future__ import annotations
+
+import re
+from typing import Any
 
 VALID_LANGUAGES: tuple[str, ...] = ("en", "es", "de", "fr", "uk", "ar", "he")
 RTL_LANGUAGES: frozenset[str] = frozenset({"ar", "he"})
@@ -370,6 +374,1244 @@ _STRINGS: dict[str, dict[str, str]] = {
     },
 }
 
+# Canonical English -> (es, de, fr, uk, ar, he) phrase map covering all Qt GUI pages & dialogs.
+_PHRASE_TUPLES: dict[str, tuple[str, str, str, str, str, str]] = {
+    # Navigation, page titles & tabs
+    "Home": ("Inicio", "Start", "Accueil", "Головна", "الرئيسية", "בית"),
+    "Stage": ("Escenario", "Bühne", "Scène", "Сцена", "المنصة", "במה"),
+    "Clients": ("Clientes", "Clients", "Clients", "Клієнти", "الأجهزة", "מכשירים"),
+    "Settings": ("Ajustes", "Einstellungen", "Paramètres", "Налаштування", "الإعدادات", "הגדרות"),
+    "Dev": ("Dev", "Dev", "Dev", "Dev", "تطوير", "פיתוח"),
+    "Dev Workbench": (
+        "Panel Dev",
+        "Dev-Workbench",
+        "Atelier Dev",
+        "Панель розробника",
+        "منصة التطوير",
+        "סביבת פיתוח",
+    ),
+    "Stage & Pacing": (
+        "Escenario y ritmo",
+        "Bühne & Tempo",
+        "Scène & rythme",
+        "Сцена та темп",
+        "المنصة والتوقيت",
+        "במה וקצב",
+    ),
+    "Live Q&A": (
+        "Q&A en vivo",
+        "Live-Q&A",
+        "Q&R en direct",
+        "Питання наживо",
+        "الأسئلة المباشرة",
+        "שאלות בשידור חי",
+    ),
+    "Moderation": ("Moderación", "Moderation", "Modération", "Модерація", "الإشراف", "ניטור"),
+    "Reports": ("Informes", "Berichte", "Rapports", "Звіти", "التقارير", "דוחות"),
+    "Live Telemetry": (
+        "Telemetría",
+        "Live-Telemetrie",
+        "Télémétrie",
+        "Телеметрія",
+        "القياس المباشر",
+        "טלמטריה חיה",
+    ),
+    "Live Telemetry Charts": (
+        "Gráficos en vivo",
+        "Live-Diagramme",
+        "Graphiques en direct",
+        "Графіки телеметрії",
+        "رسوم القياس المباشر",
+        "גרפי טלמטריה",
+    ),
+    "Logs": ("Registros", "Protokolle", "Journaux", "Журнали", "السجلات", "יומנים"),
+    "Spooled Server Logs": (
+        "Registros del servidor",
+        "Serverprotokolle",
+        "Journaux serveur",
+        "Журнали сервера",
+        "سجلات الخادم",
+        "יומני שרת",
+    ),
+    "Host Diagnostics": (
+        "Diagnóstico del host",
+        "Host-Diagnose",
+        "Diagnostic hôte",
+        "Діагностика хоста",
+        "تشخيص المضيف",
+        "אבחון מארח",
+    ),
+    "Live Session State": (
+        "Estado de sesión",
+        "Live-Sitzungsstatus",
+        "État de session",
+        "Стан сесії",
+        "حالة الجلسة",
+        "מצב הפעלה חי",
+    ),
+    "Logs & Live Telemetry": (
+        "Registros y telemetría",
+        "Protokolle & Telemetrie",
+        "Journaux & télémétrie",
+        "Журнали і телеметрія",
+        "السجلات والقياس",
+        "יומנים וטלמטריה",
+    ),
+    # Home page KPIs, QR card & Quick Session Setup
+    "Connected Devices": (
+        "Dispositivos conectados",
+        "Verbundene Geräte",
+        "Appareils connectés",
+        "Підключені пристрої",
+        "الأجهزة المتصلة",
+        "מכשירים מחוברים",
+    ),
+    "Active Stage": (
+        "Escenario activo",
+        "Aktive Bühne",
+        "Scène active",
+        "Активна сцена",
+        "المنصة النشطة",
+        "במה פעילה",
+    ),
+    "LAN Latency": (
+        "Latencia LAN",
+        "LAN-Latenz",
+        "Latence LAN",
+        "Затримка LAN",
+        "كمون الشبكة",
+        "השהיית LAN",
+    ),
+    "Audience & Overlay": (
+        "Audiencia y capa",
+        "Publikum & Overlay",
+        "Public & incrustation",
+        "Аудиторія й оверлей",
+        "الجمهور والطبقة",
+        "קהל ושכבת מסך",
+    ),
+    "Slides Ready": (
+        "Diapositivas listas",
+        "Folien bereit",
+        "Diapos prêtes",
+        "Слайди готові",
+        "الشرائح جاهزة",
+        "שקפים מוכנים",
+    ),
+    "Idle": ("Inactivo", "Bereit", "Inactif", "Очікування", "خامل", "ממתין"),
+    "Overlay Ready": (
+        "Capa lista",
+        "Overlay bereit",
+        "Incrustation prête",
+        "Оверлей готовий",
+        "الطبقة جاهزة",
+        "שכבת מסך מוכנה",
+    ),
+    "Standby": ("En espera", "Standby", "Veille", "Очікування", "استعداد", "המתנה"),
+    "Scan to Connect": (
+        "Escanea para conectar",
+        "Zum Verbinden scannen",
+        "Scanner pour connecter",
+        "Скануйте для входу",
+        "امسح للاتصال",
+        "סרוק להתחברות",
+    ),
+    "Pick a role to generate an instant QR link for your phone or tablet.": (
+        "Elige un rol para generar un enlace QR para tu teléfono o tableta.",
+        "Wähle eine Rolle für einen sofortigen QR-Link für Smartphone oder Tablet.",
+        "Choisissez un rôle pour générer un lien QR instantané.",
+        "Оберіть роль, щоб створити QR-посилання для телефону чи планшета.",
+        "اختر دوراً لإنشاء رابط QR فوري لهاتفك أو جهازك اللوحي.",
+        "בחר תפקיד כדי ליצור קישור QR מיידי לטלפון או לטאבלט.",
+    ),
+    "Quick Session Setup": (
+        "Configuración rápida",
+        "Schnelleinrichtung",
+        "Configuration rapide",
+        "Швидке налаштування",
+        "إعداد سريع للجلسة",
+        "הגדרה מהירה",
+    ),
+    "Configure your live mode, room access, and protection before or during presenting.": (
+        "Configura el modo en vivo, acceso a la sala y protección en cualquier momento.",
+        "Konfiguriere Live-Modus, Raumzugang und Schutz vor oder während des Vortrags.",
+        "Configurez le mode, l'accès à la salle et la sécurité en direct.",
+        "Налаштуйте режим, доступ до кімнати та захист до або під час виступу.",
+        "اضبط الوضع المباشر والوصول والحماية قبل العرض أو أثنائه.",
+        "הגדר מצב חי, גישה לחדר והגנה לפני או במהלך ההצגה.",
+    ),
+    "SESSION MODE": (
+        "MODO DE SESIÓN",
+        "SITZUNGSMODUS",
+        "MODE DE SESSION",
+        "РЕЖИМ СЕСІЇ",
+        "وضع الجلسة",
+        "מצב הפעלה",
+    ),
+    "ROOM ACCESS": (
+        "ACCESO A LA SALA",
+        "RAUMZUGANG",
+        "ACCÈS À LA SALLE",
+        "ДОСТУП ДО КІМНАТИ",
+        "الوصول للغرفة",
+        "גישה לחדר",
+    ),
+    "LIVE FEATURES": (
+        "FUNCIONES EN VIVO",
+        "LIVE-FUNKTIONEN",
+        "FONCTIONS EN DIRECT",
+        "ФУНКЦІЇ НАЖИВО",
+        "الميزات المباشرة",
+        "תכונות חיות",
+    ),
+    "DISPLAY, PIN & TOKENS": (
+        "PANTALLA, PIN Y TOKENS",
+        "ANZEIGE, PIN & TOKENS",
+        "ÉCRAN, PIN & JETONS",
+        "ЕКРАН, PIN І ТОКЕНИ",
+        "الشاشة والرمز السري",
+        "תצוגה, PIN ואסימונים",
+    ),
+    "SESSION ACTIONS": (
+        "ACCIONES DE SESIÓN",
+        "SITZUNGSAKTIONEN",
+        "ACTIONS DE SESSION",
+        "ДІЇ СЕСІЇ",
+        "إجراءات الجلسة",
+        "פעולות הפעלה",
+    ),
+    "NEW JOINERS POLICY (MULTI-CLIENT)": (
+        "POLÍTICA DE NUEVOS CLIENTES",
+        "BEITRITTSRICHTLINIE (MEHRGERÄT)",
+        "POLITIQUE NOUVEAUX CLIENTS",
+        "ПОЛІТИКА НОВИХ КЛІЄНТІВ",
+        "سياسة المنضمين الجدد",
+        "מדיניות מצטרפים חדשים",
+    ),
+    "Remote": ("Remoto", "Remote", "Bureau", "Пульт", "عن بُعد", "שלט"),
+    "Admin": ("Admin", "Admin", "Admin", "Адмін", "مشرف", "מנהל"),
+    "Co-Pres": ("Copon.", "Co-Ref.", "Coprés.", "Співдоп.", "مشارك", "שותף"),
+    "Mod": ("Mod", "Mod", "Mod", "Мод", "مراقب", "מנחה"),
+    "Viewer": ("Espectador", "Zuschauer", "Spectateur", "Глядач", "مشاهد", "צופה"),
+    "1-Use": ("1 uso", "1-Mal", "1 usage", "1 раз", "مرة", "חד-פעמי"),
+    "Presentation": (
+        "Presentación",
+        "Präsentation",
+        "Présentation",
+        "Презентація",
+        "عرض تقديمي",
+        "מצגת",
+    ),
+    "Media": ("Multimedia", "Medien", "Média", "Медіа", "وسائط", "מדיה"),
+    "Nav": ("Nav", "Nav", "Nav", "Навіг.", "تنقل", "ניווט"),
+    "Simple": ("Simple", "Einfach", "Simple", "Простий", "بسيط", "פשוט"),
+    "Single-Client": (
+        "Un cliente",
+        "Einzelgerät",
+        "Client unique",
+        "Один клієнт",
+        "جهاز واحد",
+        "מכשיר יחיד",
+    ),
+    "Multi-Client": (
+        "Multicliente",
+        "Mehrgeräte",
+        "Multi-clients",
+        "Кілька клієнтів",
+        "عدة أجهزة",
+        "ריבוי מכשירים",
+    ),
+    "Allow": ("Permitir", "Erlauben", "Autoriser", "Дозволити", "سماح", "אפשר"),
+    "Mute": ("Silenciar", "Stumm", "Muet", "Заглушити", "كتم", "השתק"),
+    "Muted": ("Silenciado", "Stumm", "Muet", "Заглушений", "مكتوم", "מושתק"),
+    "Reject": ("Rechazar", "Ablehnen", "Refuser", "Відхилити", "رفض", "דחה"),
+    "Copy": ("Copiar", "Kopieren", "Copier", "Копіювати", "نسخ", "העתק"),
+    "Open": ("Abrir", "Öffnen", "Ouvrir", "Відкрити", "فتح", "פתח"),
+    "Copy .local": (
+        "Copiar .local",
+        ".local kopieren",
+        "Copier .local",
+        "Копіювати .local",
+        "نسخ .local",
+        "העתק .local",
+    ),
+    "New 1-Use": (
+        "Nuevo 1 uso",
+        "Neu 1-Mal",
+        "Nouveau 1 usage",
+        "Новий 1-раз.",
+        "جديد لمرة",
+        "חד-פעמי חדש",
+    ),
+    "Monitor": ("Monitor", "Monitor", "Moniteur", "Монітор", "الشاشة", "צג"),
+    "Join PIN: Off": ("PIN: No", "PIN: Aus", "PIN : Non", "PIN: Вимк.", "PIN: إيقاف", "PIN: כבוי"),
+    "Rotate Token": (
+        "Rotar token",
+        "Token rotieren",
+        "Renouveler jeton",
+        "Оновити токен",
+        "تدوير الرمز",
+        "החלף אסימון",
+    ),
+    "Kick existing guests immediately": (
+        "Expulsar invitados actuales al instante",
+        "Bestehende Gäste sofort trennen",
+        "Déconnecter les invités immédiatement",
+        "Одразу відключити поточних гостей",
+        "فصل الضيوف الحاليين فوراً",
+        "נתק אורחים קיימים מיד",
+    ),
+    "Reset Admin": (
+        "Restablecer Admin",
+        "Admin zurücksetzen",
+        "Réinit. Admin",
+        "Скинути Адміна",
+        "إعادة المشرف",
+        "אפס מנהל",
+    ),
+    "Purge Session": (
+        "Purgar sesión",
+        "Sitzung leeren",
+        "Purger session",
+        "Очистити сесію",
+        "مسح الجلسة",
+        "נקה הפעלה",
+    ),
+    "Panic Clear Overlay": (
+        "Borrar superposición",
+        "Overlay leeren",
+        "Effacer incrustation",
+        "Очистити оверлей",
+        "مسح الطبقة فوراً",
+        "נקה שכבת מסך",
+    ),
+    "HTTPS / TLS": (
+        "HTTPS / TLS",
+        "HTTPS / TLS",
+        "HTTPS / TLS",
+        "HTTPS / TLS",
+        "HTTPS / TLS",
+        "HTTPS / TLS",
+    ),
+    "mDNS (.local)": (
+        "mDNS (.local)",
+        "mDNS (.local)",
+        "mDNS (.local)",
+        "mDNS (.local)",
+        "mDNS (.local)",
+        "mDNS (.local)",
+    ),
+    "Rehearsal": ("Ensayo", "Probe", "Répétition", "Репетиція", "تدريب", "חזרה"),
+    "Primary phone/tablet remote control URL": (
+        "URL principal del control remoto para teléfono o tableta",
+        "Primäre Fernbedienungs-URL für Smartphone/Tablet",
+        "URL principale de télécommande mobile/tablette",
+        "Основне посилання пульта для телефону або планшета",
+        "الرابط الرئيسي للتحكم عن بُعد من الهاتف أو الجهاز اللوحي",
+        "קישור שלט ראשי לטלפון או לטאבלט",
+    ),
+    # Stage & Pacing, Live Q&A, Moderation, Reports
+    "Live Monitor": (
+        "Monitor en vivo",
+        "Live-Monitor",
+        "Moniteur en direct",
+        "Живий монітор",
+        "المراقب المباشر",
+        "מוניטור חי",
+    ),
+    "Play": ("Reproducir", "Abspielen", "Lire", "Відтворити", "تشغيل", "נגן"),
+    "Pause": ("Pausar", "Pause", "Pause", "Пауза", "إيقاف مؤقت", "השהה"),
+    "Follow Live": (
+        "Seguir en vivo",
+        "Live folgen",
+        "Suivre en direct",
+        "Стежити наживо",
+        "متابعة مباشرة",
+        "עקוב חי",
+    ),
+    "No Target": ("Sin meta", "Kein Ziel", "Sans cible", "Без цілі", "بلا هدف", "ללא יעד"),
+    "All": ("Todos", "Alle", "Tous", "Усі", "الكل", "הכל"),
+    "Pending": ("Pendientes", "Ausstehend", "En attente", "Очікують", "قيد الانتظار", "ממתין"),
+    "Approved": ("Aprobadas", "Freigegeben", "Approuvées", "Схвалені", "مقبول", "אושר"),
+    "Pinned": ("Fijadas", "Angepinnt", "Épinglées", "Закріплені", "مثبت", "נעוץ"),
+    "Answered": ("Respondidas", "Beantwortet", "Répondues", "Відповіли", "مجاب", "נענה"),
+    "Declined": ("Rechazadas", "Abgelehnt", "Refusées", "Відхилені", "مرفوض", "נדחה"),
+    "Paint": ("Dibujo", "Zeichnen", "Dessin", "Малювання", "الرسم", "ציור"),
+    "Q&A": ("Q&A", "Q&A", "Q&R", "Q&A", "الأسئلة", "שאלות"),
+    "Security": ("Seguridad", "Sicherheit", "Sécurité", "Безпека", "الأمان", "אבטחה"),
+    "Disable Q&A": (
+        "Desactivar Q&A",
+        "Q&A deaktivieren",
+        "Désactiver Q&R",
+        "Вимкнути Q&A",
+        "تعطيل الأسئلة",
+        "כבה שאלות",
+    ),
+    "Enable Live Q&A": (
+        "Activar Q&A en vivo",
+        "Live-Q&A aktivieren",
+        "Activer Q&R en direct",
+        "Увімкнути Q&A наживо",
+        "تفعيل الأسئلة المباشرة",
+        "הפעל שאלות חיות",
+    ),
+    "Search Q&A… (Ctrl+F)": (
+        "Buscar Q&A… (Ctrl+F)",
+        "Q&A suchen… (Ctrl+F)",
+        "Rechercher Q&R… (Ctrl+F)",
+        "Пошук Q&A… (Ctrl+F)",
+        "بحث في الأسئلة… (Ctrl+F)",
+        "חפש שאלות… (Ctrl+F)",
+    ),
+    "Filter events… (Ctrl+F)": (
+        "Filtrar eventos… (Ctrl+F)",
+        "Ereignisse filtern… (Ctrl+F)",
+        "Filtrer événements… (Ctrl+F)",
+        "Фільтр подій… (Ctrl+F)",
+        "تصفية الأحداث… (Ctrl+F)",
+        "סנן אירועים… (Ctrl+F)",
+    ),
+    "No Audience Questions Yet": (
+        "Sin preguntas aún",
+        "Noch keine Fragen",
+        "Aucune question pour l'instant",
+        "Питань ще немає",
+        "لا توجد أسئلة بعد",
+        "אין עדיין שאלות קהל",
+    ),
+    "No Moderation Events Recorded": (
+        "Sin eventos de moderación",
+        "Keine Moderationsereignisse",
+        "Aucun événement de modération",
+        "Подій модерації немає",
+        "لا توجد أحداث إشراف",
+        "אין אירועי ניטור",
+    ),
+    "No questions match the current filter.": (
+        "Ninguna pregunta coincide con el filtro.",
+        "Keine Fragen entsprechen dem Filter.",
+        "Aucune question ne correspond au filtre.",
+        "Немає питань за поточним фільтром.",
+        "لا توجد أسئلة تطابق التصفية الحالية.",
+        "אין שאלות התואמות לסינון הנוכחי.",
+    ),
+    "No moderation events match this filter.": (
+        "Ningún evento coincide con el filtro.",
+        "Keine Ereignisse entsprechen dem Filter.",
+        "Aucun événement ne correspond au filtre.",
+        "Немає подій за поточним фільтром.",
+        "لا توجد أحداث تطابق التصفية الحالية.",
+        "אין אירועים התואמים לסינון זה.",
+    ),
+    "Approve": ("Aprobar", "Freigeben", "Approuver", "Схвалити", "موافقة", "אשר"),
+    "Decline": ("Rechazar", "Ablehnen", "Refuser", "Відхилити", "رفض", "דחה"),
+    "Pin": ("Fijar", "Anpinnen", "Épingler", "Закріпити", "تثبيت", "נעץ"),
+    "Unpin": ("Desfijar", "Lösen", "Désépingler", "Відкріпити", "إلغاء التثبيت", "בטל נעיצה"),
+    "Mark Answered": (
+        "Marcar respondida",
+        "Als beantwortet",
+        "Marquer répondue",
+        "Позначити відповідь",
+        "تمت الإجابة",
+        "סמן כנענה",
+    ),
+    "Dismiss": ("Descartar", "Verwerfen", "Ignorer", "Прибрати", "تجاهل", "הסר"),
+    "Scoped Session Report Exporter": (
+        "Exportador de informes",
+        "Sitzungsbericht-Export",
+        "Exportateur de rapports",
+        "Експорт звітів сесії",
+        "مصدّر تقارير الجلسة",
+        "מייצא דוחות הפעלה",
+    ),
+    "Scope": ("Alcance", "Bereich", "Portée", "Розділ", "النطاق", "תחום"),
+    "Format": ("Formato", "Format", "Format", "Формат", "التنسيق", "פורמט"),
+    "Redact IPs & MACs (recommended)": (
+        "Ocultar IP y MAC (recomendado)",
+        "IPs & MACs schwärzen (empfohlen)",
+        "Masquer IP & MAC (recommandé)",
+        "Приховати IP і MAC (рекомендовано)",
+        "إخفاء IP وMAC (موصى به)",
+        "הסתר IP ו-MAC (מומלץ)",
+    ),
+    "Export File…": (
+        "Exportar archivo…",
+        "Datei exportieren…",
+        "Exporter fichier…",
+        "Експорт файлу…",
+        "تصدير ملف…",
+        "ייצא קובץ…",
+    ),
+    "Report Preview": (
+        "Vista previa del informe",
+        "Berichtsvorschau",
+        "Aperçu du rapport",
+        "Попередній перегляд звіту",
+        "معاينة التقرير",
+        "תצוגה מקדימה לדוח",
+    ),
+    "Generate Preview": (
+        "Generar vista previa",
+        "Vorschau erstellen",
+        "Générer aperçu",
+        "Створити прев'ю",
+        "إنشاء معاينة",
+        "צור תצוגה מקדימה",
+    ),
+    # Clients page
+    "Regular": ("Normal", "Standard", "Standard", "Звичайний", "عادي", "רגיל"),
+    "Fuzzy": ("Difusa", "Unscharf", "Floue", "Нечіткий", "تقريبي", "מטושטש"),
+    "Sort": ("Ordenar", "Sortieren", "Trier", "Сортування", "فرز", "מיון"),
+    "Online": ("En línea", "Online", "En ligne", "В мережі", "متصل", "מחובר"),
+    "Offline": ("Desconectado", "Offline", "Hors ligne", "Офлайн", "غير متصل", "מנותק"),
+    "Moderator": ("Moderador", "Moderator", "Modérateur", "Модератор", "مشرف", "מנחה"),
+    "Presenter": ("Ponente", "Referent", "Présentateur", "Доповідач", "مقدم", "מציג"),
+    "Unmuted": ("Activos", "Aktiviert", "Actifs", "З доступом", "غير مكتوم", "לא מושתק"),
+    "Banned": ("Vetados", "Gesperrt", "Bannis", "Заблоковані", "محظور", "חסום"),
+    "Trusted": ("De confianza", "Vertraut", "Approuvés", "Довірені", "موثوق", "מהימן"),
+    "Mute All": (
+        "Silenciar todos",
+        "Alle stumm",
+        "Tout couper",
+        "Заглушити всіх",
+        "كتم الكل",
+        "השתק הכל",
+    ),
+    "Unmute": ("Activar", "Freigeben", "Réactiver", "Увімкнути", "إلغاء الكتم", "בטל השתקה"),
+    "Kick": ("Expulsar", "Trennen", "Expulser", "Відключити", "طرد", "נתק"),
+    "Ban": ("Vetar", "Sperren", "Bannir", "Заблокувати", "حظر", "חסום"),
+    "Clear Paints": (
+        "Borrar trazos",
+        "Striche löschen",
+        "Effacer traits",
+        "Очистити малюнки",
+        "مسح الرسومات",
+        "נקה ציורים",
+    ),
+    "Block Drawing": (
+        "Bloquear dibujo",
+        "Zeichnen sperren",
+        "Bloquer dessin",
+        "Заборонити малювання",
+        "حظر الرسم",
+        "חסום ציור",
+    ),
+    "Trust MAC": (
+        "Confiar MAC",
+        "MAC vertrauen",
+        "Approuver MAC",
+        "Довіряти MAC",
+        "الوثوق بـ MAC",
+        "אשר MAC",
+    ),
+    "Make Admin": (
+        "Hacer Admin",
+        "Zum Admin machen",
+        "Nommer Admin",
+        "Зробити Адміном",
+        "تعيين كمشرف",
+        "הפוך למנהל",
+    ),
+    "No devices connected yet": (
+        "Sin dispositivos conectados",
+        "Noch keine Geräte verbunden",
+        "Aucun appareil connecté",
+        "Пристроїв ще немає",
+        "لا توجد أجهزة متصلة بعد",
+        "אין עדיין מכשירים מחוברים",
+    ),
+    "No clients match the current search query or filter tags.": (
+        "Ningún cliente coincide con la búsqueda o los filtros.",
+        "Keine Clients entsprechen Suche oder Filtern.",
+        "Aucun client ne correspond à la recherche ou aux filtres.",
+        "Жоден клієнт не відповідає пошуку чи фільтрам.",
+        "لا توجد أجهزة تطابق البحث أو التصفية.",
+        "אין מכשירים התואמים לחיפוש או לסינון.",
+    ),
+    "Trusted MACs (Bypass Join Policy on Reconnect)": (
+        "MACs de confianza (omiten política al reconectar)",
+        "Vertraute MACs (umgehen Beitrittsregeln)",
+        "MAC approuvées (contournent les restrictions)",
+        "Довірені MAC (обходять політику при перепідключенні)",
+        "عناوين MAC الموثوقة (تتجاوز قيود الدخول)",
+        "כתובות MAC מהימנות (עוקפות מגבלות בחיבור מחדש)",
+    ),
+    "Search name, IP, hostname, MAC, vendor, or role…": (
+        "Buscar nombre, IP, MAC, fabricante o rol…",
+        "Name, IP, MAC, Hersteller oder Rolle suchen…",
+        "Rechercher nom, IP, MAC, fabricant ou rôle…",
+        "Пошук імені, IP, MAC, виробника або ролі…",
+        "ابحث بالاسم أو IP أو MAC أو الدور…",
+        "חפש שם, IP, MAC, יצרן או תפקיד…",
+    ),
+    "Pick connected device…": (
+        "Elegir dispositivo…",
+        "Gerät wählen…",
+        "Choisir appareil…",
+        "Оберіть пристрій…",
+        "اختر جهازاً…",
+        "בחר מכשיר…",
+    ),
+    "Label (optional)": (
+        "Etiqueta (opcional)",
+        "Bezeichnung (optional)",
+        "Libellé (optionnel)",
+        "Мітка (необов'язково)",
+        "تسمية (اختياري)",
+        "תווית (אופציונלי)",
+    ),
+    "Untrust Selected": (
+        "Quitar selección",
+        "Auswahl entfernen",
+        "Retirer sélection",
+        "Видалити обране",
+        "إزالة المحدد",
+        "הסר נבחר",
+    ),
+    "Mute 2 min": (
+        "Silenciar 2 min",
+        "2 Min. stumm",
+        "Muet 2 min",
+        "Заглушити 2 хв",
+        "كتم دقيقتين",
+        "השתק 2 דק'",
+    ),
+    "Mute 5 min": (
+        "Silenciar 5 min",
+        "5 Min. stumm",
+        "Muet 5 min",
+        "Заглушити 5 хв",
+        "كتم 5 دقائق",
+        "השתק 5 דק'",
+    ),
+    "Mute 15 min": (
+        "Silenciar 15 min",
+        "15 Min. stumm",
+        "Muet 15 min",
+        "Заглушити 15 хв",
+        "كتم 15 دقيقة",
+        "השתק 15 דק'",
+    ),
+    "Mute indefinitely": (
+        "Silenciar indefinidamente",
+        "Dauerhaft stumm",
+        "Muet indéfiniment",
+        "Заглушити безстроково",
+        "كتم دائم",
+        "השתק ללא הגבלה",
+    ),
+    # Settings page sections, labels, buttons, toggles & placeholders
+    "Every change validates, saves, and applies live automatically.": (
+        "Cada cambio se valida, guarda y aplica en vivo automáticamente.",
+        "Jede Änderung wird automatisch geprüft, gespeichert und live übernommen.",
+        "Chaque modification est validée, enregistrée et appliquée en direct.",
+        "Кожна зміна автоматично перевіряється, зберігається й застосовується наживо.",
+        "يتم التحقق من كل تغيير وحفظه وتطبيقه مباشرة تلقائياً.",
+        "כל שינוי מאומת, נשמר ומוחל בזמן אמת אוטומטית.",
+    ),
+    "Search settings… (Ctrl+F)": (
+        "Buscar ajustes… (Ctrl+F)",
+        "Einstellungen suchen… (Ctrl+F)",
+        "Rechercher paramètres… (Ctrl+F)",
+        "Пошук налаштувань… (Ctrl+F)",
+        "بحث في الإعدادات… (Ctrl+F)",
+        "חפש הגדרות… (Ctrl+F)",
+    ),
+    "SECTIONS": ("SECCIONES", "BEREICHE", "SECTIONS", "РОЗДІЛИ", "الأقسام", "סעיפים"),
+    "Appearance": ("Apariencia", "Darstellung", "Apparence", "Оформлення", "المظهر", "מראה"),
+    "Search": ("Búsqueda", "Suche", "Recherche", "Пошук", "البحث", "חיפוש"),
+    "Session Mode": (
+        "Modo de sesión",
+        "Sitzungsmodus",
+        "Mode de session",
+        "Режим сесії",
+        "وضع الجلسة",
+        "מצב הפעלה",
+    ),
+    "Deck": ("Presentación", "Datei", "Document", "Презентація", "العرض", "מצגת"),
+    "Display": ("Pantalla", "Anzeige", "Affichage", "Дисплей", "الشاشة", "תצוגה"),
+    "Input Backend": (
+        "Motor de entrada",
+        "Eingabe-Backend",
+        "Moteur d'entrée",
+        "Бекенд введення",
+        "محرك الإدخال",
+        "מנוע קלט",
+    ),
+    "Room Access": (
+        "Acceso a la sala",
+        "Raumzugang",
+        "Accès à la salle",
+        "Доступ до кімнати",
+        "الوصول للغرفة",
+        "גישה לחדר",
+    ),
+    "Network": ("Red", "Netzwerk", "Réseau", "Мережа", "الشبكة", "רשת"),
+    "TLS Encryption": (
+        "Cifrado TLS",
+        "TLS-Verschlüsselung",
+        "Chiffrement TLS",
+        "Шифрування TLS",
+        "تشفير TLS",
+        "הצפנת TLS",
+    ),
+    "Privacy": ("Privacidad", "Datenschutz", "Confidentialité", "Приватність", "الخصوصية", "פרטיות"),
+    "Diagnostics": ("Diagnóstico", "Diagnose", "Diagnostic", "Діагностика", "التشخيص", "אבחון"),
+    "Logging & Diagnostics": (
+        "Registros y diagnóstico",
+        "Protokolle & Diagnose",
+        "Journaux & diagnostic",
+        "Журнали та діагностика",
+        "السجلات والتشخيص",
+        "יומנים ואבחון",
+    ),
+    "Config File": (
+        "Archivo de config.",
+        "Konfigurationsdatei",
+        "Fichier de config.",
+        "Файл конфігурації",
+        "ملف الإعدادات",
+        "קובץ הגדרות",
+    ),
+    "Dark": ("Oscuro", "Dunkel", "Sombre", "Темна", "داكن", "כהה"),
+    "Light": ("Claro", "Hell", "Clair", "Світла", "فاتح", "בהיר"),
+    "High Contrast": (
+        "Alto contraste",
+        "Hoher Kontrast",
+        "Contraste élevé",
+        "Високий контраст",
+        "تباين عالٍ",
+        "ניגודיות גבוהה",
+    ),
+    "Theme": ("Tema", "Design", "Thème", "Тема", "المظهر", "ערכת נושא"),
+    "Interface Language": (
+        "Idioma de interfaz",
+        "Oberflächensprache",
+        "Langue de l'interface",
+        "Мова інтерфейсу",
+        "لغة الواجهة",
+        "שפת ממשק",
+    ),
+    "UI Font Size": (
+        "Tamaño de fuente",
+        "Schriftgröße",
+        "Taille de police",
+        "Розмір шрифту",
+        "حجم الخط",
+        "גודל גופן",
+    ),
+    "UI Refresh Interval": (
+        "Intervalo de actualización",
+        "Aktualisierungsintervall",
+        "Intervalle de rafraîchissement",
+        "Інтервал оновлення",
+        "فاصل التحديث",
+        "קצב רענון ממשק",
+    ),
+    "Reduce UI animations": (
+        "Reducir animaciones",
+        "Animationen reduzieren",
+        "Réduire les animations",
+        "Зменшити анімації",
+        "تقليل الحركات",
+        "הפחת אנימציות",
+    ),
+    "Smooth inertial scrolling": (
+        "Desplazamiento inercial suave",
+        "Sanftes Trägheitsscrollen",
+        "Défilement inertiel fluide",
+        "Плавна інерційна прокрутка",
+        "تمرير سلس بالقصور الذاتي",
+        "גלילה חלקה עם אינרציה",
+    ),
+    "Start server automatically on launch": (
+        "Iniciar servidor al abrir",
+        "Server beim Start automatisch starten",
+        "Démarrer le serveur au lancement",
+        "Запускати сервер при старті",
+        "تشغيل الخادم تلقائياً عند البدء",
+        "הפעל שרת אוטומטית בהפעלה",
+    ),
+    "Minimize to tray on window close": (
+        "Minimizar a la bandeja al cerrar",
+        "Beim Schließen in den Tray minimieren",
+        "Réduire dans la barre au lieu de fermer",
+        "Згортати в трей при закритті",
+        "تصغير إلى شريط المهام عند الإغلاق",
+        "מזער למגש המערכת בסגירה",
+    ),
+    "Check GitHub Releases on startup": (
+        "Buscar actualizaciones al iniciar",
+        "Beim Start nach Updates suchen",
+        "Vérifier les mises à jour au démarrage",
+        "Перевіряти оновлення при запуску",
+        "التحقق من التحديثات عند البدء",
+        "בדוק עדכונים בהפעלה",
+    ),
+    "Include pre-release builds": (
+        "Incluir versiones preliminares",
+        "Vorabversionen einbeziehen",
+        "Inclure les préversions",
+        "Включати тестові збірки",
+        "تضمين الإصدارات التجريبية",
+        "כלול גרסאות מוקדמות",
+    ),
+    "Enable Dev Mode workbench": (
+        "Activar modo desarrollador",
+        "Entwicklermodus aktivieren",
+        "Activer le mode développeur",
+        "Увімкнути режим розробника",
+        "تفعيل وضع المطور",
+        "הפעל מצב פיתוח",
+    ),
+    "Default Search Mode": (
+        "Modo de búsqueda",
+        "Standard-Suchmodus",
+        "Mode de recherche",
+        "Режим пошуку",
+        "وضع البحث الافتراضي",
+        "מצב חיפוש ברירת מחדל",
+    ),
+    "Mode": ("Modo", "Modus", "Mode", "Режим", "الوضع", "מצב"),
+    "Custom Title": (
+        "Título personalizado",
+        "Eigener Titel",
+        "Titre personnalisé",
+        "Власний заголовок",
+        "عنوان مخصص",
+        "כותרת מותאמת",
+    ),
+    "Auto Tab Title": (
+        "Título automático",
+        "Auto-Tab-Titel",
+        "Titre auto",
+        "Автозаголовок вкладки",
+        "عنوان التبويب التلقائي",
+        "כותרת לשונית אוטומטית",
+    ),
+    "Off": ("No", "Aus", "Désactivé", "Вимк.", "إيقاف", "כבוי"),
+    "Deck Title": (
+        "Título de archivo",
+        "Dateititel",
+        "Titre du document",
+        "Назва файлу",
+        "عنوان الملف",
+        "כותרת מצגת",
+    ),
+    "Slide Title": (
+        "Título de diapositiva",
+        "Folientitel",
+        "Titre de diapo",
+        "Назва слайду",
+        "عنوان الشريحة",
+        "כותרת שקף",
+    ),
+    "Auto (Deck / Slide)": (
+        "Auto (Archivo / Diapo)",
+        "Auto (Datei / Folie)",
+        "Auto (Doc / Diapo)",
+        "Авто (Файл / Слайд)",
+        "تلقائي (ملف / شريحة)",
+        "אוטו (מצגת / שקף)",
+    ),
+    "Enable Rehearsal timing mode": (
+        "Activar modo de ensayo",
+        "Probenmodus aktivieren",
+        "Activer le mode répétition",
+        "Увімкнути режим репетиції",
+        "تفعيل وضع التدريب",
+        "הפעל מצב חזרה",
+    ),
+    "Browse Deck…": (
+        "Elegir presentación…",
+        "Datei wählen…",
+        "Parcourir…",
+        "Обрати презентацію…",
+        "تصفح العرض…",
+        "בחר מצגת…",
+    ),
+    "Load Live": ("Cargar ahora", "Live laden", "Charger", "Завантажити", "تحميل مباشر", "טען חי"),
+    "Auto-discover open deck": (
+        "Detectar presentación abierta",
+        "Geöffnete Datei erkennen",
+        "Détecter le document ouvert",
+        "Автопошук відкритої презентації",
+        "اكتشاف العرض المفتوح تلقائياً",
+        "זיהוי אוטומטי של מצגת פתוחה",
+    ),
+    "Enable live desktop previews": (
+        "Activar vista previa en vivo",
+        "Live-Vorschau aktivieren",
+        "Activer l'aperçu en direct",
+        "Увімкнути живе прев'ю екрана",
+        "تفعيل المعاينة المباشرة",
+        "הפעל תצוגה מקדימה חיה",
+    ),
+    "Enable screen laser and ink overlay": (
+        "Activar láser y dibujo en pantalla",
+        "Laser- und Zeichen-Overlay aktivieren",
+        "Activer laser et dessin écran",
+        "Увімкнути лазер та малювання",
+        "تفعيل الليزر والرسم على الشاشة",
+        "הפעל לייזר וציור על המסך",
+    ),
+    "Auto-start backend helper daemon when needed": (
+        "Iniciar demonio auxiliar automáticamente",
+        "Hilfsdaemon automatisch starten",
+        "Démarrer le démon auxiliaire automatiquement",
+        "Автозапуск допоміжного демона за потреби",
+        "تشغيل الخدمة المساعدة تلقائياً عند الحاجة",
+        "הפעל שירות עזר אוטומטית בעת הצורך",
+    ),
+    "First Join": (
+        "Primer dispositivo",
+        "Erstes Gerät",
+        "Premier appareil",
+        "Перший клієнт",
+        "أول متصل",
+        "מתחבר ראשון",
+    ),
+    "Password": ("Contraseña", "Passwort", "Mot de passe", "Пароль", "كلمة مرور", "סיסמה"),
+    "Enable HTTPS / WSS encryption (TLS)": (
+        "Activar cifrado HTTPS / WSS (TLS)",
+        "HTTPS / WSS (TLS) aktivieren",
+        "Activer le chiffrement HTTPS / WSS",
+        "Увімкнути шифрування HTTPS / WSS",
+        "تفعيل تشفير HTTPS / WSS",
+        "הפעל הצפנת HTTPS / WSS",
+    ),
+    "Load Cert…": (
+        "Cargar cert…",
+        "Zertifikat…",
+        "Certificat…",
+        "Сертифікат…",
+        "تحميل شهادة…",
+        "טען אישור…",
+    ),
+    "Load Key…": ("Cargar clave…", "Schlüssel…", "Clé privée…", "Ключ…", "تحميل مفتاح…", "טען מפתח…"),
+    "Enable mDNS (.local) LAN discovery": (
+        "Activar descubrimiento mDNS (.local)",
+        "mDNS (.local) Erkennung aktivieren",
+        "Activer découverte mDNS (.local)",
+        "Увімкнути виявлення mDNS (.local)",
+        "تفعيل اكتشاف mDNS (.local)",
+        "הפעל גילוי mDNS (.local)",
+    ),
+    "Use randomized unused high port": (
+        "Usar puerto aleatorio libre",
+        "Zufälligen freien Port nutzen",
+        "Utiliser un port aléatoire libre",
+        "Випадковий вільний порт",
+        "استخدام منفذ عشوائي متاح",
+        "השתמש בפורט אקראי פנוי",
+    ),
+    "Skip automatic firewall rule check": (
+        "Omitir verificación de firewall",
+        "Firewall-Prüfung überspringen",
+        "Ignorer vérification pare-feu",
+        "Пропустити перевірку фаєрвола",
+        "تخطي فحص جدار الحماية",
+        "דלג על בדיקת חומת אש",
+    ),
+    "Public-PC zero-trace mode (no disk writes)": (
+        "Modo sin rastro (sin escritura en disco)",
+        "Spurlos-Modus (kein Disk-Schreiben)",
+        "Mode zéro trace (sans écriture disque)",
+        "Режим без слідів (без запису на диск)",
+        "وضع بلا أثر (بلا كتابة على القرص)",
+        "מצב ללא עקבות (ללא כתיבה לדיסק)",
+    ),
+    "Persist trusted MAC devices on disk": (
+        "Guardar MACs de confianza en disco",
+        "Vertraute MACs auf Disk speichern",
+        "Enregistrer les MAC sur disque",
+        "Зберігати довірені MAC на диску",
+        "حفظ الأجهزة الموثوقة على القرص",
+        "שמור מכשירי MAC מהימנים בדיסק",
+    ),
+    "Save Log As…": (
+        "Guardar log como…",
+        "Log speichern als…",
+        "Enregistrer journal…",
+        "Зберегти журнал…",
+        "حفظ السجل كـ…",
+        "שמור יומן בשם…",
+    ),
+    "Choose File…": (
+        "Elegir archivo…",
+        "Datei wählen…",
+        "Choisir fichier…",
+        "Обрати файл…",
+        "اختر ملفاً…",
+        "בחר קובץ…",
+    ),
+    "Select Config…": (
+        "Elegir config…",
+        "Konfig wählen…",
+        "Choisir config…",
+        "Обрати конфіг…",
+        "اختر إعدادات…",
+        "בחר קובץ הגדרות…",
+    ),
+    "Lint": ("Validar", "Prüfen", "Vérifier", "Перевірити", "فحص", "בדיקה"),
+    "Preview Migrate": (
+        "Vista previa",
+        "Migration prüfen",
+        "Aperçu migration",
+        "Попередня міграція",
+        "معاينة الترحيل",
+        "תצוגת מיגרציה",
+    ),
+    "Migrate (.bak)": (
+        "Migrar (.bak)",
+        "Migrieren (.bak)",
+        "Migrer (.bak)",
+        "Мігрувати (.bak)",
+        "ترحيل (.bak)",
+        "בצע מיגרציה (.bak)",
+    ),
+    "Copy Sanitized Debug": (
+        "Copiar debug limpio",
+        "Debug-JSON kopieren",
+        "Copier debug nettoyé",
+        "Копіювати очищений debug",
+        "نسخ تشخيص منقح",
+        "העתק אבחון מנוקה",
+    ),
+    "Export Diagnostics .zip": (
+        "Exportar diagnóstico .zip",
+        "Diagnose .zip exportieren",
+        "Exporter diagnostic .zip",
+        "Експорт діагностики .zip",
+        "تصدير التشخيص .zip",
+        "ייצא אבחון .zip",
+    ),
+    "Purge Local Traces": (
+        "Borrar rastros locales",
+        "Lokale Spuren löschen",
+        "Effacer traces locales",
+        "Стерти локальні сліди",
+        "مسح الآثار المحلية",
+        "נקה עקבות מקומיים",
+    ),
+    # Dev Workbench, Telemetry, Logs & Dialogs
+    "Run Local Latency Probe": (
+        "Probar latencia local",
+        "Lokale Latenz prüfen",
+        "Tester latence locale",
+        "Тест локальної затримки",
+        "فحص الكمون المحلي",
+        "בדיקת השהיה מקומית",
+    ),
+    "Avg RTT / Jitter": (
+        "RTT prom. / Jitter",
+        "Ø RTT / Jitter",
+        "RTT moy. / Gigue",
+        "Сер. RTT / Джиттер",
+        "متوسط RTT / تذبذب",
+        "ממוצע RTT / ריצוד",
+    ),
+    "Preview FPS": (
+        "FPS vista previa",
+        "Vorschau-FPS",
+        "FPS aperçu",
+        "FPS прев'ю",
+        "معدل الإطارات",
+        "FPS תצוגה",
+    ),
+    "Bandwidth": (
+        "Ancho de banda",
+        "Bandbreite",
+        "Bande passante",
+        "Потік даних",
+        "عرض النطاق",
+        "רוחב פס",
+    ),
+    "Backpressure / Drops": (
+        "Contrapresión / Pérd.",
+        "Rückstau / Verluste",
+        "Pression / Pertes",
+        "Черга / Втрати",
+        "الضغط / المفقود",
+        "עומס / אובדן",
+    ),
+    "Rate Limits / Strokes": (
+        "Límites / Trazos",
+        "Limits / Striche",
+        "Limites / Traits",
+        "Ліміти / Лінії",
+        "الحدود / الخطوط",
+        "מגבלות / קווים",
+    ),
+    "Level": ("Nivel", "Stufe", "Niveau", "Рівень", "المستوى", "רמה"),
+    "Filter logs… (Ctrl+F)": (
+        "Filtrar logs… (Ctrl+F)",
+        "Logs filtern… (Ctrl+F)",
+        "Filtrer journaux… (Ctrl+F)",
+        "Фільтр журналів… (Ctrl+F)",
+        "تصفية السجلات… (Ctrl+F)",
+        "סנן יומנים… (Ctrl+F)",
+    ),
+    "Filter fields… (Ctrl+F)": (
+        "Filtrar campos… (Ctrl+F)",
+        "Felder filtern… (Ctrl+F)",
+        "Filtrer champs… (Ctrl+F)",
+        "Фільтр полів… (Ctrl+F)",
+        "تصفية الحقول… (Ctrl+F)",
+        "סנן שדות… (Ctrl+F)",
+    ),
+    "Wrap Lines": (
+        "Ajustar líneas",
+        "Zeilenumbruch",
+        "Retour à la ligne",
+        "Перенос рядків",
+        "التفاف الأسطر",
+        "גלישת שורות",
+    ),
+    "Lock Latest": (
+        "Seguir último",
+        "Unten fixieren",
+        "Suivre la fin",
+        "Стежити за новими",
+        "تتبع الأحدث",
+        "עקוב אחר חדש",
+    ),
+    "Trace SSE / WS": (
+        "Rastrear SSE / WS",
+        "SSE / WS verfolgen",
+        "Tracer SSE / WS",
+        "Трасувати SSE / WS",
+        "تتبع SSE / WS",
+        "עקוב SSE / WS",
+    ),
+    "Export .log": (
+        "Exportar .log",
+        ".log exportieren",
+        "Exporter .log",
+        "Експорт .log",
+        "تصدير .log",
+        "ייצא .log",
+    ),
+    "Clear Logs": (
+        "Limpiar logs",
+        "Logs leeren",
+        "Effacer journaux",
+        "Очистити журнали",
+        "مسح السجلات",
+        "נקה יומנים",
+    ),
+    "Refresh Snapshot": (
+        "Actualizar estado",
+        "Aktualisieren",
+        "Actualiser l'état",
+        "Оновити знімок",
+        "تحديث الحالة",
+        "רענן מצב",
+    ),
+    "Copy Raw JSON": (
+        "Copiar JSON",
+        "JSON kopieren",
+        "Copier JSON",
+        "Копіювати JSON",
+        "نسخ JSON",
+        "העתק JSON",
+    ),
+    "No Matching Log Entries": (
+        "Sin registros coincidentes",
+        "Keine passenden Einträge",
+        "Aucune entrée correspondante",
+        "Збігів у журналах немає",
+        "لا توجد سجلات مطابقة",
+        "אין רשומות יומן תואמות",
+    ),
+    "No Client RTT Samples Yet": (
+        "Sin muestras de latencia aún",
+        "Noch keine RTT-Messwerte",
+        "Aucun échantillon RTT",
+        "Ще немає вимірів RTT",
+        "لا توجد عينات RTT بعد",
+        "אין עדיין דגימות RTT",
+    ),
+    "Cancel": ("Cancelar", "Abbrechen", "Annuler", "Скасувати", "إلغاء", "ביטול"),
+    "Close": ("Cerrar", "Schließen", "Fermer", "Закрити", "إغلاق", "סגור"),
+    "Random": ("Aleatorio", "Zufällig", "Aléatoire", "Випадковий", "عشوائي", "אקראי"),
+    "Check Now": (
+        "Comprobar ahora",
+        "Jetzt prüfen",
+        "Vérifier maintenant",
+        "Перевірити зараз",
+        "تحقق الآن",
+        "בדוק עכשיו",
+    ),
+    "Local HTML Docs": (
+        "Docs HTML locales",
+        "Lokale HTML-Doku",
+        "Docs HTML locales",
+        "Локальні HTML-доки",
+        "الوثائق المحلية",
+        "תיעוד HTML מקומי",
+    ),
+    "GitHub Docs": (
+        "Docs en GitHub",
+        "GitHub-Doku",
+        "Docs GitHub",
+        "Документація GitHub",
+        "وثائق GitHub",
+        "תיעוד GitHub",
+    ),
+    "Stop": ("Detener", "Stopp", "Arrêter", "Стоп", "إيقاف", "עצור"),
+    "Start": ("Iniciar", "Start", "Démarrer", "Старт", "بدء", "הפעל"),
+    "Waiting for scan": (
+        "Esperando escaneo",
+        "Warte auf Scan",
+        "En attente de scan",
+        "Очікування сканування",
+        "بانتظار المسح",
+        "ממתין לסריקה",
+    ),
+    "No active slideshow": (
+        "Sin presentación activa",
+        "Keine aktive Diashow",
+        "Aucun diaporama actif",
+        "Слайдшоу не запущено",
+        "لا يوجد عرض نشط",
+        "אין מצגת פעילה",
+    ),
+    "WebSocket ready · 0 drops": (
+        "WebSocket listo · 0 pérdidas",
+        "WebSocket bereit · 0 Verluste",
+        "WebSocket prêt · 0 perte",
+        "WebSocket готовий · 0 втрат",
+        "WebSocket جاهز · 0 فقد",
+        "WebSocket מוכן · 0 אובדן",
+    ),
+    "Theme, typography scale, motion, startup behavior, tray, and developer tools.": (
+        "Tema, tamaño de fuente, animaciones, inicio, bandeja y herramientas dev.",
+        "Design, Schriftgröße, Animationen, Startverhalten, Tray & Entwicklertools.",
+        "Thème, police, animations, démarrage, barre système et outils dev.",
+        "Тема, шрифт, анімації, автозапуск, системний трей і режим розробника.",
+        "المظهر والخط والحركات وسلوك البدء وشريط المهام وأدوات المطور.",
+        "ערכת נושא, גודל גופן, אנימציות, הפעלה, מגש מערכת וכלי פיתוח.",
+    ),
+    "Choose the default matching mode for Clients and Logs search bars (you can also switch live beside each search box).": (
+        "Elige el modo de búsqueda predeterminado para Clientes y Registros.",
+        "Wähle den Standard-Suchmodus für Clients und Protokolle.",
+        "Choisissez le mode de recherche par défaut pour Clients et Journaux.",
+        "Оберіть режим пошуку за замовчуванням для Клієнтів і Журналів.",
+        "اختر وضع البحث الافتراضي لقوائم الأجهزة والسجلات.",
+        "בחר מצב חיפוש ברירת מחדל עבור רשימות המכשירים והיומנים.",
+    ),
+}
+
+_PHRASE_LOWER: dict[str, tuple[str, str, str, str, str, str]] = {
+    k.lower(): v for k, v in _PHRASE_TUPLES.items()
+}
+
+_LANG_IDX: dict[str, int] = {"es": 0, "de": 1, "fr": 2, "uk": 3, "ar": 4, "he": 5}
+_SLIDE_RE = re.compile(r"^Slide\s+(\d+)(?:\s*/\s*(\d+|\?))?$")
+_COUNT_PARENS_RE = re.compile(r"^([A-Za-z &]+?)\s*\((\d+)\)$")
+_ONLINE_RE = re.compile(r"^(\d+)\s+online$")
+
 
 def normalize_language(lang: str | None) -> str:
     code = (lang or "en").strip().lower().split("-")[0]
@@ -398,3 +1640,149 @@ def tr(key: str, default: str | None = None, *, lang: str | None = None) -> str:
     if key in _STRINGS["en"]:
         return _STRINGS["en"][key]
     return default if default is not None else key
+
+
+def tr_text(text: str, *, lang: str | None = None) -> str:
+    """Translate a canonical English Qt UI string into *lang* (returns *text* verbatim for English)."""
+    if not text:
+        return text
+    code = normalize_language(lang or _CURRENT_LANG)
+    if code == "en":
+        return text
+    idx = _LANG_IDX.get(code)
+    if idx is None:
+        return text
+
+    clean = text.replace("&&", "&").strip()
+    if clean in _PHRASE_TUPLES:
+        return _PHRASE_TUPLES[clean][idx]
+    low = clean.lower()
+    if low in _PHRASE_LOWER:
+        res = _PHRASE_LOWER[low][idx]
+        return res.upper() if clean.isupper() else res
+
+    # Handle trailing colon labels inside QFormLayout ("Theme:", "Scope:", "Level:", etc.)
+    if clean.endswith(":") and clean[:-1].lower() in _PHRASE_LOWER:
+        res = _PHRASE_LOWER[clean[:-1].lower()][idx]
+        return f"{res.upper() if clean[:-1].isupper() else res}:"
+
+    # Handle "Clients (3)" / "Trusted MACs (0)" pattern
+    m_cnt = _COUNT_PARENS_RE.match(clean)
+    if m_cnt and m_cnt.group(1) in _PHRASE_TUPLES:
+        return f"{_PHRASE_TUPLES[m_cnt.group(1)][idx]} ({m_cnt.group(2)})"
+
+    # Handle "0 online" pattern
+    m_on = _ONLINE_RE.match(clean)
+    if m_on:
+        return f"{m_on.group(1)} {_PHRASE_TUPLES['Online'][idx].lower()}"
+
+    # Handle "Slide N" / "Slide N / M" pattern
+    m_sl = _SLIDE_RE.match(clean)
+    if m_sl:
+        slide_words = ("Diapositiva", "Folie", "Diapo", "Слайд", "شريحة", "שקף")
+        word = slide_words[idx]
+        return (
+            f"{word} {m_sl.group(1)} / {m_sl.group(2)}" if m_sl.group(2) else f"{word} {m_sl.group(1)}"
+        )
+
+    return text
+
+
+def _apply_widget_text(
+    widget: Any,
+    getter: str,
+    setter: str,
+    prop_src: str,
+    prop_last: str,
+    code: str,
+    *,
+    escape_amp: bool = False,
+) -> None:
+    cur = str(getattr(widget, getter)())
+    src = widget.property(prop_src)
+    last = widget.property(prop_last)
+    if src is None:
+        if not cur:
+            return
+        src = cur
+        widget.setProperty(prop_src, src)
+        widget.setProperty(prop_last, cur)
+    elif cur != src and cur != last:
+        # Dynamic runtime text changed since last pass; only re-anchor if it's a known phrase
+        if cur.replace("&&", "&").strip().lower() in _PHRASE_LOWER:
+            src = cur
+            widget.setProperty(prop_src, src)
+        else:
+            return
+
+    src_str = str(src)
+    translated = tr_text(src_str, lang=code)
+    if escape_amp and "&" in translated and "&&" not in translated:
+        translated = translated.replace("&", "&&")
+    if translated != cur:
+        getattr(widget, setter)(translated)
+    widget.setProperty(prop_last, translated)
+
+
+def _translate_tabs(widget: Any, code: str) -> None:
+    src_tabs = widget.property("_i18n_src_tabs")
+    if src_tabs is None:
+        src_tabs = [widget.tabText(i) for i in range(widget.count())]
+        widget.setProperty("_i18n_src_tabs", src_tabs)
+    if not isinstance(src_tabs, list) or len(src_tabs) != widget.count():
+        return
+    for i, raw_lbl in enumerate(src_tabs):
+        t_lbl = tr_text(str(raw_lbl), lang=code)
+        if "&" in t_lbl and "&&" not in t_lbl:
+            t_lbl = t_lbl.replace("&", "&&")
+        if widget.tabText(i) != t_lbl:
+            widget.setTabText(i, t_lbl)
+
+
+def _translate_combo(widget: Any, code: str) -> None:
+    # Only translate display labels on data-backed combos (never raw-value combos or native language names)
+    if widget.count() == 0 or widget.itemData(0) is None:
+        return
+    if widget.itemData(0) == "en" and widget.itemText(0) == "English":
+        return
+    src_items = widget.property("_i18n_src_items")
+    if src_items is None or (isinstance(src_items, list) and len(src_items) != widget.count()):
+        src_items = [widget.itemText(i) for i in range(widget.count())]
+        widget.setProperty("_i18n_src_items", src_items)
+    if not isinstance(src_items, list):
+        return
+    was_blocked = widget.blockSignals(True)
+    try:
+        for i, raw_item in enumerate(src_items):
+            t_item = tr_text(str(raw_item), lang=code)
+            if widget.itemText(i) != t_item:
+                widget.setItemText(i, t_item)
+    finally:
+        widget.blockSignals(was_blocked)
+
+
+def translate_qt_tree(root: Any, *, lang: str | None = None) -> None:
+    """Recursively translate visible labels, buttons, placeholders, tabs & combos under *root*."""
+    from PySide6 import QtWidgets
+
+    code = normalize_language(lang or _CURRENT_LANG)
+    if isinstance(root, QtWidgets.QDialog):
+        _apply_widget_text(
+            root, "windowTitle", "setWindowTitle", "_i18n_src_title", "_i18n_last_title", code
+        )
+
+    for w in (root, *root.findChildren(QtWidgets.QWidget)):
+        if isinstance(w, QtWidgets.QLabel):
+            _apply_widget_text(w, "text", "setText", "_i18n_src_txt", "_i18n_last_txt", code)
+        elif isinstance(w, QtWidgets.QAbstractButton):
+            _apply_widget_text(
+                w, "text", "setText", "_i18n_src_txt", "_i18n_last_txt", code, escape_amp=True
+            )
+        elif isinstance(w, (QtWidgets.QLineEdit, QtWidgets.QPlainTextEdit)):
+            _apply_widget_text(
+                w, "placeholderText", "setPlaceholderText", "_i18n_src_ph", "_i18n_last_ph", code
+            )
+        elif isinstance(w, QtWidgets.QTabWidget):
+            _translate_tabs(w, code)
+        elif isinstance(w, QtWidgets.QComboBox):
+            _translate_combo(w, code)

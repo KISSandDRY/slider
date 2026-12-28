@@ -129,14 +129,14 @@
     <div id="host-studio-full" class="host-studio-card">
       <div class="host-studio-header">
         <div>
-          <span class="device-badge role-host">Host Local Studio</span>
-          <h2 class="host-studio-title">Connected on Host Computer</h2>
-          <p class="host-studio-desc">Live screen preview and self-touchpad are paused on the host to avoid infinite mirror recursion. Use a phone/tablet for remote control, or manage the session here.</p>
+          <span class="device-badge role-host" data-i18n="host_studio_badge">Host Local Studio</span>
+          <h2 class="host-studio-title" data-i18n="host_studio_title">Connected on Host Computer</h2>
+          <p class="host-studio-desc" data-i18n="host_studio_desc">Live screen preview and self-touchpad are paused on the host to avoid infinite mirror recursion. Use a phone/tablet for remote control, or manage the session here.</p>
         </div>
         <div class="host-studio-actions">
-          <a id="host-studio-admin-btn" class="mini-btn primary" href="admin">Open Admin Console</a>
-          <button id="host-studio-clear-ink-btn" class="mini-btn" type="button">Clear All Paints</button>
-          <button id="host-studio-debug-btn" class="mini-btn" type="button" aria-pressed="false">Test Remote Controls</button>
+          <a id="host-studio-admin-btn" class="mini-btn primary" href="admin" data-i18n="open_admin_console">Open Admin Console</a>
+          <button id="host-studio-clear-ink-btn" class="mini-btn" type="button" data-i18n="clear_all_paints">Clear All Paints</button>
+          <button id="host-studio-debug-btn" class="mini-btn" type="button" aria-pressed="false" data-i18n="test_remote_controls">Test Remote Controls</button>
         </div>
       </div>
       <div class="host-studio-stage">
@@ -154,7 +154,7 @@
     </div>
     <div id="host-studio-debug-bar" class="host-studio-debug-bar" hidden>
       <span>Host Remote Test Mode active (preview paused on loopback to prevent mirror recursion)</span>
-      <button id="host-studio-exit-debug-btn" class="mini-btn primary" type="button">Return to Host Studio</button>
+      <button id="host-studio-exit-debug-btn" class="mini-btn primary" type="button" data-i18n="return_host_studio">Return to Host Studio</button>
     </div>
   </section>
 
@@ -169,7 +169,7 @@
     </button>
     <button id="slides-open-btn" class="slides-pill" type="button" hidden>
       <span id="slide-counter">Slide 1</span>
-      <span class="slides-pill-sub">All</span>
+      <span class="slides-pill-sub" data-i18n="all_label">All</span>
     </button>
   </section>
 
@@ -179,11 +179,11 @@
       <div id="preview-debug-hud" class="preview-debug-hud" aria-live="off" hidden></div>
       <div id="preview-surface-bar" class="preview-surface-bar" hidden>
         <button id="remote-audio-btn" class="mini-btn" type="button" aria-pressed="false" title="Listen to host desktop audio" hidden>Audio: Off</button>
-        <button id="remote-clipboard-btn" class="mini-btn" type="button" title="Bidirectional host clipboard sync" hidden>Clipboard</button>
+        <button id="remote-clipboard-btn" class="mini-btn" type="button" title="Bidirectional host clipboard sync" data-i18n="clipboard_label" hidden>Clipboard</button>
         <button id="preview-zoom-reset-btn" class="mini-btn active" type="button" title="Reset preview zoom to 100%" hidden>100% · Reset</button>
       </div>
-      <div id="preview-empty" class="preview-empty" hidden>Preview unavailable for current window</div>
-      <div id="preview-black" class="preview-black" hidden>Screen blacked</div>
+      <div id="preview-empty" class="preview-empty" data-i18n="preview_unavailable" hidden>Preview unavailable for current window</div>
+      <div id="preview-black" class="preview-black" data-i18n="screen_blacked" hidden>Screen blacked</div>
       <canvas id="stage-ink-overlay" class="stage-ink-overlay" aria-hidden="true"></canvas>
       <div id="stage-drawer-pill" class="stage-drawer-pill" role="status" hidden></div>
       <span id="slide-diff-badge" class="slide-diff-badge" hidden>Updated</span>
@@ -256,10 +256,10 @@
       </div>
     </div>
     <div id="mouse-buttons" class="mouse-buttons">
-      <button id="mouse-left-btn" class="mouse-btn" type="button">Left</button>
-      <button id="mouse-drag-btn" class="mouse-btn drag-btn" type="button" aria-pressed="false" title="Toggle left-button drag lock">Drag</button>
-      <button id="mouse-mid-btn" class="mouse-btn" type="button">Mid</button>
-      <button id="mouse-right-btn" class="mouse-btn" type="button">Right</button>
+      <button id="mouse-left-btn" class="mouse-btn" type="button" data-i18n="btn_left">Left</button>
+      <button id="mouse-drag-btn" class="mouse-btn drag-btn" type="button" aria-pressed="false" title="Toggle left-button drag lock" data-i18n="btn_drag">Drag</button>
+      <button id="mouse-mid-btn" class="mouse-btn" type="button" data-i18n="btn_mid">Mid</button>
+      <button id="mouse-right-btn" class="mouse-btn" type="button" data-i18n="btn_right">Right</button>
     </div>
   </section>
   </div>
@@ -285,20 +285,20 @@
       <div class="slides-pager-viewport">
         <div id="slides-pager-track" class="slides-pager-track">
           <div id="drawer-pane-slides" class="drawer-pane" role="tabpanel" aria-labelledby="drawer-tab-slides">
-            <div id="deck-open-hint" class="deck-open-hint" hidden>Deck open in editor — start slideshow to jump slides.</div>
+            <div id="deck-open-hint" class="deck-open-hint" data-i18n="deck_open_hint" hidden>Deck open in editor — start slideshow to jump slides.</div>
             <div class="jump-bar">
               <div class="jump-go-group">
                 <label class="field-group">
-                  <span>Go to</span>
+                  <span data-i18n="go_to">Go to</span>
                   <input id="jump-input" type="number" min="1" max="9999" inputmode="numeric" value="1">
                 </label>
-                <button id="jump-go-btn" class="mini-btn primary" type="button">Go</button>
+                <button id="jump-go-btn" class="mini-btn primary" type="button" data-i18n="btn_go">Go</button>
               </div>
               <label class="field-inline">
-                <span>Jump</span>
+                <span data-i18n="jump_label">Jump</span>
                 <select id="jump-mode-select" aria-label="Jump mode">
-                  <option value="digits_enter">Jump to # (Slides)</option>
-                  <option value="relative_steps">Step Arrows (PDF)</option>
+                  <option value="digits_enter" data-i18n="jump_mode_digits">Jump to # (Slides)</option>
+                  <option value="relative_steps" data-i18n="jump_mode_arrows">Step Arrows (PDF)</option>
                 </select>
               </label>
             </div>
@@ -320,7 +320,7 @@
     <div class="modal-backdrop" data-close="laser-modal"></div>
     <div class="modal-sheet">
       <div class="modal-header">
-        <h2 id="laser-modal-title">Laser Pointer</h2>
+        <h2 id="laser-modal-title" data-i18n="laser_pointer">Laser Pointer</h2>
         <button class="modal-close" type="button" data-close="laser-modal" aria-label="Close">✕</button>
       </div>
       <div class="pointer-settings laser-tuning-bar">
@@ -339,13 +339,13 @@
       <div id="laser-surface" class="pointer-surface laser-surface">
         <span id="laser-reticle" class="laser-reticle" aria-hidden="true" hidden></span>
         <div class="pointer-hint">
-          <span class="laser-hint-title"><span class="laser-dot" aria-hidden="true"></span>Touch &amp; slide to aim visual laser dot on screen</span>
-          <span>Release finger to hide laser • Swipe up at bottom to close</span>
+          <span class="laser-hint-title"><span class="laser-dot" aria-hidden="true"></span><span data-i18n="laser_hint_title">Touch &amp; slide to aim visual laser dot on screen</span></span>
+          <span data-i18n="laser_hint_sub">Release finger to hide laser • Swipe up at bottom to close</span>
         </div>
       </div>
       <div class="drawer-handle">
         <span class="drawer-handle-pill" aria-hidden="true"></span>
-        <span>Swipe up to close</span>
+        <span data-i18n="swipe_up_close">Swipe up to close</span>
       </div>
     </div>
   </div>
@@ -358,7 +358,7 @@
       </div>
       <div class="modal-header annotate-header">
         <div class="annotate-title-group">
-          <h2 id="annotate-modal-title">Slide Paint</h2>
+          <h2 id="annotate-modal-title" data-i18n="slide_paint">Slide Paint</h2>
           <span id="annotate-slide-label" class="notes-slide-badge">Slide 1</span>
         </div>
         <div class="annotate-nav-group">
@@ -373,9 +373,9 @@
           <div id="annotate-mod-drawers" class="annotate-mod-drawers"></div>
           <div id="annotate-mod-actions" class="annotate-mod-actions" hidden>
             <span id="annotate-mod-selected" class="annotate-mod-selected"></span>
-            <button id="annotate-mod-del-stroke" class="mini-btn warn" type="button">Delete Stroke</button>
-            <button id="annotate-mod-clear-client" class="mini-btn warn" type="button">Clear Client</button>
-            <button id="annotate-mod-block-client" class="mini-btn danger-outline" type="button">Block Drawing</button>
+            <button id="annotate-mod-del-stroke" class="mini-btn warn" type="button" data-i18n="delete_stroke">Delete Stroke</button>
+            <button id="annotate-mod-clear-client" class="mini-btn warn" type="button" data-i18n="clear_client">Clear Client</button>
+            <button id="annotate-mod-block-client" class="mini-btn danger-outline" type="button" data-i18n="action_block_draw">Block Drawing</button>
           </div>
         </div>
         <div class="annotate-stage-wrap">
@@ -402,10 +402,10 @@
           </button>
           <div id="annotate-tool-popover" class="annotate-popover" hidden>
             <div id="annotate-tools" class="segmented annotate-tool-seg" role="group" aria-label="Annotation tool">
-              <button class="seg-btn" type="button" aria-pressed="false" data-annotate-tool="laser"><svg class="ui-svg-icon ui-svg-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3" fill="currentColor"/></svg><span>Laser</span></button>
-              <button class="seg-btn active" type="button" aria-pressed="true" data-annotate-tool="pen"><svg class="ui-svg-icon ui-svg-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg><span>Pen</span></button>
-              <button class="seg-btn" type="button" aria-pressed="false" data-annotate-tool="highlighter"><svg class="ui-svg-icon ui-svg-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 11-6 6v3h9l3-3"/><path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"/></svg><span>Highlight</span></button>
-              <button class="seg-btn" type="button" aria-pressed="false" data-annotate-tool="eraser"><svg class="ui-svg-icon ui-svg-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/></svg><span>Eraser</span></button>
+              <button class="seg-btn" type="button" aria-pressed="false" data-annotate-tool="laser"><svg class="ui-svg-icon ui-svg-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3" fill="currentColor"/></svg><span data-i18n="laser">Laser</span></button>
+              <button class="seg-btn active" type="button" aria-pressed="true" data-annotate-tool="pen"><svg class="ui-svg-icon ui-svg-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg><span data-i18n="tool_pen">Pen</span></button>
+              <button class="seg-btn" type="button" aria-pressed="false" data-annotate-tool="highlighter"><svg class="ui-svg-icon ui-svg-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 11-6 6v3h9l3-3"/><path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"/></svg><span data-i18n="tool_highlight">Highlight</span></button>
+              <button class="seg-btn" type="button" aria-pressed="false" data-annotate-tool="eraser"><svg class="ui-svg-icon ui-svg-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/></svg><span data-i18n="tool_eraser">Eraser</span></button>
             </div>
           </div>
         </div>
@@ -440,17 +440,17 @@
 
         <button id="annotate-moderate-btn" class="mini-btn annotate-dock-btn annotate-moderate-btn" type="button" aria-pressed="false" title="Inspect & moderate client drawings" hidden>
           <svg class="ui-svg-icon ui-svg-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m9 12 2 2 4-4"/></svg>
-          <span class="annotate-mod-label">Moderate</span>
+          <span class="annotate-mod-label" data-i18n="moderate_label">Moderate</span>
         </button>
         <button id="annotate-undo-btn" class="mini-btn annotate-dock-btn" type="button" title="Undo last stroke" aria-label="Undo last stroke">
           <svg class="ui-svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
         </button>
 
         <div class="annotate-popover-anchor">
-          <button id="annotate-clear-toggle" class="mini-btn annotate-dock-btn danger-outline" type="button" aria-expanded="false" aria-controls="annotate-clear-popover" title="Clear drawings">Clear ▾</button>
+          <button id="annotate-clear-toggle" class="mini-btn annotate-dock-btn danger-outline" type="button" aria-expanded="false" aria-controls="annotate-clear-popover" title="Clear drawings"><span data-i18n="clear">Clear</span> ▾</button>
           <div id="annotate-clear-popover" class="annotate-popover annotate-popover-right" hidden>
-            <button id="annotate-clear-slide-btn" class="mini-btn" type="button" title="Clear current slide">Clear Slide</button>
-            <button id="annotate-clear-all-btn" class="mini-btn danger-outline" type="button" title="Clear all slides">Clear All</button>
+            <button id="annotate-clear-slide-btn" class="mini-btn" type="button" title="Clear current slide" data-i18n="clear_slide">Clear Slide</button>
+            <button id="annotate-clear-all-btn" class="mini-btn danger-outline" type="button" title="Clear all slides" data-i18n="clear_all">Clear All</button>
           </div>
         </div>
       </div>
@@ -464,26 +464,26 @@
         <span class="drawer-handle-pill"></span>
       </div>
       <div class="modal-header">
-        <h2 id="rehearsal-modal-title">Rehearsal Pacing</h2>
+        <h2 id="rehearsal-modal-title" data-i18n="rehearsal_pacing">Rehearsal Pacing</h2>
         <button class="modal-close" type="button" data-close="rehearsal-modal" aria-label="Close">✕</button>
       </div>
       <div class="rehearsal-controls">
-        <button id="rehearsal-toggle-btn" class="mini-btn primary" type="button">Start</button>
-        <button id="rehearsal-reset-btn" class="mini-btn" type="button">Reset</button>
+        <button id="rehearsal-toggle-btn" class="mini-btn primary" type="button" data-i18n="btn_start">Start</button>
+        <button id="rehearsal-reset-btn" class="mini-btn" type="button" data-i18n="btn_reset">Reset</button>
         <label class="field-group">
-          <span>Target (min)</span>
-          <input id="rehearsal-target-input" type="number" min="0.5" max="360" step="0.5" placeholder="e.g. 15">
+          <span data-i18n="target_min">Target (min)</span>
+          <input id="rehearsal-target-input" type="number" min="0.5" max="360" step="0.5" placeholder="15">
         </label>
         <label class="field-group">
-          <span>Slide warn (s)</span>
-          <input id="rehearsal-warn-input" type="number" min="10" max="3600" step="10" placeholder="e.g. 90">
+          <span data-i18n="slide_warn_s">Slide warn (s)</span>
+          <input id="rehearsal-warn-input" type="number" min="10" max="3600" step="10" placeholder="90">
         </label>
-        <button id="rehearsal-target-btn" class="mini-btn" type="button">Set</button>
+        <button id="rehearsal-target-btn" class="mini-btn" type="button" data-i18n="btn_set">Set</button>
         <button id="rehearsal-freeze-qa-btn" class="mini-btn" type="button" aria-pressed="false" title="Pause talk timer while Q&A is active">Freeze in Q&amp;A: Off</button>
         <a id="rehearsal-export-csv" class="mini-btn admin-nav-link" href="api/rehearsal/export?format=csv" download="slider-rehearsal.csv">CSV</a>
         <a id="rehearsal-export-json" class="mini-btn admin-nav-link" href="api/rehearsal/export?format=json" download="slider-rehearsal.json">JSON</a>
       </div>
-      <div id="rehearsal-wrapup-banner" class="overlay-warn-banner" role="status" hidden>Wrap up soon!</div>
+      <div id="rehearsal-wrapup-banner" class="overlay-warn-banner" role="status" data-i18n="wrap_up" hidden>Wrap up soon!</div>
       <div id="rehearsal-summary" class="rehearsal-summary"></div>
       <div id="rehearsal-bars" class="rehearsal-bars"></div>
     </div>
@@ -496,16 +496,16 @@
         <span class="drawer-handle-pill"></span>
       </div>
       <div class="modal-header">
-        <h2 id="qa-modal-title">Live Audience Q&amp;A</h2>
+        <h2 id="qa-modal-title" data-i18n="live_audience_qa">Live Audience Q&amp;A</h2>
         <div class="annotate-nav-group">
           <div id="qa-admin-bar" hidden>
-            <button id="qa-clear-answered-btn" class="mini-btn" type="button">Clear Answered</button>
+            <button id="qa-clear-answered-btn" class="mini-btn" type="button" data-i18n="clear_answered">Clear Answered</button>
           </div>
           <button class="modal-close" type="button" data-close="qa-modal" aria-label="Close">✕</button>
         </div>
       </div>
       <form id="qa-form" class="qa-form">
-        <textarea id="qa-text-input" class="kbd-input qa-textarea rtl-auto" dir="auto" rows="2" maxlength="1024" placeholder="Ask a question… (use #topic tags)" aria-label="Question text" required></textarea>
+        <textarea id="qa-text-input" class="kbd-input qa-textarea rtl-auto" dir="auto" rows="2" maxlength="1024" placeholder="Ask a question… (use #topic tags)" data-i18n-placeholder="qa_placeholder" aria-label="Question text" required></textarea>
         <div class="qa-form-row">
           <span id="qa-identity-pill" class="qa-identity-pill" hidden></span>
           <span id="qa-char-count" class="qa-char-count" aria-live="polite">0 / 1024</span>
@@ -528,12 +528,15 @@
   <section id="admin-page" class="admin-page" hidden>
     <div class="admin-page-bar">
       <a id="admin-back-link" class="mini-btn admin-nav-link" href="./" data-i18n="back_remote">← Remote</a>
-      <button id="admin-logout-btn" class="mini-btn" type="button" hidden data-i18n="log_out">Log out</button>
+      <div class="admin-page-bar-right">
+        <button id="admin-invite-btn" class="mini-btn" type="button" data-i18n="share_qr">Share QR</button>
+        <button id="admin-logout-btn" class="mini-btn" type="button" hidden data-i18n="log_out">Log out</button>
+      </div>
     </div>
 
     <div id="admin-login-card" class="admin-auth-card" hidden>
-      <h2>Admin Console Login</h2>
-      <p class="admin-auth-desc">Enter the preset admin password to inspect connected clients, live logs, and server controls.</p>
+      <h2 data-i18n="admin_login_title">Admin Console Login</h2>
+      <p class="admin-auth-desc" data-i18n="admin_login_desc">Enter the preset admin password to inspect connected clients, live logs, and server controls.</p>
       <form id="admin-login-form" class="admin-login-form">
         <input
           id="admin-pass-input"
@@ -541,28 +544,23 @@
           type="password"
           autocomplete="current-password"
           placeholder="Admin password"
+          data-i18n-placeholder="admin_password_placeholder"
           aria-label="Admin password"
           required
         >
-        <button id="admin-login-submit" class="mini-btn primary" type="submit">Unlock Console</button>
+        <button id="admin-login-submit" class="mini-btn primary" type="submit" data-i18n="unlock_console">Unlock Console</button>
       </form>
       <div id="admin-login-error" class="admin-auth-error" role="alert" hidden></div>
     </div>
 
     <div id="admin-denied-card" class="admin-auth-card" hidden>
-      <h2>Admin Access Restricted</h2>
-      <p class="admin-auth-desc">In automatic mode, Admin Console access is restricted to the host machine and the first connected device.</p>
-      <a id="admin-denied-back" class="mini-btn primary admin-nav-link" href="./">Back to Remote</a>
+      <h2 data-i18n="admin_denied_title">Admin Access Restricted</h2>
+      <p class="admin-auth-desc" data-i18n="admin_denied_desc">In automatic mode, Admin Console access is restricted to the host machine and the first connected device.</p>
+      <a id="admin-denied-back" class="mini-btn primary admin-nav-link" href="./" data-i18n="back_to_remote">Back to Remote</a>
     </div>
 
     <div id="admin-page-host" class="admin-page-host">
       <div id="admin-console-panel" class="admin-console-panel">
-        <div class="admin-toolbar">
-          <span id="admin-status-summary" class="admin-summary">Admin Console</span>
-          <div class="admin-toolbar-actions">
-            <button id="admin-invite-btn" class="mini-btn" type="button" data-i18n="share_qr">Share QR</button>
-          </div>
-        </div>
         <div class="segmented admin-tabs" role="tablist" aria-label="Admin Console sections">
           <button id="admin-tab-btn-status" class="seg-btn active" type="button" role="tab" tabindex="0" aria-selected="true" aria-controls="admin-tab-status" data-admin-tab="status" data-i18n="admin_status">Status</button>
           <button id="admin-tab-btn-config" class="seg-btn" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="admin-tab-config" data-admin-tab="config" data-i18n="admin_config">Config</button>
@@ -573,17 +571,17 @@
         <div id="admin-tab-status" class="admin-tab-pane" role="tabpanel" aria-labelledby="admin-tab-btn-status">
           <div id="admin-qa-pending-section" class="admin-section" hidden>
             <div class="admin-section-header">
-              <div id="admin-qa-pending-title" class="admin-section-title">Pending Q&amp;A Moderation</div>
+              <div id="admin-qa-pending-title" class="admin-section-title" data-i18n="pending_qa_moderation">Pending Q&amp;A Moderation</div>
             </div>
             <div id="admin-qa-pending-list" class="admin-cards"></div>
           </div>
-          <div id="admin-status-cards" class="admin-cards">Loading...</div>
+          <div id="admin-status-cards" class="admin-cards" data-i18n="loading">Loading…</div>
           <div id="admin-health-section" class="admin-section">
             <div class="admin-section-header">
-              <div class="admin-section-title">System Health &amp; Live Telemetry</div>
+              <div class="admin-section-title" data-i18n="system_health_telemetry">System Health &amp; Live Telemetry</div>
               <button class="help-tip-btn" type="button" aria-label="About System Health Telemetry" data-help="Live rolling 60-sample charts tracking Remote Preview FPS, Network Ping/RTT and Jitter, Frame Encode Latency, Throughput (KB/s), and per-client latency.">?</button>
             </div>
-            <div id="admin-health-charts" class="health-charts-host">Collecting telemetry…</div>
+            <div id="admin-health-charts" class="health-charts-host" data-i18n="collecting_telemetry">Collecting telemetry…</div>
           </div>
         </div>
         <div id="admin-tab-config" class="admin-tab-pane" role="tabpanel" aria-labelledby="admin-tab-btn-config" hidden>
@@ -622,10 +620,10 @@
           <div class="join-policy-row">
             <span class="join-policy-label" data-i18n="auto_browser_title">Auto tab title</span>
             <div id="admin-auto-title-seg" class="segmented join-policy-seg" role="group" aria-label="Automatic browser tab title">
-              <button class="seg-btn active" type="button" aria-pressed="true" data-auto-title="off">Off</button>
-              <button class="seg-btn" type="button" aria-pressed="false" data-auto-title="deck">Deck</button>
-              <button class="seg-btn" type="button" aria-pressed="false" data-auto-title="slide">Slide</button>
-              <button class="seg-btn" type="button" aria-pressed="false" data-auto-title="auto">Auto</button>
+              <button class="seg-btn active" type="button" aria-pressed="true" data-auto-title="off" data-i18n="off">Off</button>
+              <button class="seg-btn" type="button" aria-pressed="false" data-auto-title="deck" data-i18n="auto_title_deck">Deck</button>
+              <button class="seg-btn" type="button" aria-pressed="false" data-auto-title="slide" data-i18n="auto_title_slide">Slide</button>
+              <button class="seg-btn" type="button" aria-pressed="false" data-auto-title="auto" data-i18n="auto_title_auto">Auto</button>
             </div>
           </div>
           <div id="admin-pres-tools-card" class="join-policy-row feature-toggle-row">
@@ -705,11 +703,11 @@
                   <button class="help-tip-btn" type="button" aria-label="About Join Gate and Invites" data-help="Join PIN requires guests to enter a 4–8 character code after scanning the QR (Admin stays signed in). Leave blank to auto-generate. 1-Use QR creates a 2-minute single-use invite link.">?</button>
                 </div>
                 <div class="admin-pin-inline">
-                  <input id="admin-pin-input" class="log-search-input admin-pin-input" type="text" maxlength="8" inputmode="numeric" placeholder="Custom PIN (4–8, blank=random)" aria-label="Custom Join PIN" autocomplete="off">
+                  <input id="admin-pin-input" class="log-search-input admin-pin-input" type="text" maxlength="8" inputmode="numeric" placeholder="Custom PIN (4–8, blank=random)" data-i18n-placeholder="pin_placeholder" aria-label="Custom Join PIN" autocomplete="off">
                   <button id="admin-pin-toggle" class="mini-btn" type="button" aria-pressed="false">Join PIN: Off</button>
                 </div>
                 <div class="admin-control-grid">
-                  <button id="admin-oneuse-invite-btn" class="mini-btn primary" type="button">1-Use QR Invite</button>
+                  <button id="admin-oneuse-invite-btn" class="mini-btn primary" type="button" data-i18n="one_use_qr_invite">1-Use QR Invite</button>
                   <button id="admin-reset-admin-btn" class="mini-btn danger-outline" type="button" data-i18n="reset_admin">Reset Admin</button>
                 </div>
               </div>
@@ -721,7 +719,7 @@
                 <div class="admin-control-grid">
                   <button id="admin-rotate-token-btn" class="mini-btn" type="button">Rotate Token (60s)</button>
                   <button id="admin-rotate-kick-toggle" class="mini-btn" type="button" aria-pressed="false" title="When on, rotating the token disconnects every guest immediately (no grace window)">Kick Guests: Off</button>
-                  <button id="admin-purge-now-btn" class="mini-btn danger-outline" type="button">Purge Data</button>
+                  <button id="admin-purge-now-btn" class="mini-btn danger-outline" type="button" data-i18n="purge_data">Purge Data</button>
                 </div>
               </div>
             </div>
@@ -748,11 +746,11 @@
               <div class="clients-sort-group">
                 <span class="clients-sort-label" data-i18n="sort_label">Sort:</span>
                 <select id="admin-client-sort" class="log-level-select client-sort-select" aria-label="Sort clients">
-                  <option value="last_active">Last Active</option>
-                  <option value="requests">Most Requests</option>
-                  <option value="rate">Activity Rate</option>
-                  <option value="name">Name</option>
-                  <option value="role">Role</option>
+                  <option value="last_active" data-i18n="sort_last_active">Last Active</option>
+                  <option value="requests" data-i18n="sort_requests">Most Requests</option>
+                  <option value="rate" data-i18n="sort_rate">Activity Rate</option>
+                  <option value="name" data-i18n="sort_name">Name</option>
+                  <option value="role" data-i18n="sort_role">Role</option>
                 </select>
               </div>
             </div>
@@ -780,14 +778,14 @@
                 <div id="admin-trusted-title" class="admin-section-title">Trusted MACs (0)</div>
                 <span id="admin-trusted-status" class="device-badge is-trusted">Active</span>
               </div>
-              <p class="device-meta">Trusted devices bypass Mute and Reject join policies automatically on reconnect.</p>
+              <p class="device-meta" data-i18n="trusted_macs_desc">Trusted devices bypass Mute and Reject join policies automatically on reconnect.</p>
               <form id="trust-mac-form" class="trust-mac-form">
                 <select id="trust-device-select" class="log-level-select trust-device-select" aria-label="Select connected device to trust">
-                  <option value="">Pick a connected device…</option>
+                  <option value="" data-i18n="pick_connected_device">Pick a connected device…</option>
                 </select>
                 <input id="trust-mac-input" class="log-search-input trust-mac-input" type="text" placeholder="MAC (aa:bb:cc:dd:ee:ff)" aria-label="Device MAC address" autocomplete="off" spellcheck="false">
-                <input id="trust-label-input" class="log-search-input trust-label-input" type="text" placeholder="Label (optional)" aria-label="Trusted device label" maxlength="80">
-                <button id="trust-mac-submit" class="mini-btn client-action-btn trust" type="submit">Trust MAC</button>
+                <input id="trust-label-input" class="log-search-input trust-label-input" type="text" placeholder="Label (optional)" data-i18n-placeholder="label_optional" aria-label="Trusted device label" maxlength="80">
+                <button id="trust-mac-submit" class="mini-btn client-action-btn trust" type="submit" data-i18n="trust_mac">Trust MAC</button>
               </form>
               <div id="admin-trusted-list" class="admin-cards"></div>
             </div>
@@ -817,10 +815,10 @@
           <div class="logs-meta-bar">
             <span id="admin-logs-count" class="logs-count-label"></span>
             <div class="logs-meta-actions">
-              <button id="admin-logs-older-btn" class="mini-btn" type="button" hidden>Load older</button>
-              <button id="admin-logs-top-btn" class="mini-btn" type="button" hidden>Oldest</button>
-              <button id="admin-logs-newer-btn" class="mini-btn" type="button" hidden>Load newer</button>
-              <button id="admin-logs-live-btn" class="mini-btn primary" type="button" hidden>↓ Live</button>
+              <button id="admin-logs-older-btn" class="mini-btn" type="button" data-i18n="load_older" hidden>Load older</button>
+              <button id="admin-logs-top-btn" class="mini-btn" type="button" data-i18n="oldest" hidden>Oldest</button>
+              <button id="admin-logs-newer-btn" class="mini-btn" type="button" data-i18n="load_newer" hidden>Load newer</button>
+              <button id="admin-logs-live-btn" class="mini-btn primary" type="button" data-i18n="live_tail" hidden>↓ Live</button>
             </div>
           </div>
           <div id="admin-logs-feed" class="log-feed" role="log" aria-live="polite">Loading logs...</div>
@@ -857,17 +855,17 @@
       </div>
       <div class="report-dialog-body">
         <div class="settings-group">
-          <div class="settings-group-title">Sections to Include</div>
+          <div class="settings-group-title" data-i18n="report_sections_label">Sections to Include</div>
           <div id="report-scope-seg" class="segmented" role="group" aria-label="Report scope">
-            <button class="seg-btn active" type="button" aria-pressed="true" data-report-scope="combined">Combined</button>
-            <button class="seg-btn" type="button" aria-pressed="false" data-report-scope="qa">Q&amp;A</button>
-            <button class="seg-btn" type="button" aria-pressed="false" data-report-scope="rehearsal">Rehearsal</button>
-            <button class="seg-btn" type="button" aria-pressed="false" data-report-scope="moderation">Moderation</button>
+            <button class="seg-btn active" type="button" aria-pressed="true" data-report-scope="combined" data-i18n="report_combined">Combined</button>
+            <button class="seg-btn" type="button" aria-pressed="false" data-report-scope="qa" data-i18n="report_qa">Q&amp;A</button>
+            <button class="seg-btn" type="button" aria-pressed="false" data-report-scope="rehearsal" data-i18n="rehearsal">Rehearsal</button>
+            <button class="seg-btn" type="button" aria-pressed="false" data-report-scope="moderation" data-i18n="report_moderation">Moderation</button>
           </div>
           <div id="report-export-hint" class="device-meta">Includes approved Q&amp;A, per-slide rehearsal pacing, and moderation actions.</div>
         </div>
         <div class="settings-group">
-          <div class="settings-group-title">Export Format</div>
+          <div class="settings-group-title" data-i18n="report_format_label">Export Format</div>
           <div id="report-format-seg" class="segmented" role="group" aria-label="Report format">
             <button class="seg-btn active" type="button" aria-pressed="true" data-report-format="md">Markdown (.md)</button>
             <button class="seg-btn" type="button" aria-pressed="false" data-report-format="json">JSON (.json)</button>
@@ -879,7 +877,7 @@
           <button class="help-tip-btn" type="button" aria-label="About IP and MAC redaction" data-help="When On, client IP addresses and MAC addresses are scrubbed from exported Markdown, JSON, and CSV reports for safe sharing.">?</button>
         </div>
         <div class="transfer-actions">
-          <a id="report-download-btn" class="mini-btn primary admin-nav-link" href="api/admin/reports/export?format=md&amp;scope=combined&amp;redact=1" download data-i18n="download">Download Report</a>
+          <a id="report-download-btn" class="mini-btn primary admin-nav-link" href="api/admin/reports/export?format=md&amp;scope=combined&amp;redact=1" download data-i18n="download_report">Download Report</a>
         </div>
       </div>
     </div>
@@ -1011,19 +1009,22 @@
             <input id="settings-clipboard-input" class="kbd-input" type="text" placeholder="Text to send to host clipboard…" aria-label="Clipboard text">
           </div>
           <div class="settings-row">
-            <button id="settings-clipboard-send" class="mini-btn primary" type="button">Send to Host</button>
-            <button id="settings-clipboard-pull" class="mini-btn" type="button">Pull from Host</button>
+            <button id="settings-clipboard-send" class="mini-btn primary" type="button" data-i18n="send_to_host">Send to Host</button>
+            <button id="settings-clipboard-pull" class="mini-btn" type="button" data-i18n="pull_from_host">Pull from Host</button>
           </div>
         </div>
         <div id="settings-diagnostics-group" class="settings-group">
           <div class="settings-group-title" data-i18n="lan_diagnostics">LAN Diagnostics &amp; Telemetry</div>
-          <div class="settings-row">
-            <span id="settings-net-summary" class="device-meta">Transport: WebSocket</span>
+          <div class="lan-diag-bar">
+            <span class="lan-diag-status-pill">
+              <span id="settings-net-dot" class="lan-diag-dot" aria-hidden="true"></span>
+              <span id="settings-net-summary">WebSocket</span>
+            </span>
             <button id="settings-test-conn-btn" class="mini-btn primary" type="button" data-i18n="test_connection">Test Connection</button>
           </div>
-          <div id="settings-test-conn-result" class="device-meta" hidden></div>
+          <div id="settings-test-conn-result" class="lan-diag-card" hidden></div>
           <details class="admin-raw-wrap">
-            <summary>Dev Telemetry</summary>
+            <summary data-i18n="dev_telemetry">Dev Telemetry</summary>
             <pre id="settings-telemetry-pre" class="admin-content">No samples yet.</pre>
           </details>
         </div>
@@ -1035,14 +1036,14 @@
     <div class="modal-backdrop"></div>
     <div class="modal-sheet transfer-sheet">
       <div class="modal-header">
-        <h2 id="pin-modal-title">Enter Room PIN</h2>
+        <h2 id="pin-modal-title" data-i18n="enter_room_pin">Enter Room PIN</h2>
       </div>
-      <p class="admin-auth-desc">This session requires a Join PIN after scanning the QR code.</p>
+      <p class="admin-auth-desc" data-i18n="pin_modal_desc">This session requires a Join PIN after scanning the QR code.</p>
       <form id="pin-verify-form" class="transfer-form">
         <input id="pin-verify-input" class="kbd-input" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="4–8 digit PIN" aria-label="Room Join PIN" required>
         <div id="pin-verify-error" class="admin-auth-error" role="alert" hidden></div>
         <div class="transfer-actions">
-          <button id="pin-verify-submit" class="mini-btn client-action-btn primary" type="submit">Unlock Session</button>
+          <button id="pin-verify-submit" class="mini-btn client-action-btn primary" type="submit" data-i18n="unlock_session">Unlock Session</button>
         </div>
       </form>
     </div>
@@ -1055,15 +1056,15 @@
         <span class="drawer-handle-pill"></span>
       </div>
       <div class="modal-header">
-        <h2 id="transfer-modal-title">Admin Role Transfer</h2>
+        <h2 id="transfer-modal-title" data-i18n="admin_transfer_title">Admin Role Transfer</h2>
       </div>
       <p id="transfer-modal-desc" class="admin-auth-desc"></p>
       <form id="transfer-accept-form" class="transfer-form">
         <input id="transfer-pass-input" class="kbd-input" type="password" autocomplete="off" placeholder="Transfer password" aria-label="Transfer password" hidden>
         <div id="transfer-error" class="admin-auth-error" role="alert" hidden></div>
         <div class="transfer-actions">
-          <button id="transfer-decline-btn" class="mini-btn client-action-btn danger" type="button">Decline</button>
-          <button id="transfer-accept-btn" class="mini-btn client-action-btn primary" type="submit">Accept</button>
+          <button id="transfer-decline-btn" class="mini-btn client-action-btn danger" type="button" data-i18n="btn_decline">Decline</button>
+          <button id="transfer-accept-btn" class="mini-btn client-action-btn primary" type="submit" data-i18n="btn_accept">Accept</button>
         </div>
       </form>
     </div>
@@ -1076,38 +1077,38 @@
         <span class="drawer-handle-pill"></span>
       </div>
       <div class="modal-header">
-        <h2 id="invite-modal-title">Invite Client Device</h2>
+        <h2 id="invite-modal-title" data-i18n="invite_client_title">Invite Client Device</h2>
         <button class="modal-close" type="button" data-close="invite-modal" aria-label="Close">✕</button>
       </div>
       <div id="invite-lock-banner" class="invite-lock-banner" hidden>
-        <span>IP lock is ON — extra phones will be blocked until unlocked.</span>
-        <button id="invite-unlock-btn" class="mini-btn client-action-btn warn" type="button">Allow Multi-Device</button>
+        <span data-i18n="invite_lock_msg">IP lock is ON — extra phones will be blocked until unlocked.</span>
+        <button id="invite-unlock-btn" class="mini-btn client-action-btn warn" type="button" data-i18n="allow_multi_device">Allow Multi-Device</button>
       </div>
       <div id="invite-preset-bar" class="invite-preset-bar" role="group" aria-label="Invite view or role link">
-        <button class="filter-chip active" type="button" data-invite-kind="preset" data-invite-val="presenter">Presenter</button>
-        <button class="filter-chip" type="button" data-invite-kind="preset" data-invite-val="qa">Q&amp;A Only</button>
-        <button class="filter-chip" type="button" data-invite-kind="preset" data-invite-val="confidence">Confidence</button>
-        <button class="filter-chip" type="button" data-invite-kind="preset" data-invite-val="captions">Captions/Notes</button>
-        <button class="filter-chip" type="button" data-invite-kind="role" data-invite-val="presenter">Role: Co-Presenter</button>
-        <button class="filter-chip" type="button" data-invite-kind="role" data-invite-val="moderator">Role: Moderator</button>
-        <button class="filter-chip" type="button" data-invite-kind="role" data-invite-val="viewer">Role: Viewer</button>
+        <button class="filter-chip active" type="button" data-invite-kind="preset" data-invite-val="presenter" data-i18n="role_presenter">Presenter</button>
+        <button class="filter-chip" type="button" data-invite-kind="preset" data-invite-val="qa" data-i18n="invite_qa_only">Q&amp;A Only</button>
+        <button class="filter-chip" type="button" data-invite-kind="preset" data-invite-val="confidence" data-i18n="invite_confidence">Confidence</button>
+        <button class="filter-chip" type="button" data-invite-kind="preset" data-invite-val="captions" data-i18n="captions_notes">Captions/Notes</button>
+        <button class="filter-chip" type="button" data-invite-kind="role" data-invite-val="presenter" data-i18n="invite_role_copres">Role: Co-Presenter</button>
+        <button class="filter-chip" type="button" data-invite-kind="role" data-invite-val="moderator" data-i18n="invite_role_mod">Role: Moderator</button>
+        <button class="filter-chip" type="button" data-invite-kind="role" data-invite-val="viewer" data-i18n="invite_role_viewer">Role: Viewer</button>
       </div>
       <div id="invite-qr-frame" class="invite-qr-frame"></div>
       <div class="invite-url-row">
         <input id="invite-url-input" class="kbd-input invite-url-input" type="text" readonly aria-label="Invite URL">
-        <button id="invite-copy-btn" class="mini-btn primary" type="button">Copy</button>
+        <button id="invite-copy-btn" class="mini-btn primary" type="button" data-i18n="btn_copy">Copy</button>
       </div>
       <div id="invite-mdns-row" class="invite-url-row" hidden>
         <input id="invite-mdns-input" class="kbd-input invite-url-input" type="text" readonly aria-label="mDNS URL">
-        <button id="invite-mdns-copy-btn" class="mini-btn" type="button">Copy .local</button>
+        <button id="invite-mdns-copy-btn" class="mini-btn" type="button" data-i18n="btn_copy_local">Copy .local</button>
       </div>
       <div id="invite-tls-box" class="settings-group" hidden>
-        <div class="settings-group-title">HTTPS Certificate SHA-256 Fingerprint</div>
+        <div class="settings-group-title" data-i18n="tls_fingerprint_title">HTTPS Certificate SHA-256 Fingerprint</div>
         <div class="invite-url-row">
           <input id="invite-tls-input" class="kbd-input invite-url-input" type="text" readonly aria-label="TLS SHA-256 fingerprint">
-          <button id="invite-tls-copy-btn" class="mini-btn" type="button">Copy</button>
+          <button id="invite-tls-copy-btn" class="mini-btn" type="button" data-i18n="btn_copy">Copy</button>
         </div>
-        <div class="device-meta">Verify this fingerprint when accepting the self-signed HTTPS warning on your phone.</div>
+        <div class="device-meta" data-i18n="tls_fingerprint_hint">Verify this fingerprint when accepting the self-signed HTTPS warning on your phone.</div>
       </div>
     </div>
   </div>
@@ -1119,7 +1120,7 @@
         <span class="drawer-handle-pill"></span>
       </div>
       <div class="modal-header">
-        <h2 id="deck-info-title">Presentation File Info</h2>
+        <h2 id="deck-info-title" data-i18n="deck_info_title">Presentation File Info</h2>
         <button class="modal-close" type="button" data-close="deck-info-modal" aria-label="Close">✕</button>
       </div>
       <div id="deck-info-body" class="deck-info-body"></div>
@@ -1133,25 +1134,25 @@
         <span class="drawer-handle-pill"></span>
       </div>
       <div class="modal-header">
-        <h2 id="clipboard-modal-title">Bidirectional Clipboard Sync</h2>
+        <h2 id="clipboard-modal-title" data-i18n="clipboard_modal_title">Bidirectional Clipboard Sync</h2>
         <button class="modal-close" type="button" data-close="clipboard-modal" aria-label="Close">✕</button>
       </div>
       <div class="clipboard-modal-body">
         <div class="settings-group">
-          <div class="settings-group-title">Host Clipboard (PC → This Device)</div>
+          <div class="settings-group-title" data-i18n="clipboard_from_host">Host Clipboard (PC → This Device)</div>
           <textarea id="clipboard-host-text" class="kbd-input clipboard-textarea" rows="3" readonly placeholder="Click Pull from Host to read PC clipboard…"></textarea>
           <div class="clipboard-actions-row">
-            <button id="clipboard-pull-btn" class="mini-btn primary" type="button">Pull from Host</button>
-            <button id="clipboard-copy-local-btn" class="mini-btn" type="button">Copy to Device</button>
+            <button id="clipboard-pull-btn" class="mini-btn primary" type="button" data-i18n="pull_from_host">Pull from Host</button>
+            <button id="clipboard-copy-local-btn" class="mini-btn" type="button" data-i18n="copy_to_device">Copy to Device</button>
           </div>
         </div>
         <div class="settings-group">
-          <div class="settings-group-title">Send to Host (This Device → PC)</div>
+          <div class="settings-group-title" data-i18n="clipboard_to_host">Send to Host (This Device → PC)</div>
           <textarea id="clipboard-send-text" class="kbd-input clipboard-textarea" rows="3" placeholder="Paste or type text to copy onto the host PC…"></textarea>
           <div class="clipboard-actions-row">
-            <button id="clipboard-paste-local-btn" class="mini-btn" type="button">Read Device</button>
-            <button id="clipboard-send-btn" class="mini-btn primary" type="button">Copy to Host</button>
-            <button id="clipboard-send-paste-btn" class="mini-btn" type="button">Copy &amp; Paste (Ctrl+V)</button>
+            <button id="clipboard-paste-local-btn" class="mini-btn" type="button" data-i18n="read_device">Read Device</button>
+            <button id="clipboard-send-btn" class="mini-btn primary" type="button" data-i18n="copy_to_host">Copy to Host</button>
+            <button id="clipboard-send-paste-btn" class="mini-btn" type="button" data-i18n="copy_and_paste">Copy &amp; Paste (Ctrl+V)</button>
           </div>
         </div>
       </div>
@@ -1165,12 +1166,12 @@
         <span class="drawer-handle-pill"></span>
       </div>
       <div class="modal-header">
-        <h2 id="confirm-modal-title">Confirm action</h2>
+        <h2 id="confirm-modal-title" data-i18n="confirm_action">Confirm action</h2>
       </div>
       <p id="confirm-modal-desc" class="admin-auth-desc"></p>
       <div class="transfer-actions">
-        <button id="confirm-cancel-btn" class="mini-btn client-action-btn" type="button">Cancel</button>
-        <button id="confirm-ok-btn" class="mini-btn client-action-btn danger" type="button">Confirm</button>
+        <button id="confirm-cancel-btn" class="mini-btn client-action-btn" type="button" data-i18n="btn_cancel">Cancel</button>
+        <button id="confirm-ok-btn" class="mini-btn client-action-btn danger" type="button" data-i18n="btn_confirm">Confirm</button>
       </div>
     </div>
   </div>

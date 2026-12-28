@@ -208,18 +208,17 @@ function renderMutedBanner() {
   const isModerator = lastMutedRole === "moderator";
   mutedBannerEl.hidden = !(clientMuted || isViewer || isModerator);
   if (isViewer) {
-    mutedBannerEl.textContent = "Viewer mode — live preview, drawings & Q&A";
+    mutedBannerEl.textContent = t("view_only_qa", "Viewer mode · Q&A & Reactions active");
     return;
   }
   if (isModerator) {
-    mutedBannerEl.textContent = "Moderator mode — Q&A & paint triage active";
+    mutedBannerEl.textContent = t("moderator_mode", "Moderator · Q&A triage");
     return;
   }
   const remS = muteCountdownUntilMs > Date.now() ? (muteCountdownUntilMs - Date.now()) / 1000 : 0;
   const remTxt = formatMuteCountdown(remS);
-  mutedBannerEl.textContent = remTxt
-    ? `View-only mode — input muted by admin (${remTxt} remaining)`
-    : "View-only mode — input muted by admin";
+  const baseMuted = t("muted_banner", "View-only mode — input muted by admin");
+  mutedBannerEl.textContent = remTxt ? `${baseMuted} (${remTxt})` : baseMuted;
 }
 
 function setMutedState(muted, role = "", muteRemainingS = 0) {
@@ -1513,7 +1512,8 @@ function makeLaserToggleButton() {
 
   const labelSpan = document.createElement("span");
   labelSpan.className = "btn-label";
-  labelSpan.textContent = "Laser";
+  labelSpan.setAttribute("data-i18n", "laser");
+  labelSpan.textContent = t("laser", "Laser");
   btn.appendChild(labelSpan);
 
   btn.addEventListener("click", () => {
@@ -1540,7 +1540,8 @@ function makeAnnotateToggleButton() {
 
   const labelSpan = document.createElement("span");
   labelSpan.className = "btn-label";
-  labelSpan.textContent = "Draw";
+  labelSpan.setAttribute("data-i18n", "draw");
+  labelSpan.textContent = t("draw", "Draw");
   btn.appendChild(labelSpan);
 
   btn.addEventListener("click", () => {

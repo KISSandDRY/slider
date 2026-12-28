@@ -1119,12 +1119,15 @@ body.is-combined-remote.is-mouse-btns-hidden #pointer-panel.has-kbd-open #pointe
   height: 82px;
   border-radius: 9px;
   overflow: hidden;
-  background: rgba(9, 11, 15, 0.84);
+  background: rgba(9, 11, 15, 0.9);
   border: 1px solid var(--accent-border);
   box-shadow: 0 8px 22px rgba(0, 0, 0, 0.45);
   touch-action: none;
   cursor: grab;
   user-select: none;
+  transform: translateZ(0);
+  backface-visibility: hidden;
+  contain: layout paint;
 }
 
 .zoom-minimap:active {
@@ -1136,6 +1139,7 @@ body.is-combined-remote.is-mouse-btns-hidden #pointer-panel.has-kbd-open #pointe
   width: 100%;
   height: 100%;
   pointer-events: none;
+  transform: translateZ(0);
 }
 
 .zoom-minimap-rect {
@@ -1145,6 +1149,150 @@ body.is-combined-remote.is-mouse-btns-hidden #pointer-panel.has-kbd-open #pointe
   border-radius: 3px;
   pointer-events: none;
   box-shadow: 0 0 0 999px rgba(0, 0, 0, 0.36);
+  will-change: left, top, width, height;
+}
+
+/* Structured LAN Diagnostics & Telemetry Panel (Settings) */
+.lan-diag-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.lan-diag-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.lan-diag-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--ok);
+  flex-shrink: 0;
+}
+
+.lan-diag-dot.is-sse {
+  background: var(--info);
+}
+
+.lan-diag-dot.is-poll {
+  background: var(--warn);
+}
+
+.lan-diag-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 10px;
+}
+
+.lan-diag-card.is-error {
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
+  color: var(--danger-text);
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.lan-diag-card.is-testing {
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.lan-diag-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.lan-diag-verdict {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  border: 1px solid var(--ok-border);
+  background: var(--ok-bg);
+  color: var(--ok-text);
+}
+
+.lan-diag-verdict.is-good {
+  border-color: var(--info-border);
+  background: var(--info-bg);
+  color: var(--info-text);
+}
+
+.lan-diag-verdict.is-fair {
+  border-color: var(--warn-border);
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+
+.lan-diag-verdict.is-degraded {
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
+  color: var(--danger-text);
+}
+
+.lan-diag-probes {
+  font-size: 0.72rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.lan-diag-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.lan-diag-tile {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.lan-diag-tile-k {
+  font-size: 0.67rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.lan-diag-tile-v {
+  font-size: 0.88rem;
+  font-weight: 700;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.lan-diag-tile-sub {
+  font-size: 0.7rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
 
 /* Sticky Keyboard Modifier Row */

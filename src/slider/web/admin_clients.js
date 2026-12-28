@@ -11,7 +11,7 @@ export function formatDurationHuman(seconds) {
   const num = Number(seconds);
   if (!Number.isFinite(num) || num < 0) return "—";
   const sec = Math.floor(num);
-  if (sec < 3) return "Just now";
+  if (sec < 3) return t("just_now", "Just now");
   if (sec < 60) return `${sec}s ago`;
   const days = Math.floor(sec / 86400);
   const remD = sec % 86400;
@@ -516,7 +516,7 @@ function buildClientCard(
                   ),
               },
               {
-                label: "Mute 2 min",
+                label: t("mute_2m", "Mute 2 min"),
                 tone: "warn",
                 onClick: (btn) =>
                   postAdmin(
@@ -527,7 +527,7 @@ function buildClientCard(
                   ),
               },
               {
-                label: "Mute 5 min",
+                label: t("mute_5m", "Mute 5 min"),
                 tone: "warn",
                 onClick: (btn) =>
                   postAdmin(
@@ -664,7 +664,7 @@ function buildClientCard(
     }
 
     if (overflowItems.length > 0) {
-      actionsRow.appendChild(makeClientMenu("Actions ▾", "", overflowItems));
+      actionsRow.appendChild(makeClientMenu(`${t("btn_actions", "Actions")} ▾`, "", overflowItems));
     }
 
     if (actionsRow.children.length > 0) {

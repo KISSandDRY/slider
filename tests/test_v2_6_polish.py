@@ -245,6 +245,34 @@ class V26QtGuiPolishTests(unittest.TestCase):
             base_hist[-1]["rtt_ms"] = 22.1
             win.page_logs.rtt_chart.update_history(base_hist)
             self.assertAlmostEqual(chart_canvas._scroll_offset, offset_before, places=2)
+
+            # 9. Comprehensive Qt GUI i18n translates pages live across all 7 locales & reverts cleanly
+            from slider.qt_gui.i18n import VALID_LANGUAGES, tr_text
+
+            for lang in VALID_LANGUAGES:
+                if lang == "en":
+                    continue
+                self.assertNotEqual(tr_text("Scan to Connect", lang=lang), "Scan to Connect")
+                self.assertNotEqual(tr_text("Quick Session Setup", lang=lang), "Quick Session Setup")
+                self.assertNotEqual(tr_text("Live Q&A", lang=lang), "Live Q&A")
+
+            win._prefs.language = "uk"
+            win.retranslate_ui()
+            self.assertEqual(win.page_home.qr_card.title_label.text(), "Скануйте для входу")
+            self.assertEqual(
+                win.page_config.settings_search_edit.placeholderText(), "Пошук налаштувань… (Ctrl+F)"
+            )
+            # Native language names stay intact in Interface Language combo
+            self.assertEqual(win.page_config.language_combo.itemText(0), "English")
+
+            # RTL switches cleanly on Arabic and reverts to exact English on 'en'
+            win._prefs.language = "ar"
+            win.retranslate_ui()
+            self.assertEqual(win.layoutDirection(), QtCore.Qt.LayoutDirection.RightToLeft)
+            win._prefs.language = "en"
+            win.retranslate_ui()
+            self.assertEqual(win.layoutDirection(), QtCore.Qt.LayoutDirection.LeftToRight)
+            self.assertEqual(win.page_home.qr_card.title_label.text(), "Scan to Connect")
         finally:
             win.close()
             srv.shutdown()
