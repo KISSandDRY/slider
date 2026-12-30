@@ -707,10 +707,10 @@ class ClientAccessManager:
                 if incoming_cookie
                 else ""
             )
+            # Atomically unbind & drop old WS/SSE streams FIRST so their cleanup threads
+            # cannot re-mark roamed_from_ip offline or recreate a ghost ClientIdentity.
+            self._presence.retire_roamed_ip(roamed_from_ip)
             self._client_resolver.merge_roamed_client(roamed_from_ip, client_ip, device_id=dev_id)
-            self._presence.drop_ws_for_ip(roamed_from_ip)
-            self._presence.drop_sse_for_ip(roamed_from_ip)
-            self._presence.remove_client_ip(roamed_from_ip)
 
         needs_identity = bool(
             muted_by_policy or newly_locked or assigned_admin or roamed_from_ip is not None

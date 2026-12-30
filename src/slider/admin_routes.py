@@ -166,7 +166,11 @@ def handle_admin_get(
 
     tail = tuple(subpath[2:])
     if tail == ("state",):
-        handler._send_json(HTTPStatus.OK, state.get_admin_snapshot(), send_body=send_body)
+        handler._send_json(
+            HTTPStatus.OK,
+            state.get_admin_snapshot(caller_ip=handler.client_address[0]),
+            send_body=send_body,
+        )
     elif tail == ("logs",):
         _get_admin_logs(handler, query, send_body=send_body)
     elif tail == ("logs", "export"):
@@ -268,7 +272,7 @@ def _send_admin_mutation(
     payload: dict[str, Any] = {"ok": True}
     if extra:
         payload.update(extra)
-    payload["state"] = handler.server.state.get_admin_snapshot()
+    payload["state"] = handler.server.state.get_admin_snapshot(caller_ip=handler.client_address[0])
     handler._send_json(HTTPStatus.OK, payload)
 
 
@@ -437,7 +441,7 @@ def _send_qa_mod_response(
     handler: RemoteRequestHandler, payload: dict[str, Any], *, is_admin: bool
 ) -> None:
     if is_admin:
-        payload["state"] = handler.server.state.get_admin_snapshot()
+        payload["state"] = handler.server.state.get_admin_snapshot(caller_ip=handler.client_address[0])
     handler._send_json(HTTPStatus.OK, payload)
 
 

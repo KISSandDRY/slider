@@ -499,6 +499,41 @@ class PresenceHub:
             self._http_last_seen.pop(target_ip, None)
             self._left_ips.pop(target_ip, None)
 
+    def retire_roamed_ip(self, target_ip: str) -> None:
+        """Atomically detach and tear down old streams for *target_ip* without marking it offline.
+
+        Clearing the IP binding before shutting down sockets guarantees that when the old
+        WS/SSE handler threads wake up and call ``unregister_ws`` / ``unregister_sse``, they
+        never re-insert *target_ip* into ``_left_ips`` or fire ``_on_client_offline`` (which
+        would otherwise re-create a ghost client row under the old IP).
+        """
+        if not target_ip:
+            return
+        with self._ws_lock:
+            ws_victims: list[socket.socket] = []
+            for sock, s_ip in list(self._ws_sockets.items()):
+                if s_ip == target_ip:
+                    self._ws_sockets[sock] = ""
+                    ws_victims.append(sock)
+            sse_victims: list[tuple[Subscription, socket.socket | None]] = []
+            for key, s_ip in list(self._sse_clients.items()):
+                if s_ip == target_ip:
+                    self._sse_clients[key] = ""
+                    entry = self._sse_entries.get(key)
+                    if entry is not None:
+                        sse_victims.append(entry)
+            self._http_last_seen.pop(target_ip, None)
+            self._left_ips.pop(target_ip, None)
+        for sock in ws_victims:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+        for sub, sse_sock in sse_victims:
+            sub.push(None)
+            sub.close()
+            if sse_sock is not None:
+                with contextlib.suppress(OSError):
+                    sse_sock.shutdown(socket.SHUT_RDWR)
+
     def queue_metrics(self) -> dict[str, int]:
         """Return lightweight WS/SSE connection, queue depth, and dropped-frame counters."""
         with self._ws_lock:

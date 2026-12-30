@@ -710,6 +710,9 @@ export function createAdminController({
 
   function renderAdminState(data) {
     lastAdminStateData = data;
+    if (data && data.client_ip) {
+      myClientIp = String(data.client_ip);
+    }
     if (adminSummaryEl) {
       adminSummaryEl.textContent = t("admin_console", "Admin Console");
     }

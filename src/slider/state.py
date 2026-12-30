@@ -628,10 +628,12 @@ class ServerState:
             return
         self.access.note_client_offline(client_ip)
         self.admin_policy.cancel_on_client_offline(client_ip)
-        self.webhooks.emit(
-            "on_client_leave",
-            {"ip": client_ip, "name": self.get_client_display_name(client_ip)},
-        )
+        existing_name = self.client_resolver.peek_display_name(client_ip)
+        if existing_name is not None:
+            self.webhooks.emit(
+                "on_client_leave",
+                {"ip": client_ip, "name": existing_name},
+            )
         self.notify_state_changed(invalidate_preview=False)
 
     def request_ws_keyframe(self, sock: socket.socket) -> None:
@@ -3148,7 +3150,7 @@ class ServerState:
             "message": str(message or ""),
         }
 
-    def get_admin_snapshot(self) -> dict[str, Any]:
+    def get_admin_snapshot(self, *, caller_ip: str = "") -> dict[str, Any]:
         window = (
             self.get_presentation_window()
             if self._mode_snapshot.presentation_hud
@@ -3318,4 +3320,6 @@ class ServerState:
         payload["moderation_events"] = list(reversed(mod_events))[:200]
         payload["selected_monitor"] = self.selected_monitor
         payload["monitors"] = self.list_monitors()
+        if caller_ip:
+            payload["client_ip"] = caller_ip
         return payload

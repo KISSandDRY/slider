@@ -525,6 +525,14 @@ class ClientResolver:
         self._name_seq += 1
         return generate_display_name(self._name_seq, pool=self._name_pool)
 
+    def peek_display_name(self, ip: str) -> str | None:
+        """Return an existing display name for *ip* without creating a new client entry."""
+        if ip in ("127.0.0.1", "::1", "localhost"):
+            return "Host"
+        with self._lock:
+            entry = self._clients.get(ip)
+            return entry.display_name if (entry is not None and entry.display_name) else None
+
     def get_display_name(self, ip: str) -> str:
         """Return the server-assigned display name for *ip* (creating one if unseen)."""
         if ip in ("127.0.0.1", "::1", "localhost"):
