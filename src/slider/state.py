@@ -2030,8 +2030,24 @@ class ServerState:
         )
         return canonical
 
-    def set_auto_title_mode(self, mode: str) -> str:
-        """Set browser tab auto-title mode ('off', 'deck', 'slide', or 'auto') live."""
+    def set_session_title(self, title: str | None) -> str:
+        """Update the live session title atomically and push a config update to connected browsers."""
+        clean = str(title or "").strip()[:120]
+        with self._input_lock:
+            mode_def = MODES.get(self.config.mode)
+            resolved = clean or (mode_def.title if mode_def is not None else "Slider")
+            self.config.title = resolved
+            self._mode_snapshot = _ModeSnapshot.from_config(self.config)
+        logger.info("Session title set to %r", resolved)
+        self.event_bus.publish(
+            "config",
+            {"title": resolved, "auto_title_mode": self.config.auto_title_mode},
+        )
+        self.notify_state_changed(invalidate_preview=False)
+        return resolved
+
+    def set_auto_title_mode(self, mode: str, *, custom_title: str | None = None) -> str:
+        """Set browser tab auto-title mode ('off', 'deck', 'slide', 'auto', or 'custom') live."""
         from .config import VALID_AUTO_TITLE_MODES
 
         clean = (mode or "off").strip().lower()
@@ -2039,9 +2055,21 @@ class ServerState:
             raise ValueError(
                 f"Invalid auto_title_mode {mode!r}; expected one of {sorted(VALID_AUTO_TITLE_MODES)}."
             )
-        self.config.auto_title_mode = clean
+        with self._input_lock:
+            self.config.auto_title_mode = clean
+            if custom_title is not None:
+                trimmed = str(custom_title).strip()[:120]
+                if trimmed:
+                    self.config.title = trimmed
+                    self._mode_snapshot = _ModeSnapshot.from_config(self.config)
+            elif clean != "custom":
+                mode_def = MODES.get(self.config.mode)
+                if mode_def is not None:
+                    self.config.title = mode_def.title
+                    self._mode_snapshot = _ModeSnapshot.from_config(self.config)
+            live_title = self._mode_snapshot.title
         logger.info("Automatic browser title mode set to %r", clean)
-        self.event_bus.publish("config", {"auto_title_mode": clean})
+        self.event_bus.publish("config", {"auto_title_mode": clean, "title": live_title})
         self.notify_state_changed(invalidate_preview=False)
         return clean
 
@@ -2081,14 +2109,15 @@ class ServerState:
         if opts.get("mode"):
             self.set_mode(str(opts["mode"]))
             applied.append("mode")
-        if opts.get("title"):
-            new_title = str(opts["title"]).strip()
-            if new_title:
-                self.config.title = new_title
-                applied.append("title")
         if opts.get("auto_title_mode"):
-            self.set_auto_title_mode(str(opts["auto_title_mode"]))
+            custom_t = str(opts["title"]).strip() if opts.get("title") else None
+            self.set_auto_title_mode(str(opts["auto_title_mode"]), custom_title=custom_t)
             applied.append("auto_title_mode")
+            if custom_t:
+                applied.append("title")
+        elif "title" in opts:
+            self.set_session_title(opts.get("title"))
+            applied.append("title")
         if opts.get("join_policy"):
             self.set_join_policy(str(opts["join_policy"]))
             applied.append("join_policy")
@@ -3252,6 +3281,7 @@ class ServerState:
             "tls_cert": dict(self.tls_cert_info) if self.tls_cert_info else None,
             "media_playing": self.get_media_playing(),
             "mode": snap.mode,
+            "title": snap.title,
             "auto_title_mode": self.config.auto_title_mode,
             "available_modes": list(MODES.keys()),
             "backend": self.backend.name,

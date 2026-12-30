@@ -509,9 +509,11 @@ export function createPresenterController({
             if (
               (data.mode && data.mode !== currentMode) ||
               data.client_paint_enabled !== undefined ||
-              data.lock_ip !== undefined
+              data.lock_ip !== undefined ||
+              data.auto_title_mode !== undefined ||
+              data.title !== undefined
             ) {
-              onConfigChanged(data.mode || currentMode);
+              onConfigChanged(data);
             }
           }
         } catch (_) {}

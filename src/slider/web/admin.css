@@ -2023,6 +2023,41 @@
   border: 1px solid var(--border);
 }
 
+.admin-custom-title-row:not([hidden]) {
+  animation: sliderFadeSlideIn 180ms var(--ease-out) both;
+}
+
+.admin-custom-title-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 200px;
+  max-width: 320px;
+}
+
+.admin-custom-title-controls input {
+  flex: 1;
+  min-width: 120px;
+  min-height: 36px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-well);
+  color: var(--text);
+  font-size: 0.86rem;
+}
+
+@keyframes sliderFadeSlideIn {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
 .invite-oneuse-ttl {
   display: flex;
   align-items: center;

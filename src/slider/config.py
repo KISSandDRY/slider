@@ -38,7 +38,7 @@ VALID_JUMP_MODES = frozenset({"digits_enter", "relative_steps"})
 VALID_SCROLL_MODES = frozenset({"natural", "regular"})
 VALID_ADMIN_MODES = frozenset({"first", "password"})
 VALID_JOIN_POLICIES = frozenset({"allow", "viewer", "muted", "reject"})
-VALID_AUTO_TITLE_MODES = frozenset({"off", "deck", "slide", "auto"})
+VALID_AUTO_TITLE_MODES = frozenset({"off", "deck", "slide", "auto", "custom"})
 
 
 class ConfigError(ValueError):
@@ -213,7 +213,7 @@ class RemoteConfig:
     token: str = field(default_factory=lambda: secrets.token_urlsafe(16))
     lock_ip: bool = True
     title: str | None = None
-    auto_title_mode: str = "off"
+    auto_title_mode: str = "auto"
     mode: str = "presentation"
     backend: str = "auto"
     auto_start_daemon: bool = True
@@ -285,7 +285,7 @@ class RemoteConfig:
             raise ConfigError(
                 f"Invalid jump_mode {self.jump_mode!r}; expected one of {sorted(VALID_JUMP_MODES)}."
             )
-        norm_title_mode = str(self.auto_title_mode or "off").strip().lower()
+        norm_title_mode = str(self.auto_title_mode or "auto").strip().lower()
         if norm_title_mode not in VALID_AUTO_TITLE_MODES:
             raise ConfigError(
                 f"Invalid auto_title_mode {self.auto_title_mode!r}; "
@@ -679,7 +679,7 @@ def build_config(
         lock_ip=lock_ip if lock_ip is not None else bool(raw.get("lock_ip", True)),
         title=resolved_title,
         auto_title_mode=(
-            auto_title_mode if auto_title_mode is not None else str(raw.get("auto_title_mode", "off"))
+            auto_title_mode if auto_title_mode is not None else str(raw.get("auto_title_mode", "auto"))
         ),
         mode=selected_mode,
         backend=backend if backend is not None else str(raw.get("backend", "auto")),

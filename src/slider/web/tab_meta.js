@@ -2,7 +2,7 @@
 
 export function computeBrowserTabTitle({
   baseTitle = "Slider",
-  autoTitleMode = "off",
+  autoTitleMode = "auto",
   isAdminRoute = false,
   deckName = "",
   slideTitle = "",
@@ -21,7 +21,7 @@ export function computeBrowserTabTitle({
     currentSlide > 0 ? (totalSlides > 0 ? `Slide ${currentSlide}/${totalSlides}` : `Slide ${currentSlide}`) : "";
 
   let core = isAdminRoute ? "Admin Console" : cleanBase;
-  if (!isAdminRoute && mode !== "off") {
+  if (!isAdminRoute && mode !== "off" && mode !== "custom") {
     if (mode === "deck") {
       if (cleanDeck) {
         core = `${cleanDeck} — Slider`;
@@ -101,7 +101,7 @@ export function buildTabFaviconSvg({
 export function createTabMetaController() {
   const state = {
     baseTitle: "Slider",
-    autoTitleMode: "off",
+    autoTitleMode: "auto",
     isAdminRoute: false,
     deckName: "",
     slideTitle: "",

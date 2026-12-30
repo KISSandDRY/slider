@@ -798,13 +798,6 @@ def _post_simple_admin_route(
             lambda v: state.set_target_monitor(str(v)),
             "selected_monitor",
         ),
-        ("auto-title",): (
-            "mode",
-            str,
-            'Expected JSON {"mode": "off|deck|slide|auto"}',
-            lambda v: state.set_auto_title_mode(str(v)),
-            "auto_title_mode",
-        ),
         ("reactions", "toggle"): (
             "enabled",
             bool,
@@ -851,6 +844,23 @@ def _post_simple_admin_route(
             error_hint=error_hint,
             apply_fn=apply_fn,
             result_key=result_key,
+        )
+        return True
+    if key == ("auto-title",):
+        body = _parse_json_fields(
+            handler,
+            {"mode": str},
+            error_hint='Expected JSON {"mode": "off|deck|slide|auto|custom"}',
+            optional={"title": str},
+        )
+        if body is None:
+            return True
+        mode_str = str(body["mode"])
+        custom_title = body.get("title")
+        title_str = str(custom_title) if isinstance(custom_title, str) else None
+        _send_admin_mutation(
+            handler,
+            lambda: {"auto_title_mode": state.set_auto_title_mode(mode_str, custom_title=title_str)},
         )
         return True
     if key == ("logs", "clear"):

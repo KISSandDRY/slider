@@ -415,7 +415,7 @@ class SliderTUI:
             if not callable(at_fn):
                 return "Auto browser title setting unavailable."
             if not args:
-                return "Usage: auto-title <off|deck|slide|auto>"
+                return "Usage: auto-title <off|deck|slide|auto|custom>"
             return f"Auto browser title set to {at_fn(args[0])}."
         if cmd == "role":
             role_fn = getattr(self.source, "set_client_role", None)
@@ -870,7 +870,7 @@ class SliderTUI:
             self.set_toast(self.execute_command(f"mode {nxt}"))
             return True
         if item_id == "auto_title":
-            opts = ("off", "deck", "slide", "auto")
+            opts = ("off", "deck", "slide", "auto", "custom")
             cur = str(snap.get("auto_title_mode") or "off").lower()
             nxt = opts[(opts.index(cur) + 1) % len(opts)] if cur in opts else "off"
             self.set_toast(self.execute_command(f"auto-title {nxt}"))

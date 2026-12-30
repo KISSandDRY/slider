@@ -262,7 +262,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="auto_title_mode",
         choices=sorted(VALID_AUTO_TITLE_MODES),
         default=None,
-        help="Automatically update browser tab title from active deck/slide: off (default), deck, slide, or auto.",
+        help="Automatically update browser tab title from active deck/slide: auto (default), off, deck, slide, or custom.",
     )
     parser.add_argument("--token", default=None, help="Custom URL secret token (default: random).")
     parser.add_argument(

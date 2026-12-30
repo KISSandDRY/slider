@@ -683,10 +683,18 @@
             <div class="join-policy-row">
               <span class="join-policy-label" data-i18n="auto_browser_title">Auto tab title</span>
               <div id="admin-auto-title-seg" class="segmented join-policy-seg" role="group" aria-label="Automatic browser tab title">
-                <button class="seg-btn active" type="button" aria-pressed="true" data-auto-title="off" data-i18n="off">Off</button>
+                <button class="seg-btn" type="button" aria-pressed="false" data-auto-title="off" data-i18n="off">Off</button>
                 <button class="seg-btn" type="button" aria-pressed="false" data-auto-title="deck" data-i18n="auto_title_deck">Deck</button>
                 <button class="seg-btn" type="button" aria-pressed="false" data-auto-title="slide" data-i18n="auto_title_slide">Slide</button>
-                <button class="seg-btn" type="button" aria-pressed="false" data-auto-title="auto" data-i18n="auto_title_auto">Auto</button>
+                <button class="seg-btn active" type="button" aria-pressed="true" data-auto-title="auto" data-i18n="auto_title_auto">Auto</button>
+                <button class="seg-btn" type="button" aria-pressed="false" data-auto-title="custom" data-i18n="auto_title_custom">Custom</button>
+              </div>
+            </div>
+            <div id="admin-custom-title-row" class="join-policy-row admin-custom-title-row" hidden>
+              <span class="join-policy-label" data-i18n="session_title">Session title</span>
+              <div class="admin-custom-title-controls">
+                <input id="admin-custom-title-input" type="text" maxlength="120" placeholder="e.g. Q3 Keynote" autocomplete="off" />
+                <button id="admin-custom-title-save" class="mini-btn primary" type="button" data-i18n="btn_apply">Apply</button>
               </div>
             </div>
             <div id="admin-monitor-row" class="join-policy-row" hidden>
