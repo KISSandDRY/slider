@@ -309,7 +309,17 @@ class QtGuiV211Tests(unittest.TestCase):
                 )
 
                 # 11. Firewall auto-open failure notifies the user in GUI once (deduplicated)
-                before_toasts = len(win._toast._toasts)
+                def _fw_toasts() -> list[QtWidgets.QWidget]:
+                    return [
+                        toast
+                        for toast in win._toast._toasts
+                        if any(
+                            "Firewall Port Not Opened" in lbl.text()
+                            for lbl in toast.findChildren(QtWidgets.QLabel)
+                        )
+                    ]
+
+                self.assertEqual(len(_fw_toasts()), 0)
                 srv.state.set_firewall_status(
                     state="failed",
                     opened=False,
@@ -321,15 +331,15 @@ class QtGuiV211Tests(unittest.TestCase):
                 )
                 win.refresh_now()
                 self._app.processEvents()
-                self.assertEqual(len(win._toast._toasts), before_toasts + 1)
-                fw_toast = win._toast._toasts[-1]
-                fw_texts = [lbl.text() for lbl in fw_toast.findChildren(QtWidgets.QLabel)]
+                fw_matches = _fw_toasts()
+                self.assertEqual(len(fw_matches), 1)
+                fw_texts = [lbl.text() for lbl in fw_matches[0].findChildren(QtWidgets.QLabel)]
                 self.assertTrue(any("Firewall Port Not Opened" in t for t in fw_texts))
                 self.assertTrue(any("41458" in t and "firewall-cmd" in t for t in fw_texts))
                 # Subsequent refresh must NOT spam duplicate firewall notifications
                 win.refresh_now()
                 self._app.processEvents()
-                self.assertEqual(len(win._toast._toasts), before_toasts + 1)
+                self.assertEqual(len(_fw_toasts()), 1)
             finally:
                 win._force_quit = True
                 win._poll_timer.stop()

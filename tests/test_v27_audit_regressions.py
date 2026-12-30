@@ -671,6 +671,33 @@ class QtGuiAuditRegressionTests(unittest.TestCase):
         self.assertTrue(page._trusted_card.isHidden())
         self.assertTrue(page._filter_buttons["trusted"].isHidden())
 
+        # 6. SessionHomePage shows Automatic QR hint button and Admin-claimed warning banner
+        from slider.qt_gui.page_session import SessionHomePage
+
+        home = SessionHomePage(
+            lambda: None,  # type: ignore[arg-type,return-value]
+            MotionConfig(reduce_motion=True),
+            dark_theme,
+            None,
+            lambda _m, _t="info": None,
+            lambda: None,
+            lambda: None,
+            lambda: None,
+        )
+        home._monitors_loaded = True
+        self.assertIsNotNone(home._qr_role_help_btn)
+        home.refresh(
+            {"mode": "presentation", "lock_ip": False, "admin_claimed": True, "admin_ip": "10.0.0.5"},
+            {"remote": "https://1.2.3.4/tok/", "admin": "https://1.2.3.4/tok/join/adm"},
+        )
+        home.select_qr_role("admin")
+        self.assertFalse(home._admin_claimed_banner.isHidden())
+        home.refresh(
+            {"mode": "presentation", "lock_ip": False, "admin_claimed": False, "admin_ip": ""},
+            {"remote": "https://1.2.3.4/tok/", "admin": "https://1.2.3.4/tok/join/adm"},
+        )
+        self.assertTrue(home._admin_claimed_banner.isHidden())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -206,4 +206,17 @@ test("Web audit: custom/auto tab title modes, logs lock-to-latest forceScrollBot
   assert.match(appSrc, /else if \(resp\.status >= 500\)\s*\{\s*setStatus\("error"\);/);
   const presCss = fs.readFileSync(new URL("../../src/slider/web/presenter.css", import.meta.url), "utf8");
   assert.match(presCss, /body:has\(\.presenter-stage\.is-tablet-stage\) \.controls\s*\{\s*flex:\s*0 0 auto;/);
+
+  // Share modal uses consistent non-prefixed role labels, Automatic hint, and Admin-claimed banner
+  for (const loc of ["en", "es", "de", "fr", "uk", "ar", "he"]) {
+    setLocale(loc);
+    assert.ok(!t("invite_role_copres").includes(":"), `unexpected prefix in invite_role_copres (${loc})`);
+    assert.ok(!t("invite_role_viewer").includes(":"), `unexpected prefix in invite_role_viewer (${loc})`);
+    assert.ok(t("invite_hint_auto", "").length > 10, `missing invite_hint_auto (${loc})`);
+    assert.ok(t("invite_admin_claimed", "").length > 10, `missing invite_admin_claimed (${loc})`);
+  }
+  setLocale("en");
+  const htmlSrc = fs.readFileSync(new URL("../../src/slider/web/index.html", import.meta.url), "utf8");
+  assert.match(htmlSrc, /id="invite-role-hint"/);
+  assert.match(htmlSrc, /id="invite-admin-claimed-banner"/);
 });

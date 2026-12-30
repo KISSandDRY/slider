@@ -536,6 +536,7 @@ class QtGuiWidgetsChartsAndScrollTests(unittest.TestCase):
             self.assertTrue(drawer._drawer_wrap._animating)
             click1_hs: list[int] = []
             if drawer._anim_group is not None:
+                drawer._anim_group.pause()
                 for ms in (40, 95, 160, 220):
                     drawer._anim_group.setCurrentTime(ms)
                     self._pump(1)
