@@ -41,6 +41,8 @@ class WindowInfo:
     output_name: str | None = None
     window_class: str = ""
     is_fullscreen: bool = False
+    con_id: str = ""
+    window_role: str = ""
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
@@ -52,7 +54,101 @@ class WindowInfo:
             "source": self.source,
             "window_class": self.window_class,
             "is_fullscreen": self.is_fullscreen,
+            "window_role": self.window_role,
         }
+
+
+_PRESENTER_CONSOLE_TITLE_MARKERS: tuple[str, ...] = (
+    "presenter console",
+    "presenter view",
+    "presenter display",
+    "speaker notes",
+    "консоль доповідача",
+    "режим доповідача",
+    "referentenansicht",
+    "vista del moderador",
+    "mode présentateur",
+    "発表者ツール",
+)
+
+
+def is_presenter_console_window(title: str, app_id: str = "", window_class: str = "") -> bool:
+    """Return True when a window is a secondary Presenter Console / Presenter View (not audience screen)."""
+    title_l = (title or "").strip().lower()
+    app_l = (app_id or "").strip().lower()
+    cls_l = (window_class or "").strip().lower()
+    if not title_l and not cls_l:
+        return False
+    # LibreOffice Impress Presenter Console titles start with "Console: ..." (vs "Presenting: ...")
+    if title_l.startswith("console:") or title_l.startswith("консоль:"):
+        return True
+    if any(marker in title_l for marker in _PRESENTER_CONSOLE_TITLE_MARKERS):
+        return True
+    # pdfpc opens two windows: "pdfpc - presenter" vs "pdfpc - presentation"
+    if ("pdfpc" in app_l or "pdfpc" in title_l) and "presenter" in title_l:
+        return True
+    # PowerPoint Presenter View has its own window class or title while audience show is screenClass
+    return bool(cls_l == "presenterviewclass")
+
+
+def classify_presentation_window_role(info: WindowInfo | None) -> str:
+    """Classify a window as ``audience_slideshow``, ``presenter_console``, ``deck_editor``, or ``''``."""
+    if info is None or (not info.title and not info.app_id and not info.window_class):
+        return ""
+    if is_presenter_console_window(info.title, info.app_id, info.window_class):
+        return "presenter_console"
+    cls_l = (info.window_class or "").lower()
+    title_l = (info.title or "").lower()
+    if info.icon_key == "powerpoint":
+        if cls_l == "screenclass" or "slide show" in title_l or info.is_fullscreen:
+            return "audience_slideshow"
+        return "deck_editor"
+    if info.icon_key in ("impress", "onlyoffice", "keynote"):
+        if (
+            title_l.startswith("presenting:")
+            or "presenting:" in title_l
+            or "slide show" in title_l
+            or "slideshow" in title_l
+            or info.is_fullscreen
+        ):
+            return "audience_slideshow"
+        return "deck_editor"
+    if info.icon_key == "pdf":
+        return "audience_slideshow" if info.is_fullscreen else "deck_editor"
+    if info.icon_key == "slides":
+        return "audience_slideshow" if info.is_fullscreen else "deck_editor"
+    if info.icon_key == "browser":
+        if any(
+            k in title_l
+            for k in (
+                "presentation remote",
+                "desktop remote",
+                "media remote",
+                "navigation remote",
+                "slider admin",
+                "admin console",
+            )
+        ):
+            return ""
+        if any(
+            k in title_l
+            for k in (
+                "google slides",
+                "canva",
+                "pitch",
+                "reveal.js",
+                "figma",
+                "slide show",
+                "slideshow",
+                ".pptx",
+                ".odp",
+                ".pdf",
+            )
+        ):
+            return "audience_slideshow" if info.is_fullscreen else "deck_editor"
+    if info.parsed_slide is not None:
+        return "audience_slideshow" if info.is_fullscreen else "deck_editor"
+    return ""
 
 
 def parse_slide_numbers_from_title(title: str) -> tuple[int | None, int | None]:
@@ -164,11 +260,13 @@ def _make_window_info(
     output_name: str | None = None,
     window_class: str = "",
     is_fullscreen: bool = False,
+    con_id: str = "",
 ) -> WindowInfo:
     clean_title = title.strip()
     clean_app = app_id.strip()
+    clean_cls = window_class.strip()
     slide, total = parse_slide_numbers_from_title(clean_title)
-    return WindowInfo(
+    base = WindowInfo(
         title=clean_title,
         app_id=clean_app,
         icon_key=infer_icon_key(clean_app, clean_title),
@@ -179,8 +277,28 @@ def _make_window_info(
         wid=wid,
         rect=rect,
         output_name=output_name,
-        window_class=window_class.strip(),
+        window_class=clean_cls,
         is_fullscreen=bool(is_fullscreen),
+        con_id=str(con_id or "").strip(),
+    )
+    role = classify_presentation_window_role(base)
+    if not role:
+        return base
+    return WindowInfo(
+        title=base.title,
+        app_id=base.app_id,
+        icon_key=base.icon_key,
+        parsed_slide=base.parsed_slide,
+        parsed_total=base.parsed_total,
+        source=base.source,
+        pid=base.pid,
+        wid=base.wid,
+        rect=base.rect,
+        output_name=base.output_name,
+        window_class=base.window_class,
+        is_fullscreen=base.is_fullscreen,
+        con_id=base.con_id,
+        window_role=role,
     )
 
 
@@ -238,15 +356,19 @@ def parse_sway_tree_focused(tree_json: str) -> WindowInfo | None:
                 rect = (x, y, w, h)
         except (KeyError, TypeError, ValueError):
             rect = None
+    raw_con_id = focused.get("id")
+    con_id = str(raw_con_id) if isinstance(raw_con_id, int) and raw_con_id > 0 else ""
     return _make_window_info(
         title,
         app_id,
         "sway",
         pid=pid,
+        wid=int(focused["window"]) if isinstance(focused.get("window"), int) else None,
         rect=rect,
         output_name=output_name,
         window_class=window_class,
         is_fullscreen=is_fullscreen,
+        con_id=con_id,
     )
 
 
@@ -282,6 +404,7 @@ def parse_hyprctl_activewindow(raw_json: str) -> WindowInfo | None:
         rect=rect,
         window_class=app_id,
         is_fullscreen=is_fullscreen,
+        con_id=str(data.get("address") or ""),
     )
 
 
@@ -468,54 +591,23 @@ _PRESENTATION_ICON_KEYS = frozenset({"powerpoint", "impress", "keynote", "pdf"})
 
 
 def _is_presentation_candidate(info: WindowInfo) -> bool:
-    """Return True when *info* represents a presentation app or active slideshow browser tab."""
-    if info.icon_key in _PRESENTATION_ICON_KEYS:
-        return True
-    title_low = (info.title or "").lower()
-    if info.icon_key == "browser":
-        if any(
-            k in title_low
-            for k in (
-                "presentation remote",
-                "desktop remote",
-                "media remote",
-                "navigation remote",
-                "slider admin",
-                "admin console",
-            )
-        ):
-            return False
-        return any(
-            k in title_low
-            for k in (
-                "google slides",
-                "canva",
-                "pitch",
-                "reveal.js",
-                "figma",
-                "slide show",
-                "slideshow",
-                ".pptx",
-                ".odp",
-                ".pdf",
-            )
-        )
-    return info.parsed_slide is not None
+    """Return True when *info* represents an audience slideshow or deck editor (never Presenter Console)."""
+    role = info.window_role or classify_presentation_window_role(info)
+    if role == "presenter_console":
+        return False
+    return role in ("audience_slideshow", "deck_editor")
 
 
 def _presentation_priority(info: WindowInfo) -> tuple[int, int]:
     """Higher tuple wins when picking a background presentation window."""
-    cls_l = (info.window_class or "").lower()
-    title_l = (info.title or "").lower()
-    is_show = (
-        cls_l == "screenclass" or info.is_fullscreen or "slide show" in title_l or "slideshow" in title_l
-    )
+    role = info.window_role or classify_presentation_window_role(info)
+    role_rank = 3 if role == "audience_slideshow" else (1 if role == "deck_editor" else 0)
     app_rank = (
         3
-        if info.icon_key in ("powerpoint", "impress", "keynote")
-        else (2 if info.icon_key == "pdf" else 1)
+        if info.icon_key in ("powerpoint", "impress", "keynote", "onlyoffice")
+        else (2 if info.icon_key in ("pdf", "slides") else 1)
     )
-    return (1 if is_show else 0, app_rank)
+    return (role_rank, app_rank)
 
 
 def parse_sway_tree_presentation(raw_json: str, *, target_monitor: str = "auto") -> WindowInfo | None:
@@ -544,6 +636,8 @@ def parse_sway_tree_presentation(raw_json: str, *, target_monitor: str = "auto")
                 h = int(rect_raw.get("height") or 0)
                 if w > 0 and h > 0:
                     rect = (int(rect_raw.get("x") or 0), int(rect_raw.get("y") or 0), w, h)
+            raw_con_id = node.get("id")
+            con_id = str(raw_con_id) if isinstance(raw_con_id, int) and raw_con_id > 0 else ""
             info = _make_window_info(
                 title,
                 app_id,
@@ -553,6 +647,7 @@ def parse_sway_tree_presentation(raw_json: str, *, target_monitor: str = "auto")
                 rect=rect,
                 output_name=out_name,
                 is_fullscreen=bool(node.get("fullscreen_mode")),
+                con_id=con_id,
             )
             if _is_presentation_candidate(info):
                 mon_match = (
@@ -618,6 +713,7 @@ def parse_hyprctl_clients_presentation(
             output_name=out_name,
             window_class=app_id,
             is_fullscreen=bool(data.get("fullscreen")),
+            con_id=str(data.get("address") or ""),
         )
         if _is_presentation_candidate(info):
             mon_match = (
@@ -731,6 +827,22 @@ def _resolve_win32_target_monitor_rect(
     return None
 
 
+def _focus_win32_hwnd(hwnd_val: int) -> bool:
+    """Bring a Win32 HWND to the foreground for cross-monitor slideshow key delivery."""
+    if sys.platform != "win32" or not hwnd_val:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=False)
+        user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
+        user32.SetForegroundWindow.restype = wintypes.BOOL
+        return bool(user32.SetForegroundWindow(wintypes.HWND(hwnd_val)))
+    except Exception:
+        return False
+
+
 def _query_windows_presentation(
     *,
     target_monitor: str = "auto",
@@ -823,6 +935,8 @@ class WindowInspector:
         self._cached: WindowInfo = WindowInfo()
         self._cached_at: float = 0.0
         self._pres_cache: dict[str, tuple[float, WindowInfo]] = {}
+        self._sway_mouse_warping: str | None = None
+        self._hypr_no_warps: str | None = None
 
     def _find_tool(self, name: str) -> str | None:
         if self._which is not shutil.which:
@@ -892,33 +1006,189 @@ class WindowInspector:
         force_refresh: bool = False,
         allow_unfocused: bool = True,
     ) -> WindowInfo:
-        """Return the active presentation window; only scan unfocused windows when *allow_unfocused*."""
+        """Return the active audience presentation window; skip Presenter Consoles and resolve paired shows."""
         active = self.get_active_window(force_refresh=force_refresh)
         clean_mon = (target_monitor or "auto").strip().lower()
-        if _is_presentation_candidate(active) and (
-            clean_mon in ("", "auto", "primary")
-            or (active.output_name and active.output_name.lower() == clean_mon)
-        ):
+        active_role = active.window_role or classify_presentation_window_role(active)
+        mon_matches_active = clean_mon in ("", "auto", "primary") or (
+            active.output_name is not None and active.output_name.lower() == clean_mon
+        )
+        # Immediately accept an already-focused audience slideshow on the matching display.
+        if active_role == "audience_slideshow" and mon_matches_active:
             return active
-        if not allow_unfocused:
+        # When window inspection has no live compositor source (e.g. unavailable/stubbed),
+        # respect the focused deck editor directly without probing external compositors.
+        if active_role == "deck_editor" and active.source == "unavailable" and mon_matches_active:
+            return active
+        # Even on single-monitor setups, if the focused window is a Presenter Console
+        # (e.g. LibreOffice "Console: ..." or "PowerPoint Presenter View"), always look for
+        # the paired audience slideshow window instead of targeting the console itself.
+        must_scan = allow_unfocused or active_role == "presenter_console"
+        if not must_scan:
             return active
         now = time.monotonic()
-        cache_key = f"{clean_mon}|{(active.output_name or '').lower()}|{active.rect}"
+        cache_key = f"{clean_mon}|{(active.output_name or '').lower()}|{active.rect}|{active_role}"
         with self._lock:
             cached = self._pres_cache.get(cache_key)
             if not force_refresh and cached is not None and (now - cached[0]) < self._cache_ttl:
                 return cached[1]
         found = self._probe_presentation_uncached(clean_mon)
-        if found is not None and _same_display_region(active, found):
-            # Another window is focused directly over the presentation on the same monitor.
-            result = active
+        if found is not None:
+            found_role = found.window_role or classify_presentation_window_role(found)
+            # If host is focused on the deck editor on Monitor 1 while an audience slideshow
+            # is running on Monitor 2, always prefer the audience slideshow!
+            if (
+                active_role == "deck_editor"
+                and found_role != "audience_slideshow"
+                and mon_matches_active
+            ):
+                result = active
+            elif active_role != "presenter_console" and _same_display_region(active, found):
+                # Another window is focused directly over the presentation on the same monitor.
+                result = active
+            else:
+                result = found
         else:
-            result = found if found is not None else active
+            result = active
         with self._lock:
             self._pres_cache[cache_key] = (time.monotonic(), result)
             if len(self._pres_cache) > 16:
                 self._pres_cache.clear()
         return result
+
+    def _get_sway_mouse_warping(self, swaymsg: str) -> str:
+        """Read and cache Sway's configured ``mouse_warping`` mode (default ``output``)."""
+        if self._sway_mouse_warping is not None:
+            return self._sway_mouse_warping
+        mode = "output"
+        cfg_json = self._run_quiet([swaymsg, "-t", "get_config"], timeout=0.6)
+        if cfg_json:
+            raw_cfg = cfg_json
+            with contextlib.suppress(ValueError, TypeError):
+                parsed = json.loads(cfg_json)
+                if isinstance(parsed, dict) and isinstance(parsed.get("config"), str):
+                    raw_cfg = parsed["config"]
+            for line in raw_cfg.splitlines():
+                m = re.match(r"^\s*mouse_warping\s+(output|container|none)\b", line, re.IGNORECASE)
+                if m:
+                    mode = m.group(1).lower()
+        self._sway_mouse_warping = mode
+        return mode
+
+    def _get_hypr_no_warps(self, hyprctl: str) -> str:
+        """Read and cache Hyprland's ``cursor:no_warps`` integer flag (default ``0``)."""
+        if self._hypr_no_warps is not None:
+            return self._hypr_no_warps
+        val = "0"
+        out = self._run_quiet([hyprctl, "getoption", "cursor:no_warps", "-j"], timeout=0.6)
+        if out:
+            with contextlib.suppress(ValueError, TypeError):
+                parsed = json.loads(out)
+                if isinstance(parsed, dict) and "int" in parsed:
+                    val = "1" if int(parsed["int"]) else "0"
+        self._hypr_no_warps = val
+        return val
+
+    def focus_window(self, win: WindowInfo | None, *, suppress_warp: bool = False) -> bool:
+        """Briefly focus *win* so global keyboard injection reaches an unfocused slideshow.
+
+        When *suppress_warp* is True on Sway/Hyprland, cursor warping is suppressed atomically
+        in the same compositor command so the mouse pointer never flashes onto the audience display.
+        """
+        if win is None:
+            return False
+        if self._platform == "win32" and win.wid:
+            return _focus_win32_hwnd(win.wid)
+        if self._platform.startswith("linux"):
+            if win.source == "sway" and win.con_id:
+                swaymsg = self._find_tool("swaymsg")
+                if swaymsg:
+                    if suppress_warp:
+                        self._get_sway_mouse_warping(swaymsg)
+                        cmd = f"mouse_warping none; [con_id={win.con_id}] focus"
+                    else:
+                        cmd = f"[con_id={win.con_id}] focus"
+                    out = self._run_quiet([swaymsg, cmd], timeout=0.6)
+                    return out is not None
+            if win.source == "hyprland" and win.con_id:
+                hyprctl = self._find_tool("hyprctl")
+                if hyprctl:
+                    if suppress_warp:
+                        self._get_hypr_no_warps(hyprctl)
+                        out = self._run_quiet(
+                            [
+                                hyprctl,
+                                "--batch",
+                                f"keyword cursor:no_warps 1; dispatch focuswindow address:{win.con_id}",
+                            ],
+                            timeout=0.6,
+                        )
+                    else:
+                        out = self._run_quiet(
+                            [hyprctl, "dispatch", "focuswindow", f"address:{win.con_id}"],
+                            timeout=0.6,
+                        )
+                    return out is not None
+            if win.wid:
+                xdotool = self._find_tool("xdotool")
+                if xdotool and os.environ.get("DISPLAY"):
+                    out = self._run_quiet(
+                        [xdotool, "windowactivate", "--sync", str(win.wid)], timeout=0.8
+                    )
+                    return out is not None
+        if self._platform == "darwin" and win.app_id:
+            osascript = self._find_tool("osascript")
+            if osascript:
+                safe_app = win.app_id.replace('"', "")
+                out = self._run_quiet(
+                    [osascript, "-e", f'tell application "{safe_app}" to activate'],
+                    timeout=0.8,
+                )
+                return out is not None
+        return False
+
+    def restore_window_focus(
+        self, prev_win: WindowInfo | None, *, target_win: WindowInfo | None = None
+    ) -> bool:
+        """Restore focus to *prev_win* and re-enable Sway/Hyprland cursor warping after a pulse."""
+        src = (target_win.source if target_win else "") or (prev_win.source if prev_win else "")
+        if self._platform.startswith("linux") and src == "sway":
+            swaymsg = self._find_tool("swaymsg")
+            if swaymsg:
+                orig_warp = self._sway_mouse_warping or "output"
+                if prev_win is not None and prev_win.con_id:
+                    cmd = f"[con_id={prev_win.con_id}] focus; mouse_warping {orig_warp}"
+                else:
+                    cmd = f"mouse_warping {orig_warp}"
+                return self._run_quiet([swaymsg, cmd], timeout=0.6) is not None
+        if self._platform.startswith("linux") and src == "hyprland":
+            hyprctl = self._find_tool("hyprctl")
+            if hyprctl:
+                orig_nw = self._hypr_no_warps or "0"
+                if prev_win is not None and prev_win.con_id:
+                    batch = (
+                        f"dispatch focuswindow address:{prev_win.con_id}; "
+                        f"keyword cursor:no_warps {orig_nw}"
+                    )
+                else:
+                    batch = f"keyword cursor:no_warps {orig_nw}"
+                return self._run_quiet([hyprctl, "--batch", batch], timeout=0.6) is not None
+        if prev_win is not None and (prev_win.con_id or prev_win.wid or prev_win.app_id):
+            return self.focus_window(prev_win)
+        return False
+
+    def send_x11_window_key(self, wid: int, x11_key: str) -> bool:
+        """Send a key directly to an unfocused X11 window via ``xdotool key --window``."""
+        if not self._platform.startswith("linux") or not wid or not x11_key:
+            return False
+        xdotool = self._find_tool("xdotool")
+        if not xdotool or not os.environ.get("DISPLAY"):
+            return False
+        out = self._run_quiet(
+            [xdotool, "key", "--clearmodifiers", "--window", str(wid), x11_key],
+            timeout=0.8,
+        )
+        return out is not None
 
     def _probe_presentation_uncached(self, target_monitor: str) -> WindowInfo | None:
         if self._platform == "win32":

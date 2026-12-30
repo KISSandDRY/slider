@@ -205,6 +205,7 @@ class ServerState:
     on_token_rotated: Callable[[str, str], None] | None = None
     _media_playing: bool = field(default=False, init=False)
     _media_state_probed_at: float = field(default=0.0, init=False)
+    _auto_overlay_monitor: str = field(default="auto", init=False)
     _initial_authorized_ip: str | None = field(default=None, repr=False)
     started_at: float = field(default_factory=time.time)
     boot_epoch: int = field(default_factory=lambda: int(time.time() * 1000))
@@ -363,6 +364,7 @@ class ServerState:
             get_target_monitor=lambda: self.selected_monitor,
             get_allow_unfocused_presentation=self.allows_unfocused_presentation,
             get_host_audio_status=self.get_host_audio_status,
+            on_presentation_window=self._sync_auto_overlay_monitor,
         )
         self.presentation.on_change = self.watcher.on_presentation_async_update
         self.presentation.on_deck_reloaded = self._on_deck_reloaded
@@ -493,6 +495,8 @@ class ServerState:
         payload["epoch"] = self.boot_epoch
         payload["selected_monitor"] = self.selected_monitor
         payload["media_playing"] = self.get_media_playing()
+        if client_ip:
+            payload["client_ip"] = client_ip
         return payload
 
     def get_media_playing(self, *, force_probe: bool = False) -> bool:
@@ -1322,6 +1326,20 @@ class ServerState:
         """Allow unfocused presentation discovery only on multi-monitor setups (prevents single-screen leaks)."""
         return self.physical_monitor_count() >= 2
 
+    def _sync_auto_overlay_monitor(self, win: WindowInfo | None) -> None:
+        """Route click-through overlays to the audience slideshow display when monitor is ``auto``."""
+        if self.selected_monitor != "auto" or self.overlay is None or win is None:
+            return
+        out = (win.output_name or "").strip()
+        if not out:
+            return
+        role = win.window_role
+        if role != "audience_slideshow":
+            return
+        if out != self._auto_overlay_monitor:
+            self._auto_overlay_monitor = out
+            self.overlay.set_target_monitor(out)
+
     def get_presentation_window(self, *, force_refresh: bool = False) -> WindowInfo:
         """Inspect the active presentation window, guarding single-monitor hosts when unfocused."""
         find_fn = getattr(self.window_inspector, "find_presentation_window", None)
@@ -1332,12 +1350,16 @@ class ServerState:
                 allow_unfocused=self.allows_unfocused_presentation(),
             )
             if isinstance(found, WindowInfo):
+                self._sync_auto_overlay_monitor(found)
                 return found
-        return self.window_inspector.get_active_window(force_refresh=force_refresh)
+        active = self.window_inspector.get_active_window(force_refresh=force_refresh)
+        self._sync_auto_overlay_monitor(active)
+        return active
 
     def set_target_monitor(self, monitor_id: str) -> str:
         clean = (monitor_id or "auto").strip()[:64] or "auto"
         self.selected_monitor = clean
+        self._auto_overlay_monitor = clean
         self._monitors_cache = None
         self._monitors_cache_at = 0.0
         if self.preview_cache is not None:
@@ -1410,6 +1432,132 @@ class ServerState:
         if self._stop_event.is_set():
             raise BackendError("Server is shutting down.")
 
+    @staticmethod
+    def _is_same_window(a: WindowInfo | None, b: WindowInfo | None) -> bool:
+        if a is None or b is None:
+            return False
+        if a.con_id and b.con_id:
+            return a.con_id == b.con_id
+        if a.wid and b.wid:
+            return a.wid == b.wid
+        return bool(
+            a.title
+            and b.title
+            and a.title == b.title
+            and a.app_id == b.app_id
+            and (a.pid is None or b.pid is None or a.pid == b.pid)
+        )
+
+    def _try_direct_slideshow_control(
+        self,
+        action_id: str,
+        keys: tuple[str, ...],
+        target_win: WindowInfo,
+    ) -> bool:
+        """Deliver slide commands directly to an unfocused slideshow without stealing focus when supported."""
+        if target_win.source == "x11" and target_win.wid and len(keys) == 1:
+            x11_map = {
+                "right": "Right",
+                "left": "Left",
+                "up": "Up",
+                "down": "Down",
+                "page_down": "Next",
+                "page_up": "Prior",
+                "space": "space",
+                "enter": "Return",
+                "esc": "Escape",
+                "b": "b",
+            }
+            mapped = x11_map.get(keys[0].lower())
+            send_fn = getattr(self.window_inspector, "send_x11_window_key", None)
+            if mapped and callable(send_fn) and send_fn(target_win.wid, mapped):
+                return True
+        if sys.platform == "win32" and target_win.icon_key == "powerpoint":
+            return self._try_win32_powerpoint_com(action_id)
+        if sys.platform == "darwin" and target_win.icon_key in ("keynote", "powerpoint"):
+            return self._try_macos_slideshow_script(action_id, target_win.icon_key)
+        return False
+
+    @staticmethod
+    def _try_win32_powerpoint_com(action_id: str) -> bool:
+        if sys.platform != "win32" or action_id not in ("next", "prev", "blank", "exit"):
+            return False
+        try:
+            import win32com.client
+
+            app = win32com.client.GetActiveObject("PowerPoint.Application")
+            if int(app.SlideShowWindows.Count) < 1:
+                return False
+            view = app.SlideShowWindows(1).View
+            if action_id == "next":
+                view.Next()
+            elif action_id == "prev":
+                view.Previous()
+            elif action_id == "blank":
+                # 3 = ppSlideShowBlackScreen, 1 = ppSlideShowRunning
+                view.State = 1 if int(view.State) == 3 else 3
+            elif action_id == "exit":
+                view.Exit()
+            return True
+        except Exception:
+            return False
+
+    def _try_macos_slideshow_script(self, action_id: str, icon_key: str) -> bool:
+        if sys.platform != "darwin" or action_id not in ("next", "prev", "exit"):
+            return False
+        if icon_key == "keynote":
+            verb = {"next": "show next", "prev": "show previous", "exit": "stop the front document"}
+            script = f'tell application "Keynote" to {verb[action_id]}'
+        else:
+            verb = {
+                "next": "go to next slide slide show view of slide show window 1",
+                "prev": "go to previous slide slide show view of slide show window 1",
+                "exit": "exit slide show slide show view of slide show window 1",
+            }
+            script = f'tell application "Microsoft PowerPoint" to {verb[action_id]}'
+        runner = getattr(self.window_inspector, "_run_quiet", None)
+        finder = getattr(self.window_inspector, "_find_tool", None)
+        osascript = finder("osascript") if callable(finder) else None
+        if not osascript or not callable(runner):
+            return False
+        return runner([osascript, "-e", script], timeout=0.8) is not None
+
+    def _run_with_presentation_focus(
+        self,
+        target_win: WindowInfo | None,
+        action_fn: Callable[[], Any],
+        *,
+        action_id: str = "",
+        keys: tuple[str, ...] = (),
+    ) -> Any:
+        """Ensure slide keys reach an unfocused presentation window, restoring host focus afterward."""
+        if target_win is None or not target_win.window_role:
+            return action_fn()
+        active = self.window_inspector.get_active_window()
+        if self._is_same_window(active, target_win):
+            return action_fn()
+        if action_id and keys and self._try_direct_slideshow_control(action_id, keys, target_win):
+            return None
+        focus_fn = getattr(self.window_inspector, "focus_window", None)
+        if not callable(focus_fn):
+            return action_fn()
+        try:
+            focused = bool(focus_fn(target_win, suppress_warp=True))
+        except TypeError:
+            focused = bool(focus_fn(target_win))
+        if focused:
+            time.sleep(0.025)
+        try:
+            return action_fn()
+        finally:
+            if focused:
+                time.sleep(0.015)
+                restore_fn = getattr(self.window_inspector, "restore_window_focus", None)
+                if callable(restore_fn) and "focus_window" not in vars(self.window_inspector):
+                    restore_fn(active, target_win=target_win)
+                elif active.con_id or active.wid or active.app_id:
+                    focus_fn(active)
+
     def trigger_action(
         self,
         action: ActionConfig,
@@ -1430,7 +1578,15 @@ class ServerState:
                 logger.info("Suppressed 'blank' outside slideshow mode (editor focused)")
         if not suppressed:
             with self._input_lock:
-                self.backend.press_keys(action.keys)
+                if snap.presentation_hud and win is not None:
+                    self._run_with_presentation_focus(
+                        win,
+                        lambda: self.backend.press_keys(action.keys),
+                        action_id=action.id,
+                        keys=action.keys,
+                    )
+                else:
+                    self.backend.press_keys(action.keys)
 
         elapsed_ms = (time.perf_counter() - start) * 1000.0
         identity = self.client_resolver.observe(client_ip, user_agent=user_agent, action_id=action.id)
@@ -1582,8 +1738,14 @@ class ServerState:
             raise RuntimeError("Presentation controller is not initialized.")
         start = time.perf_counter()
         prev_slide = self.presentation.current_slide
+        target_win = self.get_presentation_window()
         with self._input_lock:
-            new_slide = self.presentation.jump_to_slide(target, self.backend)
+            new_slide = int(
+                self._run_with_presentation_focus(
+                    target_win,
+                    lambda: self.presentation.jump_to_slide(target, self.backend),  # type: ignore[union-attr]
+                )
+            )
         if new_slide != prev_slide:
             deck = self.presentation.deck
             s_title = (
@@ -2309,6 +2471,15 @@ class ServerState:
             self.overlay.push_snapshot(overlay_snap)
         if should_broadcast:
             self.event_bus.publish("annotation", snap)
+        # Invalidate live preview quickly after destructive ink ops so strokes baked into the
+        # captured host overlay screenshot disappear immediately without waiting for watcher poll.
+        if (
+            op in ("undo", "erase", "clear_slide", "clear_all", "clear_client")
+            and self.preview_cache is not None
+            and self.preview_cache.enabled
+        ):
+            self.preview_cache.invalidate(urgent=True)
+            self.notify_state_changed(invalidate_preview=True, delay_preview_s=0.065)
         return snap
 
     def get_annotations_snapshot(self, slide_key: str | None = None) -> dict[str, Any]:
@@ -2836,6 +3007,7 @@ class ServerState:
         payload["lock_ip"] = bool(self.config.lock_ip)
         payload["single_client_mode"] = bool(self.config.lock_ip)
         if client_ip:
+            payload["client_ip"] = client_ip
             payload["client_name"] = self.get_client_display_name(client_ip)
             payload["client_role"] = self.get_client_role(client_ip)
         payload["pending_transfer"] = self.get_pending_transfer_public(client_ip=client_ip)

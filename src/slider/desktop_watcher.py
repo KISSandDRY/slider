@@ -64,6 +64,7 @@ class DesktopWatcher:
         get_target_monitor: Callable[[], str] | None = None,
         get_allow_unfocused_presentation: Callable[[], bool] | None = None,
         get_host_audio_status: Callable[..., dict[str, Any]] | None = None,
+        on_presentation_window: Callable[[WindowInfo], None] | None = None,
     ) -> None:
         self._get_mode_snapshot = get_mode_snapshot
         self._is_preview_enabled = is_preview_enabled
@@ -85,6 +86,7 @@ class DesktopWatcher:
         self._get_target_monitor = get_target_monitor
         self._get_allow_unfocused_presentation = get_allow_unfocused_presentation
         self._get_host_audio_status = get_host_audio_status
+        self._on_presentation_window = on_presentation_window
 
         self._timer_lock = threading.Lock()
         self._watcher_lock = threading.Lock()
@@ -138,8 +140,13 @@ class DesktopWatcher:
                     allow_unfocused=allow_unfocused,
                 )
                 if isinstance(found, WindowInfo):
+                    if self._on_presentation_window is not None:
+                        self._on_presentation_window(found)
                     return found
-        return self._window_inspector.get_active_window(force_refresh=force_refresh)
+        active = self._window_inspector.get_active_window(force_refresh=force_refresh)
+        if snap.presentation_hud and self._on_presentation_window is not None:
+            self._on_presentation_window(active)
+        return active
 
     def wants_desktop_watcher(self) -> bool:
         snap = self._get_mode_snapshot()

@@ -34,7 +34,7 @@ from .deck_parsers import (
     load_deck,
 )
 from .preview import CaptureSignatures, compute_capture_signatures, ncc_similarity
-from .window_info import WindowInfo
+from .window_info import WindowInfo, classify_presentation_window_role, is_presenter_console_window
 
 __all__ = [
     "AppSlideProbe",
@@ -846,6 +846,8 @@ class PresentationState:
         """Return True only when a genuine presentation app or deck tab is in focus."""
         if window is None:
             return False
+        if is_presenter_console_window(window.title, window.app_id, window.window_class):
+            return False
         title = window.title or ""
         title_lower = title.lower()
         if window.icon_key == "browser" and any(
@@ -889,25 +891,18 @@ class PresentationState:
             return "idle"
         if window is None or window.source == "unavailable":
             return "presenting"
-        cls_l = (window.window_class or "").lower()
-        title_l = (window.title or "").lower()
+        role = window.window_role or classify_presentation_window_role(window)
+        if role == "presenter_console":
+            return "idle"
+        if role == "audience_slideshow":
+            return "presenting"
         if window.icon_key == "powerpoint":
-            if cls_l == "screenclass" or "slide show" in title_l or window.is_fullscreen:
-                return "presenting"
             with self._lock:
                 probe_show = self._probe_in_slideshow
             if probe_show is True:
                 return "presenting"
             return "deck_open"
-        if window.icon_key in _EDITOR_SLIDESHOW_ICONS:
-            if (
-                window.is_fullscreen
-                or "slide show" in title_l
-                or "slideshow" in title_l
-                or "presenting:" in title_l
-                or "presenter" in title_l
-            ):
-                return "presenting"
+        if window.icon_key in _EDITOR_SLIDESHOW_ICONS or role == "deck_editor":
             return "deck_open"
         return "presenting"
 
