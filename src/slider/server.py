@@ -2085,7 +2085,10 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             return
         try:
             inv, client_cookie, pin_cookie = self.server.state.redeem_short_lived_invite(
-                invite_token, client_ip, user_agent=user_agent
+                invite_token,
+                client_ip,
+                user_agent=user_agent,
+                cookie_header=self.headers.get("Cookie", ""),
             )
         except InviteTokenError as exc:
             if not exc.expired:

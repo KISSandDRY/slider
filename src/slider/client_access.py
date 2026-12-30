@@ -483,6 +483,43 @@ class ClientAccessManager:
             return True, True
         return True, False
 
+    def _current_role_locked(self, client_ip: str) -> str:
+        """Return the current assigned role for an already-admitted *client_ip* under locks."""
+        if self._is_local_host(client_ip):
+            return "host"
+        if self._admin_policy.admin_ip == client_ip:
+            return "admin"
+        if client_ip not in self._admitted_ips:
+            return ""
+        if client_ip in self._moderator_ips:
+            return "moderator"
+        if client_ip in self._viewer_ips:
+            return "viewer"
+        return "presenter"
+
+    def _should_apply_invited_role_locked(
+        self, client_ip: str, invited_role: str, *, already_admitted: bool
+    ) -> bool:
+        """Never downgrade (or overwrite peer) roles for already-admitted clients via join/invite links.
+
+        - Admin stays Admin (only Host reset / Host role change / Admin transfer can demote Admin).
+        - Presenter and Moderator keep their permissions unless changed by Admin or Host.
+        - New clients (or Viewers upgrading to Moderator/Presenter) receive the invited role.
+        """
+        if invited_role not in VALID_ASSIGNABLE_ROLES:
+            return False
+        if self._is_local_host(client_ip) or self._admin_policy.admin_ip == client_ip:
+            return False
+        if not already_admitted:
+            return True
+        cur = self._current_role_locked(client_ip)
+        if not cur:
+            return True
+        if cur in ("host", "admin", "presenter", "moderator"):
+            return False
+        # cur == "viewer": allow upgrading to moderator or presenter, never redundant/lower.
+        return invited_role in ("moderator", "presenter")
+
     def _admit_locked(
         self,
         client_ip: str,
@@ -570,8 +607,10 @@ class ClientAccessManager:
             assigned_admin = True
         elif (
             not is_host_client
-            and invited_role in VALID_ASSIGNABLE_ROLES
-            and self._admin_policy.admin_ip != client_ip
+            and invited_role is not None
+            and self._should_apply_invited_role_locked(
+                client_ip, invited_role, already_admitted=already_admitted
+            )
         ):
             self._apply_role_locked(client_ip, invited_role)
 
@@ -788,19 +827,43 @@ class ClientAccessManager:
         if assigned_admin:
             logger.info("Admin role assigned to first connected device: %s", identity_tag)
 
-    def admit_from_short_lived_invite(self, client_ip: str, *, role: str, user_agent: str = "") -> str:
-        """Admit *client_ip* directly via a validated short-lived/single-use QR invite."""
-        is_host_client = self._is_local_host(client_ip)
-        with self._ip_lock, self._admin_policy._admin_lock:
+    def is_banned_request(self, client_ip: str, *, cookie_header: str = "") -> bool:
+        """Return True when *client_ip* or its ``slider_client`` cookie is currently banned."""
+        incoming_cookie = extract_cookie_value(cookie_header, "slider_client")
+        with self._ip_lock:
             self._prune_expired_locked()
             if client_ip in self._banned_ips:
+                return True
+            return bool(incoming_cookie and self._is_cookie_banned_locked(incoming_cookie))
+
+    def admit_from_short_lived_invite(
+        self,
+        client_ip: str,
+        *,
+        role: str,
+        user_agent: str = "",
+        cookie_header: str = "",
+    ) -> str:
+        """Admit *client_ip* directly via a validated short-lived/single-use QR invite."""
+        is_host_client = self._is_local_host(client_ip)
+        incoming_cookie = extract_cookie_value(cookie_header, "slider_client")
+        with self._ip_lock, self._admin_policy._admin_lock:
+            self._prune_expired_locked()
+            if client_ip in self._banned_ips or (
+                incoming_cookie and self._is_cookie_banned_locked(incoming_cookie)
+            ):
                 raise PermissionError("This device is banned.")
+            # Preserve existing higher/peer role (Admin/Presenter/Moderator) — never downgrade via invite.
+            already_admitted = client_ip in self._admitted_ips
+            should_apply_role = not is_host_client and self._should_apply_invited_role_locked(
+                client_ip, role, already_admitted=already_admitted
+            )
             self._admitted_ips[client_ip] = None
             self._admitted_ips.move_to_end(client_ip)
             while len(self._admitted_ips) > MAX_ADMITTED_IPS:
                 self._admitted_ips.popitem(last=False)
             if not is_host_client:
-                if role in VALID_ASSIGNABLE_ROLES and self._admin_policy.admin_ip != client_ip:
+                if should_apply_role:
                     self._apply_role_locked(client_ip, role)
                 bound_cookie = self._bind_client_cookie_locked(client_ip)
             else:

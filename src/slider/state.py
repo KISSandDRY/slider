@@ -849,11 +849,18 @@ class ServerState:
         return inv
 
     def redeem_short_lived_invite(
-        self, invite_token: str, client_ip: str, *, user_agent: str = ""
+        self,
+        invite_token: str,
+        client_ip: str,
+        *,
+        user_agent: str = "",
+        cookie_header: str = "",
     ) -> tuple[ShortLivedInvite, str, str]:
+        if self.access.is_banned_request(client_ip, cookie_header=cookie_header):
+            raise PermissionError("This device is banned.")
         inv, pin_cookie = self.join_security.redeem_invite(invite_token, client_ip)
         client_cookie = self.access.admit_from_short_lived_invite(
-            client_ip, role=inv.role, user_agent=user_agent
+            client_ip, role=inv.role, user_agent=user_agent, cookie_header=cookie_header
         )
         logger.info(
             "Client %s redeemed QR invite id=%s (role=%s, uses=%d/%d)",
