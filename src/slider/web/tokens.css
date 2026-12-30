@@ -66,8 +66,10 @@
   --dur-sheet: 260ms;
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-in: cubic-bezier(0.4, 0, 1, 1);
+  --sb-thumb-visible: rgba(148, 163, 184, 0.42);
+  --sb-thumb-hover: rgba(148, 163, 184, 0.68);
   scrollbar-width: thin;
-  scrollbar-color: var(--surface-2) transparent;
+  scrollbar-color: transparent transparent;
 }
 
 :root[data-theme="light"] {
@@ -118,6 +120,8 @@
   --danger-border: rgba(220, 38, 38, 0.38);
   --danger-text: #991b1b;
   --info-bg: rgba(3, 105, 161, 0.11);
+  --sb-thumb-visible: rgba(15, 23, 42, 0.28);
+  --sb-thumb-hover: rgba(15, 23, 42, 0.48);
   --info-border: rgba(3, 105, 161, 0.36);
   --info-text: #075985;
   --neutral-bg: rgba(71, 85, 105, 0.1);
@@ -214,6 +218,8 @@
     --danger-border: rgba(220, 38, 38, 0.38);
     --danger-text: #991b1b;
     --info-bg: rgba(3, 105, 161, 0.11);
+  --sb-thumb-visible: rgba(15, 23, 42, 0.28);
+  --sb-thumb-hover: rgba(15, 23, 42, 0.48);
     --info-border: rgba(3, 105, 161, 0.36);
     --info-text: #075985;
     --neutral-bg: rgba(71, 85, 105, 0.1);

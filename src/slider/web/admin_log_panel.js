@@ -222,14 +222,36 @@ export function createAdminLogPanelController({
     }
   }
 
-  function refreshLogsView() {
+  function scrollFeedToBottom() {
+    if (!adminLogsFeedEl) {
+      return;
+    }
+    const snapBottom = () => {
+      if (!adminLogsFeedEl) return;
+      adminLogsFeedEl.scrollTop = adminLogsFeedEl.scrollHeight;
+    };
+    withSuppressedLogScroll(() => {
+      snapBottom();
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => {
+          withSuppressedLogScroll(snapBottom);
+        });
+      }
+    });
+  }
+
+  function refreshLogsView({ forceBottom = false } = {}) {
     renderFilteredLogs({
       feedEl: adminLogsFeedEl,
       searchEl: adminLogSearchEl,
       logs: cachedLogs,
       autoScroll: lockToLatest,
+      forceScrollBottom: forceBottom && lockToLatest,
       fuzzy: searchMode === "fuzzy",
     });
+    if (forceBottom && lockToLatest) {
+      scrollFeedToBottom();
+    }
     updateLogsMetaBar();
   }
 
@@ -414,10 +436,7 @@ export function createAdminLogPanelController({
         cachedLogs = entries.slice(-MAX_WEB_LOG_WINDOW);
         logHasOlder = Boolean(data.has_older);
         logHasNewer = false;
-        withSuppressedLogScroll(() => {
-          refreshLogsView();
-          adminLogsFeedEl.scrollTop = adminLogsFeedEl.scrollHeight;
-        });
+        refreshLogsView({ forceBottom: true });
       } else {
         applyLiveAppend(entries);
       }
@@ -529,7 +548,9 @@ export function createAdminLogPanelController({
     logTotalCount = 0;
     logHasOlder = false;
     logHasNewer = false;
+    lockToLatest = true;
     cachedLogs = [];
+    syncLogModeButtons();
     if (adminLogLevelEl) {
       adminLogLevelDropdown.sync();
     }
@@ -575,8 +596,16 @@ export function createAdminLogPanelController({
     });
   }
 
+  function onTabShown() {
+    syncLogModeButtons();
+    if (lockToLatest && !logHasNewer) {
+      scrollFeedToBottom();
+    }
+  }
+
   return {
     load,
+    onTabShown,
     resetSession,
     hasLoadedOnce: () => loadedOnce,
   };

@@ -837,7 +837,7 @@ async function postControlJson(path, payload = undefined) {
           showToast((data && data.error) || "Action not available");
         }
         return null;
-      } else {
+      } else if (resp.status >= 500) {
         setStatus("error");
       }
       showToast((data && data.error) || `HTTP ${resp.status}`);
@@ -1119,7 +1119,33 @@ const presenterCtrl = createPresenterController({
       adminCtrl.refreshIfOpen();
     }
   },
-  onConfigChanged() {
+  onConfigChanged(patch) {
+    if (
+      patch &&
+      typeof patch === "object" &&
+      !patch.mode &&
+      patch.client_paint_enabled === undefined &&
+      patch.lock_ip === undefined &&
+      (patch.auto_title_mode !== undefined || patch.title !== undefined)
+    ) {
+      if (lastRenderedConfig) {
+        if (patch.auto_title_mode !== undefined) {
+          lastRenderedConfig.auto_title_mode = patch.auto_title_mode;
+        }
+        if (patch.title !== undefined && patch.title) {
+          lastRenderedConfig.title = patch.title;
+        }
+      }
+      if (patch.title && titleEl) {
+        titleEl.textContent = patch.title;
+      }
+      tabMetaCtrl.update({
+        ...(patch.title ? { baseTitle: patch.title } : {}),
+        ...(patch.auto_title_mode !== undefined ? { autoTitleMode: patch.auto_title_mode } : {}),
+        isAdminRoute: currentRouteIsAdmin,
+      });
+      return;
+    }
     reloadRemoteConfig();
   },
   onAnnotationUpdate(snap) {
@@ -1636,6 +1662,31 @@ if (offlineRetryBtn) {
 window.addEventListener("offline", () => {
   setStatus("error");
 });
+
+// Reveal autohide scrollbars smoothly while actively scrolling any container, then fade out
+if (typeof document !== "undefined") {
+  const scrollTimers = new WeakMap();
+  document.addEventListener(
+    "scroll",
+    (ev) => {
+      const target = ev && ev.target === document ? document.documentElement : ev && ev.target;
+      if (!target || !target.classList) {
+        return;
+      }
+      target.classList.add("is-scrolling");
+      const prev = scrollTimers.get(target);
+      if (prev) {
+        clearTimeout(prev);
+      }
+      const tid = setTimeout(() => {
+        target.classList.remove("is-scrolling");
+        scrollTimers.delete(target);
+      }, 900);
+      scrollTimers.set(target, tid);
+    },
+    { capture: true, passive: true }
+  );
+}
 
 [
   { id: "rehearsal-modal", scroll: ".rehearsal-scroll" },
@@ -2439,7 +2490,7 @@ function renderControls(config) {
   titleEl.textContent = config.title || "Remote";
   tabMetaCtrl.update({
     baseTitle: titleEl.textContent,
-    autoTitleMode: config.auto_title_mode || "off",
+    autoTitleMode: config.auto_title_mode || "auto",
     isAdminRoute: currentRouteIsAdmin,
   });
   handleProtocolVersion(config.protocol_version);

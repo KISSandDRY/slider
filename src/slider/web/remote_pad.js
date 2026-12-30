@@ -266,6 +266,10 @@ export function createPointerController({
     const num = Number.parseFloat(rawSpeed);
     currentSpeed = Number.isFinite(num) ? Math.min(3.0, Math.max(0.5, num)) : 1.5;
     pointerSpeedInput.value = String(currentSpeed);
+    const pct = Math.max(0, Math.min(100, ((currentSpeed - 0.5) / 2.5) * 100));
+    if (pointerSpeedInput.style && typeof pointerSpeedInput.style.setProperty === "function") {
+      pointerSpeedInput.style.setProperty("--speed-pct", `${pct.toFixed(1)}%`);
+    }
     pointerSpeedVal.textContent = `${pointerSpeedInput.value}x`;
     if (persist) {
       safeStorageSet(typeof localStorage !== "undefined" ? localStorage : null, SPEED_PREF_KEY, currentSpeed);
@@ -1790,8 +1794,15 @@ export function createPointerController({
       haptic();
       postMouse("click", { button: "right" });
     });
+    let speedAdjustTimer = null;
     pointerSpeedInput.addEventListener("input", () => {
       setPointerSpeed(pointerSpeedInput.value, { persist: true });
+      const bar = pointerSpeedInput.closest ? pointerSpeedInput.closest(".speed-bar") : null;
+      if (bar && bar.classList) {
+        bar.classList.add("is-adjusting");
+        clearTimeout(speedAdjustTimer);
+        speedAdjustTimer = setTimeout(() => bar.classList.remove("is-adjusting"), 220);
+      }
     });
     scrollNaturalBtn.addEventListener("click", () => setScrollMode("natural"));
     scrollRegularBtn.addEventListener("click", () => setScrollMode("regular"));

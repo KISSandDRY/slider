@@ -2297,12 +2297,12 @@ body.is-notes-oled .stage-notes-card .stage-pane-header,
   .presenter-stage.is-tablet-stage {
     display: grid;
     grid-template-columns: minmax(0, 1.25fr) minmax(0, 0.9fr);
-    grid-template-rows: minmax(170px, 1fr) minmax(110px, 0.72fr);
+    grid-template-rows: minmax(150px, 1fr) minmax(96px, 0.72fr);
     gap: var(--gap);
-    flex: 1.2 1 0;
-    min-height: 290px;
-    max-height: 56vh;
-    max-height: 56dvh;
+    flex: 1 1 0;
+    min-height: 180px;
+    max-height: 54vh;
+    max-height: 54dvh;
   }
 
   .presenter-stage.is-tablet-stage.no-current-preview {
@@ -2326,12 +2326,35 @@ body.is-notes-oled .stage-notes-card .stage-pane-header,
     grid-column: 1 / -1;
   }
 
+  body:has(.presenter-stage.is-tablet-stage) .controls {
+    flex: 0 0 auto;
+    min-height: auto;
+  }
+
   body:has(.presenter-stage.is-tablet-stage) .section-large {
+    flex: 0 0 auto;
     flex-direction: row;
+    min-height: auto;
   }
 
   body:has(.presenter-stage.is-tablet-stage) .btn-large {
-    min-height: 76px;
+    flex-direction: row;
+    gap: 10px;
+    min-height: clamp(54px, 8.5dvh, 78px);
+    padding: 10px 16px;
+    font-size: clamp(1.1rem, 2.2vw, 1.55rem);
+  }
+
+  body:has(.presenter-stage.is-tablet-stage) .section-compact {
+    flex-shrink: 0;
+  }
+
+  body:has(.presenter-stage.is-tablet-stage) .btn-compact {
+    flex-direction: row;
+    gap: 8px;
+    min-height: 44px;
+    padding: 6px 12px;
+    font-size: 0.92rem;
   }
 }
 
@@ -2343,9 +2366,11 @@ body.is-notes-oled .stage-notes-card .stage-pane-header,
 
   .presenter-stage.is-tablet-stage {
     grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.95fr) minmax(250px, 1.05fr);
-    grid-template-rows: minmax(200px, 1fr);
-    max-height: 48vh;
-    max-height: 48dvh;
+    grid-template-rows: minmax(170px, 1fr);
+    flex: 1 1 0;
+    min-height: 170px;
+    max-height: 56vh;
+    max-height: 56dvh;
   }
 
   .presenter-stage.is-tablet-stage.no-current-preview {

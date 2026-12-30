@@ -90,6 +90,9 @@ export function createAdminController({
   const adminMonitorSelectEl = document.getElementById("admin-monitor-select");
   const adminMonitorDropdown = enhanceSelectDropdown(adminMonitorSelectEl);
   const adminAutoTitleSeg = document.getElementById("admin-auto-title-seg");
+  const adminCustomTitleRow = document.getElementById("admin-custom-title-row");
+  const adminCustomTitleInput = document.getElementById("admin-custom-title-input");
+  const adminCustomTitleSaveBtn = document.getElementById("admin-custom-title-save");
   const adminRehearsalToggleBtn = document.getElementById("admin-rehearsal-toggle");
   const adminHandoffToggleBtn = document.getElementById("admin-handoff-toggle");
   const adminQaToggleBtn = document.getElementById("admin-qa-toggle");
@@ -449,11 +452,21 @@ export function createAdminController({
       const btn = e.target && e.target.closest ? e.target.closest("[data-auto-title]") : null;
       if (!btn) return;
       const modeVal = btn.getAttribute("data-auto-title") || "off";
+      if (adminCustomTitleRow) {
+        adminCustomTitleRow.hidden = modeVal !== "custom";
+        if (modeVal === "custom" && adminCustomTitleInput) {
+          adminCustomTitleInput.focus();
+        }
+      }
       try {
+        const bodyObj = { mode: modeVal };
+        if (modeVal === "custom" && adminCustomTitleInput && adminCustomTitleInput.value.trim()) {
+          bodyObj.title = adminCustomTitleInput.value.trim();
+        }
         const resp = await fetch(`${basePath}/api/admin/auto-title`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ mode: modeVal }),
+          body: JSON.stringify(bodyObj),
         });
         const data = await resp.json().catch(() => ({}));
         if (resp.ok) {
@@ -464,6 +477,41 @@ export function createAdminController({
         }
       } catch (_) {
         showToast("Connection lost");
+      }
+    });
+  }
+  async function saveAdminCustomTitle() {
+    if (!adminCustomTitleInput) return;
+    const titleVal = adminCustomTitleInput.value.trim();
+    if (!titleVal) {
+      showToast("Enter a custom title first");
+      return;
+    }
+    try {
+      const resp = await fetch(`${basePath}/api/admin/auto-title`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "custom", title: titleVal }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok) {
+        showToast(`Session title set to "${titleVal}"`);
+        if (data && data.state) renderAdminState(data.state);
+      } else if (data && data.error) {
+        showToast(data.error);
+      }
+    } catch (_) {
+      showToast("Connection lost");
+    }
+  }
+  if (adminCustomTitleSaveBtn) {
+    adminCustomTitleSaveBtn.addEventListener("click", saveAdminCustomTitle);
+  }
+  if (adminCustomTitleInput) {
+    adminCustomTitleInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        saveAdminCustomTitle();
       }
     });
   }
@@ -753,12 +801,22 @@ export function createAdminController({
       adminJoinPolicyRow.hidden = currentLockIp;
     }
     if (adminAutoTitleSeg) {
-      const activeTitleMode = String(data.auto_title_mode || "off").toLowerCase();
+      const activeTitleMode = String(data.auto_title_mode || "auto").toLowerCase();
       adminAutoTitleSeg.querySelectorAll("[data-auto-title]").forEach((btn) => {
         const match = btn.getAttribute("data-auto-title") === activeTitleMode;
         btn.classList.toggle("active", match);
         btn.setAttribute("aria-pressed", String(match));
       });
+      if (adminCustomTitleRow) {
+        adminCustomTitleRow.hidden = activeTitleMode !== "custom";
+      }
+      if (
+        adminCustomTitleInput &&
+        data.title &&
+        document.activeElement !== adminCustomTitleInput
+      ) {
+        adminCustomTitleInput.value = String(data.title);
+      }
     }
     refreshAdminMonitors(data.selected_monitor);
     currentRehearsalEnabled = Boolean(data.rehearsal && data.rehearsal.enabled);
@@ -1057,6 +1115,7 @@ export function createAdminController({
       aboutTab.hidden = tabName !== "about";
     }
     if (tabName === "logs") {
+      logPanel.onTabShown();
       logPanel.load({ reset: !logPanel.hasLoadedOnce() });
     }
   }
@@ -1101,7 +1160,7 @@ export function createAdminController({
       adminPageHost.hidden = false;
       adminLogoutBtn.hidden = adminMode !== "password";
       setAdminTab(activeAdminTab);
-      loadAdminState({ includeLogs: true });
+      loadAdminState({ includeLogs: activeAdminTab === "logs" });
       startAdminPolling();
       if (onAdminAuthChange) {
         onAdminAuthChange(true);

@@ -110,7 +110,14 @@ function filterLogsWithMatches(logs, rawQuery, { fuzzy = false } = {}) {
   return out;
 }
 
-export function renderFilteredLogs({ feedEl, searchEl, logs, autoScroll = true, fuzzy = false }) {
+export function renderFilteredLogs({
+  feedEl,
+  searchEl,
+  logs,
+  autoScroll = true,
+  forceScrollBottom = false,
+  fuzzy = false,
+}) {
   const q = (searchEl.value || "").trim();
   const filtered = filterLogsWithMatches(logs, q, { fuzzy });
 
@@ -119,7 +126,9 @@ export function renderFilteredLogs({ feedEl, searchEl, logs, autoScroll = true, 
     return;
   }
 
-  const nearBottom = autoScroll && feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight < 40;
+  const nearBottom =
+    forceScrollBottom ||
+    (autoScroll && feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight < 40);
   const frag = document.createDocumentFragment();
   filtered.forEach(({ entry, positions }) =>
     frag.appendChild(makeLogLineElement(entry, { query: q, fuzzy, positions }))
