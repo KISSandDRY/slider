@@ -476,6 +476,7 @@ def _draw_overlay_cairo(
         grad.add_color_stop_rgba(0.65, r, g, b, 0.35)
         grad.add_color_stop_rgba(1.0, r, g, b, 0.0)
         ctx.set_source(grad)
+        ctx.new_path()
         ctx.arc(lx, ly, radius, 0.0, 6.283185307179586)
         ctx.fill()
 
@@ -574,7 +575,12 @@ def _apply_overlay_monitor(
         return
     if mode == "wayland" and layer_shell is not None:
         with contextlib.suppress(Exception):
+            was_mapped = bool(hasattr(win, "get_mapped") and win.get_mapped())
+            if was_mapped:
+                win.hide()
             layer_shell.set_monitor(win, mon)
+            if was_mapped:
+                win.show_all()
         return
     # GDK logical geometry automatically respects fractional/integer display scale factors.
     geo = mon.get_geometry()

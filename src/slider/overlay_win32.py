@@ -221,6 +221,17 @@ def bind_win32_overlay_apis(
             ctypes.c_uint32,
         )
         user32.SetWindowPos.restype = ctypes.c_int
+    if hasattr(user32, "GetMonitorInfoW"):
+        user32.GetMonitorInfoW.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+        user32.GetMonitorInfoW.restype = ctypes.c_int
+    if hasattr(user32, "EnumDisplayMonitors"):
+        user32.EnumDisplayMonitors.argtypes = (
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_ssize_t,
+        )
+        user32.EnumDisplayMonitors.restype = ctypes.c_int
     user32.UpdateLayeredWindow.argtypes = (
         ctypes.c_void_p,
         ctypes.c_void_p,
@@ -742,7 +753,8 @@ class Win32OverlayWindow:  # pragma: no cover - Win32 runtime
                     self._bounds = new_bounds
                 nl, nt, nw, nh = new_bounds
                 if hasattr(user32, "SetWindowPos"):
-                    user32.SetWindowPos(hwnd, None, nl, nt, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE)
+                    hwnd_topmost = ctypes.c_void_p(-1)
+                    user32.SetWindowPos(hwnd, hwnd_topmost, nl, nt, nw, nh, SWP_NOACTIVATE)
                 self._present_frame(int(hwnd), nw, nh)
                 return 0
             if msg == WM_HOTKEY and int(wparam) == PANIC_HOTKEY_ID:

@@ -228,11 +228,11 @@ class QaInbox:
             elif act == "decline":
                 item.status = "declined"
                 item.starred = False
-            elif act == "star":
+            elif act in ("star", "pin"):
                 item.starred = True
                 if item.status == "pending":
                     item.status = "approved"
-            elif act == "unstar":
+            elif act in ("unstar", "unpin"):
                 item.starred = False
             elif act == "answer":
                 item.answered = True
@@ -292,6 +292,21 @@ class QaInbox:
                 anonymize=self._anonymous_to_moderators,
             )
 
+    def delete_own(self, question_id: str, *, client_id: str) -> dict[str, Any]:
+        """Allow the original submitting client to delete their own Q&A question."""
+        qid = question_id.strip()
+        cid = client_id.strip()
+        if not qid:
+            raise ValueError("Question ID is required.")
+        with self._lock:
+            item = self._items.get(qid)
+            if item is None:
+                raise KeyError(f"Question not found: {qid}")
+            if not cid or item.client_id != cid:
+                raise PermissionError("You can only delete your own questions.")
+            removed = self._items.pop(qid)
+            return self._serialize_item(removed, viewer_id=cid, include_client_id=False)
+
     @staticmethod
     def _serialize_item(
         item: _QaItem,
@@ -307,6 +322,7 @@ class QaInbox:
             "status": item.status,
             "upvotes": len(item.upvotes),
             "upvoted": bool(viewer_id and viewer_id in item.upvotes),
+            "is_mine": bool(viewer_id and item.client_id == viewer_id),
             "starred": item.starred,
             "answered": item.answered,
             "tags": list(item.tags),

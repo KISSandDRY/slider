@@ -188,6 +188,45 @@ class ScreenOverlayController:
     def enabled(self) -> bool:
         return self._enabled
 
+    def set_enabled(self, enabled: bool) -> None:
+        """Enable or disable the native screen overlay live without restarting the server."""
+        want = bool(enabled)
+        should_stop = False
+        with self._lock:
+            self._enabled = want
+            if want:
+                self._stop_event.clear()
+                self._failed = False
+                self._retry_count = 0
+                self._cap_checked = not self._uses_default_factory
+                if self._backend_name == "disabled":
+                    self._backend_name = "idle"
+            else:
+                self._backend_name = "disabled"
+                should_stop = self._started or self._backend is not None
+        if should_stop:
+            self.stop()
+
+    def reset_for_resume(self, *, enabled: bool | None = None) -> None:
+        """Re-arm the overlay controller after Standby stop() so laser/ink work on resume."""
+        with self._lock:
+            if enabled is not None:
+                self._enabled = bool(enabled)
+            self._stop_event.clear()
+            self._started = False
+            self._failed = False
+            self._retry_count = 0
+            self._last_failure_at = 0.0
+            self._fallback_reason = ""
+            self._pending_snapshot = None
+            self._pending_deltas.clear()
+            self._pending_laser = None
+            self._last_pushed_strokes_ver = -1
+            self._last_snapshot_strokes = []
+            self._cap_checked = not (self._enabled and self._uses_default_factory)
+            self._available = bool(self._enabled)
+            self._backend_name = "idle" if self._enabled else "disabled"
+
     @property
     def can_render(self) -> bool:
         self._ensure_cap_checked()

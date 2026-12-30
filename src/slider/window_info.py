@@ -332,6 +332,12 @@ def _configure_win32_inspector_apis(user32: Any, kernel32: Any) -> None:
     with contextlib.suppress(AttributeError):
         user32.GetMonitorInfoW.argtypes = (wintypes.HANDLE, ctypes.c_void_p)
         user32.GetMonitorInfoW.restype = wintypes.BOOL
+    with contextlib.suppress(AttributeError):
+        user32.IsWindowVisible.argtypes = (wintypes.HWND,)
+        user32.IsWindowVisible.restype = wintypes.BOOL
+    with contextlib.suppress(AttributeError):
+        user32.IsIconic.argtypes = (wintypes.HWND,)
+        user32.IsIconic.restype = wintypes.BOOL
 
     kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
     kernel32.OpenProcess.restype = wintypes.HANDLE
@@ -458,6 +464,344 @@ def _query_windows_foreground(
         return None
 
 
+_PRESENTATION_ICON_KEYS = frozenset({"powerpoint", "impress", "keynote", "pdf"})
+
+
+def _is_presentation_candidate(info: WindowInfo) -> bool:
+    """Return True when *info* represents a presentation app or active slideshow browser tab."""
+    if info.icon_key in _PRESENTATION_ICON_KEYS:
+        return True
+    title_low = (info.title or "").lower()
+    if info.icon_key == "browser":
+        if any(
+            k in title_low
+            for k in (
+                "presentation remote",
+                "desktop remote",
+                "media remote",
+                "navigation remote",
+                "slider admin",
+                "admin console",
+            )
+        ):
+            return False
+        return any(
+            k in title_low
+            for k in (
+                "google slides",
+                "canva",
+                "pitch",
+                "reveal.js",
+                "figma",
+                "slide show",
+                "slideshow",
+                ".pptx",
+                ".odp",
+                ".pdf",
+            )
+        )
+    return info.parsed_slide is not None
+
+
+def _presentation_priority(info: WindowInfo) -> tuple[int, int]:
+    """Higher tuple wins when picking a background presentation window."""
+    cls_l = (info.window_class or "").lower()
+    title_l = (info.title or "").lower()
+    is_show = (
+        cls_l == "screenclass" or info.is_fullscreen or "slide show" in title_l or "slideshow" in title_l
+    )
+    app_rank = (
+        3
+        if info.icon_key in ("powerpoint", "impress", "keynote")
+        else (2 if info.icon_key == "pdf" else 1)
+    )
+    return (1 if is_show else 0, app_rank)
+
+
+def parse_sway_tree_presentation(raw_json: str, *, target_monitor: str = "auto") -> WindowInfo | None:
+    """Find the best visible presentation window in ``swaymsg -t get_tree``, optionally on *target_monitor*."""
+    try:
+        tree = json.loads(raw_json)
+    except ValueError:
+        return None
+    clean_mon = (target_monitor or "auto").strip().lower()
+    candidates: list[tuple[tuple[int, int, int], WindowInfo]] = []
+
+    def _walk(node: dict[str, Any], cur_output: str) -> None:
+        ntype = str(node.get("type") or "")
+        out_name = str(node.get("name") or "") if ntype == "output" else cur_output
+        if ntype in ("con", "floating_con") and node.get("name") and not node.get("nodes"):
+            title = str(node.get("name") or "")
+            app_id = str(node.get("app_id") or "")
+            if not app_id:
+                props = node.get("window_properties") or {}
+                if isinstance(props, dict):
+                    app_id = str(props.get("class") or props.get("instance") or "")
+            rect_raw = node.get("rect") or {}
+            rect = None
+            if isinstance(rect_raw, dict):
+                w = int(rect_raw.get("width") or 0)
+                h = int(rect_raw.get("height") or 0)
+                if w > 0 and h > 0:
+                    rect = (int(rect_raw.get("x") or 0), int(rect_raw.get("y") or 0), w, h)
+            info = _make_window_info(
+                title,
+                app_id,
+                "sway",
+                pid=int(node["pid"]) if isinstance(node.get("pid"), int) else None,
+                wid=int(node["window"]) if isinstance(node.get("window"), int) else None,
+                rect=rect,
+                output_name=out_name,
+                is_fullscreen=bool(node.get("fullscreen_mode")),
+            )
+            if _is_presentation_candidate(info):
+                mon_match = (
+                    1 if (clean_mon in ("", "auto", "primary") or out_name.lower() == clean_mon) else 0
+                )
+                if clean_mon in ("", "auto", "primary") or mon_match:
+                    prio = _presentation_priority(info)
+                    candidates.append(((mon_match, prio[0], prio[1]), info))
+        for key in ("nodes", "floating_nodes"):
+            children = node.get(key)
+            if isinstance(children, list):
+                for child in children:
+                    if isinstance(child, dict):
+                        _walk(child, out_name)
+
+    if isinstance(tree, dict):
+        _walk(tree, "")
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
+def parse_hyprctl_clients_presentation(
+    raw_json: str, *, target_monitor: str = "auto", monitor_map: dict[int, str] | None = None
+) -> WindowInfo | None:
+    """Find the best presentation window in ``hyprctl clients -j``."""
+    try:
+        clients = json.loads(raw_json)
+    except ValueError:
+        return None
+    if not isinstance(clients, list):
+        return None
+    clean_mon = (target_monitor or "auto").strip().lower()
+    candidates: list[tuple[tuple[int, int, int], WindowInfo]] = []
+    for data in clients:
+        if not isinstance(data, dict) or data.get("hidden"):
+            continue
+        title = str(data.get("title") or "")
+        app_id = str(data.get("class") or data.get("initialClass") or "")
+        if not title and not app_id:
+            continue
+        mon_idx = data.get("monitor")
+        out_name = (
+            monitor_map.get(int(mon_idx), "")
+            if (monitor_map and isinstance(mon_idx, int))
+            else str(mon_idx or "")
+        )
+        at = data.get("at")
+        size = data.get("size")
+        rect = None
+        if isinstance(at, list) and len(at) == 2 and isinstance(size, list) and len(size) == 2:
+            with contextlib.suppress(TypeError, ValueError):
+                w, h = int(size[0]), int(size[1])
+                if w > 0 and h > 0:
+                    rect = (int(at[0]), int(at[1]), w, h)
+        info = _make_window_info(
+            title,
+            app_id,
+            "hyprland",
+            pid=int(data["pid"]) if isinstance(data.get("pid"), int) else None,
+            rect=rect,
+            output_name=out_name,
+            window_class=app_id,
+            is_fullscreen=bool(data.get("fullscreen")),
+        )
+        if _is_presentation_candidate(info):
+            mon_match = (
+                1 if (clean_mon in ("", "auto", "primary") or out_name.lower() == clean_mon) else 0
+            )
+            if clean_mon in ("", "auto", "primary") or mon_match:
+                prio = _presentation_priority(info)
+                candidates.append(((mon_match, prio[0], prio[1]), info))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
+def _inspect_win32_presentation_hwnd(
+    user32: Any,
+    kernel32: Any,
+    hwnd: Any,
+    target_rect: tuple[int, int, int, int] | None,
+) -> tuple[tuple[int, int, int], WindowInfo] | None:
+    """Inspect one Win32 HWND and return ``(sort_key, WindowInfo)`` if it matches a presentation."""
+    import ctypes
+    from ctypes import wintypes
+
+    if not hwnd:
+        return None
+    if hasattr(user32, "IsWindowVisible") and not user32.IsWindowVisible(hwnd):
+        return None
+    if hasattr(user32, "IsIconic") and user32.IsIconic(hwnd):
+        return None
+    length = int(user32.GetWindowTextLengthW(hwnd))
+    if length <= 0:
+        return None
+    buf = ctypes.create_unicode_buffer(length + 1)
+    user32.GetWindowTextW(hwnd, buf, length + 1)
+    title = buf.value
+    if not title.strip():
+        return None
+    pid = wintypes.DWORD(0)
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    window_class = ""
+    with contextlib.suppress(AttributeError, OSError):
+        cls_buf = ctypes.create_unicode_buffer(256)
+        if user32.GetClassNameW(hwnd, cls_buf, 256) > 0:
+            window_class = cls_buf.value
+    app_id = _read_win32_process_image(kernel32, int(pid.value))
+    rect: tuple[int, int, int, int] | None = None
+    is_fs = False
+    wrect = wintypes.RECT()
+    if user32.GetWindowRect(hwnd, ctypes.byref(wrect)):
+        w = int(wrect.right - wrect.left)
+        h = int(wrect.bottom - wrect.top)
+        if w > 50 and h > 50:
+            rect = (int(wrect.left), int(wrect.top), w, h)
+            is_fs = _is_win32_rect_fullscreen(user32, hwnd, wrect)
+    info = _make_window_info(
+        title,
+        app_id,
+        "win32",
+        pid=int(pid.value) or None,
+        wid=int(hwnd),
+        rect=rect,
+        window_class=window_class,
+        is_fullscreen=is_fs,
+    )
+    if not _is_presentation_candidate(info):
+        return None
+    mon_match = 1
+    if target_rect is not None and rect is not None:
+        cx = rect[0] + rect[2] // 2
+        cy = rect[1] + rect[3] // 2
+        tx, ty, tw, th = target_rect
+        mon_match = 1 if (tx <= cx < tx + tw and ty <= cy < ty + th) else 0
+        if not mon_match:
+            return None
+    prio = _presentation_priority(info)
+    return (mon_match, prio[0], prio[1]), info
+
+
+def _read_win32_process_image(kernel32: Any, pid_val: int) -> str:
+    """Return executable basename for a Win32 PID, or empty string."""
+    if not pid_val:
+        return ""
+    import ctypes
+    from ctypes import wintypes
+
+    handle = kernel32.OpenProcess(0x1000, False, pid_val)
+    if not handle:
+        return ""
+    try:
+        exe_buf = ctypes.create_unicode_buffer(512)
+        size = wintypes.DWORD(512)
+        if kernel32.QueryFullProcessImageNameW(handle, 0, exe_buf, ctypes.byref(size)):
+            return str(exe_buf.value).replace("\\", "/").rsplit("/", 1)[-1]
+    finally:
+        kernel32.CloseHandle(handle)
+    return ""
+
+
+def _resolve_win32_target_monitor_rect(
+    user32: Any, target_monitor: str
+) -> tuple[int, int, int, int] | None:
+    clean_mon = (target_monitor or "auto").strip().lower()
+    if clean_mon in ("", "auto"):
+        return None
+    from .preview import _enumerate_win32_monitors
+
+    for mon_id, _lbl, mrect, is_pri in _enumerate_win32_monitors(user32):
+        if clean_mon == mon_id.lower() or (clean_mon == "primary" and is_pri):
+            return mrect
+    return None
+
+
+def _query_windows_presentation(
+    *,
+    target_monitor: str = "auto",
+    platform: str | None = None,
+    user32: Any | None = None,
+    kernel32: Any | None = None,
+) -> WindowInfo | None:
+    """Scan visible Win32 top-level windows for an active presentation (even when unfocused)."""
+    plat = platform if platform is not None else sys.platform
+    if plat != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        if user32 is None:
+            if sys.platform != "win32":
+                return None
+            user32 = ctypes.WinDLL("user32", use_last_error=False)
+        if kernel32 is None:
+            if sys.platform != "win32":
+                return None
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=False)
+        _enable_windows_dpi_awareness(user32)
+        _configure_win32_inspector_apis(user32, kernel32)
+        winfunctype = getattr(ctypes, "WINFUNCTYPE", None)
+        if winfunctype is None or not hasattr(user32, "EnumWindows"):
+            return None
+
+        target_rect = _resolve_win32_target_monitor_rect(user32, target_monitor)
+        enum_cb_t = winfunctype(wintypes.BOOL, wintypes.HWND, ctypes.c_ssize_t)
+        with contextlib.suppress(AttributeError, TypeError):
+            user32.EnumWindows.argtypes = (enum_cb_t, ctypes.c_ssize_t)
+            user32.EnumWindows.restype = wintypes.BOOL
+
+        candidates: list[tuple[tuple[int, int, int], WindowInfo]] = []
+
+        def _cb(hwnd: Any, _lparam: int) -> bool:
+            found = _inspect_win32_presentation_hwnd(user32, kernel32, hwnd, target_rect)
+            if found is not None:
+                candidates.append(found)
+            return True
+
+        user32.EnumWindows(enum_cb_t(_cb), 0)
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        return candidates[0][1]
+    except Exception:
+        return None
+
+
+def _same_display_region(active: WindowInfo, candidate: WindowInfo) -> bool:
+    """Return True when *active* sits on the same display output or overlaps *candidate*."""
+    out_a = (active.output_name or "").strip().lower()
+    out_b = (candidate.output_name or "").strip().lower()
+    if out_a and out_b:
+        return out_a == out_b
+    ra, rb = active.rect, candidate.rect
+    if ra and rb and ra[2] > 0 and ra[3] > 0 and rb[2] > 0 and rb[3] > 0:
+        ix1 = max(ra[0], rb[0])
+        iy1 = max(ra[1], rb[1])
+        ix2 = min(ra[0] + ra[2], rb[0] + rb[2])
+        iy2 = min(ra[1] + ra[3], rb[1] + rb[3])
+        if ix2 > ix1 and iy2 > iy1:
+            inter = (ix2 - ix1) * (iy2 - iy1)
+            smaller = min(ra[2] * ra[3], rb[2] * rb[3])
+            return inter >= smaller * 0.25
+    return False
+
+
 class WindowInspector:
     """Cross-platform cached reader for the currently focused desktop window."""
 
@@ -478,6 +822,7 @@ class WindowInspector:
         self._probe_lock = threading.Lock()
         self._cached: WindowInfo = WindowInfo()
         self._cached_at: float = 0.0
+        self._pres_cache: dict[str, tuple[float, WindowInfo]] = {}
 
     def _find_tool(self, name: str) -> str | None:
         if self._which is not shutil.which:
@@ -539,6 +884,65 @@ class WindowInspector:
                 self._cached = info
                 self._cached_at = time.monotonic()
             return info
+
+    def find_presentation_window(
+        self,
+        *,
+        target_monitor: str = "auto",
+        force_refresh: bool = False,
+        allow_unfocused: bool = True,
+    ) -> WindowInfo:
+        """Return the active presentation window; only scan unfocused windows when *allow_unfocused*."""
+        active = self.get_active_window(force_refresh=force_refresh)
+        clean_mon = (target_monitor or "auto").strip().lower()
+        if _is_presentation_candidate(active) and (
+            clean_mon in ("", "auto", "primary")
+            or (active.output_name and active.output_name.lower() == clean_mon)
+        ):
+            return active
+        if not allow_unfocused:
+            return active
+        now = time.monotonic()
+        cache_key = f"{clean_mon}|{(active.output_name or '').lower()}|{active.rect}"
+        with self._lock:
+            cached = self._pres_cache.get(cache_key)
+            if not force_refresh and cached is not None and (now - cached[0]) < self._cache_ttl:
+                return cached[1]
+        found = self._probe_presentation_uncached(clean_mon)
+        if found is not None and _same_display_region(active, found):
+            # Another window is focused directly over the presentation on the same monitor.
+            result = active
+        else:
+            result = found if found is not None else active
+        with self._lock:
+            self._pres_cache[cache_key] = (time.monotonic(), result)
+            if len(self._pres_cache) > 16:
+                self._pres_cache.clear()
+        return result
+
+    def _probe_presentation_uncached(self, target_monitor: str) -> WindowInfo | None:
+        if self._platform == "win32":
+            return _query_windows_presentation(target_monitor=target_monitor)
+        if self._platform.startswith("linux"):
+            strategy, binary = self._resolve_linux_strategy()
+            if strategy == "sway" and binary:
+                out = self._run_quiet([binary, "-t", "get_tree"])
+                if out:
+                    return parse_sway_tree_presentation(out, target_monitor=target_monitor)
+            if strategy == "hyprland" and binary:
+                mon_map: dict[int, str] = {}
+                mons_out = self._run_quiet([binary, "monitors", "-j"])
+                if mons_out:
+                    with contextlib.suppress(ValueError, TypeError):
+                        for m in json.loads(mons_out):
+                            if isinstance(m, dict) and isinstance(m.get("id"), int) and m.get("name"):
+                                mon_map[m["id"]] = str(m["name"])
+                out = self._run_quiet([binary, "clients", "-j"])
+                if out:
+                    return parse_hyprctl_clients_presentation(
+                        out, target_monitor=target_monitor, monitor_map=mon_map
+                    )
+        return None
 
     def _run_quiet(self, cmd: list[str], *, timeout: float = 1.0) -> str | None:
         try:

@@ -56,6 +56,7 @@ class RehearsalTracker:
         self._slide_strokes: dict[int, list[dict[str, Any]]] = {}
         self._segment_kind: str = "slide"
         self._segment_start_elapsed_s: float = 0.0
+        self._total_running_s: float = 0.0
 
     @staticmethod
     def _validate_slide_warn(seconds: float | None) -> float | None:
@@ -97,6 +98,7 @@ class RehearsalTracker:
         if not self._running or self._paused or self._slide_started_at is None:
             return 0.0
         delta = max(0.0, now - self._slide_started_at)
+        self._total_running_s += delta
         if self._segment_kind == "slide":
             self._slide_times[self._current_slide] = (
                 self._slide_times.get(self._current_slide, 0.0) + delta
@@ -217,6 +219,7 @@ class RehearsalTracker:
             self._slide_strokes.clear()
             self._segment_kind = "slide"
             self._segment_start_elapsed_s = 0.0
+            self._total_running_s = 0.0
             if restart:
                 self._enabled = True
                 self._running = True
@@ -248,6 +251,120 @@ class RehearsalTracker:
     def annotated_slide_count(self) -> int:
         with self._lock:
             return len(self._slide_strokes)
+
+    def export_replay_dict(
+        self,
+        *,
+        deck_name: str = "",
+        total_slides: int | None = None,
+        slide_thumbnails: dict[int, str] | None = None,
+    ) -> dict[str, Any]:
+        """Serialize a portable schema-versioned replay archive of segments, slides, and drawings."""
+        snap = self.snapshot(total_slides=total_slides)
+        with self._lock:
+            strokes_map = {str(k): [dict(s) for s in v] for k, v in self._slide_strokes.items() if v}
+            titles_map = {str(k): v for k, v in self._slide_titles.items()}
+            times_map = {str(k): round(v, 2) for k, v in self._slide_times.items()}
+            visits_map = {str(k): int(v) for k, v in self._slide_visits.items()}
+        thumbs_map: dict[str, str] = {}
+        if slide_thumbnails:
+            for k, b64 in slide_thumbnails.items():
+                if isinstance(b64, str) and b64:
+                    thumbs_map[str(int(k))] = b64
+        return {
+            "schema_version": 1,
+            "kind": "slider_rehearsal_replay",
+            "saved_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "deck_name": str(deck_name or ""),
+            "total_slides": total_slides or snap.get("total_slides") or len(times_map) or 1,
+            "target_minutes": snap.get("target_minutes"),
+            "slide_warn_seconds": snap.get("slide_warn_seconds"),
+            "wrap_up_seconds": snap.get("wrap_up_seconds", DEFAULT_WRAP_UP_SECONDS),
+            "elapsed_s": snap.get("elapsed_s", 0.0),
+            "timeline_total_s": snap.get("timeline_total_s", snap.get("elapsed_s", 0.0)),
+            "segments": list(snap.get("segments") or []),
+            "slides": list(snap.get("slides") or []),
+            "slide_titles": titles_map,
+            "slide_times": times_map,
+            "slide_visits": visits_map,
+            "slide_strokes": strokes_map,
+            "slide_thumbnails": thumbs_map,
+        }
+
+    def load_replay_dict(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Validate and load a saved replay dictionary into this tracker (paused for review)."""
+        if not isinstance(payload, dict) or payload.get("kind") != "slider_rehearsal_replay":
+            raise ValueError("Invalid rehearsal replay file.")
+        schema = int(payload.get("schema_version") or 0)
+        if schema != 1:
+            raise ValueError(f"Unsupported replay schema version: {schema}")
+        raw_segments = payload.get("segments")
+        if not isinstance(raw_segments, list):
+            raise ValueError("Replay file is missing 'segments' list.")
+        clean_segs: list[dict[str, Any]] = []
+        end_s = 0.0
+        for seg in raw_segments[:MAX_TIMELINE_ENTRIES]:
+            if not isinstance(seg, dict):
+                continue
+            dur = max(0.0, float(seg.get("duration_s") or 0.0))
+            s0 = max(0.0, float(seg.get("start_s", end_s)))
+            s1 = max(s0, float(seg.get("end_s", s0 + dur)))
+            slide_val = seg.get("slide")
+            slide_num = int(slide_val) if isinstance(slide_val, int) and slide_val >= 1 else None
+            kind = str(seg.get("kind") or ("slide" if slide_num is not None else "idle"))
+            clean_segs.append(
+                {
+                    "slide": slide_num,
+                    "title": str(seg.get("title") or "")[:120],
+                    "start_s": round(s0, 2),
+                    "end_s": round(s1, 2),
+                    "duration_s": round(max(dur, s1 - s0), 2),
+                    "kind": kind,
+                }
+            )
+            end_s = max(end_s, s1)
+
+        raw_titles_v = payload.get("slide_titles")
+        raw_titles: dict[str, Any] = raw_titles_v if isinstance(raw_titles_v, dict) else {}
+        raw_times_v = payload.get("slide_times")
+        raw_times: dict[str, Any] = raw_times_v if isinstance(raw_times_v, dict) else {}
+        raw_visits_v = payload.get("slide_visits")
+        raw_visits: dict[str, Any] = raw_visits_v if isinstance(raw_visits_v, dict) else {}
+        raw_strokes_v = payload.get("slide_strokes")
+        raw_strokes: dict[str, Any] = raw_strokes_v if isinstance(raw_strokes_v, dict) else {}
+        target_min = payload.get("target_minutes")
+        validated_target = self._validate_target(target_min) if target_min is not None else None
+        warn_s = payload.get("slide_warn_seconds")
+        validated_warn = self._validate_slide_warn(warn_s) if warn_s is not None else None
+
+        with self._lock:
+            self._enabled = True
+            self._running = False
+            self._paused = False
+            self._qa_frozen = False
+            self._slide_started_at = None
+            self._target_minutes = validated_target
+            self._slide_warn_seconds = validated_warn
+            self._segments = clean_segs
+            self._segment_start_elapsed_s = end_s
+            self._slide_titles = {
+                int(k): str(v)[:120] for k, v in raw_titles.items() if str(k).isdigit()
+            }
+            self._slide_times = {
+                int(k): max(0.0, float(v)) for k, v in raw_times.items() if str(k).isdigit()
+            }
+            self._total_running_s = max(end_s, sum(self._slide_times.values()))
+            self._slide_visits = {
+                int(k): max(1, int(v)) for k, v in raw_visits.items() if str(k).isdigit()
+            }
+            self._slide_strokes = {
+                int(k): [dict(s) for s in v if isinstance(s, dict)]
+                for k, v in raw_strokes.items()
+                if str(k).isdigit() and isinstance(v, list)
+            }
+            first_slide = next((s["slide"] for s in clean_segs if s.get("slide")), 1)
+            self._current_slide = int(first_slide or 1)
+        return self.snapshot()
 
     def set_target_minutes(self, target_minutes: float | None) -> dict[str, Any]:
         """Update (or clear with ``None``) the target talk duration in minutes."""
@@ -331,7 +448,7 @@ class RehearsalTracker:
                 self._slide_titles[target] = title[:120]
             if target == self._current_slide and self._segment_kind == "slide":
                 return False
-            if self._running and not self._paused:
+            if self._running and not self._paused and not self._qa_frozen:
                 prev_slide = self._current_slide
                 prev_elapsed = self._commit_active_segment_locked(now)
                 if self._segment_kind == "slide" and target != prev_slide:
@@ -415,7 +532,8 @@ class RehearsalTracker:
                         }
                     )
                     timeline_end_s += live_seg
-            elapsed_s = sum(times.values())
+            total_running = self._total_running_s + live_seg
+            elapsed_s = max(sum(times.values()), total_running)
             cur_slide = self._current_slide
             cur_slide_total = times.get(cur_slide, 0.0)
             target_min = self._target_minutes

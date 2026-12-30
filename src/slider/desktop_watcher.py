@@ -12,7 +12,13 @@ from typing import TYPE_CHECKING, Any
 from .events import EventBus
 from .presence import PresenceHub
 from .presentation import PresentationState
-from .preview import PreviewCache, RemoteTileStreamEncoder
+from .preview import (
+    PREVIEW_TIERS,
+    PreviewCache,
+    PreviewFrame,
+    RemoteTileStreamEncoder,
+    resize_rgb_for_max_width,
+)
 from .window_info import WindowInfo, WindowInspector
 
 if TYPE_CHECKING:
@@ -53,7 +59,11 @@ class DesktopWatcher:
         on_slide_observed: Callable[[int, int, str, bool], None] | None = None,
         telemetry: TelemetryTracker | None = None,
         get_preview_params: Callable[..., tuple[int, float]] | None = None,
+        get_tier_preview_params: Callable[..., tuple[int, int]] | None = None,
         get_media_playing: Callable[[], bool] | None = None,
+        get_target_monitor: Callable[[], str] | None = None,
+        get_allow_unfocused_presentation: Callable[[], bool] | None = None,
+        get_host_audio_status: Callable[..., dict[str, Any]] | None = None,
     ) -> None:
         self._get_mode_snapshot = get_mode_snapshot
         self._is_preview_enabled = is_preview_enabled
@@ -70,7 +80,11 @@ class DesktopWatcher:
         self._on_slide_observed = on_slide_observed
         self._telemetry = telemetry
         self._get_preview_params = get_preview_params
+        self._get_tier_preview_params = get_tier_preview_params
         self._get_media_playing = get_media_playing
+        self._get_target_monitor = get_target_monitor
+        self._get_allow_unfocused_presentation = get_allow_unfocused_presentation
+        self._get_host_audio_status = get_host_audio_status
 
         self._timer_lock = threading.Lock()
         self._watcher_lock = threading.Lock()
@@ -84,7 +98,12 @@ class DesktopWatcher:
         self._last_sse_stream_push = 0.0
         self._last_win_fp: tuple[str, str, int | None, int | None] | None = None
         self._last_watcher_grid: tuple[float, ...] | None = None
+        self._last_audio_fp: tuple[Any, ...] | None = None
+        self._last_audio_poll_at = 0.0
         self._tile_encoder = RemoteTileStreamEncoder()
+        self._tier_encoders: dict[str, RemoteTileStreamEncoder] = {
+            "med": self._tile_encoder,
+        }
 
     @property
     def _presentation(self) -> PresentationState | None:
@@ -102,9 +121,33 @@ class DesktopWatcher:
     def is_powerpoint_com_window(win: WindowInfo) -> bool:
         return sys.platform == "win32" and win.icon_key == "powerpoint"
 
+    def _inspect_window(self, *, force_refresh: bool = False) -> WindowInfo:
+        snap = self._get_mode_snapshot()
+        if snap.presentation_hud:
+            mon = self._get_target_monitor() if self._get_target_monitor is not None else "auto"
+            allow_unfocused = (
+                bool(self._get_allow_unfocused_presentation())
+                if self._get_allow_unfocused_presentation is not None
+                else True
+            )
+            find_fn = getattr(self._window_inspector, "find_presentation_window", None)
+            if callable(find_fn):
+                found = find_fn(
+                    target_monitor=mon,
+                    force_refresh=force_refresh,
+                    allow_unfocused=allow_unfocused,
+                )
+                if isinstance(found, WindowInfo):
+                    return found
+        return self._window_inspector.get_active_window(force_refresh=force_refresh)
+
     def wants_desktop_watcher(self) -> bool:
         snap = self._get_mode_snapshot()
-        return bool(snap.presentation_hud or (snap.pointer_mode and self._is_preview_enabled()))
+        return bool(
+            snap.presentation_hud
+            or snap.mode == "media"
+            or (snap.pointer_mode and self._is_preview_enabled())
+        )
 
     def can_visual_sync(
         self,
@@ -152,6 +195,8 @@ class DesktopWatcher:
             self._last_win_fp = None
             self._last_watcher_grid = None
         self._tile_encoder.reset()
+        for enc in self._tier_encoders.values():
+            enc.reset()
         self._mode_wake_event.set()
 
     def ensure_started(self) -> None:
@@ -211,12 +256,111 @@ class DesktopWatcher:
     def reset_preview_stream(self) -> None:
         """Reset delta encoder and cached preview grids when switching remote/presentation modes."""
         self._tile_encoder.reset()
+        for enc in self._tier_encoders.values():
+            enc.reset()
         with self._watcher_lock:
             self._last_watcher_grid = None
         cache = self._preview_cache
         if cache is not None:
-            cache.invalidate()
+            cache.invalidate(urgent=True)
         self._pointer_activity_event.set()
+
+    def _get_tier_encoder(self, tier: str) -> RemoteTileStreamEncoder:
+        enc = self._tier_encoders.get(tier)
+        if enc is None:
+            enc = RemoteTileStreamEncoder()
+            self._tier_encoders[tier] = enc
+        return enc
+
+    def _resolve_tier_q_width(
+        self,
+        tier: str,
+        *,
+        want_motion: bool,
+        want_refine: bool = False,
+        is_congested: bool = False,
+    ) -> tuple[int, int]:
+        if self._get_tier_preview_params is not None:
+            return self._get_tier_preview_params(
+                tier,
+                congested=is_congested,
+                motion=want_motion and not want_refine,
+            )
+        spec = PREVIEW_TIERS.get(tier, PREVIEW_TIERS["med"])
+        max_w = int(spec["max_width"])
+        if want_refine:
+            return int(spec["quality"]), max_w
+        if is_congested:
+            return int(spec["congested_quality"]), max_w
+        if want_motion:
+            return int(spec["motion_quality"]), max_w
+        return int(spec["quality"]), max_w
+
+    def _broadcast_ws_tiers(
+        self,
+        frame: PreviewFrame,
+        active_tiers: list[str],
+        tier_params: dict[str, tuple[int, int, bool]],
+        *,
+        fast_resize: bool,
+        force_keyframe: bool,
+    ) -> bool:
+        """Encode and fan out *frame* once per active preview quality tier."""
+        for stale_t in list(self._tier_encoders.keys()):
+            if stale_t != "med" and stale_t not in active_tiers:
+                self._tier_encoders.pop(stale_t, None)
+
+        sent_change = False
+        for t_name in active_tiers:
+            tq, tw, t_congested = tier_params[t_name]
+            t_need_kf = force_keyframe or self._presence.needs_any_ws_keyframe(tier=t_name)
+            t_frame = frame
+            if frame.rgb_image is not None and frame.rgb_image.width > tw:
+                scaled_rgb = resize_rgb_for_max_width(
+                    frame.rgb_image, tw, fast_resize=t_congested or fast_resize
+                )
+                t_frame = PreviewFrame(
+                    data=b"",
+                    content_type=frame.content_type,
+                    captured_at=frame.captured_at,
+                    version=frame.version,
+                    rgb_image=scaled_rgb,
+                    tier=t_name,
+                )
+            enc = self._get_tier_encoder(t_name)
+            enc_t0 = time.monotonic()
+            encoded = enc.encode_frame(
+                t_frame,
+                tile_quality=tq,
+                force_keyframe=force_keyframe,
+                include_keyframe=t_need_kf,
+            )
+            enc_ms = (time.monotonic() - enc_t0) * 1000.0
+            if encoded is not None:
+                delta_pkt, kf_pkt = encoded
+                if delta_pkt is None:
+                    if self._telemetry is not None:
+                        self._telemetry.record_encode(enc_ms, skipped=True)
+                    continue
+                sent_change = True
+                if self._telemetry is not None:
+                    self._telemetry.record_encode(
+                        enc_ms,
+                        is_keyframe=bool(kf_pkt and delta_pkt == kf_pkt),
+                        packet_bytes=len(delta_pkt),
+                    )
+                self._presence.broadcast_ws_preview(
+                    t_frame,
+                    delta_packet=delta_pkt,
+                    keyframe_packet=kf_pkt or None,
+                    tier=t_name,
+                )
+            elif frame.data:
+                sent_change = True
+                if self._telemetry is not None:
+                    self._telemetry.record_encode(enc_ms, is_keyframe=True, packet_bytes=len(frame.data))
+                self._presence.broadcast_ws_preview(frame, tier=t_name)
+        return sent_change
 
     def _push_remote_frame(
         self,
@@ -226,11 +370,34 @@ class DesktopWatcher:
         scale: float,
         fast_resize: bool = True,
         force_keyframe: bool = False,
+        want_motion: bool = False,
+        want_refine: bool = False,
     ) -> bool:
         if self._preview_cache is None or not self._preview_cache.enabled:
             return False
         has_ws = self._presence.has_ws_clients()
-        need_kf = force_keyframe or self._presence.needs_any_ws_keyframe()
+        active_tiers = self._presence.active_ws_tiers() if has_ws else []
+        if not active_tiers and has_ws:
+            active_tiers = ["med"]
+
+        tier_params: dict[str, tuple[int, int, bool]] = {}
+        max_capture_w = 0
+        for t_name in active_tiers:
+            t_max_q, _t_drop = self._presence.ws_queue_pressure(tier=t_name)
+            t_congested = t_max_q >= 2
+            if t_congested and self._telemetry is not None:
+                self._telemetry.record_backpressure()
+            tq, tw = self._resolve_tier_q_width(
+                t_name,
+                want_motion=want_motion,
+                want_refine=want_refine,
+                is_congested=t_congested,
+            )
+            tier_params[t_name] = (tq, tw, t_congested)
+            if tw > max_capture_w:
+                max_capture_w = tw
+
+        need_any_kf = force_keyframe or self._presence.needs_any_ws_keyframe()
         now_push = time.monotonic()
         sse_interval = 0.35 if has_ws else POINTER_SSE_FALLBACK_INTERVAL_S
         wants_sse_push = (now_push - self._last_sse_stream_push) >= sse_interval
@@ -238,45 +405,24 @@ class DesktopWatcher:
             win,
             quality=quality,
             scale=scale,
+            max_width=max_capture_w if max_capture_w > 0 else None,
             fast_resize=fast_resize,
-            encode_jpeg_data=need_kf or wants_sse_push or not has_ws,
+            encode_jpeg_data=need_any_kf or wants_sse_push or not has_ws,
             blocking=False,
         )
         if frame is None:
             return False
 
-        enc_t0 = time.monotonic()
-        encoded = self._tile_encoder.encode_frame(
-            frame,
-            tile_quality=quality,
-            force_keyframe=force_keyframe,
-            include_keyframe=need_kf,
-        )
-        enc_ms = (time.monotonic() - enc_t0) * 1000.0
-        sent_change = False
-        if encoded is not None:
-            delta_pkt, kf_pkt = encoded
-            if delta_pkt is None:
-                if self._telemetry is not None:
-                    self._telemetry.record_encode(enc_ms, skipped=True)
-                return False
-            sent_change = True
-            if self._telemetry is not None:
-                self._telemetry.record_encode(
-                    enc_ms,
-                    is_keyframe=bool(kf_pkt and delta_pkt == kf_pkt),
-                    packet_bytes=len(delta_pkt),
-                )
-            self._presence.broadcast_ws_preview(
+        if has_ws and active_tiers:
+            sent_change = self._broadcast_ws_tiers(
                 frame,
-                delta_packet=delta_pkt,
-                keyframe_packet=kf_pkt or None,
+                active_tiers,
+                tier_params,
+                fast_resize=fast_resize,
+                force_keyframe=force_keyframe,
             )
-        elif frame.data:
-            sent_change = True
-            if self._telemetry is not None:
-                self._telemetry.record_encode(enc_ms, is_keyframe=True, packet_bytes=len(frame.data))
-            self._presence.broadcast_ws_preview(frame)
+        else:
+            sent_change = bool(frame.data)
 
         if wants_sse_push and frame.data and (sent_change or force_keyframe):
             self._last_sse_stream_push = now_push
@@ -333,7 +479,13 @@ class DesktopWatcher:
                         interval = 0.08 if congested else POINTER_STREAM_INTERVAL_S
                     else:
                         interval = POINTER_SSE_FALLBACK_INTERVAL_S
-                    if self._push_remote_frame(win, quality=q, scale=sc, fast_resize=congested):
+                    if self._push_remote_frame(
+                        win,
+                        quality=q,
+                        scale=sc,
+                        fast_resize=congested,
+                        want_motion=True,
+                    ):
                         self._last_visual_change = time.monotonic()
                     if self._stop_event.wait(max(0.016, interval - (time.monotonic() - t0))):
                         return
@@ -346,7 +498,12 @@ class DesktopWatcher:
                         want_motion=False, want_refine=True, is_congested=congested
                     )
                     self._push_remote_frame(
-                        win, quality=q_ref, scale=sc_ref, fast_resize=False, force_keyframe=True
+                        win,
+                        quality=q_ref,
+                        scale=sc_ref,
+                        fast_resize=False,
+                        force_keyframe=True,
+                        want_refine=True,
                     )
                     continue
 
@@ -354,7 +511,13 @@ class DesktopWatcher:
                 t0 = time.monotonic()
                 win = self._window_inspector.get_active_window()
                 q_idle, sc_idle = self._resolve_remote_q_scale(want_motion=False, is_congested=congested)
-                if self._push_remote_frame(win, quality=q_idle, scale=sc_idle, fast_resize=congested):
+                if self._push_remote_frame(
+                    win,
+                    quality=q_idle,
+                    scale=sc_idle,
+                    fast_resize=congested,
+                    want_motion=False,
+                ):
                     self._last_visual_change = time.monotonic()
                 idle_interval = (
                     POINTER_IDLE_STREAM_INTERVAL_S if self._presence.has_ws_clients() else 0.18
@@ -376,17 +539,23 @@ class DesktopWatcher:
             or not self.can_visual_sync(win, allow_blacked=True)
         ):
             return False
+        cap_started = time.monotonic()
+        cap_gen = self._presentation.advance_gen
         frame, _changed, new_grid, cap_sigs = self._preview_cache.store_if_changed_with_sigs(
             win, prev_grid=None, compute_sigs=True
         )
         if new_grid is not None:
             with self._watcher_lock:
                 self._last_watcher_grid = new_grid
-        if frame is None:
+        if frame is None or self._presentation.advance_gen != cap_gen:
             return False
         return (
             self._presentation.identify_slide_from_image(
-                frame.data, frame.content_type, capture_sigs=cap_sigs
+                frame.data,
+                frame.content_type,
+                capture_sigs=cap_sigs,
+                observed_started_at=cap_started,
+                observed_at_gen=cap_gen,
             )
             is not None
         )
@@ -400,6 +569,8 @@ class DesktopWatcher:
             and self._presentation is not None
             and self.can_visual_sync(win, allow_blacked=True)
         )
+        cap_started = time.monotonic()
+        cap_gen = self._presentation.advance_gen if self._presentation is not None else 0
         with self._watcher_lock:
             prev_grid = self._last_watcher_grid
         frame, changed, new_grid, cap_sigs = self._preview_cache.store_if_changed_with_sigs(
@@ -415,6 +586,13 @@ class DesktopWatcher:
                 self._last_watcher_grid = new_grid
         if frame is None:
             return
+        if (
+            not is_remote
+            and self._presentation is not None
+            and self._presentation.advance_gen != cap_gen
+        ):
+            # A newer Next/Prev/Jump occurred while this capture was in-flight; discard stale frame.
+            return
 
         slide_changed = False
         sync_changed = False
@@ -425,7 +603,11 @@ class DesktopWatcher:
                 prev_slide = self._presentation.current_slide
                 prev_needed = self._presentation.needs_visual_sync
                 matched = self._presentation.identify_slide_from_image(
-                    frame.data, frame.content_type, capture_sigs=cap_sigs
+                    frame.data,
+                    frame.content_type,
+                    capture_sigs=cap_sigs,
+                    observed_started_at=cap_started,
+                    observed_at_gen=cap_gen,
                 )
                 if matched is not None:
                     slide_changed = matched != prev_slide
@@ -514,7 +696,29 @@ class DesktopWatcher:
             if not self.wants_desktop_watcher() or self._event_bus.subscriber_count == 0:
                 continue
 
-            win = self._window_inspector.get_active_window(force_refresh=True)
+            snap = self._get_mode_snapshot()
+            if snap.mode == "media":
+                now_m = time.monotonic()
+                if self._get_host_audio_status is not None and (now_m - self._last_audio_poll_at) >= 1.8:
+                    self._last_audio_poll_at = now_m
+                    try:
+                        ast = self._get_host_audio_status(force=True)
+                    except Exception:
+                        ast = None
+                    if isinstance(ast, dict) and ast.get("supported"):
+                        afp = (
+                            ast.get("volume"),
+                            ast.get("muted"),
+                            ast.get("sink_type"),
+                            ast.get("sink_name"),
+                            ast.get("stream_enabled"),
+                        )
+                        if afp != self._last_audio_fp:
+                            self._last_audio_fp = afp
+                            self._event_bus.publish("media_audio", ast)
+                continue
+
+            win = self._inspect_window(force_refresh=True)
             fp = _window_fingerprint(win)
             with self._watcher_lock:
                 fp_unchanged = fp == self._last_win_fp
@@ -527,7 +731,7 @@ class DesktopWatcher:
                 self._handle_changed_window_tick(win)
 
     def on_presentation_async_update(self) -> None:
-        win = self._window_inspector.get_active_window(force_refresh=True)
+        win = self._inspect_window(force_refresh=True)
         is_presenting = bool(self._presentation and self._presentation.is_active_presentation(win))
         matched = bool(
             is_presenting and self._presentation and self._presentation.matches_active_window(win)
@@ -605,7 +809,9 @@ class DesktopWatcher:
     ) -> None:
         if self._stop_event.is_set() or self._preview_cache is None:
             return
-        latest_win = self._window_inspector.get_active_window(force_refresh=True)
+        cap_started = time.monotonic()
+        cap_gen = self._presentation.advance_gen if self._presentation is not None else 0
+        latest_win = self._inspect_window(force_refresh=True)
         fp = _window_fingerprint(latest_win)
         with self._watcher_lock:
             fp_changed = fp != self._last_win_fp
@@ -637,12 +843,18 @@ class DesktopWatcher:
             if new_grid is not None:
                 with self._watcher_lock:
                     self._last_watcher_grid = new_grid
+            if self._presentation.advance_gen != cap_gen:
+                return
             slide_changed = False
             if frame is not None:
                 prev_slide = self._presentation.current_slide
                 prev_needed = self._presentation.needs_visual_sync
                 matched = self._presentation.identify_slide_from_image(
-                    frame.data, frame.content_type, capture_sigs=cap_sigs
+                    frame.data,
+                    frame.content_type,
+                    capture_sigs=cap_sigs,
+                    observed_started_at=cap_started,
+                    observed_at_gen=cap_gen,
                 )
                 if matched is not None:
                     slide_changed = matched != prev_slide or prev_needed
@@ -654,7 +866,13 @@ class DesktopWatcher:
             return
 
         if invalidate_preview:
-            new_ver = self._preview_cache.invalidate()
+            if (
+                not snap.pointer_mode
+                and self._presentation is not None
+                and self._presentation.advance_gen != cap_gen
+            ):
+                return
+            new_ver = self._preview_cache.invalidate(urgent=True)
             self._event_bus.publish("state", self.state_event_payload(latest_win, new_ver))
             self._event_bus.publish("preview", {"preview_version": new_ver})
 
@@ -669,7 +887,7 @@ class DesktopWatcher:
         if self._stop_event.is_set():
             return
         preview_ver = self._preview_cache.version if self._preview_cache else 0
-        win = self._window_inspector.get_active_window()
+        win = self._inspect_window()
         self._event_bus.publish("state", self.state_event_payload(win, preview_ver))
         if (
             (not invalidate_preview and not verify_slide_on_timer)
@@ -680,7 +898,7 @@ class DesktopWatcher:
 
         if delay_preview_s <= 0:
             if invalidate_preview:
-                new_ver = self._preview_cache.invalidate()
+                new_ver = self._preview_cache.invalidate(urgent=True)
                 self._event_bus.publish("preview", {"preview_version": new_ver})
             return
 

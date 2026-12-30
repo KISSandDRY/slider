@@ -91,8 +91,10 @@ class PresentationState:
     _closed: bool = False
     _probe_in_slideshow: bool | None = None
     _last_advance_at: float = 0.0
+    _advance_gen: int = 0
     _pending_from_slide: int | None = None
     _pending_target_slide: int | None = None
+    _pending_origin_slides: set[int] = field(default_factory=set)
     _pending_same_count: int = 0
     _animation_step: int = 0
     _is_animating: bool = False
@@ -123,6 +125,24 @@ class PresentationState:
         if self.on_change is not None:
             self.on_change()
 
+    @property
+    def advance_gen(self) -> int:
+        with self._lock:
+            return self._advance_gen
+
+    def _begin_pending_transition_locked(self, prev_slide: int, target_slide: int, now: float) -> None:
+        self._advance_gen += 1
+        if prev_slide != target_slide:
+            self._pending_origin_slides.add(prev_slide)
+        if self._pending_target_slide is not None and self._pending_target_slide != target_slide:
+            self._pending_origin_slides.add(self._pending_target_slide)
+        self._pending_origin_slides.discard(target_slide)
+        self._last_advance_at = now
+        self._pending_from_slide = prev_slide
+        self._pending_target_slide = target_slide
+        self._pending_same_count = 0
+        self._is_animating = False
+
     def apply_action(self, action_id: str) -> int:
         """Update tracked slide number in response to a remote button trigger."""
         with self._lock:
@@ -131,37 +151,41 @@ class PresentationState:
             if action_id == "next":
                 if self.total_slides is None or self.current_slide < self.total_slides:
                     self.current_slide += 1
-                self._last_advance_at = now
-                self._pending_from_slide = prev_slide
-                self._pending_target_slide = self.current_slide
-                self._pending_same_count = 0
-                self._is_animating = False
+                self._begin_pending_transition_locked(prev_slide, self.current_slide, now)
             elif action_id == "prev":
                 if self.current_slide > 1:
                     self.current_slide -= 1
                 if self._animation_step > 0:
                     self._animation_step -= 1
-                self._last_advance_at = now
-                self._pending_from_slide = prev_slide
-                self._pending_target_slide = self.current_slide
-                self._pending_same_count = 0
-                self._is_animating = False
+                self._begin_pending_transition_locked(prev_slide, self.current_slide, now)
             elif action_id in ("start", "home", "first"):
                 self.current_slide = 1
-                self._clear_advance_pending_locked()
+                self._animation_step = 0
+                if prev_slide != 1:
+                    self._begin_pending_transition_locked(prev_slide, 1, now)
+                else:
+                    self._advance_gen += 1
+                    self._clear_advance_pending_locked()
             elif action_id in ("end", "last") and self.total_slides is not None:
                 self.current_slide = self.total_slides
-                self._clear_advance_pending_locked()
+                self._animation_step = 0
+                if prev_slide != self.total_slides:
+                    self._begin_pending_transition_locked(prev_slide, self.total_slides, now)
+                else:
+                    self._advance_gen += 1
+                    self._clear_advance_pending_locked()
             elif action_id == "blank":
                 self.is_blacked = not self.is_blacked
             elif action_id == "exit":
                 self.is_blacked = False
+                self._advance_gen += 1
                 self._clear_advance_pending_locked()
             return self.current_slide
 
     def _clear_advance_pending_locked(self) -> None:
         self._pending_from_slide = None
         self._pending_target_slide = None
+        self._pending_origin_slides.clear()
         self._pending_same_count = 0
         self._is_animating = False
         self._animation_step = 0
@@ -224,9 +248,24 @@ class PresentationState:
             )
             return verified_first
 
-    def _reconcile_observed_slide_locked(self, observed: int, *, now: float | None = None) -> bool:
+    def _reconcile_observed_slide_locked(
+        self,
+        observed: int,
+        *,
+        now: float | None = None,
+        observed_started_at: float | None = None,
+        observed_at_gen: int | None = None,
+    ) -> bool:
         """Reconcile an observed slide index without rolling back active transitions/animations."""
         ts = time.monotonic() if now is None else now
+        if observed_at_gen is not None and observed_at_gen != self._advance_gen:
+            return False
+        if (
+            observed_started_at is not None
+            and self._last_advance_at > 0.0
+            and observed_started_at < self._last_advance_at
+        ):
+            return False
         if self._pending_from_slide is not None:
             in_grace = (ts - self._last_advance_at) < ADVANCE_GRACE_S or ts < self._media_active_until
             if observed == self._pending_target_slide:
@@ -234,7 +273,7 @@ class PresentationState:
                 self._needs_visual_sync = False
                 self._clear_advance_pending_locked()
                 return True
-            if observed == self._pending_from_slide:
+            if observed == self._pending_from_slide or observed in self._pending_origin_slides:
                 if in_grace:
                     self._is_animating = True
                     return False
@@ -251,6 +290,7 @@ class PresentationState:
                 self._needs_visual_sync = False
                 self._pending_from_slide = None
                 self._pending_target_slide = None
+                self._pending_origin_slides.clear()
                 self._pending_same_count = 0
                 self._is_animating = True
                 return True
@@ -457,7 +497,9 @@ class PresentationState:
         next_req: tuple[WindowInfo, str] | None = None
         try:
             probe: AppSlideProbe | None = None
+            probe_started_at = time.monotonic()
             with self._lock:
+                probe_gen = self._advance_gen
                 search_dirs = tuple(
                     dict.fromkeys(
                         [
@@ -488,7 +530,11 @@ class PresentationState:
             if probe is not None:
                 with self._lock:
                     self._miss_probe_cache.pop((window.title, window.pid), None)
-                self._apply_probe(probe)
+                self._apply_probe(
+                    probe,
+                    observed_started_at=probe_started_at,
+                    observed_at_gen=probe_gen,
+                )
             elif not (plat == "win32" and window.icon_key == "powerpoint"):
                 with self._lock:
                     if len(self._miss_probe_cache) >= 64:
@@ -593,7 +639,13 @@ class PresentationState:
             self._unmatched_win_key = None
             return True, evicted
 
-    def _apply_probe(self, probe: AppSlideProbe) -> None:
+    def _apply_probe(
+        self,
+        probe: AppSlideProbe,
+        *,
+        observed_started_at: float | None = None,
+        observed_at_gen: int | None = None,
+    ) -> None:
         with self._lock:
             if self._closed:
                 return
@@ -619,8 +671,17 @@ class PresentationState:
                 not self._locked_total or self._auto_deck_path is not None
             ):
                 self.total_slides = max(1, probe.total_slides)
+            probe_slide_fresh = (observed_at_gen is None or observed_at_gen == self._advance_gen) and (
+                observed_started_at is None
+                or self._last_advance_at <= 0.0
+                or observed_started_at >= self._last_advance_at
+            )
             if probe.current_slide is not None and probe.current_slide >= 1:
-                self._reconcile_observed_slide_locked(probe.current_slide)
+                self._reconcile_observed_slide_locked(
+                    probe.current_slide,
+                    observed_started_at=observed_started_at,
+                    observed_at_gen=observed_at_gen,
+                )
 
         if need_deck and probe.deck_path is not None:
             with self._lock:
@@ -639,7 +700,7 @@ class PresentationState:
                 installed, evicted_decks = self._install_probed_deck(
                     probe.deck_path,
                     new_deck,
-                    current_slide=probe.current_slide,
+                    current_slide=probe.current_slide if probe_slide_fresh else None,
                     reload_diff=diff_info,
                 )
                 for evicted in evicted_decks:
@@ -717,9 +778,11 @@ class PresentationState:
                 backend.press_keys([key])
 
         with self._lock:
+            prev_slide = self.current_slide
             if self.total_slides is not None and target > self.total_slides and not self._locked_total:
                 self.total_slides = target
             self.current_slide = target
+            self._begin_pending_transition_locked(prev_slide, target, time.monotonic())
             if mode == "digits_enter":
                 self._needs_visual_sync = False
             return self.current_slide
@@ -930,6 +993,8 @@ class PresentationState:
         content_type: str = "",
         *,
         capture_sigs: CaptureSignatures | None = None,
+        observed_started_at: float | None = None,
+        observed_at_gen: int | None = None,
     ) -> int | None:
         """Visually match a live window capture against deck thumbnails to restore current_slide."""
         with self._lock:
@@ -962,7 +1027,11 @@ class PresentationState:
         with self._lock:
             if self.deck is not deck:
                 return None
-            applied = self._reconcile_observed_slide_locked(best_slide)
+            applied = self._reconcile_observed_slide_locked(
+                best_slide,
+                observed_started_at=observed_started_at,
+                observed_at_gen=observed_at_gen,
+            )
         if not applied:
             return None
         logger.info(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+import contextlib
 import ctypes
 from dataclasses import dataclass
 import functools
@@ -25,6 +26,124 @@ from .window_info import WindowInfo, _enable_windows_dpi_awareness
 logger = logging.getLogger(__name__)
 
 
+PREVIEW_TIERS: dict[str, dict[str, int | float]] = {
+    "low": {
+        "max_width": 720,
+        "quality": 70,
+        "motion_quality": 58,
+        "congested_quality": 48,
+        "scale": 0.55,
+    },
+    "med": {
+        "max_width": 1280,
+        "quality": 80,
+        "motion_quality": 68,
+        "congested_quality": 54,
+        "scale": 0.72,
+    },
+    "high": {
+        "max_width": 1920,
+        "quality": 88,
+        "motion_quality": 76,
+        "congested_quality": 60,
+        "scale": 1.0,
+    },
+}
+
+
+def normalize_preview_tier(tier: str | None) -> str:
+    """Normalize a client preview tier name to ``low``, ``med``, or ``high``."""
+    raw = (tier or "").strip().lower()
+    if raw in PREVIEW_TIERS:
+        return raw
+    return "med"
+
+
+def classify_preview_tier(
+    *,
+    width: float | int = 0,
+    height: float | int = 0,
+    dpr: float = 1.0,
+    zoom: float = 1.0,
+) -> str:
+    """Map client viewport CSS size, DPR, and live zoom factor into a quantized preview tier."""
+    try:
+        clamped_dpr = max(1.0, min(2.0, float(dpr or 1.0)))
+        clamped_zoom = max(1.0, min(5.0, float(zoom or 1.0)))
+        w = max(0.0, float(width or 0.0))
+        h = max(0.0, float(height or 0.0))
+    except (TypeError, ValueError):
+        return "med"
+    if not (
+        math.isfinite(clamped_dpr)
+        and math.isfinite(clamped_zoom)
+        and math.isfinite(w)
+        and math.isfinite(h)
+    ):
+        return "med"
+    # Zooming in during Slide Paint or Remote Inspect always promotes to crisp high resolution.
+    if clamped_zoom > 1.35:
+        return "high"
+    longest = max(w, h)
+    if longest <= 0.0:
+        return "med"
+    eff_px = longest * clamped_dpr * clamped_zoom
+    if eff_px <= 760.0:
+        return "low"
+    if eff_px <= 1360.0:
+        return "med"
+    return "high"
+
+
+def resize_rgb_for_max_width(rgb_img: Any, max_width: int, *, fast_resize: bool = False) -> Any:
+    """Downscale an RGB Pillow image to at most *max_width* without ever upscaling."""
+    pil_image = _load_pil_image()
+    if pil_image is None or rgb_img is None:
+        return rgb_img
+    w, h = rgb_img.size
+    if w <= 0 or h <= 0 or max_width <= 0 or w <= max_width:
+        return rgb_img
+    tw = max(320, int(max_width))
+    th = max(180, round(h * tw / w))
+    resampling = getattr(pil_image, "Resampling", pil_image)
+    resample = resampling.NEAREST if fast_resize else resampling.BILINEAR
+    return rgb_img.resize((tw, th), resample)
+
+
+def transcode_preview_variant(
+    data: bytes,
+    content_type: str,
+    *,
+    max_width: int,
+    quality: int,
+) -> tuple[bytes, str]:
+    """Derive a quantized JPEG variant from *data* using Pillow when installed."""
+    if not data:
+        return data, content_type
+    pil_image = _load_pil_image()
+    if pil_image is None:
+        return data, content_type
+    try:
+        with pil_image.open(io.BytesIO(data)) as opened:
+            rgb = opened.convert("RGB")
+            w, _h = rgb.size
+            q = max(38, min(95, int(quality)))
+            if w <= max_width and content_type == "image/jpeg" and q >= 85:
+                return data, content_type
+            resized = resize_rgb_for_max_width(rgb, max_width, fast_resize=False)
+            buf = io.BytesIO()
+            try:
+                resized.save(buf, format="JPEG", quality=q, subsampling="4:2:0", optimize=False)
+            except TypeError:
+                resized.save(buf, format="JPEG", quality=q)
+            out = buf.getvalue()
+            if out:
+                return out, "image/jpeg"
+    except Exception:
+        pass
+    return data, content_type
+
+
 @dataclass(frozen=True, slots=True)
 class PreviewFrame:
     """Captured preview image bytes, MIME content type, and cache version."""
@@ -34,9 +153,12 @@ class PreviewFrame:
     captured_at: float
     version: int = 1
     rgb_image: Any = None
+    tier: str = ""
 
     @property
     def etag(self) -> str:
+        if self.tier:
+            return f'"{self.version}-{self.tier}"'
         return f'"{self.version}"'
 
 
@@ -221,6 +343,16 @@ def _enumerate_win32_monitors(user32: Any) -> list[tuple[str, str, tuple[int, in
     cb_type = winfunctype(
         ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(_WinRect), ctypes.c_ssize_t
     )
+    with contextlib.suppress(AttributeError, TypeError):
+        user32.GetMonitorInfoW.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+        user32.GetMonitorInfoW.restype = ctypes.c_int
+        user32.EnumDisplayMonitors.argtypes = (
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            cb_type,
+            ctypes.c_ssize_t,
+        )
+        user32.EnumDisplayMonitors.restype = ctypes.c_int
 
     def _cb(hmon: Any, _hdc: Any, _lprect: Any, _lparam: Any) -> int:
         mi = _WinMonitorInfo(cbSize=ctypes.sizeof(_WinMonitorInfo))
@@ -246,6 +378,20 @@ def _enumerate_win32_monitors(user32: Any) -> list[tuple[str, str, tuple[int, in
     return monitors
 
 
+def _bind_win32_monitor_apis(user32: Any) -> None:
+    """Bind 64-bit-safe argtypes/restype on Win32 monitor query APIs."""
+    with contextlib.suppress(AttributeError, TypeError):
+        if hasattr(user32, "MonitorFromRect"):
+            user32.MonitorFromRect.argtypes = (ctypes.POINTER(_WinRect), ctypes.c_uint32)
+            user32.MonitorFromRect.restype = ctypes.c_void_p
+        if hasattr(user32, "MonitorFromWindow"):
+            user32.MonitorFromWindow.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+            user32.MonitorFromWindow.restype = ctypes.c_void_p
+        if hasattr(user32, "GetMonitorInfoW"):
+            user32.GetMonitorInfoW.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+            user32.GetMonitorInfoW.restype = ctypes.c_int
+
+
 def _resolve_win32_capture_rect(
     user32: Any,
     window: WindowInfo,
@@ -254,7 +400,7 @@ def _resolve_win32_capture_rect(
     target_monitor: str = "auto",
 ) -> tuple[int, int, int, int] | None:
     """Resolve ``(left, top, width, height)`` for either the full active/selected monitor or window."""
-    from ctypes import wintypes
+    _bind_win32_monitor_apis(user32)
 
     if full_screen:
         clean_mon = (target_monitor or "auto").strip().lower()
@@ -284,6 +430,8 @@ def _resolve_win32_capture_rect(
             if sw > 10 and sh > 10:
                 return 0, 0, sw, sh
         return None
+
+    from ctypes import wintypes
 
     hwnd = window.wid or user32.GetForegroundWindow()
     if not hwnd:
@@ -587,7 +735,7 @@ def _overlay_cursor_on_jpeg(jpeg_bytes: bytes, norm_x: float, norm_y: float) -> 
 def _query_sway_monitors(
     which: Callable[[str], str | None],
     run: Callable[..., subprocess.CompletedProcess[str]],
-) -> list[tuple[str, str]]:
+) -> list[tuple[str, str, tuple[int, int, int, int] | None, bool]]:
     swaymsg = which("swaymsg")
     if not swaymsg or not os.environ.get("SWAYSOCK"):
         return []
@@ -604,14 +752,20 @@ def _query_sway_monitors(
         )
         if res.returncode != 0 or not res.stdout:
             return []
-        found: list[tuple[str, str]] = []
-        for out in _json.loads(res.stdout):
+        found: list[tuple[str, str, tuple[int, int, int, int] | None, bool]] = []
+        for idx, out in enumerate(_json.loads(res.stdout)):
             if isinstance(out, dict) and out.get("active"):
                 name = str(out.get("name") or "")
                 make = str(out.get("make") or "").strip()
                 rect = out.get("rect") or {}
-                dim = f"{rect.get('width', '?')}x{rect.get('height', '?')}"
-                found.append((name, f"{name} ({dim}{', ' + make if make else ''})"))
+                w = int(rect.get("width") or 0)
+                h = int(rect.get("height") or 0)
+                x = int(rect.get("x") or 0)
+                y = int(rect.get("y") or 0)
+                dim = f"{w}x{h}" if (w > 0 and h > 0) else "?x?"
+                bounds = (x, y, w, h) if (w > 0 and h > 0) else None
+                is_pri = bool(out.get("primary") or idx == 0)
+                found.append((name, f"{name} ({dim}{', ' + make if make else ''})", bounds, is_pri))
         return found
     except Exception:
         return []
@@ -620,7 +774,7 @@ def _query_sway_monitors(
 def _query_hyprland_monitors(
     which: Callable[[str], str | None],
     run: Callable[..., subprocess.CompletedProcess[str]],
-) -> list[tuple[str, str]]:
+) -> list[tuple[str, str, tuple[int, int, int, int] | None, bool]]:
     hyprctl = which("hyprctl")
     if not hyprctl or not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
         return []
@@ -637,11 +791,19 @@ def _query_hyprland_monitors(
         )
         if res.returncode != 0 or not res.stdout:
             return []
-        return [
-            (str(out["name"]), f"{out['name']} ({out.get('width', '?')}x{out.get('height', '?')})")
-            for out in _json.loads(res.stdout)
-            if isinstance(out, dict) and out.get("name")
-        ]
+        found: list[tuple[str, str, tuple[int, int, int, int] | None, bool]] = []
+        for idx, out in enumerate(_json.loads(res.stdout)):
+            if isinstance(out, dict) and out.get("name"):
+                name = str(out["name"])
+                w = int(out.get("width") or 0)
+                h = int(out.get("height") or 0)
+                x = int(out.get("x") or 0)
+                y = int(out.get("y") or 0)
+                dim = f"{w}x{h}" if (w > 0 and h > 0) else "?x?"
+                bounds = (x, y, w, h) if (w > 0 and h > 0) else None
+                is_pri = bool(out.get("focused") or idx == 0)
+                found.append((name, f"{name} ({dim})", bounds, is_pri))
+        return found
     except Exception:
         return []
 
@@ -665,7 +827,7 @@ def parse_xrandr_monitor_geometries(output: str) -> dict[str, tuple[int, int, in
 def _query_xrandr_monitors(
     which: Callable[[str], str | None],
     run: Callable[..., subprocess.CompletedProcess[str]],
-) -> list[tuple[str, str]]:
+) -> list[tuple[str, str, tuple[int, int, int, int] | None, bool]]:
     xrandr = which("xrandr")
     if not xrandr or not os.environ.get("DISPLAY"):
         return []
@@ -680,11 +842,14 @@ def _query_xrandr_monitors(
         )
         if res.returncode != 0:
             return []
-        out: list[tuple[str, str]] = []
-        for line in res.stdout.splitlines()[1:]:
+        geoms = parse_xrandr_monitor_geometries(res.stdout)
+        out: list[tuple[str, str, tuple[int, int, int, int] | None, bool]] = []
+        for idx, line in enumerate(res.stdout.splitlines()[1:]):
             parts = line.split()
             if len(parts) >= 4:
-                out.append((parts[-1], f"{parts[-1]} ({parts[2]})"))
+                name = parts[-1]
+                is_pri = "*" in parts[1] or idx == 0
+                out.append((name, f"{name} ({parts[2]})", geoms.get(name), is_pri))
         return out
     except Exception:
         return []
@@ -695,24 +860,36 @@ def list_available_monitors(
     platform: str | None = None,
     which: Callable[[str], str | None] = shutil.which,
     run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
-) -> list[dict[str, str]]:
-    """Enumerate active display monitors for explicit preview/overlay targeting."""
+) -> list[dict[str, Any]]:
+    """Enumerate active display monitors (with geometry bounds) for preview/overlay targeting."""
     plat = platform if platform is not None else sys.platform
-    monitors: list[dict[str, str]] = [{"id": "auto", "label": "Auto (Active / Primary)"}]
+    monitors: list[dict[str, Any]] = [{"id": "auto", "label": "Auto (Active / Primary)"}]
     seen: set[str] = {"auto"}
 
-    def _add(mon_id: str, label: str) -> None:
+    def _add(
+        mon_id: str,
+        label: str,
+        bounds: tuple[int, int, int, int] | None = None,
+        is_primary: bool = False,
+    ) -> None:
         clean_id = mon_id.strip()
         if clean_id and clean_id not in seen:
             seen.add(clean_id)
-            monitors.append({"id": clean_id, "label": label.strip() or clean_id})
+            item: dict[str, Any] = {
+                "id": clean_id,
+                "label": label.strip() or clean_id,
+                "primary": bool(is_primary),
+            }
+            if bounds is not None:
+                item["x"], item["y"], item["width"], item["height"] = bounds
+            monitors.append(item)
 
     if plat.startswith("linux"):
         for query_fn in (_query_sway_monitors, _query_hyprland_monitors, _query_xrandr_monitors):
             entries = query_fn(which, run)
             if entries:
-                for mon_id, label in entries:
-                    _add(mon_id, label)
+                for mon_id, label, bounds, is_pri in entries:
+                    _add(mon_id, label, bounds, is_pri)
                 break
     elif plat == "win32":
         added_win = False
@@ -720,16 +897,16 @@ def list_available_monitors(
             try:
                 user32 = ctypes.WinDLL("user32", use_last_error=False)
                 _enable_windows_dpi_awareness(user32)
-                for mon_id, label, _rect, _is_pri in _enumerate_win32_monitors(user32):
-                    _add(mon_id, label)
+                for mon_id, label, rect, is_pri in _enumerate_win32_monitors(user32):
+                    _add(mon_id, label, rect, is_pri)
                     added_win = True
             except Exception:
                 pass
         if not added_win:
-            _add("primary", "Primary Monitor")
+            _add("primary", "Primary Monitor", None, True)
     elif plat == "darwin":
-        _add("1", "Display 1 (Primary)")
-        _add("2", "Display 2")
+        _add("1", "Display 1 (Primary)", None, True)
+        _add("2", "Display 2", None, False)
     return monitors
 
 
@@ -740,6 +917,7 @@ def _capture_wayland_raw_rgb(
     include_cursor: bool,
     target_monitor: str = "auto",
     scale: float = 0.60,
+    max_width: int | None = None,
     fast_resize: bool = True,
     run: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
 ) -> Any | None:
@@ -784,12 +962,16 @@ def _capture_wayland_raw_rgb(
             w, h = opened.size
             if w <= 0 or h <= 0:
                 return None
-            clamped_s = max(0.35, min(1.0, float(scale)))
-            tw = max(320, min(w, int(w * clamped_s)))
+            if max_width is not None and max_width > 0:
+                tw = max(320, min(w, int(max_width)))
+            else:
+                clamped_s = max(0.35, min(1.0, float(scale)))
+                tw = max(320, min(w, int(w * clamped_s)))
             th = max(180, int(h * tw / w))
             if tw >= w and th >= h:
                 return opened.convert("RGB")
-            resample = pil_image.Resampling.NEAREST if fast_resize else pil_image.Resampling.BOX
+            resampling = getattr(pil_image, "Resampling", pil_image)
+            resample = resampling.NEAREST if fast_resize else resampling.BOX
             return opened.resize((tw, th), resample).convert("RGB")
     except Exception:
         return None
@@ -804,6 +986,7 @@ def _capture_wayland_preview(
     target_monitor: str = "auto",
     quality: int = 80,
     scale: float = 0.65,
+    max_width: int | None = None,
     run: Callable[..., subprocess.CompletedProcess[bytes]],
 ) -> tuple[bytes, str] | None:
     chosen_output = (
@@ -812,7 +995,15 @@ def _capture_wayland_preview(
         else window.output_name
     )
     clamped_q = str(max(35, min(95, int(quality))))
-    clamped_s = f"{max(0.35, min(1.0, float(scale))):.2f}"
+    eff_scale = float(scale)
+    if max_width is not None and max_width > 0:
+        if window.rect is not None and window.rect[2] > 20:
+            eff_scale = min(1.0, max(0.35, float(max_width) / float(window.rect[2])))
+        elif max_width >= 1600:
+            eff_scale = 1.0
+        elif max_width >= 1200:
+            eff_scale = max(eff_scale, 0.78)
+    clamped_s = f"{max(0.35, min(1.0, eff_scale)):.2f}"
 
     def _build_cmd(*, with_output: bool) -> list[str]:
         cmd = [grim, "-s", clamped_s, "-t", "jpeg", "-q", clamped_q]
@@ -861,11 +1052,13 @@ def _capture_x11_preview(
     include_cursor: bool,
     target_monitor: str,
     quality: int,
+    max_width: int = 1280,
     which: Callable[[str], str | None],
     run: Callable[..., subprocess.CompletedProcess[bytes]],
 ) -> tuple[bytes, str] | None:
     target = "root" if (full_screen or not window.wid) else str(window.wid)
     q_str = str(max(35, min(95, int(quality))))
+    clamped_w = max(320, min(1920, int(max_width)))
     cmd = [im_import, "-window", target]
     if full_screen and target_monitor and target_monitor not in ("auto", "primary"):
         xrandr_bin = which("xrandr")
@@ -886,7 +1079,7 @@ def _capture_x11_preview(
                         cmd.extend(["-crop", f"{gw}x{gh}+{gx}+{gy}"])
             except Exception:
                 pass
-    cmd.extend(["-resize", "960x", "-quality", q_str, "jpg:-"])
+    cmd.extend(["-resize", f"{clamped_w}x>", "-quality", q_str, "jpg:-"])
     try:
         res = run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=2.5, check=False)
         if res.returncode == 0 and res.stdout:
@@ -909,15 +1102,21 @@ def capture_window_preview(
     target_monitor: str = "auto",
     quality: int = 80,
     scale: float = 0.65,
+    max_width: int | None = None,
     platform: str | None = None,
     which: Callable[[str], str | None] = shutil.which,
     run: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
 ) -> tuple[bytes, str] | None:
     """Capture a scaled screenshot of the active presentation window or full remote display."""
     plat = platform if platform is not None else sys.platform
+    resolved_max_w = (
+        max(320, min(1920, int(max_width)))
+        if (max_width is not None and max_width > 0)
+        else max(640, min(1920, int(1280 * max(0.5, min(1.5, scale / 0.72)))))
+    )
 
     if plat == "win32":
-        target_w = int(960 * max(0.65, min(1.0, scale / 0.65))) if _load_pil_image() is not None else 640
+        target_w = resolved_max_w if _load_pil_image() is not None else min(resolved_max_w, 960)
         raw_win = _capture_windows_foreground_raw(
             window,
             max_width=target_w,
@@ -953,7 +1152,9 @@ def capture_window_preview(
             if res.returncode == 0 and tmp_path.is_file():
                 data = tmp_path.read_bytes()
                 if data:
-                    return data, "image/jpeg"
+                    return transcode_preview_variant(
+                        data, "image/jpeg", max_width=resolved_max_w, quality=quality
+                    )
         except (OSError, subprocess.SubprocessError):
             return None
         finally:
@@ -970,6 +1171,7 @@ def capture_window_preview(
                 target_monitor=target_monitor,
                 quality=quality,
                 scale=scale,
+                max_width=resolved_max_w,
                 run=run,
             )
 
@@ -981,6 +1183,7 @@ def capture_window_preview(
                 include_cursor=include_cursor,
                 target_monitor=target_monitor,
                 quality=quality,
+                max_width=resolved_max_w,
                 which=which,
                 run=run,
             )
@@ -1275,7 +1478,10 @@ class PreviewCache:
         self._capture_lock = threading.Lock()
         self._version = 1
         self._dirty = True
+        self._urgent_dirty = False
         self._latest: PreviewFrame | None = None
+        self._latest_max_width: int = 0
+        self._variants: dict[tuple[int, str, int], PreviewFrame] = {}
         self._last_forced_at = 0.0
         self.target_monitor: str = "auto"
 
@@ -1285,6 +1491,8 @@ class PreviewCache:
             self.target_monitor = clean
             self._version += 1
             self._dirty = True
+            self._urgent_dirty = True
+            self._variants.clear()
             return self.target_monitor
 
     def _capture(
@@ -1295,6 +1503,7 @@ class PreviewCache:
         include_cursor: bool = False,
         quality: int = 80,
         scale: float = 0.65,
+        max_width: int | None = None,
     ) -> tuple[bytes, str] | None:
         if self._custom_capturer is not None:
             return self._custom_capturer(window)
@@ -1307,6 +1516,7 @@ class PreviewCache:
             target_monitor=mon,
             quality=quality,
             scale=scale,
+            max_width=max_width,
         )
 
     @property
@@ -1314,18 +1524,62 @@ class PreviewCache:
         with self._lock:
             return self._version
 
-    def invalidate(self) -> int:
+    def invalidate(self, *, urgent: bool = False) -> int:
         """Mark the cached frame dirty and bump the preview version."""
         with self._lock:
             self._version += 1
             self._dirty = True
+            if urgent:
+                self._urgent_dirty = True
+            self._variants.clear()
             return self._version
 
     def clear(self) -> None:
         """Release cached frame bytes from memory."""
         with self._lock:
             self._latest = None
+            self._latest_max_width = 0
+            self._variants.clear()
             self._dirty = True
+            self._urgent_dirty = False
+
+    def _build_tier_variant(
+        self,
+        base: PreviewFrame,
+        *,
+        tier: str,
+        quality_override: int | None = None,
+    ) -> PreviewFrame:
+        spec = PREVIEW_TIERS[tier]
+        max_w = int(spec["max_width"])
+        target_q = (
+            max(40, min(95, int(quality_override)))
+            if quality_override is not None
+            else int(spec["quality"])
+        )
+        key = (base.version, tier, target_q)
+        with self._lock:
+            hit = self._variants.get(key)
+            if hit is not None:
+                return hit
+        if self._custom_capturer is not None and _load_pil_image() is None:
+            out_data, out_ctype = base.data, base.content_type
+        else:
+            out_data, out_ctype = transcode_preview_variant(
+                base.data, base.content_type, max_width=max_w, quality=target_q
+            )
+        variant = PreviewFrame(
+            data=out_data,
+            content_type=out_ctype,
+            captured_at=base.captured_at,
+            version=base.version,
+            tier=tier,
+        )
+        with self._lock:
+            if len(self._variants) >= 12:
+                self._variants.clear()
+            self._variants[key] = variant
+        return variant
 
     def get_preview_with_etag(
         self,
@@ -1335,15 +1589,48 @@ class PreviewCache:
         if_none_match: str | None = None,
         full_screen: bool = False,
         include_cursor: bool = False,
+        tier: str | None = None,
+        quality_override: int | None = None,
     ) -> tuple[PreviewFrame | None, bool, str]:
-        """Return ``(frame, not_modified, etag)`` coalescing concurrent captures."""
+        """Return ``(frame, not_modified, etag)`` coalescing concurrent captures and tier variants."""
         if not self.enabled:
             return None, False, ""
 
+        norm_tier = normalize_preview_tier(tier) if tier is not None else None
+        req_max_w = int(PREVIEW_TIERS[norm_tier]["max_width"]) if norm_tier is not None else 1280
+        req_quality = (
+            max(40, min(95, int(quality_override)))
+            if quality_override is not None
+            else (int(PREVIEW_TIERS[norm_tier]["quality"]) if norm_tier is not None else 80)
+        )
+
+        def _maybe_serve_cached(
+            cached_frame: PreviewFrame,
+        ) -> tuple[PreviewFrame | None, bool, str]:
+            if norm_tier is None:
+                if if_none_match and cached_frame.etag in if_none_match:
+                    return None, True, cached_frame.etag
+                return cached_frame, False, cached_frame.etag
+            variant = self._build_tier_variant(
+                cached_frame, tier=norm_tier, quality_override=quality_override
+            )
+            if if_none_match and variant.etag in if_none_match:
+                return None, True, variant.etag
+            return variant, False, variant.etag
+
+        serve_cached: PreviewFrame | None = None
         now = time.monotonic()
         with self._lock:
             cached = self._latest
             dirty = self._dirty
+            urgent_dirty = self._urgent_dirty
+            needs_higher_res = (
+                self._custom_capturer is None
+                and cached is not None
+                and norm_tier is not None
+                and self._latest_max_width > 0
+                and req_max_w > self._latest_max_width
+            )
             force_throttled = (
                 force
                 and self._force_cooldown > 0.0
@@ -1351,18 +1638,36 @@ class PreviewCache:
                 and (now - self._last_forced_at) < self._force_cooldown
             )
             effective_force = force and not force_throttled
-            recently_captured = cached is not None and (now - cached.captured_at) < self._min_interval
-            if not effective_force and cached is not None and (not dirty or recently_captured):
-                if if_none_match and cached.etag in if_none_match:
-                    return None, True, cached.etag
-                return cached, False, cached.etag
+            recently_captured = (
+                cached is not None
+                and not urgent_dirty
+                and (now - cached.captured_at) < self._min_interval
+            )
+            if (
+                not effective_force
+                and not needs_higher_res
+                and cached is not None
+                and (not dirty or recently_captured)
+            ):
+                serve_cached = cached
+        if serve_cached is not None:
+            return _maybe_serve_cached(serve_cached)
 
         with self._capture_lock:
             now = time.monotonic()
+            serve_cached = None
             with self._lock:
                 cached = self._latest
                 dirty = self._dirty
+                urgent_dirty = self._urgent_dirty
                 target_version = self._version
+                needs_higher_res = (
+                    self._custom_capturer is None
+                    and cached is not None
+                    and norm_tier is not None
+                    and self._latest_max_width > 0
+                    and req_max_w > self._latest_max_width
+                )
                 force_throttled = (
                     force
                     and self._force_cooldown > 0.0
@@ -1371,14 +1676,28 @@ class PreviewCache:
                 )
                 effective_force = force and not force_throttled
                 recently_captured = (
-                    cached is not None and (now - cached.captured_at) < self._min_interval
+                    cached is not None
+                    and not urgent_dirty
+                    and (now - cached.captured_at) < self._min_interval
                 )
-                if not effective_force and cached is not None and (not dirty or recently_captured):
-                    if if_none_match and cached.etag in if_none_match:
-                        return None, True, cached.etag
-                    return cached, False, cached.etag
+                if (
+                    not effective_force
+                    and not needs_higher_res
+                    and cached is not None
+                    and (not dirty or recently_captured)
+                ):
+                    serve_cached = cached
+            if serve_cached is not None:
+                return _maybe_serve_cached(serve_cached)
 
-            captured = self._capture(window, full_screen=full_screen, include_cursor=include_cursor)
+            capture_max_w = max(req_max_w, 1280) if norm_tier is not None else 1280
+            captured = self._capture(
+                window,
+                full_screen=full_screen,
+                include_cursor=include_cursor,
+                quality=max(req_quality, 86) if norm_tier is not None else req_quality,
+                max_width=capture_max_w,
+            )
             if captured is None:
                 return None, False, ""
 
@@ -1397,10 +1716,18 @@ class PreviewCache:
                 )
                 if self._version == target_version:
                     self._dirty = False
+                    self._urgent_dirty = False
                 if self._latest is None or frame.version >= self._latest.version:
                     self._latest = frame
+                    self._latest_max_width = capture_max_w
+                    self._variants.clear()
                 else:
                     frame = self._latest
+            if norm_tier is not None:
+                variant = self._build_tier_variant(
+                    frame, tier=norm_tier, quality_override=quality_override
+                )
+                return variant, False, variant.etag
             return frame, False, frame.etag
 
     def get_preview(
@@ -1411,6 +1738,8 @@ class PreviewCache:
         if_none_match: str | None = None,
         full_screen: bool = False,
         include_cursor: bool = False,
+        tier: str | None = None,
+        quality_override: int | None = None,
     ) -> tuple[PreviewFrame | None, bool]:
         """Return ``(frame, not_modified)`` without re-capturing when state is unchanged."""
         frame, not_modified, _etag = self.get_preview_with_etag(
@@ -1419,6 +1748,8 @@ class PreviewCache:
             if_none_match=if_none_match,
             full_screen=full_screen,
             include_cursor=include_cursor,
+            tier=tier,
+            quality_override=quality_override,
         )
         return frame, not_modified
 
@@ -1497,7 +1828,9 @@ class PreviewCache:
                     version=self._version,
                 )
                 self._latest = frame
+                self._variants.clear()
                 self._dirty = False
+                self._urgent_dirty = False
             return frame, True, new_grid, cap_sigs
         finally:
             self._capture_lock.release()
@@ -1508,6 +1841,7 @@ class PreviewCache:
         *,
         quality: int = 64,
         scale: float = 0.60,
+        max_width: int | None = None,
         fast_resize: bool = True,
         encode_jpeg_data: bool = True,
         blocking: bool = False,
@@ -1535,6 +1869,7 @@ class PreviewCache:
                         include_cursor=True,
                         target_monitor=mon,
                         scale=scale,
+                        max_width=max_width,
                         fast_resize=fast_resize,
                     )
             if rgb_img is not None:
@@ -1559,7 +1894,10 @@ class PreviewCache:
                     )
                     if raw_bytes:
                         self._latest = frame
+                        self._latest_max_width = max_width or rgb_img.width
+                        self._variants.clear()
                         self._dirty = False
+                        self._urgent_dirty = False
                 return frame
 
             captured = self._capture(
@@ -1568,9 +1906,15 @@ class PreviewCache:
                 include_cursor=True,
                 quality=quality,
                 scale=scale,
+                max_width=max_width,
             )
             if captured is None:
                 return None
+            pil_image = _load_pil_image()
+            decoded_rgb: Any = None
+            if pil_image is not None and captured[0]:
+                with contextlib.suppress(Exception), pil_image.open(io.BytesIO(captured[0])) as op:
+                    decoded_rgb = op.convert("RGB")
             with self._lock:
                 self._version += 1
                 frame = PreviewFrame(
@@ -1578,9 +1922,13 @@ class PreviewCache:
                     content_type=captured[1],
                     captured_at=time.monotonic(),
                     version=self._version,
+                    rgb_image=decoded_rgb,
                 )
                 self._latest = frame
+                self._latest_max_width = max_width or (decoded_rgb.width if decoded_rgb else 0)
+                self._variants.clear()
                 self._dirty = False
+                self._urgent_dirty = False
             return frame
         finally:
             self._capture_lock.release()
