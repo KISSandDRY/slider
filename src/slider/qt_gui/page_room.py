@@ -17,6 +17,7 @@ from .theme import ThemeTokens, parse_qcolor
 from .widgets import (
     AnimatedActionDropdown,
     ElidedLabel,
+    EmptyStateWidget,
     FlowContainer,
     PillBadge,
     PlayPauseMorphButton,
@@ -2642,6 +2643,16 @@ class LiveStagePage(QtWidgets.QWidget):
         self.preview_canvas.set_overlay_right_reserve(16.0)
         self.preview_canvas.setCursor(QtCore.Qt.CursorShape.ArrowCursor)
         sc_lay.addWidget(self.preview_canvas, 1)
+
+        self.live_empty_card = EmptyStateWidget(
+            "mode_presentation",
+            "No presentation open",
+            "Open PowerPoint, LibreOffice Impress, Keynote, or a PDF slideshow to view the live preview and moderate client drawings.",
+            self._tokens,
+            parent=self._stage_card,
+        )
+        self.live_empty_card.setVisible(False)
+        sc_lay.addWidget(self.live_empty_card, 1)
         self._body_lay.addWidget(self._stage_card, 3)
 
         self.mod_panel = QtWidgets.QFrame(self)
@@ -2721,6 +2732,7 @@ class LiveStagePage(QtWidgets.QWidget):
         self.mod_count_badge.set_theme(tokens)
         self.clear_all_btn.setIcon(get_icon("eraser", color=tokens.err_text))
         self.preview_canvas.set_theme(tokens)
+        self.live_empty_card.set_theme(tokens)
         self._last_mod_sig = ()
 
     def _panic_clear_drawings(self) -> None:
@@ -2913,7 +2925,24 @@ class LiveStagePage(QtWidgets.QWidget):
         if total > 0:
             self._total_slides = total
         deck_obj = as_dict(pres.get("deck"))
-        deck_name = str(deck_obj.get("title") or pres.get("deck_name") or "No deck loaded")
+        raw_deck_name = str(deck_obj.get("title") or pres.get("deck_name") or "").strip()
+        has_presentation = (
+            phase in ("presenting", "deck_open")
+            or bool(pres.get("is_presenting"))
+            or bool(pres.get("in_slideshow"))
+            or bool(raw_deck_name)
+            or total > 0
+        )
+        if not has_presentation:
+            self.deck_lbl.setText("No presentation open")
+            self.preview_canvas.setVisible(False)
+            self.live_empty_card.setVisible(True)
+            self._refresh_moderation_rows([], snapshot, multi_pres=multi_pres)
+            return
+
+        self.live_empty_card.setVisible(False)
+        self.preview_canvas.setVisible(True)
+        deck_name = raw_deck_name or "Active Presentation"
         self.deck_lbl.setText(f"{deck_name} · Slide {slide}/{total or '?'}")
 
         data = self._get_backend().slide_review_data(slide)

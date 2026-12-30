@@ -625,7 +625,7 @@ class SessionHomePage(QtWidgets.QWidget):
         self._urls: dict[str, Any] = {}
         self._one_use_url = ""
         self._last_qr_url = ""
-        self._qr_px = 296
+        self._qr_px = 344
         self._layout_mode = "wide"
         self._syncing = False
         self._lock_ip_active = True
@@ -639,6 +639,10 @@ class SessionHomePage(QtWidgets.QWidget):
         self._mode_hover_timer.setSingleShot(True)
         self._mode_hover_timer.setInterval(170)
         self._mode_hover_timer.timeout.connect(self._show_pending_mode_preview)
+        self._qr_resize_timer = QtCore.QTimer(self)
+        self._qr_resize_timer.setSingleShot(True)
+        self._qr_resize_timer.setInterval(40)
+        self._qr_resize_timer.timeout.connect(self._recompute_responsive_qr_size)
 
         self._build_ui()
         self.set_ui_profile(self._ui_profile)
@@ -684,9 +688,9 @@ class SessionHomePage(QtWidgets.QWidget):
         self._split_grid.addWidget(self._setup_pane, 0, 0)
         self._split_grid.addWidget(self._split_divider, 0, 1)
         self._split_grid.addWidget(self._qr_pane, 0, 2)
-        self._split_grid.setColumnStretch(0, 11)
+        self._split_grid.setColumnStretch(0, 10)
         self._split_grid.setColumnStretch(1, 0)
-        self._split_grid.setColumnStretch(2, 10)
+        self._split_grid.setColumnStretch(2, 11)
         self.home_card.body_layout.addLayout(self._split_grid)
 
         root.addWidget(self.home_card)
@@ -1239,11 +1243,11 @@ class SessionHomePage(QtWidgets.QWidget):
         )
         lay.addWidget(self._role_reveal)
 
-        # Large centered QR code card
+        # Large centered QR code card (fills available pane cleanly)
         self._qr_holder = QtWidgets.QFrame(pane)
         self._qr_holder.setObjectName("QrCard")
         qh_lay = QtWidgets.QVBoxLayout(self._qr_holder)
-        qh_lay.setContentsMargins(16, 16, 16, 16)
+        qh_lay.setContentsMargins(12, 12, 12, 12)
         qh_lay.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         self.qr_image = QtWidgets.QLabel("Generating QR…", self._qr_holder)
         self.qr_image.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
@@ -1388,6 +1392,25 @@ class SessionHomePage(QtWidgets.QWidget):
         self._media_features_w.setVisible(clean == "media")
         self._minimal_features_w.setVisible(clean not in ("presentation", "remote", "media"))
 
+    def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._qr_resize_timer.start()
+
+    def _recompute_responsive_qr_size(self) -> None:
+        """Dynamically size the QR code to fill the QR pane cleanly without side gaps."""
+        pane_w = self._qr_pane.width()
+        if pane_w <= 60:
+            pane_w = max(320, int(self.width() * (0.48 if self._layout_mode != "compact" else 0.86)))
+        # Reserve padding inside _qr_holder (24px) + subtle breathing margin (16px)
+        max_by_width = pane_w - 40
+        role_extra = 48 if (not self._lock_ip_active) else 0
+        # Reserve top page title + card padding + Scan to Connect title + URL bar
+        avail_h = max(280, self.height() - (225 + role_extra))
+        cap_max = 360 if self._layout_mode == "compact" else 432
+        raw = min(max_by_width, avail_h, cap_max)
+        snapped = max(240, (int(raw) // 8) * 8)
+        self._set_qr_size(snapped)
+
     def set_layout_mode(self, mode: str) -> None:
         if mode == self._layout_mode:
             return
@@ -1402,25 +1425,26 @@ class SessionHomePage(QtWidgets.QWidget):
             self._split_grid.setColumnStretch(0, 1)
             self._split_grid.setColumnStretch(1, 0)
             self._split_grid.setColumnStretch(2, 0)
-            self._set_qr_size(224)
+            self._set_qr_size(280)
         elif mode == "tiled":
             self._split_divider.setVisible(True)
             self._split_grid.addWidget(self._setup_pane, 0, 0)
             self._split_grid.addWidget(self._split_divider, 0, 1)
             self._split_grid.addWidget(self._qr_pane, 0, 2)
-            self._split_grid.setColumnStretch(0, 11)
+            self._split_grid.setColumnStretch(0, 10)
             self._split_grid.setColumnStretch(1, 0)
-            self._split_grid.setColumnStretch(2, 10)
-            self._set_qr_size(252)
+            self._split_grid.setColumnStretch(2, 11)
+            self._set_qr_size(312)
         else:
             self._split_divider.setVisible(True)
             self._split_grid.addWidget(self._setup_pane, 0, 0)
             self._split_grid.addWidget(self._split_divider, 0, 1)
             self._split_grid.addWidget(self._qr_pane, 0, 2)
-            self._split_grid.setColumnStretch(0, 11)
+            self._split_grid.setColumnStretch(0, 10)
             self._split_grid.setColumnStretch(1, 0)
-            self._split_grid.setColumnStretch(2, 10)
-            self._set_qr_size(296)
+            self._split_grid.setColumnStretch(2, 11)
+            self._set_qr_size(344)
+        self._qr_resize_timer.start()
 
     def _set_qr_size(self, px: int) -> None:
         if px == self._qr_px:
@@ -1486,6 +1510,8 @@ class SessionHomePage(QtWidgets.QWidget):
                 self.room_mode_seg.set_current(want_room, emit=False)
             self._policy_reveal.set_revealed(not lock_ip_on, animate=changed_lock and self.isVisible())
             self._role_reveal.set_revealed(not lock_ip_on, animate=changed_lock and self.isVisible())
+            if changed_lock:
+                self._qr_resize_timer.start()
             self._sync_pres_feature_cells()
 
             if lock_ip_on:

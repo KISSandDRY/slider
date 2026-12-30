@@ -3757,7 +3757,7 @@ class EmptyStateWidget(QtWidgets.QFrame):
         )
         btn_h = (self.action_btn.sizeHint().height() + 10) if self.action_btn is not None else 0
         # 44px vertical margins + 28px icon + spacings + safety headroom
-        return 48 + 28 + title_h + sub_h + btn_h + 18
+        return int(48 + 28 + title_h + sub_h + btn_h + 18)
 
     def minimumSizeHint(self) -> QtCore.QSize:
         base = super().minimumSizeHint()
