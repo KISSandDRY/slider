@@ -220,10 +220,10 @@ class HostAudioController:
             logger.debug("osascript audio status probe failed: %s", exc)
             return HostAudioStatus(supported=False, backend="osascript")
 
-    def _read_windows_winmm(self) -> HostAudioStatus:
+    def _read_windows_sink_name(self) -> str:
         """Read default output device name via ``winmm.waveOutGetDevCapsW`` (pure ctypes, <1ms)."""
         if sys.platform != "win32":
-            return HostAudioStatus(supported=False, backend="winmm")
+            return ""
         try:
             import ctypes
             from ctypes import wintypes
@@ -248,29 +248,209 @@ class HostAudioController:
             )
             winmm.waveOutGetDevCapsW.restype = wintypes.UINT
             caps = _WaveOutCapsW()
-            # WAVE_MAPPER == (UINT_PTR)(-1)
             wave_mapper = ctypes.c_size_t(-1).value
-            if winmm.waveOutGetDevCapsW(wave_mapper, ctypes.byref(caps), ctypes.sizeof(caps)) != 0:
-                return HostAudioStatus(supported=False, backend="winmm")
-            name = (caps.szPname or "").strip() or "Speakers"
-            vol = 50
-            if hasattr(winmm, "waveOutGetVolume"):
-                winmm.waveOutGetVolume.argtypes = (ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD))
-                winmm.waveOutGetVolume.restype = wintypes.UINT
-                raw_vol = wintypes.DWORD(0)
-                if winmm.waveOutGetVolume(None, ctypes.byref(raw_vol)) == 0:
-                    vol = max(0, min(100, round(((raw_vol.value & 0xFFFF) / 65535.0) * 100.0)))
+            if winmm.waveOutGetDevCapsW(wave_mapper, ctypes.byref(caps), ctypes.sizeof(caps)) == 0:
+                return (caps.szPname or "").strip()
+        except Exception:
+            pass
+        return ""
+
+    @staticmethod
+    def _with_windows_coreaudio_endpoint(
+        action: Callable[[Any, Any], Any],
+    ) -> Any | None:  # pragma: no cover - Win32 COM runtime
+        """Invoke *action(ep_vol, vtable)* on the Windows CoreAudio default render endpoint."""
+        if sys.platform != "win32":
+            return None
+        import ctypes
+        from ctypes import wintypes
+
+        class _GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", wintypes.DWORD),
+                ("Data2", wintypes.WORD),
+                ("Data3", wintypes.WORD),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        clsid_mmdev = _GUID(
+            0xBCDE0395,
+            0xE52F,
+            0x467C,
+            (ctypes.c_ubyte * 8)(0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E),
+        )
+        iid_mmdev_enum = _GUID(
+            0xA95664D2,
+            0x9614,
+            0x4F35,
+            (ctypes.c_ubyte * 8)(0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6),
+        )
+        iid_ep_vol = _GUID(
+            0x5CDF2C82,
+            0x841E,
+            0x4546,
+            (ctypes.c_ubyte * 8)(0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A),
+        )
+
+        ole32 = ctypes.WinDLL("ole32", use_last_error=False)
+        ole32.CoInitializeEx.argtypes = (ctypes.c_void_p, wintypes.DWORD)
+        ole32.CoInitializeEx.restype = ctypes.c_long
+        ole32.CoUninitialize.argtypes = ()
+        ole32.CoUninitialize.restype = None
+        ole32.CoCreateInstance.argtypes = (
+            ctypes.POINTER(_GUID),
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(_GUID),
+            ctypes.POINTER(ctypes.c_void_p),
+        )
+        ole32.CoCreateInstance.restype = ctypes.c_long
+
+        # COINIT_MULTITHREADED = 0x0; RPC_E_CHANGED_MODE = -2147417850 (already STA-initialized)
+        hr_init = int(ole32.CoInitializeEx(None, 0x0))
+        should_uninit = hr_init in (0, 1)
+        if not should_uninit and hr_init != -2147417850:
+            return None
+
+        winfunctype = getattr(ctypes, "WINFUNCTYPE", None)
+        if winfunctype is None:
+            return None
+        release_t = winfunctype(wintypes.ULONG, ctypes.c_void_p)
+        get_default_t = winfunctype(
+            ctypes.c_long,
+            ctypes.c_void_p,
+            wintypes.UINT,
+            wintypes.UINT,
+            ctypes.POINTER(ctypes.c_void_p),
+        )
+        activate_t = winfunctype(
+            ctypes.c_long,
+            ctypes.c_void_p,
+            ctypes.POINTER(_GUID),
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        )
+
+        def _vtable_of(ptr_val: int, count: int) -> Any:
+            vt_ptr = ctypes.cast(ptr_val, ctypes.POINTER(ctypes.c_void_p)).contents.value
+            return ctypes.cast(vt_ptr, ctypes.POINTER(ctypes.c_void_p * count)).contents
+
+        def _release(ptr: ctypes.c_void_p) -> None:
+            if ptr.value:
+                vt = _vtable_of(int(ptr.value), 3)
+                release_t(vt[2])(ptr.value)
+
+        enumerator = ctypes.c_void_p()
+        device = ctypes.c_void_p()
+        ep_vol = ctypes.c_void_p()
+        try:
+            # CLSCTX_ALL = 23
+            if (
+                ole32.CoCreateInstance(
+                    ctypes.byref(clsid_mmdev),
+                    None,
+                    23,
+                    ctypes.byref(iid_mmdev_enum),
+                    ctypes.byref(enumerator),
+                )
+                != 0
+                or not enumerator.value
+            ):
+                return None
+            enum_vt = _vtable_of(int(enumerator.value), 5)
+            # IMMDeviceEnumerator::GetDefaultAudioEndpoint (slot 4): eRender=0, eMultimedia=1
+            if (
+                get_default_t(enum_vt[4])(enumerator.value, 0, 1, ctypes.byref(device)) != 0
+                or not device.value
+            ):
+                return None
+            dev_vt = _vtable_of(int(device.value), 4)
+            # IMMDevice::Activate (slot 3)
+            if (
+                activate_t(dev_vt[3])(
+                    device.value, ctypes.byref(iid_ep_vol), 23, None, ctypes.byref(ep_vol)
+                )
+                != 0
+                or not ep_vol.value
+            ):
+                return None
+            ep_vt = _vtable_of(int(ep_vol.value), 16)
+            return action(ep_vol.value, ep_vt)
+        finally:
+            _release(ep_vol)
+            _release(device)
+            _release(enumerator)
+            if should_uninit:
+                ole32.CoUninitialize()
+
+    def _read_windows_winmm(self) -> HostAudioStatus:
+        """Read Windows master output volume & mute via CoreAudio COM (``IAudioEndpointVolume``)."""
+        if sys.platform != "win32":
+            return HostAudioStatus(supported=False, backend="coreaudio")
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            winfunctype = getattr(ctypes, "WINFUNCTYPE", None)
+            if winfunctype is None:
+                return HostAudioStatus(supported=False, backend="coreaudio")
+            get_scalar_t = winfunctype(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_float))
+            get_mute_t = winfunctype(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL))
+
+            def _read(ep_ptr: Any, vt: Any) -> tuple[int, bool] | None:
+                level = ctypes.c_float(0.5)
+                muted_flag = wintypes.BOOL(0)
+                if get_scalar_t(vt[9])(ep_ptr, ctypes.byref(level)) != 0:
+                    return None
+                if get_mute_t(vt[15])(ep_ptr, ctypes.byref(muted_flag)) != 0:
+                    return None
+                return max(0, min(100, round(float(level.value) * 100.0))), bool(muted_flag.value)
+
+            res = self._with_windows_coreaudio_endpoint(_read)
+            if res is None:
+                return HostAudioStatus(supported=False, backend="coreaudio")
+            vol, muted = res
+            name = self._read_windows_sink_name() or "Speakers"
             return HostAudioStatus(
                 supported=True,
                 volume=vol,
-                muted=(vol == 0),
+                muted=muted,
                 sink_type=classify_sink_type(name),
                 sink_name=name[:64],
-                backend="winmm",
+                backend="coreaudio",
             )
         except Exception as exc:
-            logger.debug("winmm audio status probe failed: %s", exc)
-            return HostAudioStatus(supported=False, backend="winmm")
+            logger.debug("Windows CoreAudio status probe failed: %s", exc)
+            return HostAudioStatus(supported=False, backend="coreaudio")
+
+    def _write_windows_coreaudio(self, *, volume: int | None, muted: bool | None) -> bool:
+        """Write Windows master output volume and/or mute via CoreAudio ``IAudioEndpointVolume``."""
+        if sys.platform != "win32":
+            return False
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            winfunctype = getattr(ctypes, "WINFUNCTYPE", None)
+            if winfunctype is None:
+                return False
+            set_scalar_t = winfunctype(ctypes.c_long, ctypes.c_void_p, ctypes.c_float, ctypes.c_void_p)
+            set_mute_t = winfunctype(ctypes.c_long, ctypes.c_void_p, wintypes.BOOL, ctypes.c_void_p)
+
+            def _write(ep_ptr: Any, vt: Any) -> bool:
+                ok = True
+                if volume is not None:
+                    scalar = max(0.0, min(1.0, float(volume) / 100.0))
+                    ok = ok and (set_scalar_t(vt[7])(ep_ptr, ctypes.c_float(scalar), None) == 0)
+                if muted is not None:
+                    ok = ok and (set_mute_t(vt[14])(ep_ptr, wintypes.BOOL(1 if muted else 0), None) == 0)
+                return ok
+
+            return bool(self._with_windows_coreaudio_endpoint(_write))
+        except Exception as exc:
+            logger.debug("Windows CoreAudio set_volume failed: %s", exc)
+            return False
 
     def _probe_status(self) -> HostAudioStatus:
         backend = self._detect_backend()
@@ -331,6 +511,8 @@ class HostAudioController:
                 if muted is not None:
                     cmd = "set volume with output muted" if muted else "set volume without output muted"
                     self._run(["osascript", "-e", cmd], timeout=1.5)
+            elif backend == "winmm":
+                self._write_windows_coreaudio(volume=clamped, muted=muted)
         except (OSError, subprocess.SubprocessError) as exc:
             logger.debug("Host audio set_volume (%s) failed: %s", backend, exc)
         return self.get_status(force=True)
