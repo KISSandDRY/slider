@@ -33,7 +33,12 @@ from .deck_parsers import (
     compute_slide_diff,
     load_deck,
 )
-from .preview import CaptureSignatures, compute_capture_signatures, ncc_similarity
+from .preview import (
+    CaptureSignatures,
+    compute_capture_signatures,
+    decode_grayscale_grid,
+    ncc_similarity,
+)
 from .window_info import WindowInfo, classify_presentation_window_role, is_presenter_console_window
 
 __all__ = [
@@ -953,19 +958,56 @@ class PresentationState:
         with self._lock:
             self._needs_visual_sync = True
 
+    def get_deck_aspect(self) -> float | None:
+        """Return the aspect ratio (w/h) of the active deck's thumbnails, cached per deck."""
+        with self._lock:
+            deck = self.deck
+            cached = getattr(self, "_deck_aspect_cache", None)
+            if deck is None or not deck.thumbs_ready:
+                return None
+            if cached is not None and cached[0] == deck.deck_id:
+                return float(cached[1]) if cached[1] is not None else None
+        thumb = deck.get_thumbnail_bytes(1)
+        ar: float | None = None
+        if thumb:
+            decoded = decode_grayscale_grid(thumb, "image/jpeg")
+            if decoded is not None and decoded[0] > 0 and decoded[1] > 0:
+                ar = float(decoded[0]) / float(decoded[1])
+        with self._lock:
+            if self.deck is deck:
+                self._deck_aspect_cache: tuple[int, float | None] | None = (deck.deck_id, ar)
+        return ar
+
     @staticmethod
     def _score_slide_pair(
         cap: CaptureSignatures,
         slide_pair: tuple[tuple[float, ...], tuple[float, ...]],
+        *,
+        is_slideshow: bool = False,
     ) -> float:
         slide_full, slide_center = slide_pair
-        return max(
+        if is_slideshow:
+            # In a fullscreen slideshow, never allow editor/presenter sub-crops to match a wrong slide.
+            full_s = ncc_similarity(cap.full, slide_full)
+            center_s = ncc_similarity(cap.center, slide_center)
+            best = 0.60 * full_s + 0.40 * center_s
+            if cap.fitted_full is not None and cap.fitted_center is not None:
+                fit_full = ncc_similarity(cap.fitted_full, slide_full)
+                fit_center = ncc_similarity(cap.fitted_center, slide_center)
+                best = max(best, 0.60 * fit_full + 0.40 * fit_center)
+            return best
+        scores = [
             ncc_similarity(cap.full, slide_full),
             ncc_similarity(cap.center, slide_center),
             ncc_similarity(cap.edit_wide, slide_full),
             ncc_similarity(cap.edit_sidebar, slide_full),
             ncc_similarity(cap.presenter_left, slide_full),
-        )
+        ]
+        if cap.fitted_full is not None:
+            scores.append(ncc_similarity(cap.fitted_full, slide_full))
+        if cap.fitted_center is not None:
+            scores.append(ncc_similarity(cap.fitted_center, slide_center))
+        return max(scores)
 
     def looks_like_current_slide(
         self,
@@ -973,6 +1015,7 @@ class PresentationState:
         content_type: str = "",
         *,
         capture_sigs: CaptureSignatures | None = None,
+        is_slideshow: bool = False,
     ) -> bool:
         """Return True when *data* reasonably resembles ``current_slide`` (or deck sigs are absent)."""
         with self._lock:
@@ -984,14 +1027,18 @@ class PresentationState:
         if not (1 <= cur <= len(sigs)) or sigs[cur - 1] is None:
             return True
         cap = (
-            capture_sigs if capture_sigs is not None else compute_capture_signatures(data, content_type)
+            capture_sigs
+            if capture_sigs is not None
+            else compute_capture_signatures(
+                data, content_type, content_aspect=self.get_deck_aspect() if is_slideshow else None
+            )
         )
         if cap is None:
             return True
         slide_pair = sigs[cur - 1]
         if slide_pair is None:
             return True
-        return self._score_slide_pair(cap, slide_pair) >= 0.58
+        return self._score_slide_pair(cap, slide_pair, is_slideshow=is_slideshow) >= 0.58
 
     def identify_slide_from_image(
         self,
@@ -1001,25 +1048,35 @@ class PresentationState:
         capture_sigs: CaptureSignatures | None = None,
         observed_started_at: float | None = None,
         observed_at_gen: int | None = None,
+        is_slideshow: bool = False,
     ) -> int | None:
         """Visually match a live window capture against deck thumbnails to restore current_slide."""
         with self._lock:
             deck = self.deck
+            cur_slide = self.current_slide
+            needs_sync = self._needs_visual_sync
         if deck is None or not deck.thumbs_ready:
             return None
         sigs = deck.get_signatures()
         cap = (
-            capture_sigs if capture_sigs is not None else compute_capture_signatures(data, content_type)
+            capture_sigs
+            if capture_sigs is not None
+            else compute_capture_signatures(
+                data, content_type, content_aspect=self.get_deck_aspect() if is_slideshow else None
+            )
         )
         if cap is None:
             return None
 
         scores: list[tuple[float, int]] = []
+        cur_score = -1.0
         for idx, slide_pair in enumerate(sigs, start=1):
             if slide_pair is None:
                 continue
-            sim = self._score_slide_pair(cap, slide_pair)
+            sim = self._score_slide_pair(cap, slide_pair, is_slideshow=is_slideshow)
             scores.append((sim, idx))
+            if idx == cur_slide:
+                cur_score = sim
         if not scores:
             return None
         scores.sort(reverse=True)
@@ -1029,6 +1086,15 @@ class PresentationState:
             return None
         if len(scores) > 1 and (best_score - second_score) < 0.03 and best_score < 0.90:
             return None
+        # When current_slide is already tracked and synced, require a decisive win over both
+        # current_slide and runner-up so similarly-themed slides never hijack the slide counter.
+        if not needs_sync and best_slide != cur_slide:
+            if best_score < 0.76:
+                return None
+            if cur_score >= 0.55 and (best_score - cur_score) < 0.08:
+                return None
+            if len(scores) > 1 and (best_score - second_score) < 0.04 and best_score < 0.94:
+                return None
 
         with self._lock:
             if self.deck is not deck:

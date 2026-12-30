@@ -541,8 +541,10 @@ class DesktopWatcher:
                 self._stream_started = False
 
     def resync_slide_from_capture(self, win: WindowInfo) -> bool:
+        ink_active = bool(self._has_active_annotations is not None and self._has_active_annotations())
         if (
-            self._presentation is None
+            ink_active
+            or self._presentation is None
             or self._preview_cache is None
             or not self._preview_cache.enabled
             or not self.can_visual_sync(win, allow_blacked=True)
@@ -550,8 +552,10 @@ class DesktopWatcher:
             return False
         cap_started = time.monotonic()
         cap_gen = self._presentation.advance_gen
+        in_slideshow = self._presentation.is_in_slideshow(win)
+        deck_aspect = self._presentation.get_deck_aspect() if in_slideshow else None
         frame, _changed, new_grid, cap_sigs = self._preview_cache.store_if_changed_with_sigs(
-            win, prev_grid=None, compute_sigs=True
+            win, prev_grid=None, compute_sigs=True, content_aspect=deck_aspect
         )
         if new_grid is not None:
             with self._watcher_lock:
@@ -565,6 +569,7 @@ class DesktopWatcher:
                 capture_sigs=cap_sigs,
                 observed_started_at=cap_started,
                 observed_at_gen=cap_gen,
+                is_slideshow=in_slideshow,
             )
             is not None
         )
@@ -584,6 +589,11 @@ class DesktopWatcher:
         cap_gen = self._presentation.advance_gen if self._presentation is not None else 0
         with self._watcher_lock:
             prev_grid = self._last_watcher_grid
+        deck_aspect = (
+            self._presentation.get_deck_aspect()
+            if (can_sync and self._presentation is not None)
+            else None
+        )
         frame, changed, new_grid, cap_sigs = self._preview_cache.store_if_changed_with_sigs(
             win,
             prev_grid=prev_grid,
@@ -591,6 +601,7 @@ class DesktopWatcher:
             include_cursor=is_remote,
             skip_visual_dedup=is_remote,
             compute_sigs=can_sync,
+            content_aspect=deck_aspect,
         )
         if new_grid is not None:
             with self._watcher_lock:
@@ -619,6 +630,7 @@ class DesktopWatcher:
                     capture_sigs=cap_sigs,
                     observed_started_at=cap_started,
                     observed_at_gen=cap_gen,
+                    is_slideshow=now_presenting,
                 )
                 if matched is not None:
                     slide_changed = matched != prev_slide
@@ -628,7 +640,10 @@ class DesktopWatcher:
                     and not self._presentation.is_in_advance_grace()
                     and not self._presentation.is_media_active()
                     and not self._presentation.looks_like_current_slide(
-                        frame.data, frame.content_type, capture_sigs=cap_sigs
+                        frame.data,
+                        frame.content_type,
+                        capture_sigs=cap_sigs,
+                        is_slideshow=now_presenting,
                     )
                 ):
                     self._presentation.mark_visual_sync_needed()
@@ -848,14 +863,20 @@ class DesktopWatcher:
                 self._event_bus.publish("state", self.state_event_payload(latest_win, ver))
             return
 
+        in_slideshow = bool(
+            self._presentation is not None and self._presentation.is_in_slideshow(latest_win)
+        )
+        ink_active = bool(self._has_active_annotations is not None and self._has_active_annotations())
         if (
             verify_slide_on_timer
             and is_presenting
+            and not ink_active
             and self._presentation is not None
             and self.can_visual_sync(latest_win)
         ):
+            deck_aspect = self._presentation.get_deck_aspect() if in_slideshow else None
             frame, changed, new_grid, cap_sigs = self._preview_cache.store_if_changed_with_sigs(
-                latest_win, prev_grid=None, compute_sigs=True
+                latest_win, prev_grid=None, compute_sigs=True, content_aspect=deck_aspect
             )
             if new_grid is not None:
                 with self._watcher_lock:
@@ -872,6 +893,7 @@ class DesktopWatcher:
                     capture_sigs=cap_sigs,
                     observed_started_at=cap_started,
                     observed_at_gen=cap_gen,
+                    is_slideshow=in_slideshow,
                 )
                 if matched is not None:
                     slide_changed = matched != prev_slide or prev_needed

@@ -172,6 +172,8 @@ class CaptureSignatures:
     edit_sidebar: tuple[float, ...]
     presenter_left: tuple[float, ...]
     raw_grid: tuple[float, ...]
+    fitted_full: tuple[float, ...] | None = None
+    fitted_center: tuple[float, ...] | None = None
 
 
 def encode_rgb24_bmp(width: int, height: int, bottom_up_bgr: bytes) -> bytes:
@@ -1423,13 +1425,90 @@ def compute_signatures_from_image(
     return full_sig, center_sig
 
 
-def compute_capture_signatures(data: bytes, content_type: str = "") -> CaptureSignatures | None:
+def _detect_letterbox_crop(
+    gray: bytes,
+    width: int,
+    height: int,
+    *,
+    content_aspect: float | None = None,
+) -> tuple[float, float, float, float] | None:
+    """Detect dark letterbox/pillarbox bars on a fullscreen slideshow capture."""
+    if width < 16 or height < 16 or len(gray) < width * height:
+        return None
+    cap_aspect = float(width) / float(height)
+    if (
+        content_aspect is not None
+        and 0.3 <= content_aspect <= 4.0
+        and abs(cap_aspect - content_aspect) / max(cap_aspect, content_aspect) >= 0.03
+    ):
+        if cap_aspect < content_aspect:
+            ch = float(width) / float(content_aspect)
+            margin = max(0.0, (float(height) - ch) / (2.0 * float(height)))
+            bar_rows = max(1, int(margin * height))
+            top_mean = sum(gray[: bar_rows * width]) / float(bar_rows * width)
+            bot_mean = sum(gray[(height - bar_rows) * width : height * width]) / float(bar_rows * width)
+            if top_mean < 32.0 and bot_mean < 32.0 and margin < 0.38:
+                return (0.0, margin, 1.0, 1.0 - margin)
+        else:
+            cw = float(height) * float(content_aspect)
+            margin = max(0.0, (float(width) - cw) / (2.0 * float(width)))
+            bar_cols = max(1, int(margin * width))
+            left_sum = 0
+            right_sum = 0
+            for row in range(height):
+                base = row * width
+                left_sum += sum(gray[base : base + bar_cols])
+                right_sum += sum(gray[base + width - bar_cols : base + width])
+            denom = float(bar_cols * height)
+            if (left_sum / denom) < 32.0 and (right_sum / denom) < 32.0 and margin < 0.38:
+                return (margin, 0.0, 1.0 - margin, 1.0)
+    # Fallback: trim uniform near-black top/bottom or left/right bars automatically.
+    max_y_trim = int(height * 0.35)
+    top_trim = 0
+    while top_trim < max_y_trim:
+        row_base = top_trim * width
+        if (sum(gray[row_base : row_base + width]) / float(width)) < 14.0:
+            top_trim += 1
+        else:
+            break
+    bot_trim = 0
+    while bot_trim < max_y_trim:
+        row_base = (height - 1 - bot_trim) * width
+        if (sum(gray[row_base : row_base + width]) / float(width)) < 14.0:
+            bot_trim += 1
+        else:
+            break
+    if top_trim >= 2 and bot_trim >= 2 and abs(top_trim - bot_trim) <= max(3, int(height * 0.05)):
+        y0 = top_trim / float(height)
+        y1 = 1.0 - (bot_trim / float(height))
+        if (y1 - y0) >= 0.45:
+            return (0.0, y0, 1.0, y1)
+    return None
+
+
+def compute_capture_signatures(
+    data: bytes, content_type: str = "", *, content_aspect: float | None = None
+) -> CaptureSignatures | None:
     """Decode capture once and extract aligned slide signatures plus a raw change-detection grid."""
     decoded = decode_grayscale_grid(data, content_type)
     if decoded is None:
         return None
     w, h, gray = decoded
     raw_grid = _compute_cell_means(gray, w, h)
+    fitted_full: tuple[float, ...] | None = None
+    fitted_center: tuple[float, ...] | None = None
+    box = _detect_letterbox_crop(gray, w, h, content_aspect=content_aspect)
+    if box is not None:
+        x0, y0, x1, y1 = box
+        bw = x1 - x0
+        bh = y1 - y0
+        fitted_full = compute_image_signature(gray, w, h, crop=box)
+        fitted_center = compute_image_signature(
+            gray,
+            w,
+            h,
+            crop=(x0 + 0.15 * bw, y0 + 0.12 * bh, x0 + 0.85 * bw, y0 + 0.88 * bh),
+        )
     return CaptureSignatures(
         full=_normalize_cells(raw_grid),
         center=compute_image_signature(gray, w, h, crop=(0.15, 0.12, 0.85, 0.88)),
@@ -1437,6 +1516,8 @@ def compute_capture_signatures(data: bytes, content_type: str = "") -> CaptureSi
         edit_sidebar=compute_image_signature(gray, w, h, crop=(0.13, 0.15, 0.80, 0.94)),
         presenter_left=compute_image_signature(gray, w, h, crop=(0.03, 0.11, 0.52, 0.72)),
         raw_grid=raw_grid,
+        fitted_full=fitted_full,
+        fitted_center=fitted_center,
     )
 
 
@@ -1762,6 +1843,7 @@ class PreviewCache:
         include_cursor: bool = False,
         skip_visual_dedup: bool = False,
         compute_sigs: bool = False,
+        content_aspect: float | None = None,
         blocking: bool = True,
         quality: int = 80,
         scale: float = 0.65,
@@ -1798,7 +1880,7 @@ class PreviewCache:
             new_grid: tuple[float, ...] | None = None
             cap_sigs: CaptureSignatures | None = None
             if compute_sigs:
-                cap_sigs = compute_capture_signatures(raw_bytes, ctype)
+                cap_sigs = compute_capture_signatures(raw_bytes, ctype, content_aspect=content_aspect)
                 new_grid = cap_sigs.raw_grid if cap_sigs is not None else None
             elif not skip_visual_dedup:
                 decoded = decode_grayscale_grid(raw_bytes, ctype)
