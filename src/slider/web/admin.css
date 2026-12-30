@@ -829,6 +829,42 @@
   font-size: 0.82rem;
 }
 
+.invite-preset-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.invite-link-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.invite-group-label {
+  font-size: 0.7rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
+.invite-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.invite-role-hint {
+  font-size: 0.78rem;
+  line-height: 1.38;
+  color: var(--muted);
+  background: var(--surface-well);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 8px 10px;
+}
+
 .invite-lock-banner {
   display: flex;
   align-items: center;

@@ -99,12 +99,12 @@ POLICY_SEGMENTS: tuple[tuple[str, str], ...] = (
 )
 
 _ROLE_HINTS: dict[str, str] = {
-    "remote": "Point your phone camera at this QR code to connect.",
-    "admin": "Single-use Admin QR (1st scan claims Admin; 2nd scan rejected until Reset).",
+    "remote": "Automatic: 1st device claims Admin; additional devices join under the room's Join Policy.",
+    "admin": "Single-use Admin QR (1st scan claims Admin; blocked for others until Reset Admin).",
     "co_presenter": "Co-Presenter link (slides, pointer & stage handoff).",
-    "moderator": "Moderator link (Live Q&A approval & triage only).",
+    "moderator": "Moderator link (Live Q&A approval & paint moderation).",
     "viewer": "Read-only Viewer & Live Audience Q&A link.",
-    "one_use": "Single-use 3-minute invite token (exchanges for a session cookie).",
+    "one_use": "Single-use 3-minute invite token (bypasses Join PIN for one guest device).",
 }
 
 _MODE_FEATURE_TITLES: dict[str, str] = {
@@ -629,6 +629,7 @@ class SessionHomePage(QtWidgets.QWidget):
         self._layout_mode = "wide"
         self._syncing = False
         self._lock_ip_active = True
+        self._admin_claimed = False
         self._pin_enabled = False
         self._current_pin = ""
         self._current_mode = "presentation"
@@ -1222,14 +1223,20 @@ class SessionHomePage(QtWidgets.QWidget):
         self._role_row_widget = QtWidgets.QWidget(pane)
         role_row = QtWidgets.QHBoxLayout(self._role_row_widget)
         role_row.setContentsMargins(0, 0, 0, 0)
-        role_row.setSpacing(8)
+        role_row.setSpacing(6)
         role_row.addStretch(1)
         role_lbl = QtWidgets.QLabel("QR Link:", self._role_row_widget)
         role_lbl.setObjectName("MutedLabel")
-        self.role_combo = StyledComboBox(self._role_row_widget, min_width=210, max_width=270)
+        self.role_combo = StyledComboBox(self._role_row_widget, min_width=205, max_width=265)
         for key, label in QR_ROLES:
             self.role_combo.addItem(qt_text(label), key)
         self.role_combo.currentIndexChanged.connect(self._on_role_combo_changed)
+        self._qr_role_help_btn = HelpHintButton(
+            "• Automatic: 1st scanner claims Admin; additional devices join under your Join Policy (Allow / Viewer / Mute / Reject).\n"
+            "• Admin: Grants Admin to one device only — won't work for a 2nd device until you click Reset Admin.\n"
+            "• Co-Presenter / Moderator / Viewer: Assigns that exact role directly.",
+            self._role_row_widget,
+        )
         self.mint_btn = QtWidgets.QPushButton("1-Use Invite", self._role_row_widget)
         self.mint_btn.setObjectName("ChipBtn")
         self.mint_btn.setMinimumHeight(34)
@@ -1237,12 +1244,35 @@ class SessionHomePage(QtWidgets.QWidget):
         self.mint_btn.clicked.connect(self._open_one_use_dialog)
         role_row.addWidget(role_lbl)
         role_row.addWidget(self.role_combo)
+        role_row.addWidget(self._qr_role_help_btn)
         role_row.addWidget(self.mint_btn)
         role_row.addStretch(1)
         self._role_reveal = AnimatedRevealContainer(
             self._role_row_widget, self._motion, initially_visible=False, parent=pane
         )
         lay.addWidget(self._role_reveal)
+
+        # Inline warning banner shown only when Admin QR is selected while an Admin is already claimed
+        self._admin_claimed = False
+        self._admin_claimed_banner = QtWidgets.QFrame(pane)
+        self._admin_claimed_banner.setObjectName("WarnBanner")
+        self._admin_claimed_banner.setVisible(False)
+        acb_lay = QtWidgets.QHBoxLayout(self._admin_claimed_banner)
+        acb_lay.setContentsMargins(10, 6, 10, 6)
+        acb_lay.setSpacing(8)
+        self._admin_claimed_lbl = QtWidgets.QLabel(
+            "Admin is already claimed — this QR won't work for another device until Reset Admin.",
+            self._admin_claimed_banner,
+        )
+        self._admin_claimed_lbl.setWordWrap(True)
+        self._admin_claimed_reset_btn = QtWidgets.QPushButton("Reset Admin", self._admin_claimed_banner)
+        self._admin_claimed_reset_btn.setObjectName("WarnBtn")
+        self._admin_claimed_reset_btn.setMinimumHeight(26)
+        self._admin_claimed_reset_btn.clicked.connect(self._reset_admin_claim)
+        acb_lay.addWidget(self._admin_claimed_lbl, 1)
+        acb_lay.addWidget(self._admin_claimed_reset_btn, 0)
+        self._apply_admin_claimed_banner_style()
+        lay.addWidget(self._admin_claimed_banner)
 
         # Large centered QR code card (fills available pane cleanly)
         self._qr_holder = QtWidgets.QFrame(pane)
@@ -1476,6 +1506,28 @@ class SessionHomePage(QtWidgets.QWidget):
         self.adv_pin_btn.setIcon(get_icon("key", color=tokens.text))
         self.adv_copy_debug_btn.setIcon(get_icon("copy", color=tokens.text))
         self.mint_btn.setIcon(get_icon("key", color=tokens.text))
+        self._apply_admin_claimed_banner_style()
+
+    def _apply_admin_claimed_banner_style(self) -> None:
+        tk = self._tokens
+        self._admin_claimed_banner.setStyleSheet(
+            f"QFrame#WarnBanner {{ background: {tk.warn_bg}; border: 1px solid {tk.warn_border}; "
+            f"border-radius: 10px; }}"
+        )
+        self._admin_claimed_lbl.setStyleSheet(
+            f"color: {tk.warn_text}; font-size: 12px; background: transparent;"
+        )
+
+    def _sync_admin_qr_claimed_ui(self) -> None:
+        admin_idx = self.role_combo.findData("admin")
+        if admin_idx >= 0:
+            want_lbl = (
+                qt_text("Admin (Claimed)") if self._admin_claimed else qt_text("Admin (1st Scan Claims)")
+            )
+            if self.role_combo.itemText(admin_idx) != want_lbl:
+                self.role_combo.setItemText(admin_idx, want_lbl)
+        show_warn = not self._lock_ip_active and self.active_qr_role() == "admin" and self._admin_claimed
+        self._admin_claimed_banner.setVisible(show_warn)
 
     def active_qr_role(self) -> str:
         if self._lock_ip_active:
@@ -1525,6 +1577,9 @@ class SessionHomePage(QtWidgets.QWidget):
             else:
                 role = str(self.role_combo.currentData() or "remote")
                 self.qr_role_hint.setText(_ROLE_HINTS.get(role, _ROLE_HINTS["remote"]))
+
+            self._admin_claimed = bool(snapshot.get("admin_claimed") or snapshot.get("admin_ip"))
+            self._sync_admin_qr_claimed_ui()
 
             sec = as_dict(snapshot.get("security"))
             pin_info = as_dict(sec.get("pin"))
@@ -1609,6 +1664,7 @@ class SessionHomePage(QtWidgets.QWidget):
 
     def _on_role_selected(self, role: str) -> None:
         self.qr_role_hint.setText(_ROLE_HINTS.get(role, ""))
+        self._sync_admin_qr_claimed_ui()
         self._update_active_qr(force_animate=True)
 
     def _open_one_use_dialog(self) -> None:

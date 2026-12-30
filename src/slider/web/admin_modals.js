@@ -1,6 +1,7 @@
 // Admin Console modals: Share QR Invite, Admin Role Transfer prompt, and Confirmation dialog
 
 import { enhanceSelectDropdown, isModalVisible } from "./dom_utils.js";
+import { t } from "./i18n.js";
 
 export function createAdminModalsController({
   basePath,
@@ -23,6 +24,9 @@ export function createAdminModalsController({
   const inviteUnlockBtn = document.getElementById("invite-unlock-btn");
   const inviteModeSeg = document.getElementById("invite-mode-seg");
   const invitePresetBar = document.getElementById("invite-preset-bar");
+  const inviteRoleHint = document.getElementById("invite-role-hint");
+  const inviteAdminClaimedBanner = document.getElementById("invite-admin-claimed-banner");
+  const inviteResetAdminBtn = document.getElementById("invite-reset-admin-btn");
   const inviteOneUseRow = document.getElementById("invite-oneuse-row");
   const inviteOneUseTtlSelect = document.getElementById("invite-oneuse-ttl-select");
   const inviteOneUseTtlDropdown = enhanceSelectDropdown(inviteOneUseTtlSelect);
@@ -118,6 +122,50 @@ export function createAdminModalsController({
   let activeInviteMode = "roles"; // "roles" | "oneuse"
   let activeInviteKind = "preset";
   let activeInviteVal = "presenter";
+  let lastInviteAdminClaimed = false;
+
+  function syncInviteRoleHint() {
+    const isOneUse = activeInviteMode === "oneuse";
+    if (inviteRoleHint) {
+      inviteRoleHint.hidden = isOneUse;
+      if (!isOneUse) {
+        if (activeInviteKind === "preset") {
+          inviteRoleHint.textContent = t(
+            "invite_hint_auto",
+            "First device claims Admin; additional devices join under the room's Join Policy."
+          );
+        } else if (activeInviteVal === "admin") {
+          inviteRoleHint.textContent = t(
+            "invite_hint_admin",
+            "Grants Admin to the first scanner only — blocked for other devices until Reset Admin."
+          );
+        } else if (activeInviteVal === "presenter") {
+          inviteRoleHint.textContent = t(
+            "invite_hint_copres",
+            "Joins directly as Co-Presenter (slides, pointer, and stage handoff)."
+          );
+        } else if (activeInviteVal === "moderator") {
+          inviteRoleHint.textContent = t(
+            "invite_hint_mod",
+            "Joins directly as Moderator (Live Q&A approval and drawing moderation)."
+          );
+        } else {
+          inviteRoleHint.textContent = t(
+            "invite_hint_viewer",
+            "Joins directly as read-only Viewer with Live Q&A access."
+          );
+        }
+      }
+    }
+    if (inviteAdminClaimedBanner) {
+      inviteAdminClaimedBanner.hidden = !(
+        !isOneUse &&
+        activeInviteKind === "role" &&
+        activeInviteVal === "admin" &&
+        lastInviteAdminClaimed
+      );
+    }
+  }
 
   function renderInviteQr(qrSvg, altText = "QR code to join remote") {
     if (!inviteQrFrame) {
@@ -146,7 +194,22 @@ export function createAdminModalsController({
         btn.setAttribute("aria-selected", String(match));
       });
     }
-    if (invitePresetBar) {
+    if (inviteResetAdminBtn) {
+    inviteResetAdminBtn.addEventListener("click", async () => {
+      const ok = await confirmAction({
+        title: "Reset Admin claim?",
+        message: "Releases the current Admin so another device can claim Admin with the new QR.",
+        confirmLabel: "Reset Admin",
+        danger: true,
+        triggerEl: inviteResetAdminBtn,
+      });
+      if (!ok) return;
+      await postAdmin("reset-admin", {}, "Admin claim reset", inviteResetAdminBtn);
+      loadInvitePayload({ open: false });
+    });
+  }
+
+  if (invitePresetBar) {
       invitePresetBar.hidden = isOneUse;
     }
     if (inviteOneUseRow) {
@@ -155,6 +218,7 @@ export function createAdminModalsController({
     if (inviteOneUseTtlDropdown) {
       inviteOneUseTtlDropdown.sync();
     }
+    syncInviteRoleHint();
   }
 
   async function mintViewerOneUseInvite({ open = false, triggerEl = null } = {}) {
@@ -211,6 +275,8 @@ export function createAdminModalsController({
         inviteMdnsRow.hidden = !mdnsVal;
       }
       renderInviteQr(data.qr_svg, "QR code to join remote");
+      lastInviteAdminClaimed = Boolean(data.admin_claimed);
+      syncInviteRoleHint();
       if (inviteLockBanner) {
         inviteLockBanner.hidden = !data.lock_ip;
       }
@@ -249,6 +315,21 @@ export function createAdminModalsController({
       activeInviteMode = "oneuse";
       syncInviteModeUi();
       mintViewerOneUseInvite({ open: false, triggerEl: inviteOneUseMintBtn });
+    });
+  }
+
+  if (inviteResetAdminBtn) {
+    inviteResetAdminBtn.addEventListener("click", async () => {
+      const ok = await confirmAction({
+        title: "Reset Admin claim?",
+        message: "Releases the current Admin so another device can claim Admin with the new QR.",
+        confirmLabel: "Reset Admin",
+        danger: true,
+        triggerEl: inviteResetAdminBtn,
+      });
+      if (!ok) return;
+      await postAdmin("reset-admin", {}, "Admin claim reset", inviteResetAdminBtn);
+      loadInvitePayload({ open: false });
     });
   }
 

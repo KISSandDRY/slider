@@ -79,6 +79,7 @@ def _get_admin_invite(handler: RemoteRequestHandler, query: str, *, send_body: b
         qr_svg = format_qr_svg(encode_qr_matrix(selected_url))
     except ValueError:
         qr_svg = ""
+    current_admin_ip, _admin_sessions, _outcome = state.admin_policy.snapshot_stats()
     handler._send_json(
         HTTPStatus.OK,
         {
@@ -92,6 +93,8 @@ def _get_admin_invite(handler: RemoteRequestHandler, query: str, *, send_body: b
             "is_tls": bool(handler.server.is_tls),
             "qr_svg": qr_svg,
             "lock_ip": state.config.lock_ip,
+            "admin_claimed": bool(current_admin_ip),
+            "admin_ip": current_admin_ip or "",
         },
         send_body=send_body,
     )

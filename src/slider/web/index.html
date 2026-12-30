@@ -1263,11 +1263,26 @@
           <button id="invite-mode-oneuse" class="seg-btn" type="button" role="tab" aria-selected="false" data-invite-mode="oneuse" data-i18n="one_use_invite">1-Use Invite</button>
         </div>
         <div id="invite-preset-bar" class="invite-preset-bar" role="group" aria-label="Invite role link">
-          <button class="filter-chip active" type="button" aria-pressed="true" data-invite-kind="preset" data-invite-val="presenter" data-i18n="invite_default" title="Assigns role automatically using the room's join policy">Automatic</button>
-          <button class="filter-chip" type="button" aria-pressed="false" data-invite-kind="role" data-invite-val="admin" data-i18n="role_admin">Admin</button>
-          <button class="filter-chip" type="button" aria-pressed="false" data-invite-kind="role" data-invite-val="presenter" data-i18n="invite_role_copres">Co-Presenter</button>
-          <button class="filter-chip" type="button" aria-pressed="false" data-invite-kind="role" data-invite-val="moderator" data-i18n="role_moderator">Moderator</button>
-          <button class="filter-chip" type="button" aria-pressed="false" data-invite-kind="role" data-invite-val="viewer" data-i18n="invite_role_viewer">Viewer / Q&amp;A</button>
+          <div class="invite-link-group">
+            <span class="invite-group-label" data-i18n="invite_group_auto">Smart Link</span>
+            <div class="invite-chip-row">
+              <button class="filter-chip active" type="button" aria-pressed="true" data-invite-kind="preset" data-invite-val="presenter" data-i18n="invite_default" title="First device claims Admin; additional devices join under the room's Join Policy">Automatic</button>
+            </div>
+          </div>
+          <div class="invite-link-group">
+            <span class="invite-group-label" data-i18n="invite_group_roles">Direct Role Links</span>
+            <div class="invite-chip-row">
+              <button class="filter-chip" type="button" aria-pressed="false" data-invite-kind="role" data-invite-val="admin" data-i18n="role_admin">Admin</button>
+              <button class="filter-chip" type="button" aria-pressed="false" data-invite-kind="role" data-invite-val="presenter" data-i18n="invite_role_copres">Co-Presenter</button>
+              <button class="filter-chip" type="button" aria-pressed="false" data-invite-kind="role" data-invite-val="moderator" data-i18n="role_moderator">Moderator</button>
+              <button class="filter-chip" type="button" aria-pressed="false" data-invite-kind="role" data-invite-val="viewer" data-i18n="invite_role_viewer">Viewer</button>
+            </div>
+          </div>
+        </div>
+        <div id="invite-role-hint" class="invite-role-hint" data-i18n="invite_hint_auto">First device claims Admin; additional devices join under the room's Join Policy.</div>
+        <div id="invite-admin-claimed-banner" class="invite-lock-banner" hidden>
+          <span data-i18n="invite_admin_claimed">Admin is already claimed — this QR won't grant Admin to another device until Reset Admin.</span>
+          <button id="invite-reset-admin-btn" class="mini-btn client-action-btn warn" type="button" data-i18n="reset_admin">Reset Admin</button>
         </div>
         <div id="invite-oneuse-row" class="invite-oneuse-row" hidden>
           <div class="invite-oneuse-ttl">
