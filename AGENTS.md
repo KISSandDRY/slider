@@ -1,139 +1,58 @@
-# Slider — Agent & Contributor Guidelines
+# Slider — Contributor & Agent Guidelines
 
-This document describes the architecture, invariants, and coding standards for **Slider** (`slider`). Future agents and contributors should follow these rules when modifying the repository.
+Concise architecture map, invariants, and workflow rules for **Slider** (`slider`).
 
-## Architecture Overview
+## Repository Layout
 
-```text
-main.py                         # Root wrapper adding src/ to sys.path -> slider.cli.main
-pyproject.toml                  # Single-source version & PEP 621/735 metadata, Ruff/Mypy/Coverage
-CHANGELOG.md                    # Keep a Changelog history synced with v* release tags
-CONTRIBUTING.md                 # Developer setup, lint/type/test & release guide
-SECURITY.md                     # LAN threat model, token/TLS/Admin defenses & vulnerability policy
-.github/workflows/ci.yml        # Cross-platform Linux/Windows CI matrix
-.github/workflows/release.yml   # Tag-triggered v* wheel/sdist + standalone exe Release pipeline
-scripts/
-├── build_exe.py                # Cross-platform PyInstaller builder (Qt6 plugin lock + smoke-test)
-├── check_cli_docs.py           # CI check verifying cli_args.py flags stay synced with README.md
-├── generate_sbom.py            # Zero-dep CycloneDX 1.5 JSON SBOM generator
-├── install_completions.sh      # Shell completion installer for bash/zsh/fish
-└── lint_js.mjs                 # Zero-dep JS syntax, XSS/hygiene & asset-registration linter
-src/slider/
-├── _priv.py                    # Shared privilege-elevation helpers (root/Admin/Polkit/pkexec/sudo)
-├── _security.py                # Constant-time UTF-8 compare, ANSI sanitization, token masking & atomic JSON
-├── admin_policy.py             # Admin cookies, brute-force throttles, timed role transfers
-├── admin_routes.py             # /api/admin/* HTTP GET/POST route handlers (incl. Q&A, reports, debug-bundle)
-├── annotations.py              # Thread-safe per-slide ink strokes & transient visual laser state
-├── cli.py                      # Lifecycle server runner, signal handling, clean error boundary & subcommands
-├── cli_args.py                 # Argparse CLI option definitions (--doctor, --gui/--no-gui, --zero-trace, --no-tls, etc.)
-├── cli_completions.py          # Shell completion script generator & installer (bash, zsh, fish, PowerShell)
-├── cli_doctor.py               # --doctor [--json] diagnostics & sanitized debug-bundle ZIP export
-├── client_access.py            # Client admission, roaming cookies, RBAC, ban/mute, join policies & trust
-├── client_info.py              # Bounded LRU cache for IP -> hostname, MAC, display name & User-Agent
-├── config.py                   # ActionConfig/RemoteConfig, built-in modes, schema guard & TOML/JSON loader
-├── config_lint.py              # Line-level TOML/JSON config linter and automatic .bak schema migrator
-├── ctl.py                      # Background daemon launcher & TLS-pinned loopback CLI control client
-├── deck_discovery.py           # OS process / COM / browser / recently-used deck auto-discovery
-├── deck_parsers.py             # .pptx/.odp/.pdf parsers, slide content hashes, diff & LRU disk cache
-├── desktop_watcher.py          # Zero-idle desktop watcher, adaptive pointer stream & visual slide sync
-├── errors.py                   # Clean user-facing error formatting, SchemaVersionError & recovery steps
-├── events.py                   # Thread-safe EventBus pub/sub with idle subscriber signaling & trace hook
-├── firewall.py                 # Cross-distro Linux, Windows & macOS firewall advisor
-├── gui_qt.py                   # Lazy public facade for optional PySide6 (Qt 6) Desktop GUI
-├── instance_lock.py            # Cross-platform OS exclusive host lock (fcntl/msvcrt) preventing duplicate servers
-├── qt_gui/                     # Modular Qt 6 GUI & native tray (theme/QSS, qtawesome icons, zero-flicker animations, smooth QPainter charts, bridge, models, pages, i18n, VS Code palette, Standby Start/Stop, Auto-Apply, updater, tray)
-├── join_security.py            # Join PIN + per-IP backoff, token rotation grace window & 1-use QR invites
-├── launch_mode.py              # Smart terminal vs desktop-launcher detection for CLI vs Qt GUI startup
-├── local_api.py                # Strict HMAC-SHA256 loopback Local REST automation API (/api/v1/local/*)
-├── log_buffer.py               # Rotating disk-spooled (or memory-only ephemeral) paged log buffer
-├── mac_oui.py                  # Offline IEEE MAC OUI vendor lookup & randomized-MAC detection
-├── mdns.py                     # Built-in dual-stack IPv4/IPv6 + Avahi RFC 6762 mDNS responder w/ conflict rename
-├── network.py                  # Default interface/LAN IP detection (/proc/net/route + fallbacks) & QR
-├── overlay.py                  # Cross-platform lazy 60 Hz click-through screen overlay controller
-├── overlay_linux.py            # Hardened python -I GTK3 + GtkLayerShell/X11 + Cairo screen overlay
-├── overlay_win32.py            # Pure-ctypes Win32 layered window + GDI+ screen overlay (64-bit safe)
-├── pointer_worker.py           # Background 2D mouse/scroll/drag/optical-pinch coalescing & held-button safety
-├── presence.py                 # WS/SSE/HTTP presence hub & per-client bounded WS preview queues
-├── presentation.py             # PresentationState HUD, visual NCC slide matching & hot-reload slide diff
-├── preview.py                  # Event-driven preview capture, Pillow fast path & PSF2 dirty-tile delta encoder
-├── privacy_guard.py            # Host desktop audio mute & Do-Not-Disturb guardrails with restore on exit
-├── qa.py                       # Opt-in rate-limited audience Q&A inbox with moderation, tags & duplicate merge
-├── qr.py                       # Pure-Python ISO/IEC 18004 QR encoder (Versions 1-9, Unicode/ASCII/SVG)
-├── reactions.py                # Decaying audience quick reactions & confidence pulses
-├── rehearsal.py                # Opt-in per-slide rehearsal timing, pacing gauge, overtime & safe CSV export
-├── reports.py                  # Schema-versioned scoped Q&A/Rehearsal/Moderation exports (MD/JSON/CSV) w/ PII redaction
-├── retention.py                # Timed auto-purge worker & zero-trace ephemeral public-PC cleanup
-├── server.py                   # ThreadingHTTPServer (HTTP/HTTPS), static/API routing & shutdown hardening
-├── session_file.py             # Schema-guarded owner-only session.json persistence & Win32/POSIX PID checks
-├── stage_handoff.py            # Co-presenter "Request Control" / "Pass Control" queue & Next Speaker cue
-├── state.py                    # Thread-safe ServerState coordinator composing focused collaborators
-├── telemetry.py                # Per-client RTT/jitter, encoder/diff histograms, backpressure & rate-limit telemetry
-├── tls.py                      # Custom PEM & persistent Local LAN CA / leaf self-signed TLS helpers
-├── trust_store.py              # Schema-guarded atomic XDG/AppData JSON persistence for trusted MACs
-├── tui.py                      # Zero-dep cross-platform Interactive Terminal UI controller
-├── tui_console.py              # ANSI display-cell helpers, card drawing & raw POSIX/Win32 console I/O
-├── tui_logs.py                 # Bidirectional paged log window state for TUI Logs tab
-├── tui_source.py               # TuiDataSource protocol & direct ServerState adapter
-├── tui_views.py                # Info/QR, Logs, Clients, footer & confirmation dialog renderers
-├── updates.py                  # Opt-in HTTPS GitHub Releases version checker & preference helper
-├── webhooks.py                 # Non-blocking HMAC-SHA256 outgoing webhook dispatcher & signature helpers
-├── window_info.py              # Cross-platform active window title/app/slide inspector
-├── ws.py                       # Pure-Python RFC 6455 WebSocket framing codec
-├── ws_handler.py               # WebSocket upgrade handshake, Origin check, trace & frame dispatch
-├── backends/
-│   ├── base.py                 # InputBackend ABC, BackendError, key normalization, run_input_command
-│   ├── factory.py              # OS / display-server auto-detection
-│   ├── windows.py              # Pure ctypes Win32 SendInput (KEYBDINPUT/INPUT union)
-│   ├── macos.py                # Pure ctypes CoreGraphics CGEvent + osascript media keys
-│   ├── linux_ydotool.py        # Wayland/universal ydotool + auto-managed ydotoold daemon
-│   ├── linux_xdotool.py        # X11 xdotool
-│   ├── linux_wtype.py          # Wayland wtype
-│   └── mock.py                 # In-memory dry-run backend for testing
-└── web/                        # Modular CSS (tokens/style/presenter/admin), SPA routing, fullscreen/dom utils & ES modules + SVG favicon
-docs/                           # Sphinx documentation (architecture, config schema v2, CLI, protocol, telemetry)
-tests/                          # Domain-organized unittest + performance suite & tests/js/ node --test frontend suite
-```
+| Path | Responsibility |
+| --- | --- |
+| `main.py`, `pyproject.toml` | Entrypoint wrapper; single-source version, optional extras, Ruff/Mypy/Coverage config |
+| `src/slider/server.py`, `admin_routes.py`, `ws_handler.py`, `local_api.py` | Threading HTTP/HTTPS server, REST/Admin routes, RFC 6455 WebSocket handler, strict HMAC-SHA256 loopback automation API |
+| `src/slider/state.py`, `client_access.py`, `admin_policy.py`, `join_security.py`, `presence.py` | Thread-safe session coordinator, 4-tier RBAC, Join PIN & token rotation, roaming cookies, WS/SSE presence |
+| `src/slider/presentation.py`, `deck_parsers.py`, `deck_discovery.py`, `preview.py`, `desktop_watcher.py` | Deck parsing/hot-reload, visual slide sync, adaptive per-client preview tiers, Pillow/PSF2 dirty-tile streaming |
+| `src/slider/annotations.py`, `overlay*.py`, `qa.py`, `reactions.py`, `rehearsal.py`, `reports.py`, `stage_handoff.py` | Click-through screen laser/ink overlays (Linux GTK3/Cairo, Win32 GDI+), Live Q&A, reactions, rehearsal timeline, PII-redacted reports |
+| `src/slider/audio_control.py`, `audio_stream.py`, `privacy_guard.py`, `webhooks.py`, `telemetry.py` | Host volume/sink control & audio streaming, audio/DND guardrails, outgoing HMAC webhooks, RTT/encode telemetry |
+| `src/slider/cli*.py`, `ctl.py`, `config*.py`, `firewall.py`, `tls.py`, `mdns.py`, `tui*.py` | CLI lifecycle, daemon control, TOML/JSON schema v2, temp firewall helper, Local LAN CA TLS, mDNS, interactive TUI |
+| `src/slider/backends/` | Cross-platform input injection (`windows.py`, `macos.py`, `linux_ydotool.py`, `linux_xdotool.py`, `linux_wtype.py`, `mock.py`) + shared base |
+| `src/slider/qt_gui/` | Optional PySide6 Qt 6 Desktop Cockpit & native tray (themes, `QPainter` charts, widgets, animations, pages, 7-locale i18n) |
+| `src/slider/web/` | Responsive ES-module frontend (Presentation, Remote, Media Deck, Nav Joystick, Slide Paint, Admin Console, 7-locale i18n/RTL) |
+| `scripts/`, `docs/`, `tests/` | `build_exe.py`, `check_cli_docs.py`, `generate_sbom.py`, `lint_js.mjs`; Sphinx docs & live screenshots; Python & Node tests |
 
 ## Core Engineering Rules
 
-1. **Pragmatic dependency policy (`pyproject.toml`):** Prefer the Python 3.11+ standard library and avoid unnecessary runtime dependencies; only add a third-party runtime dependency when there is a clear, well-justified technical need. Declare optional user features under `[project.optional-dependencies]` and developer tooling (`ruff`, `mypy`, `pytest`, `coverage`) under PEP 735 `[dependency-groups]` in `pyproject.toml`, ensuring optional packages degrade gracefully when absent.
-2. **DRY & shallow nesting:**
-   - Share common command execution, key normalization, and key tables in `backends/base.py` instead of duplicating subprocess error handling across backends.
-   - Keep functions single-purpose with early returns. Extract shared helpers rather than duplicating privilege-elevation or HTTP response logic.
-3. **Explicit domain errors:** Raise `ConfigError` for invalid user configuration and `BackendError` for input-dispatch or daemon failures. Never swallow backend errors silently or return HTTP 2xx when key injection fails.
-4. **Thread safety:** `ServerState` serves concurrent requests under `ThreadingHTTPServer`. Protect `authorized_ip` updates with `_ip_lock` and serialize OS input injection with `_input_lock`.
-5. **Cross-platform parity:** Keep canonical key names in `backends/base.py` consistent across Windows (`windows.py`), macOS (`macos.py`), and Linux (`linux_ydotool.py`, `linux_xdotool.py`, `linux_wtype.py`). Verify Win32 `ctypes` `INPUT` struct sizes (`40` bytes on 64-bit, `28` bytes on 32-bit) and bind explicit `.argtypes`/`.restype` on all Win32 `ctypes` handles/functions (`HWND`/`HANDLE`/`HDC`/`HBITMAP`) to prevent 64-bit truncation.
-6. **Non-blocking request hot path:** Never run slow synchronous DNS (`gethostbyaddr`) or heavy IPC synchronously inside `do_POST` without caching/TTL. `ClientResolver` enriches hostnames in a background thread and `WindowInspector` caches for `0.5s`.
+1. **Pragmatic dependencies (`pyproject.toml`):** Prefer Python 3.11+ stdlib; keep optional features under `[project.optional-dependencies]` (`gui`, `tls`, `preview`, `qr`, `full`) and dev/build/docs tools under `[dependency-groups]`. Every optional package must degrade gracefully when absent, and unit tests must guard optional imports cleanly.
+2. **DRY & shallow nesting:** Keep functions focused with early returns. Share key tables/command execution in `backends/base.py`, privilege elevation in `_priv.py`, and security helpers in `_security.py`. Respect the Ruff McCabe budget (`C90`, max complexity 18).
+3. **Explicit domain errors:** Raise `ConfigError` for invalid user config and `BackendError` for input/daemon failures. Never swallow backend errors or return HTTP 2xx when injection fails.
+4. **Thread safety & hot path:** Protect shared state under `ThreadingHTTPServer` (`_ip_lock`, `_input_lock`, dedicated component locks). Never run slow DNS (`gethostbyaddr`) or heavy IPC synchronously inside request handlers without caching or background workers.
+5. **Cross-platform parity:** Keep canonical key names in `backends/base.py` aligned across Windows, macOS, and Linux. Always bind explicit `.argtypes`/`.restype` on Win32 `ctypes` functions/handles (`HWND`/`HANDLE`/`HDC`/`HBITMAP`) and verify `INPUT` sizes (`40` bytes on 64-bit, `28` on 32-bit).
+6. **Test isolation:** Pass `ephemeral=True` (or isolate config dirs) in GUI/persistence tests so local user preferences under `~/.config/slider/` are never modified.
 
 ## Security, Privacy & Firewall Invariants
 
-- **Token security:** Compare URL path tokens with `secrets.compare_digest`, never substring checks (`in`). Never log the secret token or expose it in `/api/config` or `/api/health`.
-- **HTTP hardening:** Include `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Content-Security-Policy` headers on served responses. Validate `ActionConfig.id` and `ActionConfig.color`.
-- **OpenSnitch / outbound silence:** On Linux, `detect_local_ip()` must inspect `/proc/net/route` + `SIOCGIFADDR` before attempting any UDP `connect()` probe so outbound firewalls (e.g. OpenSnitch) are not triggered at startup.
-- **No permanent firewall rules:** `firewall.py` must only create or suggest **temporary, session-scoped** rules (`firewall-cmd --zone=<zone> --add-port=...` without `--permanent`) and must clean them up on exit.
-- **No Polkit surprises in `--doctor` or short timeouts:** Read-only diagnostics (`--doctor`, `detect_firewall_advice`) must never invoke Polkit-gated commands like `firewall-cmd --query-port` or `ufw status` (when unprivileged). Interactive privilege elevation (`TemporaryFirewallPort.open`) must only run during live server startup with a generous timeout (`120s` for GUI Polkit) and fall back cleanly to printed CLI commands on failure/cancellation.
+- **Token & Admin safety:** Compare secrets/tokens with `secrets.compare_digest` (never substring checks). Never log tokens or expose them in `/api/config` or `/api/health`. Enforce host supremacy on local CLI/TUI/Qt/loopback callers and gate `/api/v1/local/*` strictly to loopback + HMAC-SHA256.
+- **HTTP hardening:** Preserve `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Content-Security-Policy` headers on responses. Keep `WEB_ASSET_FILES` in `state.py` synced with `src/slider/web/`.
+- **Outbound silence:** On Linux, `detect_local_ip()` must inspect `/proc/net/route` + `SIOCGIFADDR` before any UDP `connect()` probe so outbound firewalls (e.g., OpenSnitch) stay silent at startup.
+- **Temporary firewall rules only:** `firewall.py` may only create or suggest session-scoped rules (never `--permanent`) and must clean them up on exit. Read-only diagnostics (`--doctor`) must never invoke Polkit-gated commands.
 
-## Git Commit Conventions
+## Git & Release Conventions
 
-Follow **Conventional Commits** (`<type>[optional scope]: <description>`) for every commit:
-
-- **Allowed types:** `feat` (new feature), `fix` (bug fix), `refactor` (restructuring without behavior change), `perf` (performance/memory improvement), `docs` (documentation only), `test` (tests only), `ci` (CI/workflows), `chore` (tooling/maintenance).
-- **Formatting:** Lowercase imperative mood after `type:` (e.g. `feat: add SSE preview sync`, `fix(firewall): detect active NM zone`), no trailing period, ideally **≤ 72 characters** in the subject line.
-- **Hygiene:** Keep commits focused and atomic; run tests, `ruff`, `mypy`, and `--doctor` before committing; never commit tokens, credentials, local screenshots/scratch artifacts outside `docs/`, or unrelated files.
-- **History safety:** Never force-push or rewrite already-pushed commits unless explicitly requested.
+- **Conventional Commits:** `<type>[optional scope]: <lowercase imperative subject>` (`feat`, `fix`, `refactor`, `perf`, `docs`, `test`, `ci`, `chore`), ≤ 72 chars, no trailing period.
+- **Hygiene:** Keep commits atomic; never force-push already-pushed history; never commit tokens, credentials, build outputs, or stray media files.
+- **Releases:** `pyproject.toml` `[project].version` is the single source of truth (`slider.__version__`). Every release tag `vX.Y.Z` requires a matching `## [X.Y.Z]` section in `CHANGELOG.md`.
 
 ## Verification
 
-Always run the full test suite and diagnostics check after making changes:
+Run the full suite before committing or tagging:
 
 ```bash
-.venv/bin/python -m unittest discover -s tests -v
-.venv/bin/python -O -m unittest discover -s tests
-.venv/bin/python main.py --doctor
-.venv/bin/python main.py --doctor --json
 .venv/bin/ruff check src tests scripts main.py
 .venv/bin/ruff format --check src tests scripts main.py
 .venv/bin/mypy src scripts
 node scripts/lint_js.mjs
 node --test tests/js/*.test.mjs
+.venv/bin/python scripts/check_cli_docs.py
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s tests -v
+QT_QPA_PLATFORM=offscreen .venv/bin/python -O -m unittest discover -s tests
+.venv/bin/python main.py --doctor
+.venv/bin/python main.py --doctor --json
 ```

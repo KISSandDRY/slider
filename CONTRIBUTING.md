@@ -14,7 +14,7 @@ source .venv/bin/activate   # Windows PowerShell: .venv\Scripts\Activate.ps1
 # 2. Install editable package with developer tooling (ruff, mypy, pytest, coverage)
 pip install -e . --group dev
 # Optional: also install optional extras and PyInstaller standalone executable builder:
-pip install -e ".[qr,preview,tray]" --group dev --group build
+pip install -e ".[full]" --group dev --group build
 # or with uv:
 uv sync --group dev
 ```

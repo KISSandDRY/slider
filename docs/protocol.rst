@@ -37,6 +37,9 @@ Role-Based Access Control (RBAC)
 +-------------------+-------+-----------+-----------+--------+
 
 * ``GET /<token>/api/tls/ca.crt`` — opt-in download of Slider's persistent Local LAN CA public certificate (when local CA TLS is active and ``--zero-trace`` is off).
+* ``GET /<token>/api/media/audio`` & ``POST /<token>/api/media/audio`` — query and adjust host playback volume, mute state, and active output sink icon (``headphones`` / ``speakers`` / ``hdmi``) for the Media Deck slider and Remote inline media bar.
+* ``POST /<token>/api/qa/delete`` — allows any connected client to delete a Live Q&A question they authored (matched via server-bound client identity cookie).
+* ``GET /<token>/api/preview?tier=low|med|high`` — adaptive per-client preview tiers selected automatically from viewport size, DPR, and zoom level (plus admin-configurable Live Preview Quality override).
 * Host callers (local CLI, TUI, Qt GUI, loopback Web Admin) hold **host supremacy** and can mute, kick, ban, demote, or block drawing on any remote client, including the active remote Admin. Muted clients receive ``423`` on Q&A submissions, upvotes, and reactions.
 
 PIN Gating & First-Join Admin

@@ -2,30 +2,30 @@
 
 **Cross-platform LAN remote control for presentations, desktop touchpads, media playback, and audience interaction — no mobile app required.**
 
-Start Slider on your Linux, Windows, or macOS host, scan the QR code from any phone, tablet, or laptop on the same Wi-Fi network, and control slides, live desktop previews, on-screen laser/ink overlays, audience Q&A, and rehearsal pacing straight from the browser.
+Start Slider on your Linux, Windows, or macOS host, scan the QR code from any phone, tablet, or laptop on the same Wi-Fi network, and control slides, live desktop previews, on-screen laser/ink overlays, audience Q&A, media playback, and rehearsal pacing straight from the browser.
 
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab.svg)](pyproject.toml)
-[![Changelog](https://img.shields.io/badge/changelog-v2.6.0-10b981.svg)](CHANGELOG.md)
+[![Changelog](https://img.shields.io/badge/changelog-v2.7.0-10b981.svg)](CHANGELOG.md)
 [![Security](https://img.shields.io/badge/security-LAN%20threat%20model-6366f1.svg)](SECURITY.md)
 
 ---
 
 ## Screenshots
 
-Captured directly from a live Slider v2.6.0 session (PySide6 Qt 6 Host Cockpit and Chromium Web UI).
+Captured directly from a live Slider v2.7.0 session (PySide6 Qt 6 Host Cockpit and Chromium Web UI).
 
 ### Host Desktop Cockpit (Qt 6)
 
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/screenshots/gui_home.png" alt="Slider Qt 6 Host Cockpit — Home & Role QR" /><br/>
-      <sub><b>Home Cockpit</b> — Role QR codes, live mode &amp; access controls, KPI strip</sub>
+      <img src="docs/screenshots/gui_home.png" alt="Slider Qt 6 Host Cockpit — Quick Setup & Role QR" /><br/>
+      <sub><b>Setup Cockpit</b> — Simple/Advanced layout profiles, mode icons &amp; hover previews, unified QR &amp; collapsible Session Actions</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/screenshots/gui_stage.png" alt="Slider Qt 6 Host Cockpit — Stage & Pacing Player" /><br/>
-      <sub><b>Stage &amp; Pacing</b> — Live slide preview, ink replay &amp; color-coded rehearsal timeline</sub>
+      <img src="docs/screenshots/gui_stage.png" alt="Slider Qt 6 Host Cockpit — Stage Rehearsal Player" /><br/>
+      <sub><b>Stage &amp; Rehearsal</b> — Split Live / Rehearsal / Live Q&amp;A / Reports tabs, ink replay &amp; YouTube-style pacing timeline</sub>
     </td>
   </tr>
 </table>
@@ -36,15 +36,15 @@ Captured directly from a live Slider v2.6.0 session (PySide6 Qt 6 Host Cockpit a
   <tr>
     <td width="27%" align="center">
       <img src="docs/screenshots/presentation.png" alt="Slider Presentation Remote on mobile" /><br/>
-      <sub><b>Presentation Remote</b> — Live slide preview, Q&amp;A, timer &amp; Slide Paint</sub>
+      <sub><b>Presentation Remote</b> — Live slide preview, Q&amp;A, timer, personal notes &amp; Slide Paint</sub>
     </td>
     <td width="38%" align="center">
       <img src="docs/screenshots/remote.png" alt="Slider Desktop Remote on tablet" /><br/>
-      <sub><b>Desktop Remote</b> — Live PSF2 desktop preview, Direct Touch, trackpad &amp; keyboard</sub>
+      <sub><b>Desktop Remote</b> — Adaptive PSF2 desktop preview, Direct Touch, trackpad, compact Media Deck &amp; keyboard</sub>
     </td>
     <td width="35%" align="center">
       <img src="docs/screenshots/admin.png" alt="Slider Web Admin Console" /><br/>
-      <sub><b>Web Admin Console</b> — Grouped Server Overview, RBAC &amp; live telemetry charts</sub>
+      <sub><b>Web Admin Console</b> — Grouped Server Overview, dynamic Config with goo quality slider, RBAC &amp; live telemetry</sub>
     </td>
   </tr>
 </table>
@@ -53,12 +53,12 @@ Captured directly from a live Slider v2.6.0 session (PySide6 Qt 6 Host Cockpit a
 
 ## What Slider Does
 
-- **Presentation & Deck HUD (`presentation`):** Auto-detects active PowerPoint, LibreOffice Impress, Keynote, PDF, and browser decks; serves live slide previews, All Slides thumbnails, speaker notes, slide jump, blackout, and **click-through desktop laser + per-slide Slide Paint** (pen, highlighter, eraser, per-client moderation).
-- **Desktop Remote (`remote`):** Low-latency dirty-tile (`PSF2`) live desktop streaming with combined preview + trackpad, Direct Touch tap-to-click, 2-finger scroll, pinch-to-zoom, zoomed viewport minimap, sticky-modifier keyboard, optional host audio streaming, and admin clipboard sync.
-- **Additional Built-In Modes:** `media` (volume/transport), `navigation` (D-pad/browser), and `simple` (minimal prev/next), all switchable live without restarting.
-- **Host Interfaces:** Choose the **PySide6 Qt 6 Desktop GUI** (`--gui`) with native system tray, **Interactive TUI** (`--tui`), or headless background daemon (`-d`) controlled via `slider status | qr | clients | logs | mode | attach | stop`.
-- **Audience & Rehearsal Tools:** Opt-in moderated **Live Q&A** with upvoting & pinning, quick audience reactions, **Stage Handoff** control queue, **Rehearsal Pacing** timeline & analytics, and scoped Markdown/JSON/CSV report exports with PII redaction.
-- **LAN Security & Roles:** HTTPS/WSS enabled by default via persistent Local LAN CA (or custom `--tls-cert`/`--tls-key`), unguessable URL tokens with live rotation, optional Join PIN with exponential backoff, IP lock or multi-client 4-tier RBAC (`Admin`, `Moderator`, `Presenter`, `Viewer`), role-specific & single-use QR invites, MAC trust store with offline OUI vendor lookup, and `--zero-trace` public-PC mode.
+- **Presentation & Deck HUD (`presentation`):** Auto-detects active PowerPoint, LibreOffice Impress, Keynote, PDF, and browser decks; serves adaptive per-client slide previews, All Slides thumbnails, speaker notes, **Viewer personal presentation & per-slide notes**, slide jump, slideshow-aware blackout, and **click-through desktop laser + per-slide Slide Paint** (pen, highlighter, eraser, pinch-to-zoom, and live per-client moderation).
+- **Desktop Remote (`remote`):** Low-latency dirty-tile (`PSF2`) live desktop streaming with combined preview + trackpad, Direct Touch tap-to-click, 2-finger scroll, pinch-to-zoom, zoomed viewport minimap, compact inline Media Deck bar, sticky-modifier keyboard, optional host audio streaming, and admin clipboard sync.
+- **Media, Navigation & Simple Modes:** Built-in `media` mode (draggable host volume slider with >60% ear-safety guard, output sink indicator, live audio spectrogram when streaming), `navigation` mode (D-pad or switchable **Joystick** control), and `simple` mode (minimal prev/next) — all switchable live without restarting.
+- **Host Desktop Cockpit & CLI/TUI:** Choose the **PySide6 Qt 6 Desktop GUI** (`--gui`) with **Simple / Advanced UI Layout Profiles**, split Stage (`Live` / `Rehearsal` / `Live Q&A` / `Reports`), Linux/Windows/macOS System theme auto-detection, morphing transport controls, and native Qt tray; or use the **Interactive TUI** (`--tui`) or headless background daemon (`-d`) controlled via `slider status | qr | clients | logs | mode | attach | stop`.
+- **Audience & Rehearsal Tools:** Opt-in moderated **Live Q&A** with upvoting, pinning, client self-delete, and host notifications; quick audience reactions; **Stage Handoff** control queue; **Rehearsal Pacing** timeline, status legend & analytics; and scoped Markdown/JSON/CSV report exports with PII redaction.
+- **LAN Security & Roles:** HTTPS/WSS enabled by default via persistent Local LAN CA (or custom `--tls-cert`/`--tls-key`), unguessable URL tokens with live rotation & optional non-admin eviction, optional Join PIN with exponential backoff, IP lock or multi-client 4-tier RBAC (`Admin`, `Moderator`, `Presenter`, `Viewer`), role-specific & single-use QR invites, MAC trust store with offline OUI vendor lookup, and `--zero-trace` public-PC mode.
 - **7-Locale i18n & Automation:** Full Web + Qt GUI localization (`en`, `uk`, `es`, `fr`, `de`, `ja`, `ar` RTL) and HMAC-SHA256 loopback REST/webhook endpoints (`/api/v1/local/*`) for OBS, Stream Deck, and Home Assistant.
 
 ---
@@ -67,11 +67,11 @@ Captured directly from a live Slider v2.6.0 session (PySide6 Qt 6 Host Cockpit a
 
 ### Option 1: Standalone Binaries (No Python Required)
 
-Download prebuilt executables for **Linux** and **Windows** (with SHA-256 checksums and SLSA provenance) from [GitHub Releases](https://github.com/KISSandDRY/slider/releases). Clicking the binary from your file manager launches the Qt 6 Desktop GUI; running it from a terminal launches the interactive CLI/TUI.
+Download prebuilt executables for **Linux** and **Windows** (with SHA-256 checksums and SLSA provenance) from [GitHub Releases](https://github.com/KISSandDRY/slider/releases). Double-clicking the binary from your file manager launches the Qt 6 Desktop GUI; running it from a terminal launches the interactive CLI/TUI.
 
 ### Option 2: Install with `pip` (Python 3.11+)
 
-Slider keeps the core CLI lightweight while offering explicit optional extras for desktop GUI, fast image thumbnails, and in-process TLS certificates (Windows installs `cryptography` and `pillow` automatically):
+Slider keeps the core CLI lightweight while offering explicit optional extras for the desktop GUI, fast image thumbnails, and in-process TLS certificates (Windows installs `cryptography` and `pillow` automatically):
 
 ```bash
 git clone https://github.com/KISSandDRY/slider.git
@@ -128,7 +128,7 @@ slider logs -f                       # Follow redacted server logs
 slider attach                        # Attach interactive TUI to a background daemon
 slider stop                          # Stop the running server (moves Qt GUI to Standby)
 slider --doctor                      # Diagnose OS backend, firewall, TLS, overlay, and display server
-slider debug-bundle -o report.zip    # Export a sanitized diagnostic bundle (tokens & IPs redacted)
+slider --doctor --json               # Emit machine-readable diagnostics JSON
 slider config lint remote.toml       # Validate or migrate a TOML/JSON config file
 slider purge-traces                  # Remove all local Slider caches, session files, and logs
 ```
@@ -176,10 +176,10 @@ See [docs/config.rst](docs/config.rst) for the full v2 config schema and custom 
 
 ## Platform Notes
 
-- **Linux (Wayland & X11):** Uses `ydotool` (auto-starting `ydotoold` if needed), `wtype`, or `xdotool`; previews use `grim` (Wayland) or X11 root capture. If `firewalld` or `ufw` is active, Slider requests a **session-scoped temporary port rule** and removes it cleanly on exit (skip with `--no-firewall-check`).
+- **Linux (Wayland & X11):** Uses `ydotool` (auto-starting `ydotoold` if needed), `wtype`, or `xdotool`; previews use `grim` (Wayland) or X11 root capture. If `firewalld` or `ufw` is active, Slider requests a **session-scoped temporary port rule** and removes it cleanly on exit (notifying you in the GUI if Polkit is declined; skip with `--no-firewall-check`).
 - **Windows:** Uses native Win32 `SendInput` and `InjectTouchInput` (pinch-to-zoom), PowerPoint COM / WinRT slide thumbnail export, and in-process `cryptography` TLS certificates (no `openssl.exe` required). Approve the Windows Firewall prompt for Private networks when prompted.
 - **macOS:** Uses CoreGraphics `CGEvent` and `screencapture`. Grant **Accessibility** (and **Screen Recording** for live previews) to your terminal or Slider app in *System Settings → Privacy & Security*.
-- **HTTPS / Local LAN CA:** Slider enables HTTPS by default using a persistent local CA generated on your machine (`~/.config/slider/` or `%APPDATA%\slider\`). Click the TLS status badge in the Qt GUI or Admin Console for one-step certificate trust instructions, or pass `--tls-cert` / `--tls-key` for an existing certificate (`mkcert`, Let's Encrypt).
+- **HTTPS / Local LAN CA:** Slider enables HTTPS by default using a persistent local CA generated on your machine (`~/.config/slider/` or `%APPDATA%\slider\`). Click the TLS lock icon in the Qt GUI header or Admin Console for one-step certificate trust instructions, or pass `--tls-cert` / `--tls-key` for an existing certificate (`mkcert`, Let's Encrypt).
 - **Locked-Down Conference Wi-Fi:** If venue Wi-Fi enforces client isolation (AP isolation), tether your laptop to your phone's mobile hotspot so both devices share a direct private subnet.
 
 ---

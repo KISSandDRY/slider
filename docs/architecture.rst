@@ -10,12 +10,16 @@ Presentation Surfaces
 
 * **CLI** (``slider.cli``, ``slider.cli_args``, ``slider.cli_doctor``, ``slider.ctl``) — server lifecycle, diagnostics, daemon control, config linting/migration.
 * **Interactive TUI** (``slider.tui``, ``slider.tui_views``, ``slider.tui_source``) — adaptive terminal console for QR/URL, real-time searchable logs, clients, and mode-contextual controls.
-* **PySide6 Desktop GUI** (``slider.gui_qt``, ``slider.qt_gui``) — optional Qt 6 desktop GUI (7 locales + RTL) and consolidated native Qt tray (auto-launched when started outside a terminal unless ``--no-gui``).
+* **PySide6 Desktop GUI** (``slider.gui_qt``, ``slider.qt_gui``) — optional Qt 6 desktop GUI (Simple/Advanced UI layout profiles, split Stage workspace, 7 locales + RTL) and consolidated native Qt tray (auto-launched when started outside a terminal unless ``--no-gui``).
 * **Local Automation & Webhooks** (``slider.local_api``, ``slider.webhooks``) — strict HMAC-SHA256 loopback REST endpoints (``/api/v1/local/*``) and non-blocking signed outgoing webhooks.
-* **Web UI** (``src/slider/web/``) — responsive ES module frontend consuming REST, SSE, and WebSocket APIs.
+* **Web UI** (``src/slider/web/``) — responsive ES module frontend consuming REST, SSE, and WebSocket APIs (Presentation, Desktop Remote, Media Deck, Nav Joystick, Slide Paint, and Admin Console).
 
 Core Backend Modules
 --------------------
+
+.. automodule:: slider.audio_control
+   :members: HostAudioController, HostAudioStatus, classify_sink_type
+   :no-index:
 
 .. automodule:: slider.config
    :members: RemoteConfig, ActionConfig, ModeDefinition, build_config, load_config_file

@@ -14,7 +14,6 @@ Common Commands
    slider --webhook http://127.0.0.1:8123/api/webhook/slider --webhook-secret my-hmac-key
    slider -c workshop.toml --monitor DP-1
    slider --doctor --json
-   slider debug-bundle -o slider-debug.zip
    slider config show
    slider config lint workshop.toml
    slider config migrate workshop.toml
