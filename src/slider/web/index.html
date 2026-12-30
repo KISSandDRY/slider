@@ -828,12 +828,12 @@
               <div class="admin-subblock">
                 <div class="admin-subblock-head">
                   <span class="admin-subblock-title" data-i18n="token_retention_group">Session Token &amp; Cleanup</span>
-                  <button class="help-tip-btn" type="button" aria-label="About Session Token and Cleanup" data-help="Rotate Token generates a fresh URL token between talks. Purge Data wipes Q&amp;A, paints, and logs.">?</button>
+                  <button class="help-tip-btn" type="button" aria-label="About Session Token and Cleanup" data-help="Rotate Token generates a fresh URL token between talks. Clear Session Data wipes Q&amp;A, drawings, and logs while keeping connected clients.">?</button>
                 </div>
                 <div class="admin-control-grid">
                   <button id="admin-rotate-token-btn" class="mini-btn" type="button">Rotate Token (60s)</button>
                   <button id="admin-rotate-kick-toggle" class="mini-btn" type="button" aria-pressed="false" title="Disconnects all non-admin clients immediately on token rotate instead of granting a 60s grace window">Disconnect on rotate: Off</button>
-                  <button id="admin-purge-now-btn" class="mini-btn danger-outline" type="button" data-i18n="purge_data">Purge Data</button>
+                  <button id="admin-purge-now-btn" class="mini-btn danger-outline" type="button" data-i18n="purge_data" title="Wipes Q&amp;A, drawings, and logs; keeps connected clients">Clear Session Data</button>
                 </div>
               </div>
             </div>

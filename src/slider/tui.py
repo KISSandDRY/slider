@@ -227,7 +227,7 @@ class SliderTUI:
             self._qr_mode_idx = 0
             return "QR switched to Session URL."
         labels = {
-            "session": "Session URL",
+            "session": "Automatic",
             "admin": "Admin Invite",
             "presenter": "Co-Presenter Invite",
             "moderator": "Moderator Invite",
@@ -637,9 +637,9 @@ class SliderTUI:
             )
         if cmd == "purge":
             return self._ask_confirm(
-                title="Confirm Purge Session Data",
-                message="Immediately wipe Q&A, annotations, and server logs from this session?",
-                confirm_label="Purge now",
+                title="Confirm Clear Session Data",
+                message="Wipes Q&A, drawings, and logs; keeps connected clients.",
+                confirm_label="Clear now",
                 action=lambda: self.execute_command("purge"),
             )
         return False

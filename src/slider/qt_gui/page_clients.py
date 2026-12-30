@@ -697,6 +697,8 @@ class ClientsTrustPage(QtWidgets.QWidget):
         notify: Callable[[str, str], None],
         on_state_mutated: Callable[[], None],
         parent: QtWidgets.QWidget | None = None,
+        *,
+        ui_profile: str = "simple",
     ) -> None:
         super().__init__(parent)
         self._get_backend = backend_getter
@@ -705,6 +707,7 @@ class ClientsTrustPage(QtWidgets.QWidget):
         self._runner = task_runner
         self._notify = notify
         self._on_mutated = on_state_mutated
+        self._ui_profile = ui_profile if ui_profile in ("simple", "advanced") else "simple"
         self._all_muted = False
         self._active_filters: set[str] = {"all"}
         self._filter_buttons: dict[str, QtWidgets.QPushButton] = {}
@@ -715,6 +718,7 @@ class ClientsTrustPage(QtWidgets.QWidget):
         self._grid_cols = 2
         self._last_trusted_sig: str = ""
         self._build_ui()
+        self.set_ui_profile(self._ui_profile)
 
     def _build_ui(self) -> None:
         root = QtWidgets.QVBoxLayout(self)
@@ -839,8 +843,9 @@ class ClientsTrustPage(QtWidgets.QWidget):
         self.clients_stack.addWidget(self.cards_scroll)
         root.addWidget(self.clients_stack, 1)
 
-        # Trusted MACs compact card at bottom
+        # Trusted MACs compact card at bottom (visible only in Advanced UI layout)
         trusted_card = CardFrame("Trusted MACs (Bypass Join Policy on Reconnect)", parent=self)
+        self._trusted_card = trusted_card
         trusted_card.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Expanding,
             QtWidgets.QSizePolicy.Policy.Maximum,
@@ -887,6 +892,24 @@ class ClientsTrustPage(QtWidgets.QWidget):
         self.trusted_stack.setFixedHeight(28)
         trusted_card.body_layout.addWidget(self.trusted_stack)
         root.addWidget(trusted_card)
+
+    def set_ui_profile(self, profile: str) -> None:
+        """Show Trusted MACs management only in Advanced layout; keep Simple layout clean."""
+        clean = profile if profile in ("simple", "advanced") else "simple"
+        self._ui_profile = clean
+        is_adv = clean == "advanced"
+        self._trusted_card.setVisible(is_adv)
+        trust_chip = self._filter_buttons.get("trusted")
+        if trust_chip is not None:
+            trust_chip.setVisible(is_adv)
+            if not is_adv and "trusted" in self._active_filters:
+                self._active_filters.discard("trusted")
+                if not self._active_filters:
+                    self._active_filters.add("all")
+                for tag, btn in self._filter_buttons.items():
+                    btn.setChecked(tag in self._active_filters)
+                self.proxy.set_status_filters(self._active_filters)
+                self._sync_client_cards()
 
     def _on_search_changed(self, text: str) -> None:
         self.proxy.set_search(text)

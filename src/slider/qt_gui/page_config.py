@@ -1014,11 +1014,11 @@ class ConfigStudioPage(QtWidgets.QWidget):
             "Enable mDNS (.local) LAN discovery", toggles_flow, motion=self._motion
         )
         self.enable_mdns_chk.setChecked(False)
+        self.enable_mdns_chk.setVisible(False)
         self.no_firewall_chk = ToggleSwitch(
             "Skip automatic firewall rule check", toggles_flow, motion=self._motion
         )
         toggles_flow.add_widget(self.random_port_chk)
-        toggles_flow.add_widget(self.enable_mdns_chk)
         toggles_flow.add_widget(self.no_firewall_chk)
         card.body_layout.addWidget(toggles_flow)
 
@@ -1029,6 +1029,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
             hint="Advertises the server on your local Wi-Fi as http(s)://<hostname>.local when mDNS discovery is enabled.",
             parent=card,
         )
+        self._mdns_name_row.setVisible(False)
         card.body_layout.addWidget(self._mdns_name_row)
         return card
 
@@ -1595,7 +1596,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self._join_policy_row.set_revealed(not is_single, animate=anim)
         self._trust_store_row.set_revealed(self.use_trust_store_chk.isChecked(), animate=anim)
         self._port_row.set_revealed(not self.random_port_chk.isChecked(), animate=anim)
-        self._mdns_name_row.set_revealed(self.enable_mdns_chk.isChecked(), animate=anim)
+        self._mdns_name_row.set_revealed(False, animate=False)
         tls_on = self.tls_chk.isChecked()
         self._tls_cert_row.set_revealed(tls_on, animate=anim)
         self._tls_key_row.set_revealed(tls_on, animate=anim)

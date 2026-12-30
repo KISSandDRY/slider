@@ -1062,10 +1062,11 @@ class SessionHomePage(QtWidgets.QWidget):
         self.panic_btn.setIcon(get_icon("eraser", color=self._tokens.warn_text))
         self.panic_btn.clicked.connect(self._panic_clear)
 
-        self.purge_btn = QtWidgets.QPushButton("Purge Session", self._action_rows_flow)
+        self.purge_btn = QtWidgets.QPushButton("Clear Session Data", self._action_rows_flow)
         self.purge_btn.setObjectName("DangerBtn")
         self.purge_btn.setMinimumHeight(32)
         self.purge_btn.setIcon(get_icon("trash", color=self._tokens.err_text))
+        self.purge_btn.setToolTip("Wipes Q&A, drawings, and logs; keeps connected clients")
         self.purge_btn.clicked.connect(self._purge_session)
 
         action_specs = (
@@ -1079,7 +1080,7 @@ class SessionHomePage(QtWidgets.QWidget):
             ),
             (
                 self.purge_btn,
-                "Wipes all Live Q&A questions, slide drawings, and buffered server logs for this session.",
+                "Wipes Q&A, drawings, and logs; keeps connected clients.",
             ),
         )
         self._sec_buttons = (self.reset_admin_btn, self.panic_btn, self.purge_btn)
@@ -1925,16 +1926,16 @@ class SessionHomePage(QtWidgets.QWidget):
     def _purge_session(self) -> None:
         if not confirm_danger(
             self,
-            "Purge Live Session Data?",
-            "Clears all audience Q&A items, ink strokes, and buffered logs for this session.",
-            confirm_label="Purge Session",
+            "Clear Session Data?",
+            "Wipes Q&A, drawings, and logs; keeps connected clients.",
+            confirm_label="Clear Session Data",
         ):
             return
 
         def _done(_r: Any) -> None:
             pulse_card_feedback(self.home_card, self._motion)
             self._on_mutated()
-            self._notify("Session Q&A, strokes, and logs purged.", "ok")
+            self._notify("Session Q&A, drawings, and logs cleared.", "ok")
 
         self._runner.submit(
             lambda: self._get_backend().purge_session(),

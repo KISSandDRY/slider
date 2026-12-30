@@ -487,7 +487,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             self.page_home._panic_clear,
         )
         m_tools.addAction(
-            qt_text(tr("act_purge_session", "Purge Session Data")),
+            qt_text(tr("act_purge_session", "Clear Session Data")),
             self.page_home._purge_session,
         )
 
@@ -787,6 +787,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             self.show_toast,
             self.refresh_now,
             self.stack,
+            ui_profile=self._prefs.ui_profile,
         )
         self.page_reports = ReportsQaPage(
             lambda: self._backend,
@@ -1720,7 +1721,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
                     disabled_reason=disabled_why,
                 ),
                 PaletteAction(
-                    "Purge Session Data",
+                    "Clear Session Data",
                     "Security",
                     "",
                     self.page_home._purge_session,
@@ -1978,6 +1979,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         if hasattr(self.page_reports, "set_default_search_mode"):
             self.page_reports.set_default_search_mode(prefs.default_search_mode)
         self.page_home.set_ui_profile(prefs.ui_profile)
+        self.page_clients.set_ui_profile(prefs.ui_profile)
         self.page_config.sync_preferences_from_app()
 
     def _set_ui_profile_direct(self, profile: str) -> None:
@@ -1986,6 +1988,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         self._prefs.ui_profile = profile
         save_gui_preferences(self._prefs, ephemeral=self._backend.is_ephemeral)
         self.page_home.set_ui_profile(profile)
+        self.page_clients.set_ui_profile(profile)
         self.page_config.sync_preferences_from_app()
         self.show_toast(f"Home Layout Profile: {profile.title()}", "info")
 

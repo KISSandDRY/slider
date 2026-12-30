@@ -1653,14 +1653,14 @@ export function createAdminController({
   if (adminPurgeNowBtn) {
     adminPurgeNowBtn.addEventListener("click", async () => {
       const ok = await modals.confirmAction({
-        title: "Purge session data?",
-        message: "Immediately wipe all Q&A questions, ink strokes, and buffered logs from memory.",
-        confirmLabel: "Purge Now",
+        title: "Clear session data?",
+        message: "Wipes Q&A, drawings, and logs; keeps connected clients.",
+        confirmLabel: "Clear Session Data",
         danger: true,
         triggerEl: adminPurgeNowBtn,
       });
       if (!ok) return;
-      postAdmin("retention/purge", {}, "Session Q&A, strokes, and logs purged", adminPurgeNowBtn);
+      postAdmin("retention/purge", {}, "Session Q&A, drawings, and logs cleared", adminPurgeNowBtn);
     });
   }
 
