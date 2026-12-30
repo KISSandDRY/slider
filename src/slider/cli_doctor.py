@@ -1,13 +1,8 @@
-"""Environment diagnostics (--doctor / --json) and sanitized debug-bundle archive builder."""
+"""Environment diagnostics (--doctor / --json) and debug state redaction helpers."""
 
 from __future__ import annotations
 
-import argparse
-from collections.abc import Sequence
-import contextlib
-from datetime import UTC, datetime
 import importlib.util
-import io
 import json
 import os
 from pathlib import Path
@@ -16,7 +11,6 @@ import re
 import shutil
 import sys
 from typing import IO, Any
-import zipfile
 
 from . import __commit__, __version__, format_version
 from ._security import mask_token_in_text, sanitize_terminal_text
@@ -24,14 +18,11 @@ from .backends import BackendError, detect_backend_name
 from .backends.linux_ydotool import candidate_ydotool_sockets, is_unix_socket_alive
 from .backends.macos import is_macos_accessibility_trusted
 from .config import DEFAULT_HOST, DEFAULT_PORT
-from .ctl import ControlError, LoopbackControlClient, read_active_session
-from .errors import format_recovery_guide_text
 from .firewall import detect_firewall_advice
 from .gui_qt import detect_qt_capability
 from .mdns import DEFAULT_MDNS_NAME, is_mdns_eligible_ip
 from .network import detect_local_ip
 from .overlay import detect_overlay_capability
-from .session_file import default_daemon_log_path
 from .window_info import WindowInspector
 
 
@@ -311,133 +302,3 @@ def _sanitize_debug_state(snapshot: dict[str, Any], token: str) -> dict[str, Any
             }
         clean["telemetry"] = tel_copy
     return clean
-
-
-def _write_debug_bundle_zip(
-    zf: zipfile.ZipFile,
-    *,
-    doctor: dict[str, Any],
-    server_state: dict[str, Any],
-    log_lines: list[str],
-    daemon_log_tail: str,
-) -> None:
-    zf.writestr("doctor.json", json.dumps(doctor, indent=2) + "\n")
-    zf.writestr("server_state.json", json.dumps(server_state, indent=2) + "\n")
-    zf.writestr("logs.txt", ("\n".join(log_lines) + "\n") if log_lines else "(no live server logs)\n")
-    zf.writestr("RECOVERY.txt", format_recovery_guide_text())
-    if daemon_log_tail:
-        zf.writestr("daemon_server.log", daemon_log_tail)
-
-
-def create_debug_bundle_bytes(
-    *,
-    live_state: Any = None,
-    session_path: Path | None = None,
-    host: str = DEFAULT_HOST,
-    port: int = DEFAULT_PORT,
-) -> bytes:
-    """Build a sanitized diagnostics ``.zip`` archive in memory (safe for Web/GUI downloads)."""
-    doctor = collect_doctor_report(host=host, port=port)
-    server_state: dict[str, Any] = {"running": False}
-    log_lines: list[str] = []
-    session_token = ""
-
-    if live_state is not None:
-        session_token = str(getattr(live_state.config, "token", "") or "")
-        raw_snap = live_state.get_admin_snapshot()
-        server_state = {"running": True, "state": _sanitize_debug_state(raw_snap, session_token)}
-        page = live_state.log_buffer.snapshot_page(since=0, limit=500)
-        for entry in page.get("entries") or []:
-            ts = sanitize_terminal_text(str(entry.get("ts", "")))
-            lvl = sanitize_terminal_text(str(entry.get("level", "INFO")))
-            mod = sanitize_terminal_text(str(entry.get("logger", "")))
-            msg = sanitize_terminal_text(
-                mask_token_in_text(str(entry.get("message", "")), session_token)
-            )
-            log_lines.append(f"{ts} [{lvl}] {mod}: {msg}")
-    else:
-        try:
-            sess = read_active_session(session_path=session_path)
-            session_token = sess.token
-            client = LoopbackControlClient(sess)
-            raw_snap = client.get_state()
-            server_state = {"running": True, "state": _sanitize_debug_state(raw_snap, session_token)}
-            entries, _latest = client.get_logs(since=0, level="ALL", limit=500)
-            for entry in entries:
-                ts = sanitize_terminal_text(str(entry.get("ts", "")))
-                lvl = sanitize_terminal_text(str(entry.get("level", "INFO")))
-                mod = sanitize_terminal_text(str(entry.get("logger", "")))
-                msg = sanitize_terminal_text(
-                    mask_token_in_text(str(entry.get("message", "")), session_token)
-                )
-                log_lines.append(f"{ts} [{lvl}] {mod}: {msg}")
-        except ControlError as exc:
-            server_state = {"running": False, "note": str(exc)}
-
-    daemon_log_tail = ""
-    daemon_log = default_daemon_log_path()
-    if daemon_log.is_file():
-        with contextlib.suppress(OSError):
-            raw_tail = daemon_log.read_text(encoding="utf-8", errors="replace")[-65536:]
-            daemon_log_tail = _scrub_debug_log_text(raw_tail, session_token)
-
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        _write_debug_bundle_zip(
-            zf,
-            doctor=doctor,
-            server_state=server_state,
-            log_lines=log_lines,
-            daemon_log_tail=daemon_log_tail,
-        )
-    return buf.getvalue()
-
-
-def create_debug_bundle(
-    output_path: str | Path | None = None,
-    *,
-    live_state: Any = None,
-    session_path: Path | None = None,
-    host: str = DEFAULT_HOST,
-    port: int = DEFAULT_PORT,
-) -> Path:
-    """Create a sanitized ``.zip`` bug-report bundle with doctor report, state, and redacted logs."""
-    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
-    target = (
-        Path(output_path).expanduser()
-        if output_path is not None
-        else Path.cwd() / f"slider-debug-{stamp}.zip"
-    )
-    target.parent.mkdir(parents=True, exist_ok=True)
-    raw_zip = create_debug_bundle_bytes(
-        live_state=live_state, session_path=session_path, host=host, port=port
-    )
-    target.write_bytes(raw_zip)
-    if sys.platform != "win32":
-        with contextlib.suppress(OSError):
-            os.chmod(target, 0o600)
-    return target
-
-
-def debug_bundle_main(
-    argv: Sequence[str],
-    *,
-    session_path: Path | None = None,
-    out: IO[str] | None = None,
-) -> int:
-    """CLI handler for ``slider debug-bundle [-o path.zip]``."""
-    stream = out if out is not None else sys.stdout
-    parser = argparse.ArgumentParser(
-        prog="slider debug-bundle",
-        description="Create a sanitized ZIP archive with environment diagnostics, state, and redacted logs.",
-    )
-    parser.add_argument(
-        "-o",
-        "--output",
-        default=None,
-        help="Output ZIP path (default: ./slider-debug-YYYYMMDD-HHMMSS.zip).",
-    )
-    args = parser.parse_args(list(argv))
-    archive_path = create_debug_bundle(args.output, session_path=session_path)
-    print(f"Created sanitized debug bundle: {archive_path}", file=stream)
-    return 0

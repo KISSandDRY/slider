@@ -8,7 +8,6 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs
 
-from .cli_doctor import create_debug_bundle_bytes
 from .network import is_local_host_ip
 from .qr import encode_qr_matrix, format_qr_svg
 from .state import TransferRateLimitError
@@ -61,6 +60,7 @@ def _get_admin_invite(handler: RemoteRequestHandler, query: str, *, send_body: b
     }
     codes = state.get_role_invite_codes()
     role_links = {
+        "admin": f"{base_url}/join/{codes['admin']}" if "admin" in codes else f"{base_url}/admin",
         "presenter": f"{base_url}/join/{codes['presenter']}",
         "moderator": f"{base_url}/join/{codes['moderator']}",
         "viewer": f"{base_url}/join/{codes['viewer']}",
@@ -217,23 +217,6 @@ def handle_admin_get(
                 "annotated_slides": data["annotated_slides"],
             },
             send_body=send_body,
-        )
-    elif tail == ("debug-bundle",):
-        raw_zip = create_debug_bundle_bytes(
-            live_state=state,
-            host=state.config.host,
-            port=handler.server.server_address[1],
-        )
-        stamp = datetime.now().strftime("%Y-%m-%d-%H%M")
-        handler._send_bytes(
-            HTTPStatus.OK,
-            raw_zip,
-            "application/zip",
-            send_body=send_body,
-            allow_gzip=False,
-            extra_headers={
-                "Content-Disposition": f'attachment; filename="slider-diagnostics-{stamp}.zip"'
-            },
         )
     else:
         return False

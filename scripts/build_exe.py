@@ -396,7 +396,9 @@ def build_pyinstaller_args(
         args.extend(["--icon", str(icon_path)])
 
     hidden_imports = [
+        "slider._search",
         "slider.annotations",
+        "slider.audio_control",
         "slider.audio_stream",
         "slider.overlay",
         "slider.overlay_linux",

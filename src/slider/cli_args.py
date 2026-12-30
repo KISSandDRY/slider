@@ -33,7 +33,6 @@ SUBCOMMANDS: tuple[str, ...] = (
     "attach",
     "stop",
     "ctl",
-    "debug-bundle",
     "config",
     "completions",
     "purge-traces",
@@ -46,7 +45,7 @@ def build_parser() -> argparse.ArgumentParser:
         "control & diagnostic subcommands:\n"
         "  status | qr | logs [-f] | clients | mode <name> | mute <ip|all> |\n"
         "  unmute <ip|all> | kick <ip> | ban <ip> | unban <ip> | policy <allow|viewer|muted|reject> |\n"
-        "  unlock | attach | stop | debug-bundle [-o path.zip] | purge-traces |\n"
+        "  unlock | attach | stop | purge-traces |\n"
         "  config <show|list|lint|migrate> [file] | completions <bash|zsh|fish|powershell|install>"
     )
     parser = argparse.ArgumentParser(

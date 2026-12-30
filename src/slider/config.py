@@ -164,9 +164,6 @@ MODES: dict[str, ModeDefinition] = {
             ActionConfig(
                 "vol_up", "Vol +", ("volume_up",), color="#1565c0", size="compact", icon="vol_up"
             ),
-            ActionConfig("prev", "Prev", ("left",), color="#37474f", size="compact", icon="◀"),
-            ActionConfig("next", "Next", ("right",), color="#37474f", size="compact", icon="▶"),
-            ActionConfig("exit", "Esc", ("escape",), color="#b71c1c", size="compact", icon="✕"),
         ),
     ),
 }

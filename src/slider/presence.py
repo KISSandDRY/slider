@@ -10,7 +10,7 @@ import threading
 import time
 
 from .events import Subscription
-from .preview import PreviewFrame
+from .preview import PreviewFrame, normalize_preview_tier
 from .ws import OP_BINARY
 
 HTTP_PRESENCE_TTL_S = 8.0
@@ -42,21 +42,37 @@ class _WsPreviewSender:
         "_cond",
         "_dropped",
         "_needs_keyframe",
+        "_preview_tier",
         "_queue",
         "_send_frame",
         "_sent",
         "_worker_started",
     )
 
-    def __init__(self, send_frame: Callable[[int, bytes], None]) -> None:
+    def __init__(self, send_frame: Callable[[int, bytes], None], *, preview_tier: str = "med") -> None:
         self._send_frame = send_frame
         self._cond = threading.Condition()
         self._queue: deque[bytes] = deque(maxlen=MAX_WS_PREVIEW_QUEUE)
         self._closed = False
         self._worker_started = False
         self._needs_keyframe = True
+        self._preview_tier = normalize_preview_tier(preview_tier)
         self._dropped = 0
         self._sent = 0
+
+    @property
+    def preview_tier(self) -> str:
+        with self._cond:
+            return self._preview_tier
+
+    def set_preview_tier(self, tier: str) -> bool:
+        norm = normalize_preview_tier(tier)
+        with self._cond:
+            if norm == self._preview_tier:
+                return False
+            self._preview_tier = norm
+            self._needs_keyframe = True
+            return True
 
     def enqueue(self, packet: bytes, *, keyframe_packet: bytes | None = None) -> bool:
         """Queue *packet* without blocking; auto-upgrade to keyframe on join or queue drop."""
@@ -127,14 +143,27 @@ class _WsPreviewSender:
 class _InlinePreviewTarget:
     """Adapter wrapping a caller-owned single-threaded preview enqueue callback (e.g. TLS WS)."""
 
-    __slots__ = ("_closed", "_dropped", "_enqueue", "_needs_keyframe", "_sent")
+    __slots__ = ("_closed", "_dropped", "_enqueue", "_needs_keyframe", "_preview_tier", "_sent")
 
-    def __init__(self, enqueue: Callable[[bytes], bool]) -> None:
+    def __init__(self, enqueue: Callable[[bytes], bool], *, preview_tier: str = "med") -> None:
         self._enqueue = enqueue
         self._closed = False
         self._needs_keyframe = True
+        self._preview_tier = normalize_preview_tier(preview_tier)
         self._sent = 0
         self._dropped = 0
+
+    @property
+    def preview_tier(self) -> str:
+        return self._preview_tier
+
+    def set_preview_tier(self, tier: str) -> bool:
+        norm = normalize_preview_tier(tier)
+        if norm == self._preview_tier:
+            return False
+        self._preview_tier = norm
+        self._needs_keyframe = True
+        return True
 
     def enqueue(self, packet: bytes, *, keyframe_packet: bytes | None = None) -> bool:
         if self._closed:
@@ -316,9 +345,15 @@ class PresenceHub:
         *,
         delta_packet: bytes | None = None,
         keyframe_packet: bytes | None = None,
+        tier: str | None = None,
     ) -> int:
+        norm_tier = normalize_preview_tier(tier) if tier is not None else None
         with self._ws_lock:
-            targets = list(self._ws_frame_senders.values())
+            targets = [
+                sender
+                for sender in self._ws_frame_senders.values()
+                if norm_tier is None or sender.preview_tier == norm_tier
+            ]
         if not targets:
             return 0
         if delta_packet is not None:
@@ -337,16 +372,41 @@ class PresenceHub:
         with self._ws_lock:
             return bool(self._ws_sockets)
 
-    def needs_any_ws_keyframe(self) -> bool:
-        """Return True when at least one connected WS preview client still needs a keyframe."""
+    def active_ws_tiers(self) -> list[str]:
+        """Return deduplicated active preview tiers across connected WS preview clients."""
         with self._ws_lock:
-            senders = list(self._ws_frame_senders.values())
+            tiers = {sender.preview_tier for sender in self._ws_frame_senders.values()}
+        order = ("high", "med", "low")
+        return [t for t in order if t in tiers]
+
+    def set_ws_preview_tier(self, sock: socket.socket, tier: str) -> bool:
+        """Update a WS client's preview tier and mark it needing a keyframe if changed."""
+        with self._ws_lock:
+            sender = self._ws_frame_senders.get(sock)
+            if sender is None:
+                return False
+            return sender.set_preview_tier(tier)
+
+    def needs_any_ws_keyframe(self, *, tier: str | None = None) -> bool:
+        """Return True when at least one connected WS preview client (in *tier*) needs a keyframe."""
+        norm_tier = normalize_preview_tier(tier) if tier is not None else None
+        with self._ws_lock:
+            senders = [
+                s
+                for s in self._ws_frame_senders.values()
+                if norm_tier is None or s.preview_tier == norm_tier
+            ]
         return any(s.needs_keyframe() for s in senders)
 
-    def ws_queue_pressure(self) -> tuple[int, int]:
+    def ws_queue_pressure(self, *, tier: str | None = None) -> tuple[int, int]:
         """Return ``(max_queue_depth, total_dropped_frames)`` across active WS preview senders."""
+        norm_tier = normalize_preview_tier(tier) if tier is not None else None
         with self._ws_lock:
-            senders = list(self._ws_frame_senders.values())
+            senders = [
+                s
+                for s in self._ws_frame_senders.values()
+                if norm_tier is None or s.preview_tier == norm_tier
+            ]
         max_q = 0
         total_drop = 0
         for s in senders:
@@ -427,10 +487,17 @@ class PresenceHub:
             ]
         for sub, sock in victims:
             sub.push(None)
+            sub.close()
             if sock is not None:
                 with contextlib.suppress(OSError):
                     sock.shutdown(socket.SHUT_RDWR)
         return len(victims)
+
+    def remove_client_ip(self, target_ip: str) -> None:
+        """Purge stale presence entries for *target_ip* after a client roams to a new IP."""
+        with self._ws_lock:
+            self._http_last_seen.pop(target_ip, None)
+            self._left_ips.pop(target_ip, None)
 
     def queue_metrics(self) -> dict[str, int]:
         """Return lightweight WS/SSE connection, queue depth, and dropped-frame counters."""

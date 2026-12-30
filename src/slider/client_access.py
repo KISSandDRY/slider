@@ -379,15 +379,25 @@ class ClientAccessManager:
             return None, "", False, False, matched_cookie, True
 
         if roamed_from_ip in self._muted_ips:
+            self._muted_ips.discard(roamed_from_ip)
             self._muted_ips.add(client_ip)
             if roamed_from_ip in self._mute_until:
-                self._mute_until[client_ip] = self._mute_until[roamed_from_ip]
+                self._mute_until[client_ip] = self._mute_until.pop(roamed_from_ip)
         if roamed_from_ip in self._unmuted_ips:
+            self._unmuted_ips.discard(roamed_from_ip)
             self._unmuted_ips.add(client_ip)
         if roamed_from_ip in self._viewer_ips:
+            self._viewer_ips.discard(roamed_from_ip)
             self._viewer_ips.add(client_ip)
         if roamed_from_ip in self._moderator_ips:
+            self._moderator_ips.discard(roamed_from_ip)
             self._moderator_ips.add(client_ip)
+        if roamed_from_ip in self._paint_blocked_ips:
+            self._paint_blocked_ips.discard(roamed_from_ip)
+            self._paint_blocked_ips.add(client_ip)
+        if roamed_from_ip in self._ban_until:
+            self._ban_until[client_ip] = self._ban_until.pop(roamed_from_ip)
+        self._admitted_ips.pop(roamed_from_ip, None)
 
         migrated_lock = False
         if matches_auth_cookie or matches_auth_mac or self.authorized_ip == roamed_from_ip:
@@ -678,9 +688,17 @@ class ClientAccessManager:
                 return False
 
         if roamed_from_ip is not None:
-            self._client_resolver.transfer_display_name(roamed_from_ip, client_ip)
+            import hashlib as _hashlib
+
+            dev_id = (
+                _hashlib.sha256(incoming_cookie.encode("utf-8")).hexdigest()[:16]
+                if incoming_cookie
+                else ""
+            )
+            self._client_resolver.merge_roamed_client(roamed_from_ip, client_ip, device_id=dev_id)
             self._presence.drop_ws_for_ip(roamed_from_ip)
             self._presence.drop_sse_for_ip(roamed_from_ip)
+            self._presence.remove_client_ip(roamed_from_ip)
 
         needs_identity = bool(
             muted_by_policy or newly_locked or assigned_admin or roamed_from_ip is not None
@@ -695,6 +713,14 @@ class ClientAccessManager:
             return True
 
         identity = self._client_resolver.observe(client_ip, user_agent=user_agent)
+        if not is_host_client:
+            bound_cookie = self.get_client_cookie_for_ip(client_ip)
+            if bound_cookie:
+                import hashlib as _hashlib
+
+                self._client_resolver.set_device_id(
+                    client_ip, _hashlib.sha256(bound_cookie.encode("utf-8")).hexdigest()[:16]
+                )
         observed_mac = self._normalize_roam_mac(identity.mac)
         if observed_mac and not is_host_client:
             with self._ip_lock, self._admin_policy._admin_lock:
@@ -970,12 +996,13 @@ class ClientAccessManager:
     def kick_all_guests(self, *, exclude_ip: str = "") -> list[str]:
         """Kick every admitted non-admin, non-host client (used on token rotation between talks)."""
         admin_ip = self._admin_policy.get_admin_ip()
+        admin_ips = self._admin_policy.get_active_admin_ips()
         excl = exclude_ip.strip()
         with self._ip_lock:
             targets = [
                 ip
                 for ip in self._admitted_ips
-                if ip != admin_ip and ip != excl and not self._is_local_host(ip)
+                if ip != admin_ip and ip not in admin_ips and ip != excl and not self._is_local_host(ip)
             ]
         kicked: list[str] = []
         for ip in targets:

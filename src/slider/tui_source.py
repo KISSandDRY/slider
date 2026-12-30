@@ -255,22 +255,6 @@ class DirectStateSource:
     def purge_session_now(self) -> dict[str, Any]:
         return self._server.state.retention.purge_now(reason="tui_manual")
 
-    def export_debug_bundle(self, output_path: str = "") -> Path:
-        from .cli_doctor import create_debug_bundle_bytes
-
-        raw = create_debug_bundle_bytes(
-            live_state=self._server.state,
-            host=self._server.state.config.host,
-            port=self._server.server_address[1],
-        )
-        if output_path.strip():
-            dest = Path(output_path.strip()).expanduser()
-        else:
-            stamp = datetime.now().strftime("%Y-%m-%d-%H%M")
-            dest = Path.cwd() / f"slider-diagnostics-{stamp}.zip"
-        dest.write_bytes(raw)
-        return dest
-
     def export_report(
         self,
         *,

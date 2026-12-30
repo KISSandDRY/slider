@@ -28,6 +28,7 @@ from .admin_policy import (
     _record_window_failure,
 )
 from .annotations import AnnotationState, make_slide_key
+from .audio_control import HostAudioController
 from .audio_stream import HostAudioStreamer
 from .backends.base import (
     BackendError,
@@ -103,6 +104,7 @@ WEB_ASSET_FILES: tuple[str, ...] = (
     "search_utils.js",
     "i18n.js",
     "stage_ui.js",
+    "media_nav_ui.js",
     "fullscreen.js",
     "minimap.js",
     "remote_pad.js",
@@ -183,6 +185,7 @@ class ServerState:
     reactions: ReactionHub = field(init=False)
     stage_handoff: StageHandoffManager = field(init=False)
     audio_streamer: HostAudioStreamer = field(init=False)
+    audio_controller: HostAudioController = field(init=False)
     telemetry: TelemetryTracker = field(init=False)
     join_security: JoinSecurityManager = field(init=False)
     retention: RetentionManager = field(init=False)
@@ -252,6 +255,18 @@ class ServerState:
             )
         if self.preview_cache is None:
             self.preview_cache = PreviewCache(enabled=self.config.enable_preview)
+        self.selected_monitor = (self.config.target_monitor or "auto").strip() or "auto"
+        self.is_standby: bool = False
+        self.firewall_status: dict[str, Any] = {
+            "state": "unknown",
+            "opened": False,
+            "failed": False,
+            "manager": "",
+            "port": 0,
+            "reason": "",
+            "command": "",
+            "message": "",
+        }
         if self.overlay is None:
             self.overlay = ScreenOverlayController(
                 enabled=self.config.enable_overlay,
@@ -260,7 +275,7 @@ class ServerState:
             )
         if self.selected_monitor and self.selected_monitor != "auto":
             self.overlay.set_target_monitor(self.selected_monitor)
-        self._monitors_cache: list[dict[str, str]] | None = None
+        self._monitors_cache: list[dict[str, Any]] | None = None
         self._monitors_cache_at: float = 0.0
         self.rehearsal = RehearsalTracker(
             enabled=bool(self.config.rehearsal_mode),
@@ -274,6 +289,7 @@ class ServerState:
         self.reactions = ReactionHub(enabled=False)
         self.stage_handoff = StageHandoffManager(enabled=False)
         self.audio_streamer = HostAudioStreamer(enabled=False)
+        self.audio_controller = HostAudioController()
         self.telemetry = TelemetryTracker()
         self.moderation_log = ModerationAuditLog()
         self.join_security = JoinSecurityManager(
@@ -294,7 +310,6 @@ class ServerState:
         )
         self.client_paint_enabled = bool(self.config.client_paint_enabled)
         self.clipboard_enabled = bool(self.config.clipboard_enabled)
-        self.selected_monitor = (self.config.target_monitor or "auto").strip() or "auto"
         if self.preview_cache is not None and self.selected_monitor != "auto":
             self.preview_cache.set_target_monitor(self.selected_monitor)
         self._assets = {name: _load_web_asset(name) for name in WEB_ASSET_FILES}
@@ -343,7 +358,11 @@ class ServerState:
             on_slide_observed=self._on_slide_observed,
             telemetry=self.telemetry,
             get_preview_params=self.effective_preview_params,
+            get_tier_preview_params=self.effective_tier_preview_params,
             get_media_playing=self.get_media_playing,
+            get_target_monitor=lambda: self.selected_monitor,
+            get_allow_unfocused_presentation=self.allows_unfocused_presentation,
+            get_host_audio_status=self.get_host_audio_status,
         )
         self.presentation.on_change = self.watcher.on_presentation_async_update
         self.presentation.on_deck_reloaded = self._on_deck_reloaded
@@ -613,6 +632,35 @@ class ServerState:
         if self.presence.request_keyframe_for_ws(sock):
             self.watcher.request_keyframe_pulse()
 
+    def update_ws_viewport(
+        self,
+        sock: socket.socket,
+        *,
+        width: object = None,
+        height: object = None,
+        dpr: object = None,
+        zoom: object = None,
+        tier: str | None = None,
+    ) -> str:
+        """Update a connected WebSocket client's preview quality tier based on screen size/zoom."""
+        from .preview import classify_preview_tier, normalize_preview_tier
+
+        if tier:
+            resolved = normalize_preview_tier(tier)
+        else:
+            w = float(width) if isinstance(width, int | float) and not isinstance(width, bool) else 0.0
+            h = (
+                float(height)
+                if isinstance(height, int | float) and not isinstance(height, bool)
+                else 0.0
+            )
+            d = float(dpr) if isinstance(dpr, int | float) and not isinstance(dpr, bool) else 1.0
+            z = float(zoom) if isinstance(zoom, int | float) and not isinstance(zoom, bool) else 1.0
+            resolved = classify_preview_tier(width=w, height=h, dpr=d, zoom=z)
+        if self.presence.set_ws_preview_tier(sock, resolved):
+            self.watcher.request_keyframe_pulse()
+        return resolved
+
     def ensure_mouse_worker(self) -> None:
         self.pointer.ensure_worker()
 
@@ -645,14 +693,21 @@ class ServerState:
         pin: str | None = None,
         caller_ip: str = "",
     ) -> dict[str, Any]:
-        admin_pin_cookie = ""
+        cur_status = self.join_security.pin_status()
+        cur_enabled = bool(cur_status.get("enabled"))
+        cur_pin = str(self.config.join_pin or "")
         if not enabled:
+            if not cur_enabled and not cur_pin:
+                return cur_status
             self.join_security.set_pin(None)
             self.config.join_pin = None
             logger.info("Join PIN gating disabled by admin")
             self.moderation_log.record("pin_disabled", detail="Join PIN disabled")
         else:
-            target_pin = pin.strip() if (isinstance(pin, str) and pin.strip()) else generate_join_pin()
+            req_pin = pin.strip() if (isinstance(pin, str) and pin.strip()) else ""
+            if cur_enabled and req_pin and req_pin == cur_pin:
+                return cur_status
+            target_pin = req_pin or generate_join_pin()
             exempt: set[str] = set()
             adm_ip = self.admin_policy.get_admin_ip()
             if adm_ip:
@@ -661,6 +716,7 @@ class ServerState:
                 exempt.add(caller_ip)
             applied = self.join_security.set_pin(target_pin, exempt_ips=exempt)
             self.config.join_pin = applied
+            admin_pin_cookie = ""
             if caller_ip and not is_local_host_ip(caller_ip):
                 admin_pin_cookie = self.join_security.grant_pin_for_ip(caller_ip)
             elif adm_ip and not is_local_host_ip(adm_ip):
@@ -669,11 +725,13 @@ class ServerState:
             self.moderation_log.record(
                 "pin_enabled", detail=f"Join PIN enabled ({len(applied or '')} chars)"
             )
+            self.notify_state_changed(invalidate_preview=False)
+            status = self.join_security.pin_status()
+            if admin_pin_cookie:
+                status["admin_pin_cookie"] = admin_pin_cookie
+            return status
         self.notify_state_changed(invalidate_preview=False)
-        status = self.join_security.pin_status()
-        if admin_pin_cookie:
-            status["admin_pin_cookie"] = admin_pin_cookie
-        return status
+        return self.join_security.pin_status()
 
     def reset_admin_claim(self) -> str | None:
         return self.access.reset_admin_claim()
@@ -1069,6 +1127,30 @@ class ServerState:
         self.notify_state_changed(invalidate_preview=False)
         return self.get_preview_quality_state()
 
+    def effective_tier_preview_params(
+        self,
+        tier: str,
+        *,
+        congested: bool = False,
+        motion: bool = False,
+    ) -> tuple[int, int]:
+        """Compute ``(jpeg_quality, max_width)`` for *tier*, honoring Admin manual override."""
+        from .preview import PREVIEW_TIERS, normalize_preview_tier
+
+        norm = normalize_preview_tier(tier)
+        spec = PREVIEW_TIERS[norm]
+        tier_max_w = int(spec["max_width"])
+        if self.preview_quality_mode == "manual":
+            base_q = max(40, min(95, int(self.preview_quality)))
+            q = max(40, base_q - (14 if congested else (6 if motion else 0)))
+            manual_cap = 960 if base_q <= 55 else (1280 if base_q <= 75 else 1920)
+            return q, min(tier_max_w, manual_cap) if norm != "high" else max(tier_max_w, manual_cap)
+        if congested:
+            return int(spec["congested_quality"]), tier_max_w
+        if motion:
+            return int(spec["motion_quality"]), tier_max_w
+        return int(spec["quality"]), tier_max_w
+
     def effective_preview_params(
         self, *, congested: bool = False, motion: bool = False
     ) -> tuple[int, float]:
@@ -1216,7 +1298,7 @@ class ServerState:
             client_ip, action_id="clipboard:paste" if paste else "clipboard:write"
         )
 
-    def list_monitors(self, *, force_refresh: bool = False) -> list[dict[str, str]]:
+    def list_monitors(self, *, force_refresh: bool = False) -> list[dict[str, Any]]:
         now = time.monotonic()
         cached = getattr(self, "_monitors_cache", None)
         cached_at = float(getattr(self, "_monitors_cache_at", 0.0))
@@ -1226,6 +1308,32 @@ class ServerState:
         self._monitors_cache = list(monitors)
         self._monitors_cache_at = now
         return monitors
+
+    def physical_monitor_count(self) -> int:
+        """Return the number of detected physical displays (excluding synthetic auto/primary)."""
+        return sum(
+            1
+            for m in self.list_monitors()
+            if isinstance(m, dict)
+            and str(m.get("id") or "").strip().lower() not in ("", "auto", "primary")
+        )
+
+    def allows_unfocused_presentation(self) -> bool:
+        """Allow unfocused presentation discovery only on multi-monitor setups (prevents single-screen leaks)."""
+        return self.physical_monitor_count() >= 2
+
+    def get_presentation_window(self, *, force_refresh: bool = False) -> WindowInfo:
+        """Inspect the active presentation window, guarding single-monitor hosts when unfocused."""
+        find_fn = getattr(self.window_inspector, "find_presentation_window", None)
+        if callable(find_fn):
+            found = find_fn(
+                target_monitor=self.selected_monitor,
+                force_refresh=force_refresh,
+                allow_unfocused=self.allows_unfocused_presentation(),
+            )
+            if isinstance(found, WindowInfo):
+                return found
+        return self.window_inspector.get_active_window(force_refresh=force_refresh)
 
     def set_target_monitor(self, monitor_id: str) -> str:
         clean = (monitor_id or "auto").strip()[:64] or "auto"
@@ -1315,7 +1423,7 @@ class ServerState:
         win: WindowInfo | None = None
         suppressed = False
         if snap.presentation_hud and self.presentation is not None:
-            win = self.window_inspector.get_active_window()
+            win = self.get_presentation_window()
             suppressed = self.presentation.should_suppress_boundary_key(action.id, win)
             if action.id == "blank" and self.presentation.should_suppress_blank_action(win):
                 suppressed = True
@@ -1331,7 +1439,7 @@ class ServerState:
             prev_slide = self.presentation.current_slide
             prev_blacked = self.presentation.is_blacked
             if win is None:
-                win = self.window_inspector.get_active_window()
+                win = self.get_presentation_window()
             is_presenting = self.presentation.is_active_presentation(win)
             if is_presenting and self.presentation.should_track_action(win):
                 if not (suppressed and action.id == "blank"):
@@ -1345,11 +1453,23 @@ class ServerState:
                     self.presentation.apply_action(action.id)
                 slide_tag = " [outside presentation]"
             if self.presentation.current_slide != prev_slide:
+                new_s = self.presentation.current_slide
+                deck = self.presentation.deck
+                s_title = (
+                    deck.slides[new_s - 1].title
+                    if (deck is not None and 1 <= new_s <= len(deck.slides))
+                    else ""
+                )
+                if self.rehearsal.on_slide_change(new_s, title=s_title) and self.rehearsal.enabled:
+                    self.event_bus.publish(
+                        "rehearsal",
+                        self.rehearsal.snapshot(total_slides=self.presentation.total_slides),
+                    )
                 self.webhooks.emit(
                     "on_slide_change",
                     {
                         "previous_slide": prev_slide,
-                        "slide": self.presentation.current_slide,
+                        "slide": new_s,
                         "total_slides": self.presentation.total_slides,
                         "action": action.id,
                     },
@@ -1392,6 +1512,8 @@ class ServerState:
             self._media_state_probed_at = time.monotonic()
             self.notify_state_changed(invalidate_preview=False)
             self._schedule_media_state_confirm()
+        elif action.id in ("vol_up", "vol_down", "mute"):
+            self._schedule_audio_status_publish()
 
         logger.info(
             "Action %r (%s) triggered by %s%s in %.1f ms",
@@ -1434,6 +1556,8 @@ class ServerState:
             self._media_state_probed_at = time.monotonic()
             self.notify_state_changed(invalidate_preview=False)
             self._schedule_media_state_confirm()
+        elif media_action in ("vol_up", "vol_down", "mute"):
+            self._schedule_audio_status_publish()
         identity = self.client_resolver.observe(
             client_ip, user_agent=user_agent, action_id=f"media:{media_action}"
         )
@@ -1461,6 +1585,17 @@ class ServerState:
         with self._input_lock:
             new_slide = self.presentation.jump_to_slide(target, self.backend)
         if new_slide != prev_slide:
+            deck = self.presentation.deck
+            s_title = (
+                deck.slides[new_slide - 1].title
+                if (deck is not None and 1 <= new_slide <= len(deck.slides))
+                else ""
+            )
+            if self.rehearsal.on_slide_change(new_slide, title=s_title) and self.rehearsal.enabled:
+                self.event_bus.publish(
+                    "rehearsal",
+                    self.rehearsal.snapshot(total_slides=self.presentation.total_slides),
+                )
             self.webhooks.emit(
                 "on_slide_change",
                 {
@@ -1483,7 +1618,7 @@ class ServerState:
             identity.format_log_tag(),
             elapsed_ms,
         )
-        win = self.window_inspector.get_active_window()
+        win = self.get_presentation_window()
         is_presenting = self.presentation.is_active_presentation(win)
         use_deck_thumb = is_presenting and self.presentation.matches_active_window(win)
         should_verify = is_presenting and self.can_visual_sync(win, require_match=False)
@@ -1579,7 +1714,7 @@ class ServerState:
             self.watcher.reset_preview_stream()
             if self.preview_cache is not None:
                 self.preview_cache.clear()
-            if canonical != "remote" and self.audio_streamer.enabled:
+            if canonical not in ("remote", "media") and self.audio_streamer.enabled:
                 self.audio_streamer.set_enabled(False)
             self.config.mode = canonical
             if prev_def is None or self.config.title == prev_def.title:
@@ -1713,7 +1848,11 @@ class ServerState:
         if "no_overlay" in opts:
             want_ov = not bool(opts["no_overlay"])
             self.config.enable_overlay = want_ov
-            if not want_ov:
+            if self.overlay is not None:
+                if not want_ov:
+                    self.panic_clear_overlay()
+                self.overlay.set_enabled(want_ov)
+            elif not want_ov:
                 self.panic_clear_overlay()
             applied.append("overlay")
 
@@ -2361,6 +2500,11 @@ class ServerState:
         self.event_bus.publish("qa", self.qa.snapshot())
         return item
 
+    def delete_own_qa_question(self, question_id: str, *, client_id: str) -> dict[str, Any]:
+        removed = self.qa.delete_own(question_id, client_id=client_id)
+        self.event_bus.publish("qa", self.qa.snapshot())
+        return removed
+
     def moderate_qa_question(
         self,
         question_id: str,
@@ -2477,6 +2621,39 @@ class ServerState:
         self.notify_state_changed(invalidate_preview=False)
         return status
 
+    def get_host_audio_status(self, *, force: bool = False) -> dict[str, Any]:
+        status = self.audio_controller.get_status(force=force)
+        stream = self.audio_streamer.status_dict()
+        status["stream_enabled"] = bool(stream.get("enabled", False))
+        status["stream_available"] = bool(stream.get("available", False))
+        return status
+
+    def _schedule_audio_status_publish(self) -> None:
+        if self._stop_event.is_set() or self.event_bus.subscriber_count == 0:
+            return
+
+        def _publish() -> None:
+            if self._stop_event.is_set():
+                return
+            with contextlib.suppress(Exception):
+                status = self.get_host_audio_status(force=True)
+                if status.get("supported"):
+                    self.event_bus.publish("media_audio", status)
+
+        timer = threading.Timer(0.12, _publish)
+        timer.daemon = True
+        timer.start()
+
+    def set_host_audio_volume(
+        self, *, volume: int | None = None, muted: bool | None = None
+    ) -> dict[str, Any]:
+        status = self.audio_controller.set_volume(volume=volume, muted=muted)
+        stream = self.audio_streamer.status_dict()
+        status["stream_enabled"] = bool(stream.get("enabled", False))
+        status["stream_available"] = bool(stream.get("available", False))
+        self.event_bus.publish("media_audio", status)
+        return status
+
     def set_stage_handoff_enabled(self, enabled: bool) -> dict[str, Any]:
         self.stage_handoff.set_enabled(enabled)
         snap = self.stage_handoff.snapshot()
@@ -2585,10 +2762,17 @@ class ServerState:
         client_ip: str = "",
         include_notes: bool = True,
     ) -> dict[str, Any]:
-        window = self.window_inspector.get_active_window(force_refresh=force_window_refresh)
         snap = self._mode_snapshot
+        # Read bus version BEFORE inspecting state so a stale snapshot never gets stamped with a newer seq.
+        bus_version = self.event_bus.version
+        window = (
+            self.get_presentation_window(force_refresh=force_window_refresh)
+            if snap.presentation_hud
+            else self.window_inspector.get_active_window(force_refresh=force_window_refresh)
+        )
         if snap.presentation_hud and self.presentation is not None:
-            self.presentation.sync_from_window(window)
+            if force_window_refresh or not self.presentation.is_in_advance_grace():
+                self.presentation.sync_from_window(window)
             payload = self.presentation.to_public_dict(
                 window=window,
                 preview_available=bool(self.preview_cache and self.preview_cache.enabled),
@@ -2619,9 +2803,9 @@ class ServerState:
         payload["pointer_mode"] = snap.pointer_mode
         payload["clipboard_enabled"] = self.clipboard_enabled
         payload["protocol_version"] = PROTOCOL_VERSION
-        payload["seq"] = self.event_bus.version
+        payload["seq"] = bus_version
         payload["epoch"] = self.boot_epoch
-        payload["state_version"] = self.event_bus.version
+        payload["state_version"] = bus_version
         payload["preview_version"] = self.preview_cache.version if self.preview_cache else 0
         payload["selected_monitor"] = self.selected_monitor
         payload["overlay_status"] = (
@@ -2657,8 +2841,35 @@ class ServerState:
         payload["pending_transfer"] = self.get_pending_transfer_public(client_ip=client_ip)
         return payload
 
+    def set_firewall_status(
+        self,
+        *,
+        state: str,
+        opened: bool,
+        failed: bool,
+        manager: str = "",
+        port: int = 0,
+        reason: str = "",
+        command: str = "",
+        message: str = "",
+    ) -> None:
+        self.firewall_status = {
+            "state": state,
+            "opened": bool(opened),
+            "failed": bool(failed),
+            "manager": str(manager or ""),
+            "port": int(port or 0),
+            "reason": str(reason or ""),
+            "command": str(command or ""),
+            "message": str(message or ""),
+        }
+
     def get_admin_snapshot(self) -> dict[str, Any]:
-        window = self.window_inspector.get_active_window()
+        window = (
+            self.get_presentation_window()
+            if self._mode_snapshot.presentation_hud
+            else self.window_inspector.get_active_window()
+        )
         now = time.monotonic()
         (
             banned_snapshot,
@@ -2813,10 +3024,12 @@ class ServerState:
             )
         if self.overlay is not None:
             payload["overlay"] = self.overlay.status_dict()
+        payload["firewall"] = dict(self.firewall_status)
         payload["rehearsal"] = self.get_rehearsal_snapshot()
         payload["qa"] = self.get_qa_snapshot(include_client_ids=True, include_pending=True)
         mod_events = self.moderation_log.snapshot()
         payload["moderation_count"] = len(mod_events)
         payload["moderation_events"] = list(reversed(mod_events))[:200]
         payload["selected_monitor"] = self.selected_monitor
+        payload["monitors"] = self.list_monitors()
         return payload

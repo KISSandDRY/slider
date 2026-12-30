@@ -67,6 +67,7 @@ STATIC_MIME_TYPES: dict[str, str] = {
     "search_utils.js": "application/javascript; charset=utf-8",
     "i18n.js": "application/javascript; charset=utf-8",
     "stage_ui.js": "application/javascript; charset=utf-8",
+    "media_nav_ui.js": "application/javascript; charset=utf-8",
     "fullscreen.js": "application/javascript; charset=utf-8",
     "minimap.js": "application/javascript; charset=utf-8",
     "remote_pad.js": "application/javascript; charset=utf-8",
@@ -231,9 +232,14 @@ class SliderHTTPServer(ThreadingHTTPServer):
                 with contextlib.suppress(OSError):
                     request.close()
                 return
+            with self._ip_conn_lock:
+                self._active_sockets.discard(request)
+                self._active_sockets.add(wrapped)
             try:
                 super().finish_request(wrapped, client_address)
             finally:
+                with self._ip_conn_lock:
+                    self._active_sockets.discard(wrapped)
                 with contextlib.suppress(OSError):
                     wrapped.close()
             return
@@ -390,14 +396,15 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         return data if isinstance(data, dict) else None
 
     def _client_cookie_header(self, cookie_value: str) -> str:
-        token = self.server.state.config.token
-        parts = [f"slider_client={cookie_value}", "HttpOnly", "SameSite=Strict", f"Path=/{token}"]
+        parts = [f"slider_client={cookie_value}", "HttpOnly", "SameSite=Lax", "Path=/"]
+        if not self.server.state.config.ephemeral:
+            parts.append("Max-Age=604800")
         if self.server.is_tls:
             parts.append("Secure")
         return "; ".join(parts)
 
     def _pin_cookie_header(self, cookie_value: str) -> str:
-        parts = [f"slider_pin={cookie_value}", "HttpOnly", "SameSite=Strict", "Path=/"]
+        parts = [f"slider_pin={cookie_value}", "HttpOnly", "SameSite=Lax", "Path=/"]
         if self.server.is_tls:
             parts.append("Secure")
         return "; ".join(parts)
@@ -596,8 +603,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         return False
 
     def _admin_cookie_header(self, session_value: str, *, max_age: int | None = None) -> str:
-        token = self.server.state.config.token
-        parts = [f"slider_admin={session_value}", "HttpOnly", "SameSite=Strict", f"Path=/{token}"]
+        parts = [f"slider_admin={session_value}", "HttpOnly", "SameSite=Strict", "Path=/"]
         if self.server.is_tls:
             parts.append("Secure")
         if max_age is not None:
@@ -605,10 +611,11 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         return "; ".join(parts)
 
     def _handle_audio_stream_get(self, *, send_body: bool) -> None:
-        """Stream live host loopback PCM audio (24kHz mono s16le) when enabled in Remote mode."""
+        """Stream live host loopback PCM audio (24kHz mono s16le) when enabled in Remote or Media mode."""
         self.close_connection = True
         streamer = self.server.state.audio_streamer
-        if not streamer.enabled or not self.server.state.mode_snapshot.pointer_mode:
+        mode_name = self.server.state.mode_snapshot.mode
+        if not streamer.enabled or mode_name not in ("remote", "media"):
             self._send_json(
                 HTTPStatus.SERVICE_UNAVAILABLE,
                 {"ok": False, "error": "Host audio streaming is disabled."},
@@ -795,6 +802,11 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         if subpath == ["api", "audio", "stream"]:
             self._handle_audio_stream_get(send_body=send_body)
             return True
+        if subpath == ["api", "media", "audio"]:
+            status = self.server.state.get_host_audio_status()
+            status["ok"] = True
+            self._send_json(HTTPStatus.OK, status, send_body=send_body)
+            return True
         if subpath == ["api", "tls", "ca.crt"]:
             self._handle_tls_ca_get(send_body=send_body)
             return True
@@ -920,9 +932,13 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         cookie_hdr = self.headers.get("Cookie", "")
         is_muted = self.server.state.is_client_muted(client_ip, cookie_hdr)
         force = (not is_muted) and qs.get("force", ["0"])[0] in ("1", "true")
-        window = self.server.state.window_inspector.get_active_window()
-        pres = self.server.state.presentation
         is_remote = bool(self.server.state.mode_snapshot.pointer_mode)
+        window = (
+            self.server.state.window_inspector.get_active_window()
+            if is_remote
+            else self.server.state.get_presentation_window()
+        )
+        pres = self.server.state.presentation
         if not is_remote and pres is not None and not pres.is_active_presentation(window):
             self._send_json(
                 HTTPStatus.NOT_FOUND,
@@ -930,12 +946,38 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                 send_body=send_body,
             )
             return
+        raw_tier = qs.get("tier", [""])[0].strip().lower()
+        req_tier: str | None = None
+        if raw_tier in ("low", "med", "high"):
+            req_tier = raw_tier
+        elif any(k in qs for k in ("w", "h", "z", "dpr")):
+            from .preview import classify_preview_tier
+
+            def _qs_float(key: str, default: float) -> float:
+                try:
+                    return float(qs.get(key, [str(default)])[0])
+                except (TypeError, ValueError):
+                    return default
+
+            req_tier = classify_preview_tier(
+                width=_qs_float("w", 0.0),
+                height=_qs_float("h", 0.0),
+                dpr=_qs_float("dpr", 1.0),
+                zoom=_qs_float("z", 1.0),
+            )
+        quality_override = (
+            self.server.state.preview_quality
+            if self.server.state.preview_quality_mode == "manual"
+            else None
+        )
         frame, not_modified, matched_etag = cache.get_preview_with_etag(
             window,
             force=force,
             if_none_match=self.headers.get("If-None-Match"),
             full_screen=is_remote,
             include_cursor=is_remote,
+            tier=req_tier,
+            quality_override=quality_override,
         )
         if not_modified:
             self._send_not_modified(matched_etag)
@@ -1081,6 +1123,14 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"}, send_body=send_body)
 
     def _handle_get_or_head(self, *, send_body: bool) -> None:
+        if getattr(self.server.state, "is_standby", False):
+            self.close_connection = True
+            self._send_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"ok": False, "error_code": "server_standby", "error": "Server is in Standby mode"},
+                send_body=send_body,
+            )
+            return
         if self.server.state.is_stopping():
             self.close_connection = True
             self._send_json(
@@ -1644,8 +1694,33 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
                     )
                     return
                 item = self.server.state.upvote_qa_question(raw_id.strip(), client_id=cid)
-                snap = self.server.state.get_qa_snapshot(client_id=cid)
+                client_ip = self.client_address[0]
+                cookie_hdr = self.headers.get("Cookie", "")
+                ctl_hdr = self.headers.get("X-Slider-Ctl", "")
+                is_admin = self.server.state.is_admin_request(client_ip, cookie_hdr, ctl_hdr)
+                is_mod = self.server.state.is_moderator_or_admin_request(client_ip, cookie_hdr, ctl_hdr)
+                snap = self.server.state.get_qa_snapshot(
+                    client_id=cid, include_pending=is_mod, is_admin=is_admin
+                )
                 self._send_json(HTTPStatus.OK, {"ok": True, "item": item, "qa": snap})
+                return
+            if endpoint == "delete":
+                raw_id = body.get("id")
+                if not isinstance(raw_id, str) or not raw_id.strip():
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST, {"ok": False, "error": "'id' must be a string"}
+                    )
+                    return
+                removed = self.server.state.delete_own_qa_question(raw_id.strip(), client_id=cid)
+                client_ip = self.client_address[0]
+                cookie_hdr = self.headers.get("Cookie", "")
+                ctl_hdr = self.headers.get("X-Slider-Ctl", "")
+                is_admin = self.server.state.is_admin_request(client_ip, cookie_hdr, ctl_hdr)
+                is_mod = self.server.state.is_moderator_or_admin_request(client_ip, cookie_hdr, ctl_hdr)
+                snap = self.server.state.get_qa_snapshot(
+                    client_id=cid, include_pending=is_mod, is_admin=is_admin
+                )
+                self._send_json(HTTPStatus.OK, {"ok": True, "deleted": removed["id"], "qa": snap})
                 return
         except PermissionError as exc:
             self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
@@ -1702,6 +1777,53 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
             return
         self._send_json(HTTPStatus.OK, {"ok": True, "action": media_action})
+
+    def _handle_media_audio_post(self, client_ip: str) -> None:
+        cookie_hdr = self.headers.get("Cookie", "")
+        if self.server.state.is_client_muted(client_ip, cookie_hdr):
+            self._send_json(
+                HTTPStatus.LOCKED,
+                {"ok": False, "error": "Your device is muted by admin."},
+            )
+            return
+        caps = self.server.state.get_client_capabilities(client_ip, cookie_hdr)
+        if not caps.get("can_control_stage", False):
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "error": "Read-only viewers cannot change host audio."},
+            )
+            return
+        payload = self._read_json_body()
+        if payload is None:
+            return
+        vol_val: int | None = None
+        if "volume" in payload and payload["volume"] is not None:
+            raw_v = payload["volume"]
+            if isinstance(raw_v, bool) or not isinstance(raw_v, int | float):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error": "'volume' must be a number between 0 and 100"},
+                )
+                return
+            vol_val = max(0, min(100, round(float(raw_v))))
+        muted_val: bool | None = None
+        if "muted" in payload and payload["muted"] is not None:
+            if not isinstance(payload["muted"], bool):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error": "'muted' must be a boolean"},
+                )
+                return
+            muted_val = bool(payload["muted"])
+        if vol_val is None and muted_val is None:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "error": "Provide 'volume' and/or 'muted'"},
+            )
+            return
+        status = self.server.state.set_host_audio_volume(volume=vol_val, muted=muted_val)
+        status["ok"] = True
+        self._send_json(HTTPStatus.OK, status)
 
     def _handle_monitor_post(self, client_ip: str) -> None:
         if not self.server.state.is_admin_request(
@@ -1937,6 +2059,8 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             self._handle_rehearsal_post()
         elif subpath == ["api", "media"]:
             self._handle_media_post(client_ip, user_agent)
+        elif subpath == ["api", "media", "audio"]:
+            self._handle_media_audio_post(client_ip)
         else:
             self._handle_trigger_post(subpath, client_ip, user_agent)
 
@@ -2030,6 +2154,13 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.OK, {"ok": True, "pin_verified": True})
 
     def do_POST(self) -> None:
+        if getattr(self.server.state, "is_standby", False):
+            self.close_connection = True
+            self._send_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"ok": False, "error_code": "server_standby", "error": "Server is in Standby mode"},
+            )
+            return
         if self.server.state.is_stopping():
             self.close_connection = True
             self._send_json(
@@ -2110,6 +2241,13 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
         self._dispatch_unmuted_post(subpath, client_ip, user_agent)
 
     def do_DELETE(self) -> None:
+        if getattr(self.server.state, "is_standby", False):
+            self.close_connection = True
+            self._send_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"ok": False, "error_code": "server_standby", "error": "Server is in Standby mode"},
+            )
+            return
         if self.server.state.is_stopping():
             self.close_connection = True
             self._send_json(

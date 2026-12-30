@@ -8,9 +8,70 @@ import stat
 import sys
 from typing import Any
 
+_WIN32_CONSOLE_HOST_NAMES = frozenset({"conhost.exe", "openconsole.exe"})
+
+
+def _normalize_win32_path(path_str: str) -> str:
+    return path_str.replace("/", "\\").strip().lower()
+
+
+def _count_external_win32_console_pids(
+    pids: list[int],
+    *,
+    self_pid: int,
+    self_exe: str,
+    pid_to_image: Any,
+) -> int:
+    """Count external console-sharing processes, excluding self, PyInstaller bootloader parent, and conhost.
+
+    Returns ``0`` when *pids* is empty, ``1`` when only Slider (including its PyInstaller onefile
+    bootloader parent) owns the freshly spawned console, or ``1 + external_count`` when a real shell
+    (``cmd.exe``, ``powershell.exe``, ``pwsh.exe``, etc.) shares the console.
+    """
+    if not pids:
+        return 0
+    norm_self = _normalize_win32_path(self_exe)
+    external = 0
+    for pid in pids:
+        if pid <= 0 or pid == self_pid:
+            continue
+        img = ""
+        with contextlib.suppress(Exception):
+            img = str(pid_to_image(pid) or "")
+        norm_img = _normalize_win32_path(img)
+        if not norm_img:
+            external += 1
+            continue
+        base = norm_img.rsplit("\\", 1)[-1]
+        if base in _WIN32_CONSOLE_HOST_NAMES:
+            continue
+        if norm_self and norm_img == norm_self:
+            continue
+        external += 1
+    return 1 + external
+
+
+def _win32_query_pid_image(kernel32: Any, pid: int) -> str:
+    """Return full executable path for *pid* using ``QueryFullProcessImageNameW``."""
+    import ctypes
+    from ctypes import wintypes
+
+    process_query_limited = 0x1000
+    handle = kernel32.OpenProcess(process_query_limited, False, int(pid))
+    if not handle:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(512)
+        size = wintypes.DWORD(512)
+        if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return buf.value
+        return ""
+    finally:
+        kernel32.CloseHandle(handle)
+
 
 def _win32_console_process_count() -> int | None:
-    """Return how many processes share the current Windows console (1 = freshly spawned on double-click)."""
+    """Return effective console process count (1 = double-click own console, >1 = external shell)."""
     if sys.platform != "win32":
         return None
     try:
@@ -20,9 +81,31 @@ def _win32_console_process_count() -> int | None:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.GetConsoleProcessList.argtypes = (ctypes.POINTER(wintypes.DWORD), wintypes.DWORD)
         kernel32.GetConsoleProcessList.restype = wintypes.DWORD
-        buf = (wintypes.DWORD * 4)()
-        count = int(kernel32.GetConsoleProcessList(buf, 4))
-        return count
+        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.QueryFullProcessImageNameW.argtypes = (
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            ctypes.c_wchar_p,
+            ctypes.POINTER(wintypes.DWORD),
+        )
+        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        buf = (wintypes.DWORD * 16)()
+        raw_count = int(kernel32.GetConsoleProcessList(buf, 16))
+        if raw_count <= 0:
+            return 0
+        pids = [int(buf[i]) for i in range(min(raw_count, 16))]
+        if raw_count > 16:
+            return raw_count
+        return _count_external_win32_console_pids(
+            pids,
+            self_pid=os.getpid(),
+            self_exe=sys.executable or "",
+            pid_to_image=lambda p: _win32_query_pid_image(kernel32, p),
+        )
     except Exception:
         return None
 
@@ -45,11 +128,15 @@ def hide_own_win32_console_window() -> bool:
         user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
         user32.ShowWindow.restype = wintypes.BOOL
         hwnd = kernel32.GetConsoleWindow()
-        if not hwnd:
-            return False
-        sw_hide = 0
-        user32.ShowWindow(hwnd, sw_hide)
-        return True
+        if hwnd:
+            sw_hide = 0
+            user32.ShowWindow(hwnd, sw_hide)
+            return True
+        if hasattr(kernel32, "FreeConsole"):
+            kernel32.FreeConsole.argtypes = ()
+            kernel32.FreeConsole.restype = wintypes.BOOL
+            return bool(kernel32.FreeConsole())
+        return False
     except Exception:
         return False
 

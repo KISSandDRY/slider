@@ -103,6 +103,7 @@ class AdminAuthPolicy:
         self._timer_lock = threading.Lock()
         self.admin_ip: str | None = None
         self._admin_sessions: OrderedDict[str, float] = OrderedDict()
+        self._admin_session_ips: dict[str, str] = {}
         self._pending_transfer: PendingAdminTransfer | None = None
         self._transfer_timer: threading.Timer | None = None
         self._transfer_outcome: tuple[float, str, str] | None = None
@@ -170,10 +171,14 @@ class AdminAuthPolicy:
                 expired = [k for k, exp in self._admin_sessions.items() if exp <= now]
                 for k in expired:
                     self._admin_sessions.pop(k, None)
+                    self._admin_session_ips.pop(k, None)
                 while len(self._admin_sessions) >= MAX_ADMIN_SESSIONS:
-                    self._admin_sessions.popitem(last=False)
+                    evicted, _ = self._admin_sessions.popitem(last=False)
+                    self._admin_session_ips.pop(evicted, None)
                 session_tok = secrets.token_urlsafe(32)
                 self._admin_sessions[session_tok] = now + ADMIN_SESSION_TTL_S
+                if client_ip:
+                    self._admin_session_ips[session_tok] = client_ip
                 ok = True
             else:
                 _record_window_failure(self._admin_failures, client_ip, now)
@@ -186,6 +191,18 @@ class AdminAuthPolicy:
         logger.warning("Failed admin password attempt from %s", client_ip)
         return False, int(HTTPStatus.FORBIDDEN), "Invalid admin password."
 
+    def get_active_admin_ips(self) -> set[str]:
+        """Return IPs holding active password-mode Admin sessions (spared during token rotation)."""
+        now = time.monotonic()
+        with self._admin_lock:
+            expired = [k for k, exp in self._admin_sessions.items() if exp <= now]
+            for k in expired:
+                self._admin_sessions.pop(k, None)
+                self._admin_session_ips.pop(k, None)
+            return {
+                ip for tok, ip in self._admin_session_ips.items() if tok in self._admin_sessions and ip
+            }
+
     def revoke_admin_session(self, cookie_header: str) -> None:
         tok = self.extract_admin_cookie(cookie_header)
         if not tok:
@@ -194,6 +211,7 @@ class AdminAuthPolicy:
             for existing in list(self._admin_sessions):
                 if const_eq(tok, existing):
                     self._admin_sessions.pop(existing, None)
+                    self._admin_session_ips.pop(existing, None)
 
     def _cancel_transfer_timer_locked(self) -> None:
         with self._timer_lock:

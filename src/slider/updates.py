@@ -81,6 +81,7 @@ class UpdateCheckResult:
     commits_ahead: int = 0
     dev_commits: tuple[CommitSummary, ...] = ()
     compare_url: str = ""
+    local_ahead: bool = False
 
 
 def parse_semver(version: str) -> tuple[int, int, int, int, int] | None:
@@ -137,7 +138,8 @@ def _http_get_bytes(url: str, *, timeout: float, accept: str, user_agent: str, m
     try:
         import httpx
 
-        with httpx.Client(timeout=timeout, follow_redirects=True) as client:
+        http_timeout = httpx.Timeout(timeout, connect=min(timeout, 5.0))
+        with httpx.Client(timeout=http_timeout, follow_redirects=True) as client:
             resp = client.get(url, headers=headers)
             resp.raise_for_status()
             if (
@@ -309,22 +311,40 @@ def check_github_releases(
             error="GitHub release response did not include a tag_name.",
         )
     assets, manifest_url = _extract_assets(data.get("assets"))
+    update_available = is_newer_version(latest_clean, current_version)
+    local_ahead = is_newer_version(current_version, latest_clean)
     commits_ahead = 0
     dev_commits: tuple[CommitSummary, ...] = ()
     compare_url = ""
-    if check_commits:
-        base_ref = installed_commit.strip() or f"v{current_version.strip().lstrip('vV')}"
+    if check_commits and not local_ahead:
+        cmp_timeout = min(timeout, 3.5)
+        primary_ref = installed_commit.strip() or f"v{current_version.strip().lstrip('vV')}"
         commits_ahead, dev_commits, compare_url = check_github_commits_ahead(
-            base_ref=base_ref,
+            base_ref=primary_ref,
             repo=clean_repo,
             current_version=current_version,
-            timeout=timeout,
+            timeout=cmp_timeout,
             fetch_json=fetch_json,
         )
+        # If local commit isn't on GitHub (e.g. unpushed dev build on same version), fall back to release tag
+        if (
+            commits_ahead == 0
+            and not compare_url
+            and installed_commit.strip()
+            and tag
+            and tag != primary_ref
+        ):
+            commits_ahead, dev_commits, compare_url = check_github_commits_ahead(
+                base_ref=tag,
+                repo=clean_repo,
+                current_version=current_version,
+                timeout=cmp_timeout,
+                fetch_json=fetch_json,
+            )
     return UpdateCheckResult(
         current_version=current_version,
         latest_version=latest_clean,
-        update_available=is_newer_version(latest_clean, current_version),
+        update_available=update_available,
         release_url=html_url or f"https://github.com/{clean_repo}/releases",
         release_notes=str(data.get("body") or "").strip()[:16_384],
         published_at=str(data.get("published_at") or "").strip(),
@@ -335,6 +355,7 @@ def check_github_releases(
         commits_ahead=commits_ahead,
         dev_commits=dev_commits,
         compare_url=compare_url,
+        local_ahead=local_ahead,
     )
 
 

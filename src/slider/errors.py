@@ -72,10 +72,10 @@ RECOVERY_STEPS: tuple[dict[str, str], ...] = (
         ),
     },
     {
-        "title": "Still stuck? Export a sanitized bug report",
+        "title": "Still stuck? Collect environment diagnostics",
         "detail": (
-            "Run `slider debug-bundle` (or click 'Export Diagnostics (.zip)' in the Desktop GUI / "
-            "Admin Console). Tokens, passwords, and Q&A client IDs are automatically redacted."
+            "Run `slider --doctor --json` and `slider logs` (or click 'Copy Sanitized Debug' in "
+            "Desktop Settings). Tokens and passwords are automatically redacted."
         ),
     },
 )
@@ -89,7 +89,7 @@ def format_recovery_guide_text() -> str:
         lines.append(f"   {step['detail']}")
         lines.append("")
     lines.append("Quick diagnostics:  slider --doctor")
-    lines.append("Sanitized report:   slider debug-bundle")
+    lines.append("JSON diagnostics:   slider --doctor --json")
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -111,7 +111,7 @@ def format_user_error(exc: BaseException, *, verbose: bool = False) -> str:
         detail = str(exc).strip() or type(exc).__name__
         msg = f"Unexpected error ({type(exc).__name__}): {detail}"
         hint = (
-            "Run `slider --doctor` or `slider debug-bundle` to collect a sanitized bug report. "
+            "Run `slider --doctor --json` to inspect environment diagnostics. "
             "Re-run with `--verbose` to inspect the full technical traceback."
         )
 

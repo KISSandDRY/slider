@@ -290,6 +290,7 @@ class ClientIdentity:
 
     ip: str
     display_name: str = ""
+    device_id: str = ""
     hostname: str | None = None
     mac: str | None = None
     device_hint: str = ""
@@ -341,6 +342,7 @@ class ClientIdentity:
         return {
             "ip": self.ip,
             "display_name": self.display_name or self.ip[:MAX_DISPLAY_NAME_LEN],
+            "device_id": self.device_id,
             "hostname": self.hostname,
             "mac": self.mac,
             "mac_unavailable_reason": "" if self.mac else classify_mac_unavailable_reason(self.ip),
@@ -540,21 +542,75 @@ class ClientResolver:
             self._clients[ip] = ClientIdentity(ip=ip, display_name=name, first_seen=now, last_seen=now)
             return name
 
+    def set_device_id(self, ip: str, device_id: str) -> None:
+        """Associate a stable hashed *device_id* (from HttpOnly session cookie) with *ip*."""
+        clean = (device_id or "").strip()[:32]
+        if not clean:
+            return
+        with self._lock:
+            entry = self._clients.get(ip)
+            if entry is not None:
+                entry.device_id = clean
+
+    def merge_roamed_client(self, old_ip: str, new_ip: str, *, device_id: str = "") -> None:
+        """Deduplicate a roaming client by migrating metadata from *old_ip* to *new_ip* and removing *old_ip*."""
+        if not old_ip or old_ip == new_ip:
+            if device_id:
+                self.set_device_id(new_ip, device_id)
+            return
+        with self._lock:
+            old_entry = self._clients.pop(old_ip, None)
+            self._mac_miss_at.pop(old_ip, None)
+            if old_entry is None:
+                if device_id and new_ip in self._clients:
+                    self._clients[new_ip].device_id = device_id[:32]
+                return
+            now = time.monotonic()
+            new_entry = self._clients.get(new_ip)
+            if new_entry is None:
+                new_entry = ClientIdentity(
+                    ip=new_ip,
+                    display_name=old_entry.display_name or self._assign_name_locked(new_ip),
+                    device_id=device_id[:32] or old_entry.device_id,
+                    hostname=old_entry.hostname,
+                    device_hint=old_entry.device_hint,
+                    device_type=old_entry.device_type,
+                    first_seen=old_entry.first_seen,
+                    last_seen=now,
+                    request_count=old_entry.request_count,
+                    last_action=old_entry.last_action,
+                    _action_timestamps=deque(old_entry._action_timestamps),
+                    _ua_seen=old_entry._ua_seen,
+                    _ch_platform=old_entry._ch_platform,
+                    _ch_mobile=old_entry._ch_mobile,
+                    _ch_model=old_entry._ch_model,
+                )
+                self._clients[new_ip] = new_entry
+            else:
+                if old_entry.display_name:
+                    new_entry.display_name = old_entry.display_name
+                if device_id or old_entry.device_id:
+                    new_entry.device_id = (device_id or old_entry.device_id)[:32]
+                new_entry.first_seen = min(new_entry.first_seen, old_entry.first_seen)
+                new_entry.request_count += old_entry.request_count
+                if not new_entry.device_hint and old_entry.device_hint:
+                    new_entry.device_hint = old_entry.device_hint
+                if new_entry.device_type == "unknown" and old_entry.device_type != "unknown":
+                    new_entry.device_type = old_entry.device_type
+                if not new_entry.hostname and old_entry.hostname:
+                    new_entry.hostname = old_entry.hostname
+                if not new_entry.last_action and old_entry.last_action:
+                    new_entry.last_action = old_entry.last_action
+                if old_entry._action_timestamps:
+                    merged_ts = sorted(
+                        list(old_entry._action_timestamps) + list(new_entry._action_timestamps)
+                    )[-_MAX_ACTION_TIMESTAMPS:]
+                    new_entry._action_timestamps = deque(merged_ts)
+            self._clients.move_to_end(new_ip)
+
     def transfer_display_name(self, old_ip: str, new_ip: str) -> None:
         """Preserve a client's server-assigned display name across Wi-Fi IP roaming."""
-        with self._lock:
-            old_entry = self._clients.get(old_ip)
-            if old_entry is None or not old_entry.display_name:
-                return
-            name = old_entry.display_name
-            new_entry = self._clients.get(new_ip)
-            if new_entry is not None:
-                new_entry.display_name = name
-            else:
-                now = time.monotonic()
-                self._clients[new_ip] = ClientIdentity(
-                    ip=new_ip, display_name=name, first_seen=now, last_seen=now
-                )
+        self.merge_roamed_client(old_ip, new_ip)
 
     def has_client(self, ip: str) -> bool:
         """Return True if *ip* has been observed in the client cache."""

@@ -41,6 +41,16 @@ class FirewallOpenResult:
     manager: str | None
     reason: str = ""
     fallback_message: str = ""
+    open_command: str = ""
+
+
+def format_firewall_open_command(advice: FirewallAdvice | None) -> str:
+    """Return a clean user-runnable shell command for *advice*, if available."""
+    if advice is None or not advice.open_cmd:
+        return ""
+    if advice.manager in ("firewalld", "ufw", "nftables", "iptables"):
+        return "sudo " + shlex.join(advice.open_cmd)
+    return shlex.join(advice.open_cmd)
 
 
 def _active_systemd_services(
@@ -337,6 +347,7 @@ class TemporaryFirewallPort:
         self._opened = False
         self._priv_mode: PrivilegeMode | None = None
         self._close_lock = threading.Lock()
+        self.last_result: FirewallOpenResult | None = None
 
     def _select_privilege_mode(self, *, uses_native_polkit: bool) -> PrivilegeMode | None:
         return select_privilege_mode(
@@ -381,15 +392,21 @@ class TemporaryFirewallPort:
         resolved = advice if advice is not None else (self._advice or self.detect())
         self._advice = resolved
         if resolved is None:
-            return FirewallOpenResult(opened=True, manager=None)
+            res_ok = FirewallOpenResult(opened=True, manager=None)
+            self.last_result = res_ok
+            return res_ok
 
+        cmd_text = format_firewall_open_command(resolved)
         if not resolved.open_cmd:
-            return FirewallOpenResult(
+            res_un = FirewallOpenResult(
                 opened=False,
                 manager=resolved.manager,
                 reason=f"Automatic rule updates are not supported for {resolved.manager}",
                 fallback_message=resolved.message,
+                open_command=cmd_text,
             )
+            self.last_result = res_un
+            return res_un
 
         mode = self._select_privilege_mode(uses_native_polkit=resolved.uses_native_polkit)
         if mode is None:
@@ -398,43 +415,57 @@ class TemporaryFirewallPort:
                 if self._platform == "win32"
                 else "No interactive Polkit GUI or TTY sudo prompt available"
             )
-            return FirewallOpenResult(
+            res_priv = FirewallOpenResult(
                 opened=False,
                 manager=resolved.manager,
                 reason=reason,
                 fallback_message=resolved.message,
+                open_command=cmd_text,
             )
+            self.last_result = res_priv
+            return res_priv
 
         logger.debug("Opening temporary firewall port (%s, mode=%s)", resolved.manager, mode)
         try:
             res = self._run_privileged(resolved.open_cmd, mode, gui_timeout=120.0)
         except subprocess.TimeoutExpired:
-            return FirewallOpenResult(
+            res_to = FirewallOpenResult(
                 opened=False,
                 manager=resolved.manager,
                 reason="Authentication timed out",
                 fallback_message=resolved.message,
+                open_command=cmd_text,
             )
+            self.last_result = res_to
+            return res_to
         except (OSError, subprocess.SubprocessError) as exc:
-            return FirewallOpenResult(
+            res_exc = FirewallOpenResult(
                 opened=False,
                 manager=resolved.manager,
                 reason=str(exc),
                 fallback_message=resolved.message,
+                open_command=cmd_text,
             )
+            self.last_result = res_exc
+            return res_exc
 
         if res.returncode != 0:
             err = (getattr(res, "stderr", "") or getattr(res, "stdout", "") or "").strip()
-            return FirewallOpenResult(
+            res_err = FirewallOpenResult(
                 opened=False,
                 manager=resolved.manager,
                 reason=err or f"Exited with status {res.returncode}",
                 fallback_message=resolved.message,
+                open_command=cmd_text,
             )
+            self.last_result = res_err
+            return res_err
 
         self._opened = True
         self._priv_mode = mode
-        return FirewallOpenResult(opened=True, manager=resolved.manager)
+        res_done = FirewallOpenResult(opened=True, manager=resolved.manager, open_command=cmd_text)
+        self.last_result = res_done
+        return res_done
 
     def close(self) -> bool:
         """Remove the temporary firewall rule if this session opened one (thread-safe & idempotent)."""

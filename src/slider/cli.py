@@ -20,7 +20,7 @@ from ._security import format_host_for_url, mask_token_in_text
 from .backends import BackendError, create_backend
 from .cli_args import build_parser
 from .cli_completions import SUPPORTED_SHELLS, generate_completion, install_completion
-from .cli_doctor import create_debug_bundle, debug_bundle_main, run_doctor
+from .cli_doctor import run_doctor
 from .config import DEFAULT_HOST, DEFAULT_PORT, ConfigError, RemoteConfig, build_config
 from .config_lint import lint_config_file, migrate_config_file
 from .ctl import (
@@ -55,7 +55,6 @@ from .window_info import WindowInspector
 
 __all__ = [
     "build_parser",
-    "create_debug_bundle",
     "main",
     "run_doctor",
 ]
@@ -412,8 +411,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     raw_argv = list(argv) if argv is not None else list(sys.argv[1:])
     verbose_requested = any(tok in ("-v", "--verbose") or tok == "debug" for tok in raw_argv)
     try:
-        if raw_argv and raw_argv[0] == "debug-bundle":
-            return debug_bundle_main(raw_argv[1:])
         if raw_argv and raw_argv[0] == "config":
             return _config_subcommand_main(raw_argv[1:])
         if raw_argv and raw_argv[0] == "completions":
@@ -756,27 +753,46 @@ class _LiveRuntimeController:
         self.tls_session: TlsConfig | None = None
         self.mdns_session: MdnsResponder | None = None
         self.is_standby = False
+        self._listener_active = True
+        self._standby_needs_rebind = False
         self._lock = threading.Lock()
         self._rebound_threads: list[threading.Thread] = []
 
     def shutdown_async(self) -> None:
         cur_srv = self.server
+        was_standby = self.is_standby
+        with contextlib.suppress(Exception):
+            cur_srv.state.event_bus.publish("server_status", {"status": "stopped"})
+            if not was_standby:
+                time.sleep(0.05)
         cur_srv.state.close()
-        if self.is_standby:
+        if not self._listener_active:
             return
+        self._listener_active = False
         close_active = getattr(cur_srv, "close_active_connections", None)
         if callable(close_active):
             close_active()
-        threading.Thread(target=cur_srv.shutdown, name="slider-shutdown", daemon=True).start()
+
+        def _stop_listener() -> None:
+            with contextlib.suppress(Exception):
+                cur_srv.shutdown()
+            with contextlib.suppress(Exception):
+                cur_srv.close_socket_only()
+
+        threading.Thread(target=_stop_listener, name="slider-shutdown", daemon=True).start()
 
     def stop_standby(self) -> dict[str, Any]:
-        """Stop the HTTP/HTTPS listener, mDNS, firewall, overlay & backend while keeping GUI state alive."""
+        """Enter Standby: stop backend, overlay, mDNS & live sessions while keeping a minimal 503 responder."""
         with self._lock:
             if self.is_standby:
                 return {"ok": True, "standby": True}
             self.is_standby = True
             cur_srv = self.server
             state = cur_srv.state
+            state.is_standby = True
+            with contextlib.suppress(Exception):
+                state.event_bus.publish("server_status", {"status": "standby"})
+                time.sleep(0.05)
             remove_session_if_pid(self.pid)
             with contextlib.suppress(Exception):
                 state.pointer.release_held_buttons()
@@ -791,31 +807,19 @@ class _LiveRuntimeController:
             if callable(close_active):
                 with contextlib.suppress(Exception):
                     close_active()
-            with contextlib.suppress(Exception):
-                cur_srv.shutdown()
-            with contextlib.suppress(Exception):
-                cur_srv.close_socket_only()
             if self.mdns_session is not None:
                 with contextlib.suppress(Exception):
                     self.mdns_session.stop()
                 self.mdns_session = None
-            if self.tls_session is not None:
-                with contextlib.suppress(Exception):
-                    self.tls_session.cleanup()
-                self.tls_session = None
-            if self.fw_session is not None:
-                with contextlib.suppress(Exception):
-                    self.fw_session.close()
-                self.fw_session = None
             with contextlib.suppress(Exception):
                 self.backend.stop()
             logger.info(
-                "Slider server entered Standby mode (listener, overlay, mDNS, and backend stopped)."
+                "Slider server entered Standby mode (backend, overlay, mDNS stopped; 503 standby responder active)."
             )
             return {"ok": True, "standby": True}
 
     def start_from_standby(self) -> dict[str, Any]:
-        """Restart the input backend, HTTP/HTTPS listener, TLS, mDNS & firewall from Standby mode."""
+        """Restart the input backend, mDNS & listener (if needed) cleanly from Standby mode."""
         with self._lock:
             state = self.server.state
             if not self.is_standby:
@@ -825,10 +829,62 @@ class _LiveRuntimeController:
             new_backend.start()
             state.swap_backend(new_backend)
             self.backend = new_backend
+            if state.overlay is not None:
+                state.overlay.reset_for_resume(enabled=cfg.enable_overlay)
+
+            if self._listener_active and not self._standby_needs_rebind:
+                cur_srv = self.server
+                scheme = "https" if cur_srv.is_tls else "http"
+                new_url = (
+                    f"{scheme}://{format_host_for_url(self.display_ip)}:{self.actual_port}/{cfg.token}/"
+                )
+                state.invite_url = new_url
+                state.is_standby = False
+                self.is_standby = False
+                self.mdns_session = _setup_optional_mdns(
+                    cfg, cur_srv, self.display_ip, self.actual_port, scheme
+                )
+                if not cfg.ephemeral:
+                    _persist_runtime_session(
+                        server=cur_srv,
+                        config=cfg,
+                        pid=self.pid,
+                        actual_port=self.actual_port,
+                        invite_url=new_url,
+                    )
+                state.notify_state_changed(invalidate_preview=True)
+                with contextlib.suppress(Exception):
+                    state.event_bus.publish("server_status", {"status": "running"})
+                logger.info(
+                    "Slider server resumed from Standby on %s",
+                    mask_token_in_text(new_url, cfg.token),
+                )
+                return {"ok": True, "standby": False, "url": new_url}
+
+            # Listener was never started (--no-auto-start) or host/port/TLS changed in Standby -> bind fresh.
+            if self._listener_active:
+                old_srv = self.server
+                old_tls = self.tls_session
+                old_fw = self.fw_session
+                self.tls_session = None
+                self.fw_session = None
+                self._listener_active = False
+                with contextlib.suppress(Exception):
+                    old_srv.shutdown()
+                    old_srv.close_socket_only()
+                if old_tls is not None:
+                    with contextlib.suppress(Exception):
+                        old_tls.cleanup()
+                if old_fw is not None:
+                    with contextlib.suppress(Exception):
+                        old_fw.close()
+
+            state.is_standby = False
             bind_port = 0 if cfg.random_port else cfg.port
             try:
                 new_srv = SliderHTTPServer((cfg.host, bind_port), state)
             except OSError:
+                state.is_standby = True
                 with contextlib.suppress(Exception):
                     new_backend.stop()
                 raise
@@ -836,6 +892,7 @@ class _LiveRuntimeController:
             try:
                 new_tls_session = _configure_optional_tls(cfg, new_srv, new_display_ip)
             except Exception:
+                state.is_standby = True
                 with contextlib.suppress(Exception):
                     new_srv.server_close()
                 with contextlib.suppress(Exception):
@@ -853,6 +910,8 @@ class _LiveRuntimeController:
             self.tls_session = new_tls_session
             self.actual_port = new_actual_port
             self.display_ip = new_display_ip
+            self._listener_active = True
+            self._standby_needs_rebind = False
             state.invite_url = new_url
             self.mdns_session = _setup_optional_mdns(
                 cfg, new_srv, new_display_ip, new_actual_port, new_scheme
@@ -870,8 +929,11 @@ class _LiveRuntimeController:
             )
             if configure_server_firewall(candidate_fw, new_actual_port, skip=self.no_firewall_check):
                 self.fw_session = candidate_fw
+            _record_firewall_status(state, candidate_fw, new_actual_port, skipped=self.no_firewall_check)
             self.is_standby = False
             state.notify_state_changed(invalidate_preview=True)
+            with contextlib.suppress(Exception):
+                state.event_bus.publish("server_status", {"status": "running"})
             logger.info(
                 "Slider server resumed from Standby on %s",
                 mask_token_in_text(new_url, cfg.token),
@@ -981,6 +1043,49 @@ class _LiveRuntimeController:
         applied.append("listener_rebind")
         return True, False
 
+    def _apply_standby_config_opts(self, opts: dict[str, Any]) -> None:
+        cfg = self.config
+        if opts.get("host"):
+            new_h = str(opts["host"]).strip() or cfg.host
+            if new_h != cfg.host:
+                self._standby_needs_rebind = True
+            cfg.host = new_h
+        if "random_port" in opts:
+            new_rp = bool(opts["random_port"])
+            if new_rp != cfg.random_port:
+                self._standby_needs_rebind = True
+            cfg.random_port = new_rp
+        if opts.get("port") is not None and not cfg.random_port:
+            new_p = int(opts["port"])
+            if new_p != cfg.port:
+                self._standby_needs_rebind = True
+            cfg.port = new_p
+        if "tls" in opts:
+            new_tls = bool(opts["tls"])
+            if new_tls != cfg.tls:
+                self._standby_needs_rebind = True
+            cfg.tls = new_tls
+        if "tls_cert" in opts:
+            new_cert = str(opts.get("tls_cert") or "").strip() or None
+            if new_cert != cfg.tls_cert:
+                self._standby_needs_rebind = True
+            cfg.tls_cert = new_cert
+        if "tls_key" in opts:
+            new_key = str(opts.get("tls_key") or "").strip() or None
+            if new_key != cfg.tls_key:
+                self._standby_needs_rebind = True
+            cfg.tls_key = new_key
+        if opts.get("backend"):
+            cfg.backend = str(opts["backend"]).strip().lower()
+        if "no_auto_daemon" in opts or "no_ydotoold" in opts:
+            cfg.auto_start_daemon = not bool(opts.get("no_auto_daemon", opts.get("no_ydotoold", False)))
+        if opts.get("mdns_name"):
+            cfg.mdns_name = str(opts["mdns_name"]).strip() or "slider"
+        if "no_mdns" in opts:
+            cfg.enable_mdns = not bool(opts["no_mdns"])
+        elif "enable_mdns" in opts:
+            cfg.enable_mdns = bool(opts["enable_mdns"])
+
     def hot_reload(self, opts: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             state = self.server.state
@@ -988,31 +1093,7 @@ class _LiveRuntimeController:
             applied = list(res.get("applied") or [])
             self._reload_deck_if_needed(state, opts, applied)
             if self.is_standby:
-                cfg = self.config
-                if opts.get("host"):
-                    cfg.host = str(opts["host"]).strip() or cfg.host
-                if "random_port" in opts:
-                    cfg.random_port = bool(opts["random_port"])
-                if opts.get("port") is not None and not cfg.random_port:
-                    cfg.port = int(opts["port"])
-                if "tls" in opts:
-                    cfg.tls = bool(opts["tls"])
-                if "tls_cert" in opts:
-                    cfg.tls_cert = str(opts.get("tls_cert") or "").strip() or None
-                if "tls_key" in opts:
-                    cfg.tls_key = str(opts.get("tls_key") or "").strip() or None
-                if opts.get("backend"):
-                    cfg.backend = str(opts["backend"]).strip().lower()
-                if "no_auto_daemon" in opts or "no_ydotoold" in opts:
-                    cfg.auto_start_daemon = not bool(
-                        opts.get("no_auto_daemon", opts.get("no_ydotoold", False))
-                    )
-                if opts.get("mdns_name"):
-                    cfg.mdns_name = str(opts["mdns_name"]).strip() or "slider"
-                if "no_mdns" in opts:
-                    cfg.enable_mdns = not bool(opts["no_mdns"])
-                elif "enable_mdns" in opts:
-                    cfg.enable_mdns = bool(opts["enable_mdns"])
+                self._apply_standby_config_opts(opts)
                 return {
                     "ok": True,
                     "applied": applied,
@@ -1204,6 +1285,8 @@ def _activate_initial_listener(
     """Configure TLS/mDNS/session/firewall or place the server into Standby; return URL or exit code."""
     if start_in_standby:
         rt.is_standby = True
+        rt._listener_active = False
+        server.state.is_standby = True
         with contextlib.suppress(Exception):
             server.close_socket_only()
         with contextlib.suppress(Exception):
@@ -1239,6 +1322,9 @@ def _activate_initial_listener(
     candidate_fw = None if args.no_firewall_check else TemporaryFirewallPort(config.host, rt.actual_port)
     if configure_server_firewall(candidate_fw, rt.actual_port, skip=bool(args.no_firewall_check)):
         rt.fw_session = candidate_fw
+    _record_firewall_status(
+        server.state, candidate_fw, rt.actual_port, skipped=bool(args.no_firewall_check)
+    )
     logger.info(
         "Server listening on %s (mode=%s, backend=%s, ip_lock=%s, admin=%s)",
         mask_token_in_text(url, config.token),
@@ -1248,6 +1334,45 @@ def _activate_initial_listener(
         config.admin_mode,
     )
     return url
+
+
+def _record_firewall_status(
+    state: Any,
+    firewall: TemporaryFirewallPort | None,
+    port: int,
+    *,
+    skipped: bool = False,
+) -> None:
+    setter = getattr(state, "set_firewall_status", None)
+    if not callable(setter):
+        return
+    if skipped or firewall is None:
+        setter(state="skipped", opened=False, failed=False, port=port)
+        return
+    res = getattr(firewall, "last_result", None)
+    if res is None:
+        setter(state="inactive", opened=False, failed=False, port=port)
+        return
+    if res.opened:
+        setter(
+            state="opened" if res.manager else "inactive",
+            opened=bool(res.manager),
+            failed=False,
+            manager=res.manager or "",
+            port=port,
+            command=res.open_command,
+        )
+        return
+    setter(
+        state="failed",
+        opened=False,
+        failed=True,
+        manager=res.manager or "firewall",
+        port=port,
+        reason=res.reason,
+        command=res.open_command,
+        message=res.fallback_message,
+    )
 
 
 def _should_start_gui_in_standby(launch_mode: str, config: RemoteConfig) -> bool:

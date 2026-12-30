@@ -283,6 +283,18 @@ def _process_ws_text_payload(
         if sock is not None:
             state.request_ws_keyframe(sock)
         return last_mute_warn
+    if kind == "vp":
+        if sock is not None:
+            raw_tier = msg.get("tier")
+            state.update_ws_viewport(
+                sock,
+                width=msg.get("w"),
+                height=msg.get("h"),
+                dpr=msg.get("dpr"),
+                zoom=msg.get("zoom"),
+                tier=str(raw_tier) if isinstance(raw_tier, str) else None,
+            )
+        return last_mute_warn
     if kind in (
         "m",
         "ma",

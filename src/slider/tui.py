@@ -348,16 +348,10 @@ class SliderTUI:
             self._one_use_qr_url = ""
             res = rotator(kick_guests=kick)
             return (
-                f"Token rotated (kicked {res.get('kicked_guests', 0)} guest(s))."
+                f"Token rotated (kicked {res.get('kicked_guests', 0)} client(s))."
                 if kick
                 else f"Token rotated ({res.get('grace_seconds', 60)}s grace)."
             )
-        if cmd in ("debug-bundle", "bundle"):
-            bundler = getattr(self.source, "export_debug_bundle", None)
-            if not callable(bundler):
-                return "Debug bundle export unavailable."
-            dest = bundler(output_path=args[0] if args else "")
-            return f"Exported debug bundle to {dest}"
         if cmd == "purge":
             purger = getattr(self.source, "purge_session_now", None)
             if not callable(purger):
@@ -914,9 +908,9 @@ class SliderTUI:
             return True
         if item_id == "rotate_kick":
             return self._ask_confirm(
-                title="Confirm Rotate & Kick",
-                message="Rotate the session token immediately and disconnect existing guests?",
-                confirm_label="Rotate & Kick",
+                title="Confirm Rotate & Disconnect",
+                message="Rotate the session token immediately and disconnect all non-admin clients?",
+                confirm_label="Rotate & Disconnect",
                 action=lambda: self.execute_command("rotate kick"),
             )
         if item_id == "one_use":
@@ -942,9 +936,6 @@ class SliderTUI:
             )
         if item_id == "export_md":
             self.set_toast(self.execute_command("export md combined"))
-            return True
-        if item_id == "debug_bundle":
-            self.set_toast(self.execute_command("debug-bundle"))
             return True
         if item_id == "purge":
             return self._queue_destructive_confirm("purge", [])

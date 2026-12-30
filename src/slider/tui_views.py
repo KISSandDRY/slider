@@ -189,7 +189,7 @@ def build_control_rows(
             ControlRowSpec(
                 "rotate_kick",
                 "Security",
-                "Rotate Token & Kick Guests",
+                "Rotate Token & Disconnect Clients",
                 "RUN",
                 danger=True,
                 hint="Enter: confirm",
@@ -311,7 +311,6 @@ def build_control_rows(
                 active=priv_dnd,
             ),
             ControlRowSpec("export_md", "Reports", "Export Session Report (Markdown)", "RUN"),
-            ControlRowSpec("debug_bundle", "Reports", "Export Sanitized Debug Bundle (ZIP)", "RUN"),
             ControlRowSpec("purge", "Reports", "Purge Session Data Now", "RUN", danger=True),
         ]
     )
@@ -468,7 +467,7 @@ def overlay_help_dialog(
                 (":privacy <audio|dnd> [on|off]", "Mute host desktop audio or toggle Do Not Disturb"),
                 (
                     ":export [md|json|csv]",
-                    "Export session report; :debug-bundle; :purge; :stop; :detach",
+                    "Export session report; :purge; :stop; :detach",
                 ),
             ],
         ),

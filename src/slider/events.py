@@ -105,9 +105,13 @@ class EventBus:
         """Increment version and fan out an event in monotonic order to all active subscribers."""
         with self._lock:
             self._version += 1
+            payload: dict[str, Any] = {"version": self._version, **(data or {})}
+            if event == "state":
+                payload["seq"] = self._version
+                payload["state_version"] = self._version
             msg = EventMessage(
                 event=event,
-                data={"version": self._version, **(data or {})},
+                data=payload,
                 version=self._version,
             )
             sub_count = len(self._subscribers)

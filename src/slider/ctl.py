@@ -19,6 +19,7 @@ from urllib.parse import urlencode
 
 from ._security import const_eq, format_host_for_url, sanitize_terminal_text
 from .config import MODE_ALIASES
+from .instance_lock import SingleInstanceLock
 from .log_buffer import LOG_LEVELS
 from .network import render_terminal_qr
 from .session_file import (
@@ -256,18 +257,27 @@ class LoopbackControlClient:
         rel = data.get("released")
         return str(rel) if rel else None
 
-    def create_one_use_invite(self, *, role: str = "presenter") -> str:
+    def create_one_use_invite(
+        self, *, role: str = "presenter", ttl_seconds: float = 120.0
+    ) -> dict[str, Any]:
         data = self._request_json(
             "POST",
             "api/admin/invites",
             body={
-                "ttl_seconds": 120.0,
+                "ttl_seconds": max(30.0, min(86400.0, float(ttl_seconds))),
                 "max_uses": 1,
                 "role": role,
                 "view": "qa" if role == "viewer" else "presenter",
             },
         )
-        return str(data.get("url") or "")
+        return data
+
+    def delete_annotation_stroke(self, stroke_id: str, *, slide_key: str | None = None) -> bool:
+        body: dict[str, Any] = {"stroke_id": str(stroke_id)}
+        if slide_key is not None:
+            body["slide_key"] = str(slide_key)
+        data = self._request_json("POST", "api/admin/annotations/delete-stroke", body=body)
+        return bool(data.get("deleted", data.get("ok", False)))
 
     def toggle_join_pin(self) -> dict[str, Any]:
         snap = self.get_state()
@@ -365,16 +375,6 @@ class LoopbackControlClient:
         dest.write_bytes(raw)
         return dest
 
-    def export_debug_bundle(self, output_path: str = "") -> Path:
-        raw = self._request_bytes("GET", "api/admin/debug-bundle")
-        if output_path.strip():
-            dest = Path(output_path.strip()).expanduser()
-        else:
-            stamp = time.strftime("%Y-%m-%d-%H%M")
-            dest = Path.cwd() / f"slider-diagnostics-{stamp}.zip"
-        dest.write_bytes(raw)
-        return dest
-
     def shutdown(self) -> dict[str, Any]:
         return self._request_json("POST", "api/admin/shutdown", body={})
 
@@ -467,7 +467,8 @@ class HttpDaemonSource:
         return self.client.release_ip_lock()
 
     def create_one_use_invite(self, *, role: str = "presenter") -> str:
-        return self.client.create_one_use_invite(role=role)
+        res = self.client.create_one_use_invite(role=role)
+        return str(res.get("url") or "") if isinstance(res, dict) else str(res or "")
 
     def toggle_join_pin(self) -> dict[str, Any]:
         return self.client.toggle_join_pin()
@@ -507,9 +508,6 @@ class HttpDaemonSource:
         return self.client.export_report(
             fmt=fmt, scope=scope, redact_pii=redact_pii, output_path=output_path
         )
-
-    def export_debug_bundle(self, output_path: str = "") -> Path:
-        return self.client.export_debug_bundle(output_path=output_path)
 
     def request_shutdown(self) -> None:
         self.client.shutdown()
@@ -819,13 +817,18 @@ def _ctl_status(
 ) -> int:
     snap = client.get_state()
     if args.json:
-        print(json.dumps(snap, indent=2), file=stream)
+        out_payload = dict(snap)
+        out_payload["status"] = "running"
+        out_payload["running"] = True
+        out_payload["standby"] = False
+        out_payload["pid"] = sess.pid
+        print(json.dumps(out_payload, indent=2), file=stream)
         return 0
     url = snap.get("invite_url") or sess.invite_url
     clients = [c for c in snap.get("clients", []) if c.get("role") != "host"]
     online = sum(1 for c in clients if c.get("online"))
     ver_label = snap.get("version_full") or snap.get("version")
-    print(f"Slider v{ver_label} (PID {sess.pid})", file=stream)
+    print(f"Slider v{ver_label} — Running (PID {sess.pid})", file=stream)
     print(f"  Mode:       {snap.get('mode')} | Backend: {snap.get('backend')}", file=stream)
     print(f"  Remote URL: {url}", file=stream)
     print(f"  Admin URL:  {str(url).rstrip('/')}/admin", file=stream)
@@ -841,6 +844,19 @@ def _ctl_status(
     if snap.get("tls_sha256"):
         print(f"  TLS PIN:    {snap.get('tls_sha256')}", file=stream)
     return 0
+
+
+def _detect_standby_holder_pid(*, session_path: Path | None = None) -> int | None:
+    """Return live PID holding ``slider.lock`` when the GUI is open in Standby without a server."""
+    lock_path = (session_path.parent / "slider.lock") if session_path is not None else None
+    lock = SingleInstanceLock(path=lock_path)
+    holder = lock.holder_pid()
+    if holder is None or holder == os.getpid() or not is_pid_alive(holder):
+        return None
+    if lock.try_acquire():
+        lock.release()
+        return None
+    return holder
 
 
 def _ctl_qr(
@@ -1030,6 +1046,39 @@ def ctl_main(
     try:
         sess = read_active_session(session_path=session_path)
     except ControlError as exc:
+        if args.command == "status":
+            standby_pid = _detect_standby_holder_pid(session_path=session_path)
+            if standby_pid is not None:
+                if args.json:
+                    print(
+                        json.dumps(
+                            {
+                                "status": "standby",
+                                "running": False,
+                                "standby": True,
+                                "pid": standby_pid,
+                            },
+                            indent=2,
+                        ),
+                        file=stream,
+                    )
+                else:
+                    print(
+                        f"Slider — Standby (GUI running, PID {standby_pid}; server stopped).",
+                        file=stream,
+                    )
+                return 0
+            if args.json:
+                print(
+                    json.dumps(
+                        {"status": "stopped", "running": False, "standby": False, "pid": None},
+                        indent=2,
+                    ),
+                    file=stream,
+                )
+                return 1
+            print("Slider — Stopped (no running server or Standby GUI found).", file=stream)
+            return 1
         print(str(exc), file=err_stream)
         return 1
 
