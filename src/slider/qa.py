@@ -227,14 +227,19 @@ class QaInbox:
                 item.status = "approved"
             elif act == "decline":
                 item.status = "declined"
+                item.answered = False
                 item.starred = False
             elif act in ("star", "pin"):
+                if item.status == "declined":
+                    raise ValueError("Cannot pin a declined question; approve it first.")
                 item.starred = True
                 if item.status == "pending":
                     item.status = "approved"
             elif act in ("unstar", "unpin"):
                 item.starred = False
             elif act == "answer":
+                if item.status == "declined":
+                    raise ValueError("Cannot mark a declined question as answered; approve it first.")
                 item.answered = True
             elif act == "reopen":
                 item.answered = False
