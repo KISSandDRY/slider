@@ -155,19 +155,56 @@ class ScreenOverlayController:
         self._pending_deltas: list[dict[str, Any]] = []
         self._pending_laser: tuple[dict[str, Any], int] | None = None
         self._target_monitor: str = "auto"
+        self._target_rect: tuple[int, int, int, int] | None = None
+        self._content_aspect: float | None = None
         self._worker: threading.Thread | None = None
 
-    def set_target_monitor(self, monitor_id: str) -> str:
-        """Select the host display monitor targeted by the click-through overlay."""
+    @staticmethod
+    def _apply_backend_aspect(backend: Any, aspect: float | None) -> None:
+        setter = getattr(backend, "set_content_aspect", None)
+        if callable(setter):
+            with contextlib.suppress(Exception):
+                setter(aspect)
+
+    def set_content_aspect(self, aspect: float | None) -> None:
+        """Set optional fitted slide aspect ratio (e.g. 16/9) for letterbox-aligned rendering."""
+        norm = float(aspect) if (aspect is not None and 0.4 <= float(aspect) <= 3.0) else None
+        with self._lock:
+            if (
+                self._content_aspect is not None
+                and norm is not None
+                and abs(self._content_aspect - norm) < 0.002
+            ) or (self._content_aspect is None and norm is None):
+                return
+            self._content_aspect = norm
+            backend = self._backend
+        if backend is not None:
+            self._apply_backend_aspect(backend, norm)
+
+    @staticmethod
+    def _apply_backend_monitor(
+        backend: Any, monitor_id: str, rect: tuple[int, int, int, int] | None
+    ) -> None:
+        setter = getattr(backend, "set_target_monitor", None)
+        if not callable(setter):
+            return
+        with contextlib.suppress(Exception):
+            try:
+                setter(monitor_id, rect=rect)
+            except TypeError:
+                setter(monitor_id)
+
+    def set_target_monitor(
+        self, monitor_id: str, *, rect: tuple[int, int, int, int] | None = None
+    ) -> str:
+        """Select the host display monitor (and optional logical rect) targeted by the overlay."""
         clean = (monitor_id or "auto").strip()[:64] or "auto"
         with self._lock:
             self._target_monitor = clean
+            self._target_rect = rect
             backend = self._backend
         if backend is not None:
-            setter = getattr(backend, "set_target_monitor", None)
-            if callable(setter):
-                with contextlib.suppress(Exception):
-                    setter(clean)
+            self._apply_backend_monitor(backend, clean, rect)
         return clean
 
     def _ensure_cap_checked(self) -> None:
@@ -410,12 +447,13 @@ class ScreenOverlayController:
             self._retry_count = 0
             self._failed = False
             target_mon = self._target_monitor
+            target_rect = self._target_rect
+            content_aspect = self._content_aspect
             logger.info("Desktop annotation overlay active (%s)", self._backend_name)
-        if target_mon and target_mon != "auto":
-            setter = getattr(backend, "set_target_monitor", None)
-            if callable(setter):
-                with contextlib.suppress(Exception):
-                    setter(target_mon)
+        if (target_mon and target_mon != "auto") or target_rect is not None:
+            self._apply_backend_monitor(backend, target_mon, target_rect)
+        if content_aspect is not None:
+            self._apply_backend_aspect(backend, content_aspect)
         return backend
 
     def _dispatch_pending_frame(
@@ -431,7 +469,15 @@ class ScreenOverlayController:
             self._last_snapshot_strokes = list(snap.get("strokes") or [])
             self._last_pushed_strokes_ver = int(snap.get("strokes_version", -1))
             backend.push_state(snap)
-            return
+            # Replay any newer stroke deltas queued during the pacing sleep after the snapshot.
+            deltas = [
+                d
+                for d in deltas
+                if int(d.get("strokes_version", 0) or 0) > self._last_pushed_strokes_ver
+            ]
+            if not deltas:
+                return
+            laser_req = None
         if deltas:
             push_delta_fn = getattr(backend, "push_delta", None)
             for d in deltas:

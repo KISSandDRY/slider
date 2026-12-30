@@ -316,8 +316,33 @@ def bind_win32_overlay_apis(
     gdiplus.GdipDeleteBrush.restype = ctypes.c_int
 
 
+def _fit_content_rect(
+    width: int, height: int, content_aspect: float | None
+) -> tuple[float, float, int, int]:
+    """Fit a slide with *content_aspect* inside *(width, height)* (letterbox/pillarbox)."""
+    if content_aspect is None or content_aspect <= 0 or width <= 0 or height <= 0:
+        return 0.0, 0.0, max(1, width), max(1, height)
+    mon_ar = float(width) / float(height)
+    if abs(mon_ar - content_aspect) < 0.015:
+        return 0.0, 0.0, width, height
+    if content_aspect > mon_ar:
+        cw = width
+        ch = max(1, round(width / content_aspect))
+        return 0.0, (height - ch) * 0.5, cw, ch
+    ch = height
+    cw = max(1, round(height * content_aspect))
+    return (width - cw) * 0.5, 0.0, cw, ch
+
+
 def _draw_gdiplus_stroke(
-    gdiplus: Any, graphics: Any, stroke: dict[str, Any], width: int, height: int, scale: float
+    gdiplus: Any,
+    graphics: Any,
+    stroke: dict[str, Any],
+    width: int,
+    height: int,
+    scale: float,
+    ox: float = 0.0,
+    oy: float = 0.0,
 ) -> None:
     pts = stroke.get("points") or []
     if not pts:
@@ -332,8 +357,8 @@ def _draw_gdiplus_stroke(
         brush = ctypes.c_void_p()
         if gdiplus.GdipCreateSolidFill(argb, ctypes.byref(brush)) == 0 and brush.value:
             try:
-                cx = float(pts[0][0]) * width
-                cy = float(pts[0][1]) * height
+                cx = ox + float(pts[0][0]) * width
+                cy = oy + float(pts[0][1]) * height
                 gdiplus.GdipFillEllipse(graphics, brush, cx - diam / 2.0, cy - diam / 2.0, diam, diam)
             finally:
                 gdiplus.GdipDeleteBrush(brush)
@@ -351,26 +376,28 @@ def _draw_gdiplus_stroke(
             if len(pts) >= 3:
                 # Smooth midpoint quadratic Bezier subdivision (3 steps/curve) for crisp strokes
                 smooth_pts: list[_PointF] = []
-                cur_x = float(pts[0][0]) * width
-                cur_y = float(pts[0][1]) * height
+                cur_x = ox + float(pts[0][0]) * width
+                cur_y = oy + float(pts[0][1]) * height
                 smooth_pts.append(_PointF(cur_x, cur_y))
                 for idx in range(1, len(pts) - 1):
-                    qx = float(pts[idx][0]) * width
-                    qy = float(pts[idx][1]) * height
-                    nx = (qx + float(pts[idx + 1][0]) * width) * 0.5
-                    ny = (qy + float(pts[idx + 1][1]) * height) * 0.5
+                    qx = ox + float(pts[idx][0]) * width
+                    qy = oy + float(pts[idx][1]) * height
+                    nx = (qx + ox + float(pts[idx + 1][0]) * width) * 0.5
+                    ny = (qy + oy + float(pts[idx + 1][1]) * height) * 0.5
                     for t in (1.0 / 3.0, 2.0 / 3.0, 1.0):
                         u = 1.0 - t
                         sx = u * u * cur_x + 2.0 * u * t * qx + t * t * nx
                         sy = u * u * cur_y + 2.0 * u * t * qy + t * t * ny
                         smooth_pts.append(_PointF(sx, sy))
                     cur_x, cur_y = nx, ny
-                smooth_pts.append(_PointF(float(pts[-1][0]) * width, float(pts[-1][1]) * height))
+                smooth_pts.append(
+                    _PointF(ox + float(pts[-1][0]) * width, oy + float(pts[-1][1]) * height)
+                )
                 arr = (_PointF * len(smooth_pts))(*smooth_pts)
                 gdiplus.GdipDrawLines(graphics, pen, arr, len(smooth_pts))
             else:
                 arr = (_PointF * len(pts))(
-                    *(_PointF(float(p[0]) * width, float(p[1]) * height) for p in pts)
+                    *(_PointF(ox + float(p[0]) * width, oy + float(p[1]) * height) for p in pts)
                 )
                 gdiplus.GdipDrawLines(graphics, pen, arr, len(pts))
         finally:
@@ -392,8 +419,8 @@ def _draw_gdiplus_stroke(
             gdiplus.GdipSetPenEndCap(seg_pen, LINE_CAP_ROUND)
             gdiplus.GdipSetPenLineJoin(seg_pen, LINE_JOIN_ROUND)
             seg_arr = (_PointF * 2)(
-                _PointF(float(a[0]) * width, float(a[1]) * height),
-                _PointF(float(b[0]) * width, float(b[1]) * height),
+                _PointF(ox + float(a[0]) * width, oy + float(a[1]) * height),
+                _PointF(ox + float(b[0]) * width, oy + float(b[1]) * height),
             )
             gdiplus.GdipDrawLines(graphics, seg_pen, seg_arr, 2)
         finally:
@@ -407,6 +434,8 @@ def _draw_gdiplus_author_pills(
     width: int,
     height: int,
     scale: float,
+    ox: float = 0.0,
+    oy: float = 0.0,
 ) -> None:
     """Draw a compact colored Miro-style author indicator dot/pill near active stroke tips."""
     if not active_drawers:
@@ -416,8 +445,12 @@ def _draw_gdiplus_author_pills(
         if not str(drawer.get("client_name") or "").strip():
             continue
         color = str(drawer.get("color", "#3b82f6"))
-        cx = min(max(badge_r + 6.0, float(drawer.get("x", 0.5)) * width + 14.0), width - badge_r - 6.0)
-        cy = min(max(badge_r + 6.0, float(drawer.get("y", 0.5)) * height - 14.0), height - badge_r - 6.0)
+        cx = ox + min(
+            max(badge_r + 6.0, float(drawer.get("x", 0.5)) * width + 14.0), width - badge_r - 6.0
+        )
+        cy = oy + min(
+            max(badge_r + 6.0, float(drawer.get("y", 0.5)) * height - 14.0), height - badge_r - 6.0
+        )
         argb = hex_to_argb(color, 235)
         brush = ctypes.c_void_p()
         if gdiplus.GdipCreateSolidFill(argb, ctypes.byref(brush)) == 0 and brush.value:
@@ -430,15 +463,22 @@ def _draw_gdiplus_author_pills(
 
 
 def _draw_gdiplus_laser(
-    gdiplus: Any, graphics: Any, laser: dict[str, Any], width: int, height: int, scale: float
+    gdiplus: Any,
+    graphics: Any,
+    laser: dict[str, Any],
+    width: int,
+    height: int,
+    scale: float,
+    ox: float = 0.0,
+    oy: float = 0.0,
 ) -> None:
     if not laser.get("active"):
         return
     color = str(laser.get("color", "#ef4444"))
     size_mul = max(0.5, min(2.2, float(laser.get("size", 1.0))))
     outer_r = max(10.0, scale * 0.022 * size_mul)
-    lx = float(laser.get("x", 0.5)) * width
-    ly = float(laser.get("y", 0.5)) * height
+    lx = ox + float(laser.get("x", 0.5)) * width
+    ly = oy + float(laser.get("y", 0.5)) * height
     rings = (
         (outer_r, hex_to_argb(color, 65)),
         (outer_r * 0.62, hex_to_argb(color, 170)),
@@ -464,19 +504,21 @@ def render_overlay_to_graphics(
     strokes: list[dict[str, Any]],
     laser: dict[str, Any],
     active_drawers: list[dict[str, Any]] | None = None,
+    content_aspect: float | None = None,
 ) -> None:
     """Clear *graphics* to transparent and draw highlighters, pen strokes, author pills, and laser."""
     gdiplus.GdipGraphicsClear(graphics, 0x00000000)
     gdiplus.GdipSetSmoothingMode(graphics, SMOOTHING_MODE_ANTIALIAS)
-    scale = max(1.0, float(min(width, height)))
+    ox, oy, cw, ch = _fit_content_rect(width, height, content_aspect)
+    scale = max(1.0, float(min(cw, ch)))
     ordered = [s for s in strokes if s.get("tool") == "highlighter"] + [
         s for s in strokes if s.get("tool") != "highlighter"
     ]
     for stroke in ordered:
-        _draw_gdiplus_stroke(gdiplus, graphics, stroke, width, height, scale)
-    _draw_gdiplus_laser(gdiplus, graphics, laser, width, height, scale)
+        _draw_gdiplus_stroke(gdiplus, graphics, stroke, cw, ch, scale, ox, oy)
+    _draw_gdiplus_laser(gdiplus, graphics, laser, cw, ch, scale, ox, oy)
     if active_drawers:
-        _draw_gdiplus_author_pills(gdiplus, graphics, active_drawers, width, height, scale)
+        _draw_gdiplus_author_pills(gdiplus, graphics, active_drawers, cw, ch, scale, ox, oy)
 
 
 class Win32OverlayWindow:  # pragma: no cover - Win32 runtime
@@ -486,6 +528,8 @@ class Win32OverlayWindow:  # pragma: no cover - Win32 runtime
         self._lock = threading.Lock()
         self._on_panic_clear = on_panic_clear
         self._target_monitor: str = "auto"
+        self._target_rect: tuple[int, int, int, int] | None = None
+        self._content_aspect: float | None = None
         self._bounds: tuple[int, int, int, int] = (0, 0, 1920, 1080)
         self._latest_snapshot: dict[str, Any] = {"strokes": [], "laser": {"active": False}}
         self._hwnd: int = 0
@@ -520,15 +564,30 @@ class Win32OverlayWindow:  # pragma: no cover - Win32 runtime
         if not self._hwnd:
             raise RuntimeError("Win32 overlay window failed to initialize")
 
-    def set_target_monitor(self, monitor_id: str) -> None:
-        """Reposition the DPI-aware layered overlay window onto *monitor_id*."""
+    def set_target_monitor(
+        self, monitor_id: str, *, rect: tuple[int, int, int, int] | None = None
+    ) -> None:
+        """Reposition the DPI-aware layered overlay window onto *monitor_id* (or *rect*)."""
         with self._lock:
             self._target_monitor = (monitor_id or "auto").strip() or "auto"
+            self._target_rect = rect
             hwnd = self._hwnd
             user32 = self._user32
         if hwnd and user32 is not None:
             with contextlib.suppress(Exception):
                 user32.PostMessageW(hwnd, WM_APP_MONITOR, 0, 0)
+
+    def set_content_aspect(self, aspect: float | None) -> None:
+        """Set optional fitted slide aspect ratio for letterbox-aligned rendering."""
+        with self._lock:
+            self._content_aspect = (
+                float(aspect) if (aspect is not None and 0.4 <= float(aspect) <= 3.0) else None
+            )
+            hwnd = self._hwnd
+            user32 = self._user32
+        if hwnd and user32 is not None:
+            with contextlib.suppress(Exception):
+                user32.PostMessageW(hwnd, WM_APP_RENDER, 0, 0)
 
     def push_state(self, snapshot: dict[str, Any]) -> None:
         with self._lock:
@@ -662,12 +721,22 @@ class Win32OverlayWindow:  # pragma: no cover - Win32 runtime
         _enable_windows_dpi_awareness(user32)
         with self._lock:
             target = self._target_monitor.lower()
+            target_rect = self._target_rect
         monitors = _enumerate_win32_monitors(user32)
         if monitors:
             if target not in ("", "auto"):
                 for mon_id, _lbl, rect, is_primary in monitors:
                     if target == mon_id.lower() or (target == "primary" and is_primary):
                         return rect
+            if target_rect is not None and len(target_rect) == 4:
+                tx, ty, tw, th = target_rect
+                if tw > 0 and th > 0:
+                    cx = tx + tw * 0.5
+                    cy = ty + th * 0.5
+                    for _mon_id, _lbl, rect, _is_primary in monitors:
+                        rx, ry, rw, rh = rect
+                        if rx <= cx < rx + rw and ry <= cy < ry + rh:
+                            return rect
             for _mon_id, _lbl, rect, is_primary in monitors:
                 if is_primary:
                     return rect
@@ -680,6 +749,7 @@ class Win32OverlayWindow:  # pragma: no cover - Win32 runtime
         with self._lock:
             snap = dict(self._latest_snapshot)
             left, top, bw, bh = self._bounds
+            content_aspect = self._content_aspect
         width = max(1, bw or width)
         height = max(1, bh or height)
         screen_dc = self._user32.GetDC(None)
@@ -696,6 +766,7 @@ class Win32OverlayWindow:  # pragma: no cover - Win32 runtime
                 snap.get("strokes", []),
                 snap.get("laser", {"active": False}),
                 snap.get("active_drawers", []),
+                content_aspect=content_aspect,
             )
             dst_pt = _POINT(left, top)
             src_pt = _POINT(0, 0)
@@ -800,6 +871,8 @@ class Win32OverlayWindow:  # pragma: no cover - Win32 runtime
         ex_style = (
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
         )
+        hwnd: Any = 0
+        hotkey_registered = False
         try:
             hwnd = user32.CreateWindowExW(
                 ex_style,

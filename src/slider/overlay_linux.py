@@ -192,12 +192,28 @@ class LinuxOverlayProcess:
         except (OSError, ValueError):
             pass
 
-    def set_target_monitor(self, monitor_id: str) -> None:
-        """Move the overlay window to *monitor_id* (connector name or 1-based index)."""
+    def set_target_monitor(self, monitor_id: str, rect: tuple[int, int, int, int] | None = None) -> None:
+        """Move the overlay window to *monitor_id* (connector name, rect, or 1-based index)."""
         proc = self._proc
         if self._stopped or proc is None or proc.poll() is not None or proc.stdin is None:
             return
-        payload = json.dumps({"cmd": "monitor", "monitor": monitor_id or "auto"}, separators=(",", ":"))
+        body: dict[str, Any] = {"cmd": "monitor", "monitor": monitor_id or "auto"}
+        if rect is not None and len(rect) == 4:
+            body["rect"] = [int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3])]
+        payload = json.dumps(body, separators=(",", ":"))
+        with self._write_lock, contextlib.suppress(OSError, ValueError):
+            proc.stdin.write(payload + "\n")
+            proc.stdin.flush()
+
+    def set_content_aspect(self, aspect: float | None) -> None:
+        """Set optional fitted slide aspect ratio for letterbox-aligned rendering."""
+        proc = self._proc
+        if self._stopped or proc is None or proc.poll() is not None or proc.stdin is None:
+            return
+        payload = json.dumps(
+            {"cmd": "aspect", "aspect": float(aspect) if aspect is not None else None},
+            separators=(",", ":"),
+        )
         with self._write_lock, contextlib.suppress(OSError, ValueError):
             proc.stdin.write(payload + "\n")
             proc.stdin.flush()
@@ -422,6 +438,24 @@ def _draw_cairo_author_pills(
         ctx.show_text(label)
 
 
+def _fit_content_rect(
+    width: int, height: int, content_aspect: float | None
+) -> tuple[float, float, int, int]:
+    """Fit a slide with *content_aspect* inside *(width, height)* (letterbox/pillarbox)."""
+    if content_aspect is None or content_aspect <= 0 or width <= 0 or height <= 0:
+        return 0.0, 0.0, max(1, width), max(1, height)
+    mon_ar = float(width) / float(height)
+    if abs(mon_ar - content_aspect) < 0.015:
+        return 0.0, 0.0, width, height
+    if content_aspect > mon_ar:
+        cw = width
+        ch = max(1, round(width / content_aspect))
+        return 0.0, (height - ch) * 0.5, cw, ch
+    ch = height
+    cw = max(1, round(height * content_aspect))
+    return (width - cw) * 0.5, 0.0, cw, ch
+
+
 def _draw_overlay_cairo(
     ctx: Any,
     cairo: Any,
@@ -430,12 +464,19 @@ def _draw_overlay_cairo(
     strokes: list[dict[str, Any]],
     laser: dict[str, Any],
     active_drawers: list[dict[str, Any]] | None = None,
+    content_aspect: float | None = None,
 ) -> None:
     """Render translucent highlighter, crisp pen strokes, floating author tags, and laser dot."""
     ctx.set_operator(cairo.OPERATOR_SOURCE)
     ctx.set_source_rgba(0.0, 0.0, 0.0, 0.0)
     ctx.paint()
     ctx.set_operator(cairo.OPERATOR_OVER)
+
+    ox, oy, cw, ch = _fit_content_rect(width, height, content_aspect)
+    ctx.save()
+    if ox or oy:
+        ctx.translate(ox, oy)
+    width, height = cw, ch
 
     scale = max(1.0, float(min(width, height)))
     ctx.set_line_cap(cairo.LINE_CAP_ROUND)
@@ -482,6 +523,7 @@ def _draw_overlay_cairo(
 
     if active_drawers:
         _draw_cairo_author_pills(ctx, cairo, width, height, active_drawers)
+    ctx.restore()
 
 
 def _configure_overlay_window(
@@ -538,55 +580,256 @@ def _configure_overlay_window(
             gdk_win.set_pass_through(True)
 
     win.connect("realize", apply_click_through)
+    win.connect("map", apply_click_through)
     win.connect("size-allocate", apply_click_through)
     return mode
 
 
-def _resolve_gdk_monitor(gdk: Any, monitor_id: str) -> Any | None:  # pragma: no cover - GUI runtime
+def _probe_compositor_output_info(
+    monitor_id: str,
+) -> tuple[tuple[int, int, int, int] | None, str]:
+    """Resolve connector name (e.g. ``HDMI-A-1``) to ``(rect, model)`` via Sway/Hyprland/xrandr."""
+    clean = (monitor_id or "").strip().lower()
+    if not clean or clean in ("auto", "primary"):
+        return None, ""
+    if os.environ.get("SWAYSOCK") and shutil.which("swaymsg"):
+        with contextlib.suppress(OSError, subprocess.SubprocessError, ValueError):
+            res = subprocess.run(
+                ["swaymsg", "-t", "get_outputs"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=1.0,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout:
+                for out in json.loads(res.stdout):
+                    if not isinstance(out, dict):
+                        continue
+                    if str(out.get("name") or "").strip().lower() != clean:
+                        continue
+                    r = out.get("rect") or {}
+                    rect = None
+                    if isinstance(r, dict) and int(r.get("width") or 0) > 0:
+                        rect = (
+                            int(r.get("x") or 0),
+                            int(r.get("y") or 0),
+                            int(r.get("width") or 0),
+                            int(r.get("height") or 0),
+                        )
+                    return rect, str(out.get("model") or "").strip().lower()
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
+        with contextlib.suppress(OSError, subprocess.SubprocessError, ValueError):
+            res = subprocess.run(
+                ["hyprctl", "monitors", "-j"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=1.0,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout:
+                for mon in json.loads(res.stdout):
+                    if not isinstance(mon, dict):
+                        continue
+                    if str(mon.get("name") or "").strip().lower() != clean:
+                        continue
+                    scale = float(mon.get("scale") or 1.0) or 1.0
+                    w = round(int(mon.get("width") or 0) / scale)
+                    h = round(int(mon.get("height") or 0) / scale)
+                    rect = (int(mon.get("x") or 0), int(mon.get("y") or 0), w, h) if w > 0 else None
+                    return rect, str(mon.get("model") or "").strip().lower()
+    if os.environ.get("DISPLAY") and shutil.which("xrandr"):
+        with contextlib.suppress(OSError, subprocess.SubprocessError, ValueError):
+            res = subprocess.run(
+                ["xrandr", "--listmonitors"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=1.0,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout:
+                import re
+
+                for line in res.stdout.splitlines():
+                    parts = line.split()
+                    if len(parts) >= 4 and parts[-1].strip().lower() == clean:
+                        m = re.match(r"(\d+)(?:/\d+)?x(\d+)(?:/\d+)?([+-]\d+)([+-]\d+)", parts[2])
+                        if m:
+                            return (
+                                int(m.group(3)),
+                                int(m.group(4)),
+                                int(m.group(1)),
+                                int(m.group(2)),
+                            ), ""
+    return None, ""
+
+
+def _match_gdk_monitor_by_rect(
+    monitors: list[Any], target_rect: tuple[int, int, int, int]
+) -> Any | None:
+    """Find the Gdk.Monitor matching *target_rect* by origin or closest-center geometry."""
+    tx, ty, tw, th = target_rect
+    if tw <= 0 or th <= 0:
+        return None
+    origin_matches = []
+    for mon in monitors:
+        geo = mon.get_geometry()
+        gx, gy = int(geo.x), int(geo.y)
+        if abs(gx - tx) <= 4 and abs(gy - ty) <= 4:
+            origin_matches.append(mon)
+    if len(origin_matches) == 1:
+        return origin_matches[0]
+    cx = tx + tw * 0.5
+    cy = ty + th * 0.5
+    containing_mon = None
+    containing_dist = float("inf")
+    best_mon = None
+    best_dist = float("inf")
+    for mon in monitors:
+        geo = mon.get_geometry()
+        gx, gy, gw, gh = int(geo.x), int(geo.y), int(geo.width), int(geo.height)
+        mx = gx + gw * 0.5
+        my = gy + gh * 0.5
+        dist = (cx - mx) ** 2 + (cy - my) ** 2
+        if gx <= cx < gx + gw and gy <= cy < gy + gh and dist < containing_dist:
+            containing_dist = dist
+            containing_mon = mon
+        if dist < best_dist:
+            best_dist = dist
+            best_mon = mon
+    if containing_mon is not None:
+        return containing_mon
+    # Only accept nearest fallback if reasonably close to the target rectangle
+    return best_mon if best_dist <= (max(tw, th) ** 2) else None
+
+
+def _gdk_monitor_plug_name(display: Any, idx: int, mon: Any) -> str:
+    """Return the connector/plug name (e.g. ``HDMI-A-1``) for GTK3/GTK4 monitors."""
+    if hasattr(mon, "get_connector"):
+        conn = str(mon.get_connector() or "").strip()
+        if conn:
+            return conn.lower()
+    if hasattr(display, "get_default_screen"):
+        screen = display.get_default_screen()
+        if screen is not None and hasattr(screen, "get_monitor_plug_name"):
+            import warnings
+
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                plug = str(screen.get_monitor_plug_name(idx) or "").strip()
+            if plug:
+                return plug.lower()
+    return ""
+
+
+def _resolve_gdk_monitor(
+    gdk: Any,
+    monitor_id: str,
+    target_rect: tuple[int, int, int, int] | None = None,
+) -> Any | None:  # pragma: no cover - GUI runtime
     display = gdk.Display.get_default()
     if display is None:
         return None
     n = int(display.get_n_monitors())
     if n <= 0:
         return None
+    monitors = [display.get_monitor(i) for i in range(n)]
     clean = (monitor_id or "auto").strip().lower()
-    if clean in ("", "auto", "primary"):
-        return display.get_primary_monitor() or display.get_monitor(0)
+    if clean in ("", "auto", "primary") and target_rect is None:
+        return display.get_primary_monitor() or monitors[0]
     idx_str = clean.removeprefix("monitor:")
     if idx_str.isdigit():
         idx = max(0, min(n - 1, int(idx_str) - 1))
-        return display.get_monitor(idx)
-    for i in range(n):
-        mon = display.get_monitor(i)
-        connector = ""
-        if hasattr(mon, "get_connector"):
-            connector = str(mon.get_connector() or "").lower()
+        return monitors[idx]
+    # Exact connector/model match first so e.g. 'DP-1' never matches 'DP-1-1' on MST docks.
+    for idx, mon in enumerate(monitors):
+        connector = _gdk_monitor_plug_name(display, idx, mon)
         model = str(mon.get_model() or "").lower() if hasattr(mon, "get_model") else ""
-        if clean in (connector, model) or (connector and clean in connector):
+        if clean and clean in (connector, model):
             return mon
-    return display.get_primary_monitor() or display.get_monitor(0)
+    for idx, mon in enumerate(monitors):
+        connector = _gdk_monitor_plug_name(display, idx, mon)
+        if clean and connector and clean in connector:
+            return mon
+    # Fallback when plug name is absent: match via logical rect or compositor output map.
+    rect_to_match = target_rect
+    probed_model = ""
+    if rect_to_match is None and clean not in ("", "auto", "primary"):
+        rect_to_match, probed_model = _probe_compositor_output_info(clean)
+    if rect_to_match is not None:
+        by_rect = _match_gdk_monitor_by_rect(monitors, rect_to_match)
+        if by_rect is not None:
+            return by_rect
+    if probed_model:
+        for mon in monitors:
+            model = str(mon.get_model() or "").lower() if hasattr(mon, "get_model") else ""
+            if model and (probed_model == model or probed_model in model or model in probed_model):
+                return mon
+    return display.get_primary_monitor() or monitors[0]
 
 
 def _apply_overlay_monitor(
-    win: Any, gdk: Any, layer_shell: Any | None, mode: str, monitor_id: str
+    win: Any,
+    gdk: Any,
+    cairo: Any,
+    layer_shell: Any | None,
+    mode: str,
+    monitor_id: str,
+    target_rect: tuple[int, int, int, int] | None = None,
 ) -> None:  # pragma: no cover - GUI runtime
-    mon = _resolve_gdk_monitor(gdk, monitor_id)
+    mon = _resolve_gdk_monitor(gdk, monitor_id, target_rect=target_rect)
     if mon is None:
         return
     if mode == "wayland" and layer_shell is not None:
         with contextlib.suppress(Exception):
+            cur_mon = layer_shell.get_monitor(win) if hasattr(layer_shell, "get_monitor") else None
+            if cur_mon == mon:
+                return
             was_mapped = bool(hasattr(win, "get_mapped") and win.get_mapped())
             if was_mapped:
                 win.hide()
             layer_shell.set_monitor(win, mon)
             if was_mapped:
                 win.show_all()
+            win.input_shape_combine_region(cairo.Region())
+            gdk_win = win.get_window()
+            if gdk_win is not None:
+                gdk_win.set_pass_through(True)
         return
     # GDK logical geometry automatically respects fractional/integer display scale factors.
     geo = mon.get_geometry()
     win.move(geo.x, geo.y)
     win.set_default_size(geo.width, geo.height)
     win.resize(geo.width, geo.height)
+
+
+def _apply_overlay_delta(state: dict[str, Any], msg: dict[str, Any]) -> bool:
+    """Apply one incremental ``delta`` stroke command to *state*; return True to redraw."""
+    op = msg.get("op")
+    strokes = state.setdefault("strokes", [])
+    if op == "begin" and isinstance(msg.get("stroke"), dict):
+        stroke = dict(msg["stroke"])
+        sid = stroke.get("id")
+        strokes[:] = [s for s in strokes if s.get("id") != sid]
+        strokes.append(stroke)
+    elif op == "append":
+        sid = msg.get("id")
+        pts = msg.get("points")
+        if isinstance(pts, list) and pts:
+            for s in reversed(strokes):
+                if s.get("id") == sid:
+                    s.setdefault("points", []).extend(pts)
+                    break
+    else:
+        return False
+    if "active_drawers" in msg:
+        drawers = msg.get("active_drawers", [])
+        state["active_drawers"] = drawers if isinstance(drawers, list) else []
+        if state["active_drawers"]:
+            state["drawers_ts"] = time.monotonic()
+    return True
 
 
 def _apply_overlay_command(state: dict[str, Any], line: str) -> tuple[bool, bool]:
@@ -602,38 +845,38 @@ def _apply_overlay_command(state: dict[str, Any], line: str) -> tuple[bool, bool
         return True, False
     if cmd == "monitor":
         state["monitor"] = str(msg.get("monitor") or "auto")
+        raw_rect = msg.get("rect")
+        if isinstance(raw_rect, list) and len(raw_rect) == 4:
+            with contextlib.suppress(TypeError, ValueError):
+                state["monitor_rect"] = (
+                    int(raw_rect[0]),
+                    int(raw_rect[1]),
+                    int(raw_rect[2]),
+                    int(raw_rect[3]),
+                )
+        else:
+            state["monitor_rect"] = None
         state["monitor_dirty"] = True
         return False, True
+    if cmd == "aspect":
+        raw_ar = msg.get("aspect")
+        if (
+            isinstance(raw_ar, int | float)
+            and not isinstance(raw_ar, bool)
+            and 0.4 <= float(raw_ar) <= 3.0
+        ):
+            state["content_aspect"] = float(raw_ar)
+        else:
+            state["content_aspect"] = None
+        return False, True
+    if cmd == "delta":
+        return False, _apply_overlay_delta(state, msg)
     if cmd == "state":
         state["strokes"] = msg.get("strokes", [])
         drawers = msg.get("active_drawers", [])
         state["active_drawers"] = drawers if isinstance(drawers, list) else []
         if state["active_drawers"]:
             state["drawers_ts"] = time.monotonic()
-    elif cmd == "delta":
-        op = msg.get("op")
-        strokes = state.setdefault("strokes", [])
-        if op == "begin" and isinstance(msg.get("stroke"), dict):
-            stroke = dict(msg["stroke"])
-            sid = stroke.get("id")
-            strokes[:] = [s for s in strokes if s.get("id") != sid]
-            strokes.append(stroke)
-        elif op == "append":
-            sid = msg.get("id")
-            pts = msg.get("points")
-            if isinstance(pts, list) and pts:
-                for s in reversed(strokes):
-                    if s.get("id") == sid:
-                        s.setdefault("points", []).extend(pts)
-                        break
-        else:
-            return False, False
-        if "active_drawers" in msg:
-            drawers = msg.get("active_drawers", [])
-            state["active_drawers"] = drawers if isinstance(drawers, list) else []
-            if state["active_drawers"]:
-                state["drawers_ts"] = time.monotonic()
-        return False, True
     elif cmd != "laser":
         return False, False
     laser = msg.get("laser", {"active": False})
@@ -695,6 +938,7 @@ def _run_overlay_process(argv: list[str]) -> int:  # pragma: no cover - runs und
             state["strokes"],
             state["laser"],
             state.get("active_drawers", []),
+            content_aspect=state.get("content_aspect"),
         )
         return False
 
@@ -723,7 +967,15 @@ def _run_overlay_process(argv: list[str]) -> int:  # pragma: no cover - runs und
                 return False
             redraw = redraw or did_redraw
         if state.pop("monitor_dirty", False):
-            _apply_overlay_monitor(win, gdk, layer_shell, mode, str(state.get("monitor") or "auto"))
+            _apply_overlay_monitor(
+                win,
+                gdk,
+                cairo,
+                layer_shell,
+                mode,
+                str(state.get("monitor") or "auto"),
+                target_rect=state.get("monitor_rect"),
+            )
         if redraw:
             drawing.queue_draw()
         return True

@@ -372,7 +372,9 @@ def parse_sway_tree_focused(tree_json: str) -> WindowInfo | None:
     )
 
 
-def parse_hyprctl_activewindow(raw_json: str) -> WindowInfo | None:
+def parse_hyprctl_activewindow(
+    raw_json: str, *, monitor_map: dict[int, str] | None = None
+) -> WindowInfo | None:
     """Parse ``hyprctl activewindow -j`` output."""
     try:
         data = json.loads(raw_json)
@@ -396,12 +398,17 @@ def parse_hyprctl_activewindow(raw_json: str) -> WindowInfo | None:
                 rect = (x, y, w, h)
         except (TypeError, ValueError):
             rect = None
+    out_name: str | None = None
+    raw_mon = data.get("monitor")
+    if isinstance(raw_mon, int) and monitor_map and raw_mon in monitor_map:
+        out_name = monitor_map[raw_mon]
     return _make_window_info(
         title,
         app_id,
         "hyprland",
         pid=pid,
         rect=rect,
+        output_name=out_name,
         window_class=app_id,
         is_fullscreen=is_fullscreen,
         con_id=str(data.get("address") or ""),
@@ -1027,7 +1034,10 @@ class WindowInspector:
         if not must_scan:
             return active
         now = time.monotonic()
-        cache_key = f"{clean_mon}|{(active.output_name or '').lower()}|{active.rect}|{active_role}"
+        cache_key = (
+            f"{clean_mon}|{(active.output_name or '').lower()}|{active.rect}|"
+            f"{active_role}|{active.con_id or ''}|{active.title}"
+        )
         with self._lock:
             cached = self._pres_cache.get(cache_key)
             if not force_refresh and cached is not None and (now - cached[0]) < self._cache_ttl:
@@ -1062,16 +1072,17 @@ class WindowInspector:
             return self._sway_mouse_warping
         mode = "output"
         cfg_json = self._run_quiet([swaymsg, "-t", "get_config"], timeout=0.6)
-        if cfg_json:
-            raw_cfg = cfg_json
-            with contextlib.suppress(ValueError, TypeError):
-                parsed = json.loads(cfg_json)
-                if isinstance(parsed, dict) and isinstance(parsed.get("config"), str):
-                    raw_cfg = parsed["config"]
-            for line in raw_cfg.splitlines():
-                m = re.match(r"^\s*mouse_warping\s+(output|container|none)\b", line, re.IGNORECASE)
-                if m:
-                    mode = m.group(1).lower()
+        if not cfg_json:
+            return mode
+        raw_cfg = cfg_json
+        with contextlib.suppress(ValueError, TypeError):
+            parsed = json.loads(cfg_json)
+            if isinstance(parsed, dict) and isinstance(parsed.get("config"), str):
+                raw_cfg = parsed["config"]
+        for line in raw_cfg.splitlines():
+            m = re.match(r"^\s*mouse_warping\s+(output|container|none)\b", line, re.IGNORECASE)
+            if m:
+                mode = m.group(1).lower()
         self._sway_mouse_warping = mode
         return mode
 
@@ -1081,11 +1092,12 @@ class WindowInspector:
             return self._hypr_no_warps
         val = "0"
         out = self._run_quiet([hyprctl, "getoption", "cursor:no_warps", "-j"], timeout=0.6)
-        if out:
-            with contextlib.suppress(ValueError, TypeError):
-                parsed = json.loads(out)
-                if isinstance(parsed, dict) and "int" in parsed:
-                    val = "1" if int(parsed["int"]) else "0"
+        if not out:
+            return val
+        with contextlib.suppress(ValueError, TypeError):
+            parsed = json.loads(out)
+            if isinstance(parsed, dict) and "int" in parsed:
+                val = "1" if int(parsed["int"]) else "0"
         self._hypr_no_warps = val
         return val
 
@@ -1274,7 +1286,14 @@ class WindowInspector:
         if strategy == "hyprland" and binary:
             out = self._run_quiet([binary, "activewindow", "-j"])
             if out:
-                parsed = parse_hyprctl_activewindow(out)
+                mon_map: dict[int, str] = {}
+                mons_out = self._run_quiet([binary, "monitors", "-j"])
+                if mons_out:
+                    with contextlib.suppress(ValueError, TypeError):
+                        for m in json.loads(mons_out):
+                            if isinstance(m, dict) and isinstance(m.get("id"), int) and m.get("name"):
+                                mon_map[m["id"]] = str(m["name"])
+                parsed = parse_hyprctl_activewindow(out, monitor_map=mon_map)
                 if parsed is not None:
                     return parsed
 
