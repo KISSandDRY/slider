@@ -137,6 +137,8 @@ export function createMediaDeckView({
   };
   let highVolUnlocked = false;
   let lastSinkSignature = "";
+  let lastRenderedIconSig = "";
+  let mutePopTimer = null;
   let draggingSlider = false;
   let pendingConfirm = false;
   let sendTimer = null;
@@ -308,7 +310,11 @@ export function createMediaDeckView({
       highVolUnlocked = true;
     }
 
-    sinkIconSlot.replaceChildren(createSinkIconSvg(sinkType, muted));
+    const iconSig = `${sinkType}|${muted ? 1 : 0}`;
+    if (iconSig !== lastRenderedIconSig) {
+      lastRenderedIconSig = iconSig;
+      sinkIconSlot.replaceChildren(createSinkIconSvg(sinkType, muted));
+    }
     sinkMuteBtn.classList.toggle("is-muted", muted);
     sinkMuteBtn.setAttribute("aria-pressed", String(muted));
     const friendlySink = sinkTypeLabel(sinkType);
@@ -517,13 +523,24 @@ export function createMediaDeckView({
     }
   });
 
+  function clearMutePopClass() {
+    if (mutePopTimer) {
+      clearTimeout(mutePopTimer);
+      mutePopTimer = null;
+    }
+    sinkMuteBtn.classList.remove("is-mute-pop");
+  }
+
+  sinkMuteBtn.addEventListener("animationend", clearMutePopClass);
+
   sinkMuteBtn.addEventListener("click", () => {
     haptic();
     const nextMuted = !audioStatus.muted;
     audioStatus = { ...audioStatus, muted: nextMuted };
-    sinkMuteBtn.classList.remove("is-mute-pop");
+    clearMutePopClass();
     void sinkMuteBtn.offsetWidth;
     sinkMuteBtn.classList.add("is-mute-pop");
+    mutePopTimer = setTimeout(clearMutePopClass, 260);
     renderAudioUi();
     postAudioUpdate({ muted: nextMuted });
   });
@@ -731,6 +748,7 @@ export function createMediaDeckView({
         clearTimeout(sendTimer);
         sendTimer = null;
       }
+      clearMutePopClass();
       if (rafId && typeof cancelAnimationFrame === "function") {
         cancelAnimationFrame(rafId);
         rafId = null;

@@ -201,14 +201,34 @@ function drawRoundedPill(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
-export function drawFloatingAuthorTags(ctx, drawers, w, h, scale, excludeIp = "") {
+export function drawFloatingAuthorTags(
+  ctx,
+  drawers,
+  w,
+  h,
+  scale,
+  excludeIp = "",
+  excludeName = ""
+) {
   if (!ctx || !Array.isArray(drawers) || drawers.length === 0) {
     return;
   }
   const selfIp = String(excludeIp || "").trim();
-  const visible = selfIp
-    ? drawers.filter((d) => String(d.client_id || d.ip || "").trim() !== selfIp)
-    : drawers;
+  const selfName = String(excludeName || "").trim().toLowerCase();
+  const visible =
+    selfIp || selfName
+      ? drawers.filter((d) => {
+          const dIp = String(d.client_id || d.ip || "").trim();
+          const dName = String(d.client_name || d.name || "").trim().toLowerCase();
+          if (selfIp && dIp && dIp === selfIp) {
+            return false;
+          }
+          if (selfName && dName && dName === selfName) {
+            return false;
+          }
+          return true;
+        })
+      : drawers;
   if (visible.length === 0) {
     return;
   }
@@ -298,6 +318,7 @@ export function createAnnotateController({
   onEnsureWs,
   isAdmin = () => false,
   getSelfIp = () => "",
+  getSelfName = () => "",
   showToast = () => {},
 }) {
   const modal = document.getElementById("annotate-modal");
@@ -810,7 +831,7 @@ export function createAnnotateController({
       ctx.stroke();
       ctx.restore();
     }
-    drawFloatingAuthorTags(ctx, activeDrawers, w, h, scale, getSelfIp());
+    drawFloatingAuthorTags(ctx, activeDrawers, w, h, scale, getSelfIp(), getSelfName());
   }
 
   function drawStrokeSelectionHalo(ctx, stroke, w, h, scale) {
@@ -922,7 +943,7 @@ export function createAnnotateController({
       ctx.stroke();
       ctx.restore();
     }
-    drawFloatingAuthorTags(ctx, activeDrawers, w, h, scale, getSelfIp());
+    drawFloatingAuthorTags(ctx, activeDrawers, w, h, scale, getSelfIp(), getSelfName());
   }
 
   function scheduleDraw() {
@@ -1346,8 +1367,9 @@ export function createAnnotateController({
       strokes = strokes.slice(0, -1);
       invalidateCommittedLayer();
       drawCanvas();
+      renderStageInkOverlay();
     }
-    sendAnnotate({ op: "undo", slide_key: currentSlideKey });
+    sendAnnotate({ op: "undo", slide_key: currentSlideKey }, { fast: true });
   }
 
   function clearSlide() {
@@ -1355,7 +1377,8 @@ export function createAnnotateController({
     strokes = [];
     invalidateCommittedLayer();
     drawCanvas();
-    sendAnnotate({ op: "clear_slide", slide_key: currentSlideKey });
+    renderStageInkOverlay();
+    sendAnnotate({ op: "clear_slide", slide_key: currentSlideKey }, { fast: true });
   }
 
   function clearAll() {
@@ -1364,7 +1387,8 @@ export function createAnnotateController({
     laserState = { ...laserState, active: false };
     invalidateCommittedLayer();
     drawCanvas();
-    sendAnnotate({ op: "clear_all" });
+    renderStageInkOverlay();
+    sendAnnotate({ op: "clear_all" }, { fast: true });
   }
 
   function applySnapshot(snap) {

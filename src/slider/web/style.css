@@ -2268,22 +2268,97 @@ body.is-moderator-role #drawer-pane-notes {
   min-height: 44px;
 }
 
+.controls[data-mode="remote"] .media-compact-bar .btn.media-compact-play-btn,
+.controls .media-compact-bar .btn.media-compact-play-btn,
 .media-compact-bar .media-compact-play-btn {
-  flex: 0 0 auto;
+  flex: 0 0 34px;
   width: 34px;
   height: 34px;
   min-height: 34px;
   min-width: 34px;
+  max-height: 34px;
   padding: 0;
   border-radius: 10px;
   display: inline-flex;
+  flex-direction: row;
   align-items: center;
   justify-content: center;
+  gap: 0;
   font-size: 0.95rem;
+  box-shadow: none;
+}
+
+.media-compact-bar .media-compact-play-btn .btn-icon svg {
+  width: 17px;
+  height: 17px;
 }
 
 .media-compact-bar .media-compact-play-btn .btn-label {
   display: none;
+}
+
+/* Dynamic Play/Pause state colors (Green = Playing, Red = Paused/Stopped) + SVG icon morph */
+.btn.btn-play-pause {
+  background-color: #dc2626;
+  transition: background-color 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 80ms ease,
+    filter 80ms ease;
+}
+
+.btn.btn-play-pause.is-playing {
+  background-color: #16a34a;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+}
+
+.btn.btn-play-pause.is-stopped {
+  background-color: #dc2626;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+}
+
+.media-compact-bar .btn.btn-play-pause.is-playing {
+  box-shadow: none;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+.media-compact-bar .btn.btn-play-pause.is-stopped {
+  box-shadow: none;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+.play-pause-morph-svg .pp-icon-play,
+.play-pause-morph-svg .pp-icon-pause {
+  transform-box: fill-box;
+  transform-origin: center;
+  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease;
+}
+
+.btn-play-pause.is-playing .play-pause-morph-svg .pp-icon-play {
+  opacity: 0;
+  transform: scale(0.55) rotate(90deg);
+}
+
+.btn-play-pause.is-playing .play-pause-morph-svg .pp-icon-pause {
+  opacity: 1;
+  transform: scale(1) rotate(0deg);
+}
+
+.btn-play-pause:not(.is-playing) .play-pause-morph-svg .pp-icon-play {
+  opacity: 1;
+  transform: scale(1) rotate(0deg);
+}
+
+.btn-play-pause:not(.is-playing) .play-pause-morph-svg .pp-icon-pause {
+  opacity: 0;
+  transform: scale(0.55) rotate(-90deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .btn.btn-play-pause,
+  .play-pause-morph-svg .pp-icon-play,
+  .play-pause-morph-svg .pp-icon-pause {
+    transition: none;
+  }
 }
 
 .media-compact-bar .media-sink-btn {

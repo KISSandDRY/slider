@@ -304,4 +304,93 @@ describe("media_nav_ui.js (Media slider + >60% guard + spectrogram + Nav joystic
       globalThis.cancelAnimationFrame = prevCancelRaf;
     }
   });
+
+  it("clears mute-pop animation cleanly without looping on polls, styles square green/red Play/Pause morph, and hides own drawing tag", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const { drawFloatingAuthorTags } = await import("../../src/slider/web/presenter_annotate.js");
+
+    // 1. Mute-pop removes is-mute-pop on animationend and reuses sink SVG node across polls
+    installDomEnv();
+    const prevFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async () => ({
+        ok: true,
+        json: async () => ({
+          ok: true,
+          supported: true,
+          volume: 42,
+          muted: false,
+          sink_type: "speakers",
+          sink_name: "Built-in Audio",
+        }),
+      });
+      const deck = createMediaDeckView({
+        basePath: "/tok",
+        actions: [{ id: "play_pause", label: "Play", size: "compact" }],
+        makeButton: (a) => {
+          const b = document.createElement("button");
+          b.dataset.actionId = a.id;
+          return b;
+        },
+        useSlider: true,
+        compactBar: true,
+        haptic: () => {},
+      });
+      const sinkBtn = deck.element.querySelector(".media-sink-btn");
+      const iconSlot = deck.element.querySelector(".media-sink-icon");
+      sinkBtn.dispatchEvent({ type: "click" });
+      assert.equal(sinkBtn.classList.contains("is-mute-pop"), true);
+      const svgAfterClick = iconSlot.children[0];
+      sinkBtn.dispatchEvent({ type: "animationend" });
+      assert.equal(sinkBtn.classList.contains("is-mute-pop"), false);
+
+      // Repeated status polls with identical (sink_type, muted) must NOT recreate the SVG node
+      deck.applyStatus({ volume: 42, muted: true, sink_type: "speakers" });
+      assert.equal(iconSlot.children[0], svgAfterClick);
+      deck.destroy();
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+
+    // 2. Square 34x34 Remote Play/Pause CSS + dynamic green/red + Play/Pause SVG morph
+    const webDir = path.resolve(process.cwd(), "src/slider/web");
+    const css = fs.readFileSync(path.join(webDir, "style.css"), "utf8");
+    const appJs = fs.readFileSync(path.join(webDir, "app.js"), "utf8");
+    const annJs = fs.readFileSync(path.join(webDir, "presenter_annotate.js"), "utf8");
+    assert.ok(css.includes('.controls[data-mode="remote"] .media-compact-bar .btn.media-compact-play-btn'));
+    assert.ok(css.includes(".btn.btn-play-pause.is-playing"));
+    assert.ok(css.includes(".btn.btn-play-pause.is-stopped"));
+    assert.ok(css.includes(".play-pause-morph-svg .pp-icon-play"));
+    assert.ok(appJs.includes("appendPlayPauseMorphIcon"));
+    assert.ok(appJs.includes("getSelfName: () => lastKnownClientName"));
+    assert.ok(annJs.includes("drawCanvas();\n      renderStageInkOverlay();"));
+
+    // 3. drawFloatingAuthorTags hides self by IP or by display name while keeping peers visible
+    const drawnTexts = [];
+    const fakeCtx = {
+      save() {},
+      restore() {},
+      beginPath() {},
+      moveTo() {},
+      arcTo() {},
+      closePath() {},
+      fill() {},
+      stroke() {},
+      measureText: (s) => ({ width: s.length * 7 }),
+      fillText(txt) {
+        drawnTexts.push(txt);
+      },
+    };
+    const drawers = [
+      { client_id: "192.168.1.10", client_name: "Fox", x: 0.2, y: 0.3, color: "#3b82f6" },
+      { client_id: "192.168.1.20", client_name: "Otter", x: 0.5, y: 0.5, color: "#10b981" },
+    ];
+    drawFloatingAuthorTags(fakeCtx, drawers, 800, 600, 600, "192.168.1.10", "");
+    assert.deepEqual(drawnTexts, ["Otter"]);
+
+    drawnTexts.length = 0;
+    drawFloatingAuthorTags(fakeCtx, drawers, 800, 600, 600, "", "Fox");
+    assert.deepEqual(drawnTexts, ["Otter"]);
+  });
 });

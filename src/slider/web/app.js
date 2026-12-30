@@ -217,6 +217,7 @@ function syncHostStudioState(state) {
 }
 
 let lastKnownClientIp = "";
+let lastKnownClientName = "";
 let muteCountdownTimer = null;
 let muteCountdownUntilMs = 0;
 let lastMutedRole = "";
@@ -1118,6 +1119,9 @@ const presenterCtrl = createPresenterController({
     if (state && state.client_ip) {
       lastKnownClientIp = state.client_ip;
     }
+    if (state && state.client_name) {
+      lastKnownClientName = state.client_name;
+    }
     currentPresentationPhase =
       (state && state.presentation_phase) || (state && state.is_presenting ? "presenting" : "idle");
     syncBlankAvailability();
@@ -1290,6 +1294,7 @@ annotateCtrl = createAnnotateController({
   isAdmin: () =>
     Boolean(lastRenderedConfig && (lastRenderedConfig.is_admin || lastRenderedConfig.is_host_client)),
   getSelfIp: () => lastKnownClientIp,
+  getSelfName: () => lastKnownClientName,
   showToast,
   onEnsureWs() {
     wsRetryMs = 800;
@@ -1918,19 +1923,67 @@ const UNICODE_ICON_ALIAS = {
 let isMediaPlaying = false;
 let playPauseBtnEl = null;
 
-function setMediaPlayingState(playing) {
-  isMediaPlaying = Boolean(playing);
-  if (!playPauseBtnEl) return;
-  playPauseBtnEl.setAttribute("aria-pressed", String(isMediaPlaying));
-  playPauseBtnEl.classList.toggle("is-playing", isMediaPlaying);
-  const iconSpan = playPauseBtnEl.querySelector(".btn-icon");
-  if (iconSpan) {
-    iconSpan.replaceChildren();
-    appendActionIcon(iconSpan, isMediaPlaying ? "pause" : "play");
+function appendPlayPauseMorphIcon(iconSpan) {
+  if (typeof document.createElementNS !== "function") {
+    iconSpan.textContent = isMediaPlaying ? "⏸" : "▶";
+    return;
   }
-  const labelSpan = playPauseBtnEl.querySelector(".btn-label");
+  const svgNS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(svgNS, "svg");
+  svg.setAttribute("class", "play-pause-morph-svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2.1");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+
+  const playGroup = document.createElementNS(svgNS, "g");
+  playGroup.setAttribute("class", "pp-icon-play");
+  for (const d of VECTOR_ACTION_ICONS.play) {
+    const p = document.createElementNS(svgNS, "path");
+    p.setAttribute("d", d);
+    playGroup.appendChild(p);
+  }
+  const pauseGroup = document.createElementNS(svgNS, "g");
+  pauseGroup.setAttribute("class", "pp-icon-pause");
+  for (const d of VECTOR_ACTION_ICONS.pause) {
+    const p = document.createElementNS(svgNS, "path");
+    p.setAttribute("d", d);
+    pauseGroup.appendChild(p);
+  }
+  svg.appendChild(playGroup);
+  svg.appendChild(pauseGroup);
+  iconSpan.appendChild(svg);
+}
+
+function syncPlayPauseButtonEl(btn) {
+  if (!btn) return;
+  btn.setAttribute("aria-pressed", String(isMediaPlaying));
+  btn.classList.toggle("is-playing", isMediaPlaying);
+  btn.classList.toggle("is-stopped", !isMediaPlaying);
+  const labelSpan = btn.querySelector(".btn-label");
   if (labelSpan) {
     labelSpan.textContent = isMediaPlaying ? t("pause", "Pause") : t("play", "Play");
+  }
+  const iconSpan = btn.querySelector(".btn-icon");
+  if (iconSpan && !iconSpan.querySelector(".play-pause-morph-svg")) {
+    iconSpan.replaceChildren();
+    appendPlayPauseMorphIcon(iconSpan);
+  }
+}
+
+function setMediaPlayingState(playing) {
+  isMediaPlaying = Boolean(playing);
+  const buttons =
+    typeof document.querySelectorAll === "function"
+      ? document.querySelectorAll('[data-action-id="play_pause"]')
+      : [];
+  if (buttons.length > 0) {
+    buttons.forEach((btn) => syncPlayPauseButtonEl(btn));
+  } else if (playPauseBtnEl) {
+    syncPlayPauseButtonEl(playPauseBtnEl);
   }
 }
 
@@ -1962,7 +2015,11 @@ function makeButton(action) {
   const btn = document.createElement("button");
   btn.type = "button";
   btn.className = `btn btn-${action.size || "normal"}`;
-  btn.style.backgroundColor = action.color || "#263238";
+  if (action.id === "play_pause") {
+    btn.classList.add("btn-play-pause");
+  } else {
+    btn.style.backgroundColor = action.color || "#263238";
+  }
   btn.dataset.actionId = action.id;
 
   if (action.id === "blank") {
@@ -1977,9 +2034,11 @@ function makeButton(action) {
     const iconSpan = document.createElement("span");
     iconSpan.className = "btn-icon";
     iconSpan.setAttribute("aria-hidden", "true");
-    const iconKey =
-      action.id === "play_pause" ? (isMediaPlaying ? "pause" : "play") : action.icon || action.id;
-    appendActionIcon(iconSpan, iconKey);
+    if (action.id === "play_pause") {
+      appendPlayPauseMorphIcon(iconSpan);
+    } else {
+      appendActionIcon(iconSpan, action.icon || action.id);
+    }
     btn.appendChild(iconSpan);
   }
   const labelSpan = document.createElement("span");
@@ -1988,15 +2047,16 @@ function makeButton(action) {
   const i18nKey = i18nActionMap[action.id];
   if (action.id === "play_pause") {
     playPauseBtnEl = btn;
-    btn.setAttribute("aria-pressed", String(isMediaPlaying));
-    labelSpan.textContent = isMediaPlaying ? t("pause", "Pause") : t("play", "Play");
+    btn.appendChild(labelSpan);
+    syncPlayPauseButtonEl(btn);
   } else if (i18nKey) {
     labelSpan.setAttribute("data-i18n", i18nKey);
     labelSpan.textContent = t(i18nKey, action.label);
+    btn.appendChild(labelSpan);
   } else {
     labelSpan.textContent = action.label;
+    btn.appendChild(labelSpan);
   }
-  btn.appendChild(labelSpan);
 
   btn.addEventListener("click", () => {
     if (Date.now() - lastSwipeAt < 350) {
