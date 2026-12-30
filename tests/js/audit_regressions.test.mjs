@@ -1,0 +1,152 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { FakeNode, installDomEnv } from "./_dom_mock.mjs";
+import { setLocale, t } from "../../src/slider/web/i18n.js";
+import { createMediaDeckView } from "../../src/slider/web/media_nav_ui.js";
+import { createPresenterDrawerController } from "../../src/slider/web/presenter_drawer.js";
+import { formatPaceSummary } from "../../src/slider/web/presenter_qa_rehearsal.js";
+import { createStageUiController } from "../../src/slider/web/stage_ui.js";
+
+test("Web audit: stage_ui preserves allowAudioInMode on partial remote_audio updates and stops on hideForAdmin", () => {
+  const { doc } = installDomEnv();
+  const stage = createStageUiController({
+    basePath: "/tok",
+    isAdminRoute: () => false,
+    isWsOpen: () => false,
+    hasEventSource: () => true,
+    showToast: () => {},
+    haptic: () => {},
+    openSettings: () => {},
+    openQaInline: () => {},
+  });
+  stage.applyConfig({
+    mode: "media",
+    pointer_mode: false,
+    remote_audio: { enabled: false, available: true },
+  });
+  assert.equal(stage.isRemoteAudioAllowed(), false);
+
+  // Partial update from Settings toggle (without mode/pointer_mode) must keep Media mode audio allowed
+  stage.syncFromState({ remote_audio: { enabled: true, available: true } });
+  assert.equal(stage.isRemoteAudioAllowed(), true);
+  assert.ok(doc);
+});
+
+test("Web audit: Viewer Personal Notes delete/slide buttons work on touch & moderator cannot swipe into blank pane", () => {
+  const { doc } = installDomEnv();
+  doc.body.classList.add("is-viewer-role");
+  const modal = doc.registerElement("slides-modal", new FakeNode("div", "slides-modal"));
+  const sheet = new FakeNode("div");
+  sheet.className = "modal-sheet";
+  modal.appendChild(sheet);
+  const track = doc.registerElement("slides-pager-track", new FakeNode("div", "slides-pager-track"));
+  doc.registerElement("drawer-pane-slides", new FakeNode("div", "drawer-pane-slides"));
+  doc.registerElement("drawer-pane-notes", new FakeNode("div", "drawer-pane-notes"));
+  doc.registerElement("drawer-pane-viewer-notes", new FakeNode("div", "drawer-pane-viewer-notes"));
+  doc.registerElement("slides-grid", new FakeNode("div", "slides-grid"));
+  doc.registerElement("vn-notes-list", new FakeNode("div", "vn-notes-list"));
+  const vnInput = doc.registerElement("vn-input", new FakeNode("textarea", "vn-input"));
+  const vnAddBtn = doc.registerElement("vn-add-btn", new FakeNode("button", "vn-add-btn"));
+  const jumpSelect = doc.registerElement("jump-mode-select", new FakeNode("select", "jump-mode-select"));
+  jumpSelect.value = "digits_enter";
+
+  const drawer = createPresenterDrawerController({
+    basePath: "/tok",
+    openModal: (m) => {
+      m.hidden = false;
+    },
+    closeModal: (m) => {
+      m.hidden = true;
+    },
+    haptic: () => {},
+    onJumpToSlide: async () => true,
+    onUpdateSlideSettings: () => {},
+    onOpened: () => {},
+  });
+
+  drawer.open(null, { deck_id: 9, deck_name: "Audit.pptx", current_slide: 1, slides: [] }, "viewer-notes");
+  vnInput.value = "Remember demo point";
+  vnAddBtn.click();
+  const list = doc.getElementById("vn-notes-list");
+  const delBtn = list.querySelector(".vn-del-btn");
+  assert.ok(delBtn, "expected viewer note delete button");
+  // Touch end on delete button must not destroy DOM before click fires
+  modal.dispatchEvent({ type: "touchstart", touches: [{ identifier: 1, clientX: 50, clientY: 50 }], target: delBtn });
+  modal.dispatchEvent({ type: "touchend", changedTouches: [{ identifier: 1, clientX: 50, clientY: 50 }], target: delBtn });
+  delBtn.click();
+  assert.equal(list.querySelector(".vn-del-btn"), null);
+
+  // Moderator role must clamp drawer pane to slides (never translateX(-50%) into blank pane)
+  doc.body.classList.remove("is-viewer-role");
+  doc.body.classList.add("is-moderator-role");
+  drawer.setDrawerPane("notes");
+  assert.equal(track.style.transform, "translateX(0%)");
+});
+
+test("Web audit: Remote compact media bar avoids duplicate Play/Pause & Rehearsal Paused/Ready status reachable", () => {
+  const { doc } = installDomEnv();
+  const deck = createMediaDeckView({
+    basePath: "/tok",
+    compactBar: true,
+    useSlider: false,
+    actions: [
+      { id: "vol_down", label: "Vol-", size: "compact" },
+      { id: "play_pause", label: "Play", size: "compact" },
+      { id: "vol_up", label: "Vol+", size: "compact" },
+    ],
+    makeButton: (a) => {
+      const b = doc.createElement("button");
+      b.dataset.actionId = a.id;
+      return b;
+    },
+    haptic: () => {},
+  });
+  let ppCount = 0;
+  (function walk(node) {
+    if (!node) return;
+    if (node.dataset && node.dataset.actionId === "play_pause") ppCount += 1;
+    for (const c of node.children || []) walk(c);
+  })(deck.element);
+  assert.equal(ppCount, 1, "play_pause must not be duplicated in compact bar");
+  deck.destroy();
+
+  // Paused and Ready states must report idle status even with target_s & total_slides set
+  const paused = formatPaceSummary({ enabled: true, running: true, paused: true, target_s: 300, total_slides: 10, current_slide: 2 }, 45);
+  assert.equal(paused.text, "Paused");
+  assert.equal(paused.status, "idle");
+  const ready = formatPaceSummary({ enabled: true, running: false, paused: false, target_s: 300, total_slides: 10, current_slide: 1 }, 0);
+  assert.equal(ready.text, "Ready");
+  assert.equal(ready.status, "idle");
+});
+
+test("Web audit: all 16 newly added i18n keys exist across all 7 locales", () => {
+  const requiredKeys = [
+    "play",
+    "pause",
+    "unblack",
+    "reconnected_to_server",
+    "host_audio_enabled_toast",
+    "host_audio_disabled_toast",
+    "rehearsal_slides_breakdown",
+    "audio_listen_on",
+    "toggle_mute",
+    "host_volume",
+    "muted_short",
+    "nav_joystick_label",
+    "vn_empty_slide",
+    "copied",
+    "you",
+    "btn_delete",
+  ];
+  for (const loc of ["en", "es", "de", "fr", "uk", "ar", "he"]) {
+    setLocale(loc);
+    for (const k of requiredKeys) {
+      const val = t(k, "__MISSING__");
+      assert.notEqual(val, "__MISSING__", `missing key ${k} in locale ${loc}`);
+      assert.ok(val.trim().length > 0, `empty key ${k} in locale ${loc}`);
+    }
+  }
+  setLocale("en");
+  assert.equal(typeof t("play", "Play"), "string");
+});

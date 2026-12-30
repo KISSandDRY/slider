@@ -279,6 +279,30 @@ describe("Slide Paint, Eraser, Minimap, Tab Meta, PSF2 Keyframe & Slides/Notes D
     assert.equal(notesBody.textContent, "Live slide 3");
     assert.equal(notesBadge.textContent, "3 / 5");
 
+    // In deck_open editor phase, All Slides still renders crisp slide thumbnail previews
+    const grid = doc.getElementById("slides-grid");
+    drawer.syncSlideControls({
+      deck_id: 7,
+      deck_name: "ElectroHub.pptx",
+      presentation_phase: "deck_open",
+      in_slideshow: false,
+      thumbs_ready: true,
+      thumbs_loading: false,
+      current_slide: 1,
+      total_slides: 2,
+      slides: [
+        { number: 1, title: "Cover", has_thumbnail: true },
+        { number: 2, title: "Agenda", has_thumbnail: false },
+      ],
+    });
+    assert.equal(grid.children.length, 2);
+    const thumbImg0 = grid.children[0].querySelector(".slide-thumb");
+    const thumbImg1 = grid.children[1].querySelector(".slide-thumb");
+    assert.ok(thumbImg0);
+    assert.ok(thumbImg1);
+    assert.equal(thumbImg0.src, "/tok/api/slides/1/thumb?d=7");
+    assert.equal(thumbImg1.src, "/tok/api/slides/2/thumb?d=7");
+
     // Paint button gated strictly to active presenting slideshow
     const appSrc = fs.readFileSync(path.join(WEB_DIR, "app.js"), "utf8");
     assert.match(

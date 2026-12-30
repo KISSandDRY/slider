@@ -230,7 +230,7 @@ class QtGuiAndTuiTests(unittest.TestCase):
             build_config_from_gui_options(mode="bogus")
         with self.assertRaisesRegex(ValueError, "1024 and 65535"):
             build_config_from_gui_options(port=80)
-        with self.assertRaisesRegex(ValueError, "4 to 8 digits"):
+        with self.assertRaisesRegex(ValueError, "4-8 letters or digits"):
             build_config_from_gui_options(join_pin="abc")
         with self.assertRaisesRegex(ValueError, "at least 4 characters"):
             build_config_from_gui_options(admin_mode="password", admin_password="12")

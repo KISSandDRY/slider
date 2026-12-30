@@ -95,8 +95,10 @@ describe("v1.3.0 audit regressions", () => {
 
   it("preserves active local paint stroke when SSE begin echo arrives mid-draw", () => {
     const { doc } = installDomEnv();
+    const stage = doc.getElementById("annotate-stage");
     const canvas = doc.getElementById("annotate-canvas");
-    canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: 200, height: 100 });
+    stage.getBoundingClientRect = () => ({ left: 0, top: 0, width: 200, height: 100 });
+    canvas.getBoundingClientRect = stage.getBoundingClientRect;
     canvas.getContext = () => null;
     const sent = [];
 

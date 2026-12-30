@@ -362,10 +362,192 @@ class PresentationConsoleAndFocusTests(unittest.TestCase):
         finally:
             pres_state.close()
 
+    def test_overlay_linux_resolves_secondary_display_via_plug_name_and_rect(self) -> None:
+        from types import SimpleNamespace
+
+        from slider.overlay_linux import (
+            _apply_overlay_command,
+            _match_gdk_monitor_by_rect,
+            _resolve_gdk_monitor,
+        )
+
+        # Simulate GTK3 Gdk.Monitor (NO get_connector, model="Unknown") on Sway 2-monitor setup
+        mon0 = SimpleNamespace(
+            name="mon0",
+            get_model=lambda: "Unknown",
+            get_geometry=lambda: SimpleNamespace(x=0, y=0, width=1920, height=1080),
+        )
+        mon1 = SimpleNamespace(
+            name="mon1",
+            get_model=lambda: "Unknown",
+            get_geometry=lambda: SimpleNamespace(x=1920, y=0, width=1280, height=1024),
+        )
+        # 1) Exact match via GTK3 Gdk.Screen.get_monitor_plug_name
+        screen_with_plugs = SimpleNamespace(get_monitor_plug_name=lambda i: ("eDP-1", "HDMI-A-1")[i])
+        display_with_plugs = SimpleNamespace(
+            get_n_monitors=lambda: 2,
+            get_monitor=lambda i: (mon0, mon1)[i],
+            get_primary_monitor=lambda: mon0,
+            get_default_screen=lambda: screen_with_plugs,
+        )
+        gdk_plug = SimpleNamespace(Display=SimpleNamespace(get_default=lambda: display_with_plugs))
+        self.assertIs(_resolve_gdk_monitor(gdk_plug, "HDMI-A-1"), mon1)
+
+        # 2) Fallback via logical rect when plug name is unavailable
+        display_no_plugs = SimpleNamespace(
+            get_n_monitors=lambda: 2,
+            get_monitor=lambda i: (mon0, mon1)[i],
+            get_primary_monitor=lambda: mon0,
+            get_default_screen=lambda: None,
+        )
+        gdk_rect = SimpleNamespace(Display=SimpleNamespace(get_default=lambda: display_no_plugs))
+        self.assertIs(
+            _resolve_gdk_monitor(gdk_rect, "HDMI-A-1", target_rect=(1920, 0, 1280, 1024)),
+            mon1,
+        )
+        self.assertIs(_match_gdk_monitor_by_rect([mon0, mon1], (1920, 0, 1280, 1024)), mon1)
+
+        # 3) Command parser preserves rect tuple on monitor command
+        st: dict[str, object] = {"strokes": [], "laser": {"active": False}}
+        quit_flag, redraw = _apply_overlay_command(
+            st,
+            json.dumps({"cmd": "monitor", "monitor": "HDMI-A-1", "rect": [1920, 0, 1280, 1024]}),
+        )
+        self.assertFalse(quit_flag)
+        self.assertTrue(redraw)
+        self.assertEqual(st.get("monitor"), "HDMI-A-1")
+        self.assertEqual(st.get("monitor_rect"), (1920, 0, 1280, 1024))
+        self.assertTrue(st.get("monitor_dirty"))
+
+    def test_laser_and_drawing_sync_auto_overlay_monitor_to_slideshow_display(self) -> None:
+        cfg = RemoteConfig(
+            mode="presentation", token="ov-auto-tok", enable_preview=False, ephemeral=True
+        )
+        state = ServerState(cfg, MockBackend())
+        try:
+            audience_win = WindowInfo(
+                title="Presenting: ElectroHub",
+                app_id="libreoffice-impress",
+                icon_key="impress",
+                source="sway",
+                output_name="HDMI-A-1",
+                rect=(1920, 0, 1280, 1024),
+                con_id="434",
+                is_fullscreen=True,
+                window_role="audience_slideshow",
+            )
+            state.window_inspector.find_presentation_window = (  # type: ignore[method-assign]
+                lambda target_monitor="auto", force_refresh=False, allow_unfocused=True: audience_win
+            )
+            state.overlay = MagicMock()
+            state.overlay.can_render = True
+
+            # Laser push must route overlay to HDMI-A-1 + rect BEFORE pushing laser
+            state.set_visual_laser(active=True, x=0.5, y=0.5, client_ip="192.168.1.50")
+            state.overlay.set_target_monitor.assert_called_with("HDMI-A-1", rect=(1920, 0, 1280, 1024))
+            state.overlay.push_laser.assert_called()
+
+            # Reset and verify drawing stroke push also syncs monitor + rect
+            state._auto_overlay_monitor = "auto"
+            state._auto_overlay_rect = None
+            state.overlay.set_target_monitor.reset_mock()
+            state.set_client_paint_enabled(True)
+            state.handle_annotation_action(
+                {
+                    "op": "begin",
+                    "id": "s-ov-1",
+                    "slide_key": "slide:1",
+                    "tool": "pen",
+                    "color": "#ef4444",
+                    "width": 0.006,
+                    "points": [[0.2, 0.2], [0.4, 0.4]],
+                },
+                client_ip="192.168.1.50",
+            )
+            state.overlay.set_target_monitor.assert_called_with("HDMI-A-1", rect=(1920, 0, 1280, 1024))
+        finally:
+            state.close()
+
+    def test_all_slides_thumbnails_served_in_deck_open_even_when_unfocused(self) -> None:
+        import http.client
+        import tempfile
+        import threading
+
+        from slider.deck_parsers import PresentationDeck, SlideInfo
+        from slider.preview import PreviewCache
+        from slider.server import create_server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            thumb_file = Path(tmp) / "slide-1.jpg"
+            thumb_file.write_bytes(b"\xff\xd8\xff\xe0MOCKJPEG\xff\xd9")
+            deck = PresentationDeck(
+                source_path=Path(tmp) / "ElectroHub.pptx",
+                deck_type="pptx",
+                slides=(SlideInfo(number=1, title="Cover", thumbnail_path=thumb_file),),
+                deck_id=7,
+                thumbs_ready=True,
+                thumbs_loading=False,
+            )
+            cfg = RemoteConfig(
+                host="127.0.0.1",
+                port=0,
+                token="deck-thumb-tok",
+                lock_ip=False,
+                enable_preview=True,
+                ephemeral=True,
+            )
+            cache = PreviewCache(enabled=True, capturer=lambda _w: (b"\xff\xd8\xff\xd9", "image/jpeg"))
+            srv = create_server(cfg, MockBackend())
+            srv.state.preview_cache = cache
+            assert srv.state.presentation is not None
+            srv.state.presentation.deck = deck
+            srv.state.presentation._auto_deck_path = deck.source_path
+
+            slider_win = WindowInfo(title="Slider 2.7.0", app_id="slider", source="sway")
+            editor_win = WindowInfo(
+                title="ElectroHub — LibreOffice Impress",
+                app_id="libreoffice-impress",
+                icon_key="impress",
+                source="sway",
+                output_name="eDP-1",
+                is_fullscreen=False,
+                window_role="deck_editor",
+            )
+            # Active focused window is Slider GUI, while presentation window is unfocused deck_editor
+            srv.state.window_inspector.get_active_window = lambda force_refresh=False: slider_win  # type: ignore[method-assign]
+            srv.state.window_inspector.find_presentation_window = (  # type: ignore[method-assign]
+                lambda target_monitor="auto", force_refresh=False, allow_unfocused=True: editor_win
+            )
+
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                try:
+                    # 1. All Slides thumbnail endpoint returns 200 OK JPEG in deck_open
+                    conn.request("GET", "/deck-thumb-tok/api/slides/1/thumb?d=7")
+                    resp = conn.getresponse()
+                    body = resp.read()
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(body, b"\xff\xd8\xff\xe0MOCKJPEG\xff\xd9")
+
+                    # 2. Main live screen preview remains hidden (404) while in deck_open editor
+                    conn.request("GET", "/deck-thumb-tok/api/preview")
+                    resp2 = conn.getresponse()
+                    resp2.read()
+                    self.assertEqual(resp2.status, 404)
+                finally:
+                    conn.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                srv.state.close()
+
 
 @unittest.skipUnless(_HAS_PYSIDE6, "PySide6 is not installed")
 class QtGuiQrAndStageLiveEmptyTests(unittest.TestCase):
-    """Verify larger responsive Home QR sizing and Stage -> Live hiding preview when idle."""
+    """Verify larger responsive Home QR sizing, tray status dots, and Stage -> Live hiding preview when idle."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -373,6 +555,42 @@ class QtGuiQrAndStageLiveEmptyTests(unittest.TestCase):
         from PySide6 import QtWidgets
 
         cls._app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+    def test_tray_icon_renders_green_orange_red_status_dots(self) -> None:
+        from slider.qt_gui.icons import build_qt_tray_icon
+
+        def dot_rgb(status: str, *, client_count: int = 0) -> tuple[int, int, int]:
+            icon = build_qt_tray_icon(
+                64, client_count=client_count, is_online=(status == "online"), status=status
+            )
+            img = icon.pixmap(64, 64).toImage()
+            # Center of the bottom-right status dot: bx = by = 64 - 64*0.20 - 2 = 49
+            c = img.pixelColor(49, 49)
+            return (c.red(), c.green(), c.blue())
+
+        # Online with 0 clients -> bright green (#22c55e)
+        r_on, g_on, b_on = dot_rgb("online", client_count=0)
+        self.assertGreater(g_on, 160)
+        self.assertLess(r_on, 80)
+        self.assertLess(b_on, 120)
+
+        # Standby -> orange (#f59e0b)
+        r_sb, g_sb, b_sb = dot_rgb("standby", client_count=0)
+        self.assertGreater(r_sb, 200)
+        self.assertGreater(g_sb, 120)
+        self.assertLess(b_sb, 60)
+
+        # Offline -> red (#ef4444)
+        r_off, g_off, b_off = dot_rgb("offline", client_count=0)
+        self.assertGreater(r_off, 200)
+        self.assertLess(g_off, 100)
+        self.assertLess(b_off, 100)
+
+        # status="none" (window / about logo) -> no green/orange/red status dot at corner
+        r_no, g_no, b_no = dot_rgb("none", client_count=0)
+        self.assertNotEqual((r_no, g_no, b_no), (r_on, g_on, b_on))
+        self.assertNotEqual((r_no, g_no, b_no), (r_sb, g_sb, b_sb))
+        self.assertNotEqual((r_no, g_no, b_no), (r_off, g_off, b_off))
 
     def test_home_qr_scales_large_and_stage_live_hides_preview_when_presentation_closed(self) -> None:
         from slider.qt_gui.bridge import InProcessBackend

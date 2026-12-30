@@ -356,5 +356,57 @@ test("Slide Paint zoom persists across zoom-tier preview refresh and multi-touch
   // Wait past the 180ms zoomUpgradeTimer — zoom must NOT reset back to 1.0!
   await new Promise((r) => setTimeout(r, 230));
   assert.equal(ctrl.getViewport().scale, zoomedScale, "zoom must persist after preview quality upgrade");
+
+  // Drawing a stroke while zoomed in + receiving SSE state updates must NOT reset zoom
+  canvas.dispatchEvent({ type: "pointerdown", ...makeEvt(3, 180, 110) });
+  canvas.dispatchEvent({ type: "pointermove", ...makeEvt(3, 210, 120) });
+  ctrl.syncFromPresenterState({
+    is_presenting: true,
+    presentation_phase: "presenting",
+    deck_id: 1,
+    current_slide: 1,
+    total_slides: 5,
+    annotation_slide_key: "1:1",
+    thumbs_ready: true,
+    preview_available: true,
+    preview_version: 2,
+  });
+  canvas.dispatchEvent({ type: "pointerup", ...makeEvt(3, 210, 120) });
+  assert.equal(ctrl.getViewport().scale, zoomedScale, "zoom must persist while drawing");
+
+  // Clear Slide must NOT reset zoom either
+  ctrl.clearSlide();
+  ctrl.syncFromPresenterState({
+    is_presenting: true,
+    presentation_phase: "presenting",
+    deck_id: 1,
+    current_slide: 1,
+    total_slides: 5,
+    annotation_slide_key: "1:1",
+    thumbs_ready: true,
+    preview_available: true,
+    preview_version: 3,
+  });
+  assert.equal(ctrl.getViewport().scale, zoomedScale, "clearSlide must preserve zoom");
+
+  // Zooming past 1.35x with ready deck thumbs must stay on clean /thumb (no /api/preview double-ink)
+  const bgImg = doc.getElementById("annotate-bg-img");
+  assert.ok(
+    String(bgImg.src || "").includes("/api/slides/1/thumb?d=1"),
+    `expected clean deck thumb while zoomed, got ${bgImg.src}`
+  );
+
+  // Loading a 5:4 image (1280x1024) dynamically matches --stage-ar so no black letterbox bars remain
+  bgImg.naturalWidth = 1280;
+  bgImg.naturalHeight = 1024;
+  bgImg.dispatchEvent({ type: "load" });
+  assert.equal(stage.style["--stage-ar"], "1.250000");
+
+  // Pointerdown outside stage bounds must NOT start a stroke on the black backdrop
+  const countBefore = ctrl.getState().strokeCount;
+  canvas.dispatchEvent({ type: "pointerdown", ...makeEvt(4, -40, 110) });
+  canvas.dispatchEvent({ type: "pointerup", ...makeEvt(4, -40, 110) });
+  assert.equal(ctrl.getState().strokeCount, countBefore, "outside pointerdown must not draw");
+
   ctrl.close();
 });
