@@ -114,6 +114,8 @@ export function createStageUiController({
   let audioUnlockCleanup = null;
   let audioAbort = null;
   let audioCtx = null;
+  let audioAnalyser = null;
+  const audioChangeListeners = [];
   let isHostClient = false;
   let latestHandoff = null;
   let latestState = null;
@@ -319,8 +321,22 @@ export function createStageUiController({
     };
   }
 
+  function notifyAudioStateChange() {
+    const info = {
+      allowed: remoteAudioAllowed,
+      active: remoteAudioActive,
+      analyser: audioAnalyser,
+    };
+    for (const cb of audioChangeListeners) {
+      try {
+        cb(info);
+      } catch (_) {}
+    }
+  }
+
   function stopRemoteAudio() {
     remoteAudioActive = false;
+    audioAnalyser = null;
     clearAudioUnlockListener();
     if (audioAbort) {
       audioAbort.abort();
@@ -337,6 +353,7 @@ export function createStageUiController({
       remoteAudioBtn.setAttribute("aria-pressed", "false");
       remoteAudioBtn.textContent = "Audio: Off";
     }
+    notifyAudioStateChange();
   }
 
   async function startRemoteAudio({ auto = false } = {}) {
@@ -364,6 +381,16 @@ export function createStageUiController({
     // AudioContext automatically resamples 24kHz PCM buffers cleanly.
     const ctx = new AudioCtx();
     audioCtx = ctx;
+    if (typeof ctx.createAnalyser === "function") {
+      const an = ctx.createAnalyser();
+      an.fftSize = 128;
+      an.smoothingTimeConstant = 0.86;
+      an.connect(ctx.destination);
+      audioAnalyser = an;
+    } else {
+      audioAnalyser = null;
+    }
+    notifyAudioStateChange();
     if (ctx.state === "suspended" && typeof ctx.resume === "function") {
       ctx
         .resume()
@@ -426,7 +453,7 @@ export function createStageUiController({
         }
         const src = ctx.createBufferSource();
         src.buffer = buf;
-        src.connect(ctx.destination);
+        src.connect(audioAnalyser || ctx.destination);
         src.start(nextPlayAt);
         nextPlayAt += buf.duration;
       }
@@ -441,9 +468,9 @@ export function createStageUiController({
     }
   }
 
-  function syncRemoteAudioUi(audioInfo, isRemoteMode) {
+  function syncRemoteAudioUi(audioInfo, allowAudioInMode) {
     const enabled = Boolean(
-      audioInfo && audioInfo.enabled && audioInfo.available && isRemoteMode && !isHostClient
+      audioInfo && audioInfo.enabled && audioInfo.available && allowAudioInMode && !isHostClient
     );
     remoteAudioAllowed = enabled;
     if (remoteAudioBtn) {
@@ -455,10 +482,13 @@ export function createStageUiController({
         stopRemoteAudio();
       }
       userMutedRemoteAudio = false;
+      notifyAudioStateChange();
       return;
     }
     if (!remoteAudioActive && !userMutedRemoteAudio) {
       startRemoteAudio({ auto: true });
+    } else {
+      notifyAudioStateChange();
     }
   }
 
@@ -884,7 +914,8 @@ export function createStageUiController({
       }
       isHostClient = Boolean(config && config.is_host_client);
       reactionsAllowedInMode = Boolean(config && config.presentation_hud && !config.pointer_mode);
-      syncRemoteAudioUi(config && config.remote_audio, Boolean(config && config.pointer_mode));
+      const allowAudio = Boolean(config && (config.pointer_mode || config.mode === "media"));
+      syncRemoteAudioUi(config && config.remote_audio, allowAudio);
       applyViewMode(activeView);
       renderReactions(null);
       if (latestHandoff) {
@@ -898,7 +929,10 @@ export function createStageUiController({
       latestState = state;
       if (state.reactions) renderReactions(state.reactions);
       if (state.stage_handoff) renderHandoff(state.stage_handoff);
-      if (state.remote_audio) syncRemoteAudioUi(state.remote_audio, Boolean(state.pointer_mode));
+      if (state.remote_audio) {
+        const allowAudio = Boolean(state.pointer_mode || state.mode === "media");
+        syncRemoteAudioUi(state.remote_audio, allowAudio);
+      }
       renderConfidenceAndCaptions(state);
     },
     renderReactions,
@@ -906,6 +940,25 @@ export function createStageUiController({
     updateNetworkIndicator,
     applyViewMode,
     getActiveView: () => activeView,
+    getAudioAnalyser: () => audioAnalyser,
+    isRemoteAudioActive: () => remoteAudioActive,
+    isRemoteAudioAllowed: () => remoteAudioAllowed,
+    toggleRemoteAudio() {
+      if (!remoteAudioAllowed) return false;
+      if (remoteAudioActive) {
+        userMutedRemoteAudio = true;
+        stopRemoteAudio();
+      } else {
+        userMutedRemoteAudio = false;
+        startRemoteAudio({ auto: false });
+      }
+      return remoteAudioActive;
+    },
+    onAudioStateChange(cb) {
+      if (typeof cb === "function") {
+        audioChangeListeners.push(cb);
+      }
+    },
     hideForAdmin() {
       applyViewMode(activeView);
       if (handoffPill) handoffPill.hidden = true;

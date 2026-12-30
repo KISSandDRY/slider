@@ -51,7 +51,9 @@ export function createPresenterController({
   onRehearsalUpdate,
   onQaUpdate,
   onReactionsUpdate,
+  onMediaAudioUpdate,
   onTokenRotated,
+  onServerStatus,
   onRequestKeyframe,
   onSseError,
 }) {
@@ -321,12 +323,24 @@ export function createPresenterController({
       "current_notes",
       "in_slideshow",
       "presentation_phase",
+      "annotation_slide_key",
       "is_animating",
       "slide_diff",
     ]) {
       if (data[key] !== undefined) {
         latestState[key] = data[key];
       }
+    }
+    // Never replay stale initial rehearsal/qa snapshots on compact slide-change state events
+    if (data.rehearsal === undefined) {
+      delete latestState.rehearsal;
+    } else {
+      latestState.rehearsal = data.rehearsal;
+    }
+    if (data.qa_summary === undefined) {
+      delete latestState.qa_summary;
+    } else {
+      latestState.qa_summary = data.qa_summary;
     }
   }
 
@@ -381,9 +395,17 @@ export function createPresenterController({
       fetchState();
       return;
     }
+    const prevDeckId = latestState ? latestState.deck_id : null;
+    const prevThumbsReady = Boolean(latestState && latestState.thumbs_ready);
+    const wasPresenting = isPresenting;
+    let needsFullFetch = !latestState || !Array.isArray(latestState.slides);
     if (!pointerMode && presentationHud && data.is_presenting === false) {
       isPresenting = false;
       isBlacked = false;
+      if (latestState) {
+        latestState.is_presenting = false;
+        latestState.presentation_phase = "idle";
+      }
       if (onBlackChange) {
         onBlackChange(false);
       }
@@ -391,21 +413,51 @@ export function createPresenterController({
       slidesOpenBtn.hidden = true;
       drawer.syncNotesUi(data);
       stage.updatePreviewVisibility();
+      if (onPresenterStateChange) {
+        onPresenterStateChange(latestState || data);
+      }
+      if (wasPresenting) {
+        needsFullFetch = true;
+      }
     } else if (!pointerMode && presentationHud && data.is_presenting === true) {
       isPresenting = true;
       presenterBar.hidden = false;
       slidesOpenBtn.hidden = false;
       mergeCompactStateUpdate(data);
-      drawer.syncNotesUi(data);
-      drawer.resetDeckIfChanged(data.deck_id, undefined);
-      stage.updatePreviewVisibility();
-      stage.syncTabletStage(latestState || data);
-      if (!isBlacked) {
-        stage.syncPreviewForState(data);
+      const curState = latestState || data;
+      const cur = curState.current_slide || 1;
+      const tot = curState.total_slides;
+      const phase = curState.presentation_phase || "presenting";
+      const phaseSuffix = phase === "deck_open" ? " (Deck Open)" : "";
+      if (slideCounterEl) {
+        slideCounterEl.textContent = tot
+          ? `Slide ${cur} / ${tot}${phaseSuffix}`
+          : `Slide ${cur}${phaseSuffix}`;
       }
+      syncSlideDiffUi(curState);
+      drawer.syncNotesUi(curState);
+      drawer.resetDeckIfChanged(curState.deck_id, curState.deck_name);
+      drawer.syncSlideControls(curState);
+      // updatePreviewVisibility() already syncs both the tablet stage and current preview once.
+      stage.updatePreviewVisibility();
+      if (onPresenterStateChange) {
+        onPresenterStateChange(curState);
+      }
+      if (
+        !wasPresenting ||
+        (data.deck_id !== undefined && data.deck_id !== prevDeckId) ||
+        (Boolean(data.thumbs_ready) && !prevThumbsReady) ||
+        Boolean(data.slide_diff && data.slide_diff.reloaded_at !== lastDiffReloadedAt)
+      ) {
+        needsFullFetch = true;
+      }
+    } else if (pointerMode) {
+      needsFullFetch = !latestState;
     }
     if (presentationHud || pointerMode) {
-      fetchState();
+      if (needsFullFetch) {
+        fetchState();
+      }
     } else if (onAdminStateChanged && !currentMode) {
       onAdminStateChanged();
     } else {
@@ -492,6 +544,9 @@ export function createPresenterController({
             return;
           }
           const data = JSON.parse(evt.data);
+          if (latestState) {
+            latestState.rehearsal = data;
+          }
           if (onRehearsalUpdate) {
             onRehearsalUpdate(data);
           }
@@ -522,11 +577,30 @@ export function createPresenterController({
           }
         } catch (_) {}
       });
+      es.addEventListener("media_audio", (evt) => {
+        try {
+          if (checkAdminRoute()) {
+            return;
+          }
+          const data = JSON.parse(evt.data);
+          if (onMediaAudioUpdate) {
+            onMediaAudioUpdate(data);
+          }
+        } catch (_) {}
+      });
       es.addEventListener("token_rotated", (evt) => {
         try {
           const data = JSON.parse(evt.data);
           if (onTokenRotated && data && data.new_base_path) {
             onTokenRotated(data);
+          }
+        } catch (_) {}
+      });
+      es.addEventListener("server_status", (evt) => {
+        try {
+          const data = JSON.parse(evt.data);
+          if (onServerStatus && data && data.status) {
+            onServerStatus(data);
           }
         } catch (_) {}
       });
@@ -702,6 +776,8 @@ export function createPresenterController({
     connectEvents,
     disconnectEvents,
     handleBinaryPreview: stage.handleBinaryPreview,
+    setInspectZoomScale: stage.setInspectZoomScale,
+    getPreviewTier: stage.getCurrentTier,
     updateDebugNetworkStats: stage.updateDebugNetworkStats,
     openSlidesModal: () => openSlidesModal(slidesOpenBtn),
     getLatestState: () => latestState,

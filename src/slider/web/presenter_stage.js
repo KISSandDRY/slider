@@ -5,6 +5,35 @@ import { t } from "./i18n.js";
 
 const DEBUG_HUD_PREF_KEY = "slider_preview_debug_hud";
 
+export function computeClientPreviewTier(surfaceWidthCss = 0, zoomScale = 1.0, dprOverride = null) {
+  const rawDpr =
+    dprOverride !== null && dprOverride !== undefined
+      ? Number(dprOverride)
+      : typeof window !== "undefined" && typeof window.devicePixelRatio === "number"
+        ? window.devicePixelRatio
+        : 1;
+  const dpr = Math.min(2, Math.max(1, Number.isFinite(rawDpr) ? rawDpr : 1));
+  const zoom = Math.min(5, Math.max(1, Number.isFinite(Number(zoomScale)) ? Number(zoomScale) : 1));
+  if (zoom > 1.35) {
+    return "high";
+  }
+  let width = Number(surfaceWidthCss) || 0;
+  if (width <= 0 && typeof window !== "undefined") {
+    width = Math.max(Number(window.innerWidth) || 0, Number(window.innerHeight) || 0);
+  }
+  if (width <= 0) {
+    return "med";
+  }
+  const effPx = width * dpr * zoom;
+  if (effPx <= 760) {
+    return "low";
+  }
+  if (effPx <= 1360) {
+    return "med";
+  }
+  return "high";
+}
+
 const ICON_SPECS = {
   powerpoint: { color: "#c2391b", label: "P" },
   impress: { color: "#c2410c", label: "I" },
@@ -106,6 +135,8 @@ export function createPresenterStageController({ basePath, getFlags, onRequestKe
   let lastPreviewVersion = -1;
   let lastPreviewKey = "";
   let activeBlobUrl = null;
+  let activePreviewAbort = null;
+  let currentZoomScale = 1.0;
   let lastNextThumbKey = "";
   let lastIconKey = "";
   let previewLoadSeq = 0;
@@ -215,11 +246,25 @@ export function createPresenterStageController({ basePath, getFlags, onRequestKe
     );
   }
 
+  function abortInFlightPreview() {
+    if (activePreviewAbort) {
+      try {
+        activePreviewAbort.abort();
+      } catch (_) {}
+      activePreviewAbort = null;
+    }
+  }
+
   function revokeActiveBlob() {
     if (activeBlobUrl) {
       URL.revokeObjectURL(activeBlobUrl);
       activeBlobUrl = null;
     }
+  }
+
+  function getCurrentTier() {
+    const w = previewCard && previewCard.clientWidth > 0 ? previewCard.clientWidth : 0;
+    return computeClientPreviewTier(w, currentZoomScale);
   }
 
   function clearNextPreviewImg(message = "No next slide thumbnail") {
@@ -436,14 +481,50 @@ export function createPresenterStageController({ basePath, getFlags, onRequestKe
         return;
       }
       lastPreviewKey = key;
+      abortInFlightPreview();
+      const reqToken = ++previewLoadSeq;
       const img = ensurePreviewImg();
+      const deckQuery = resolvedDeckId ? `?d=${encodeURIComponent(resolvedDeckId)}` : "";
+      const thumbUrl = `${basePath}/api/slides/${deckSlide}/thumb${deckQuery}`;
+      const alreadyLoaded = previewCard.classList.contains("is-loaded");
+      if (alreadyLoaded && typeof Image === "function") {
+        const preloader = new Image();
+        preloader.decoding = "async";
+        preloader.onload = () => {
+          if (reqToken !== previewLoadSeq) {
+            return;
+          }
+          revokeActiveBlob();
+          hidePreviewCanvas();
+          img.src = thumbUrl;
+          img.hidden = false;
+          previewEmpty.hidden = true;
+          previewCard.classList.remove("is-loading");
+          previewCard.classList.add("is-loaded");
+          if (previewSpinner) {
+            previewSpinner.hidden = true;
+          }
+        };
+        preloader.onerror = () => {
+          if (reqToken !== previewLoadSeq) {
+            return;
+          }
+          img.hidden = true;
+          previewEmpty.hidden = false;
+          previewCard.classList.remove("is-loading", "is-loaded");
+          if (previewSpinner) {
+            previewSpinner.hidden = true;
+          }
+        };
+        preloader.src = thumbUrl;
+        return;
+      }
       revokeActiveBlob();
       previewCard.classList.add("is-loading");
       if (previewSpinner) {
         previewSpinner.hidden = false;
       }
-      const deckQuery = resolvedDeckId ? `?d=${encodeURIComponent(resolvedDeckId)}` : "";
-      img.src = `${basePath}/api/slides/${deckSlide}/thumb${deckQuery}`;
+      img.src = thumbUrl;
       if (img.complete && img.naturalWidth > 0) {
         img.hidden = false;
         previewEmpty.hidden = true;
@@ -464,43 +545,86 @@ export function createPresenterStageController({ basePath, getFlags, onRequestKe
         return;
       }
     }
+    const tier = getCurrentTier();
     if (
       !force &&
       version !== undefined &&
       version <= lastPreviewVersion &&
-      lastPreviewKey === `live:${lastPreviewVersion}`
+      lastPreviewKey === `live:${lastPreviewVersion}:${tier}`
     ) {
       return;
     }
     if (version !== undefined) {
       lastPreviewVersion = version;
     }
-    lastPreviewKey = force ? `force:${Date.now()}` : `live:${lastPreviewVersion}`;
-    const qs = force ? `force=1&t=${Date.now()}` : `v=${lastPreviewVersion}`;
+    lastPreviewKey = force ? `force:${tier}:${Date.now()}` : `live:${lastPreviewVersion}:${tier}`;
+    const qs = force
+      ? `force=1&tier=${encodeURIComponent(tier)}&t=${Date.now()}`
+      : `v=${lastPreviewVersion}&tier=${encodeURIComponent(tier)}`;
     const targetUrl = `${basePath}/api/preview?${qs}`;
     const img = ensurePreviewImg();
     const alreadyLoaded = previewCard.classList.contains("is-loaded");
+    abortInFlightPreview();
     const reqToken = ++previewLoadSeq;
 
-    // Double-buffer in Remote mode (and when a frame is already visible) to eliminate dark flash/spinner flicker.
-    if ((alreadyLoaded || f.pointerMode) && typeof Image === "function") {
-      const preloader = new Image();
-      preloader.decoding = "async";
-      preloader.onload = () => {
-        if (reqToken !== previewLoadSeq) {
-          return;
-        }
-        revokeActiveBlob();
-        img.src = targetUrl;
-        img.hidden = false;
-        previewEmpty.hidden = true;
-        previewCard.classList.remove("is-loading");
-        previewCard.classList.add("is-loaded");
+    // Single-GET fetch -> Blob -> ObjectURL with AbortController avoids the Cache-Control: no-store
+    // double-fetch and cancels superseded slides immediately during fast Next/Prev stepping.
+    if (
+      typeof fetch === "function" &&
+      typeof URL !== "undefined" &&
+      typeof URL.createObjectURL === "function"
+    ) {
+      if (!alreadyLoaded && !f.pointerMode) {
+        previewCard.classList.add("is-loading");
         if (previewSpinner) {
-          previewSpinner.hidden = true;
+          previewSpinner.hidden = false;
         }
-      };
-      preloader.src = targetUrl;
+      }
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      activePreviewAbort = controller;
+      fetch(targetUrl, controller ? { signal: controller.signal } : undefined)
+        .then((resp) => {
+          if (!resp.ok || reqToken !== previewLoadSeq) {
+            return null;
+          }
+          return resp.blob();
+        })
+        .then((blob) => {
+          if (!blob || reqToken !== previewLoadSeq) {
+            return;
+          }
+          const blobUrl = URL.createObjectURL(blob);
+          const swapIn = () => {
+            if (reqToken !== previewLoadSeq) {
+              URL.revokeObjectURL(blobUrl);
+              return;
+            }
+            const prevUrl = activeBlobUrl;
+            activeBlobUrl = blobUrl;
+            hidePreviewCanvas();
+            img.src = blobUrl;
+            img.hidden = false;
+            previewEmpty.hidden = true;
+            previewCard.classList.remove("is-loading");
+            previewCard.classList.add("is-loaded");
+            if (previewSpinner) {
+              previewSpinner.hidden = true;
+            }
+            if (prevUrl && prevUrl !== blobUrl) {
+              URL.revokeObjectURL(prevUrl);
+            }
+          };
+          if (alreadyLoaded && typeof Image === "function") {
+            const pre = new Image();
+            pre.decoding = "async";
+            pre.onload = swapIn;
+            pre.onerror = () => URL.revokeObjectURL(blobUrl);
+            pre.src = blobUrl;
+          } else {
+            swapIn();
+          }
+        })
+        .catch(() => {});
       return;
     }
 
@@ -766,18 +890,33 @@ export function createPresenterStageController({ basePath, getFlags, onRequestKe
       renderDebugHud();
     },
     resetForModeSwitch() {
+      abortInFlightPreview();
       lastPreviewKey = "";
       lastPreviewVersion = -1;
+      currentZoomScale = 1.0;
       renderedFrameEvents.length = 0;
       debugLastFrameType = "";
       revokeActiveBlob();
       renderDebugHud();
     },
+    setInspectZoomScale(scale) {
+      const next = Math.min(5, Math.max(1, Number(scale) || 1));
+      const prevTier = getCurrentTier();
+      currentZoomScale = next;
+      const nextTier = getCurrentTier();
+      if (nextTier !== prevTier && !getFlags().pointerMode) {
+        lastPreviewKey = "";
+        syncPreviewForState(getFlags().latestState);
+      }
+    },
+    getCurrentTier,
     resetPreviewVersion() {
+      abortInFlightPreview();
       lastPreviewVersion = -1;
       lastPreviewKey = "";
     },
     hideAll() {
+      abortInFlightPreview();
       ensureDebugHudTicker(false);
       if (previewDebugHudEl) {
         previewDebugHudEl.hidden = true;

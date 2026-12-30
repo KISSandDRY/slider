@@ -3,6 +3,7 @@
 import { el, isModalVisible, safeStorageGet, safeStorageSet } from "./dom_utils.js";
 import { t } from "./i18n.js";
 import { createZoomMinimap } from "./minimap.js";
+import { computeClientPreviewTier } from "./presenter_stage.js";
 
 const PALETTE_COLORS = ["#ef4444", "#facc15", "#38bdf8", "#4ade80", "#ffffff", "#0f172a"];
 export const STYLUS_PRESSURE_PREF_KEY = "slider_stylus_pressure";
@@ -386,11 +387,17 @@ export function createAnnotateController({
   let laserHttpInFlight = false;
   let queuedLaserHttpPayload = null;
   let lastBgSrc = "";
+  let lastBgTier = "";
+  let bgLoadSeq = 0;
+  let zoomUpgradeTimer = null;
+  let latestPresenterState = null;
   let vpScale = 1.0;
   let vpPanX = 0;
   let vpPanY = 0;
   const activeTouches = new Map();
   let pinchState = null;
+  let pinchCooldownUntil = 0;
+  let hasSyncedSlideKey = false;
   let moderationMode = false;
   let selectedStrokeId = null;
   let selectedAuthorIp = "";
@@ -517,10 +524,21 @@ export function createAnnotateController({
     const w = rect ? rect.width : 1000;
     const h = rect ? rect.height : 562;
     const clamped = clampAnnotatePan(nextPanX, nextPanY, nextScale, w, h);
+    const prevTier = computeClientPreviewTier(w, vpScale);
     vpScale = clamped.scale;
     vpPanX = clamped.panX;
     vpPanY = clamped.panY;
     applyViewportTransform();
+    const nextTier = computeClientPreviewTier(w, vpScale);
+    if (nextTier !== prevTier && isOpen() && latestPresenterState) {
+      clearTimeout(zoomUpgradeTimer);
+      zoomUpgradeTimer = setTimeout(() => {
+        zoomUpgradeTimer = null;
+        if (isOpen() && latestPresenterState) {
+          refreshBackgroundPreview(latestPresenterState);
+        }
+      }, 180);
+    }
   }
 
   function resizeCanvas() {
@@ -1490,10 +1508,71 @@ export function createAnnotateController({
     } catch (_) {}
   }
 
+  function refreshBackgroundPreview(state) {
+    if (!state || !bgImg || !isOpen()) {
+      return;
+    }
+    const presFocused = Boolean(state.is_presenting || state.presentation_phase === "slideshow");
+    const deckId = state.deck_id || 0;
+    const cur = state.current_slide || 1;
+    const rect = cachedStageRect || refreshStageRect();
+    const tier = computeClientPreviewTier(rect ? rect.width : 0, vpScale);
+    const wantZoomedLive = vpScale > 1.35 && Boolean(state.preview_available);
+    let nextSrc = "";
+    if (
+      !wantZoomedLive &&
+      presFocused &&
+      state.preview_source === "deck" &&
+      state.thumbs_ready &&
+      deckId > 0
+    ) {
+      nextSrc = `${basePath}/api/slides/${cur}/thumb?d=${deckId}`;
+    } else if (state.preview_available) {
+      const ver = state.preview_version || 0;
+      nextSrc = `${basePath}/api/preview?v=${ver}&tier=${encodeURIComponent(tier)}`;
+    }
+    if (nextSrc) {
+      if (nextSrc !== lastBgSrc || tier !== lastBgTier) {
+        lastBgSrc = nextSrc;
+        lastBgTier = tier;
+        const seq = ++bgLoadSeq;
+        if (typeof Image === "function" && bgImg.src) {
+          const pre = new Image();
+          pre.decoding = "async";
+          pre.onload = () => {
+            if (seq !== bgLoadSeq || !bgImg) {
+              return;
+            }
+            bgImg.src = nextSrc;
+            bgImg.hidden = false;
+          };
+          pre.onerror = () => {
+            if (seq !== bgLoadSeq || !bgImg) {
+              return;
+            }
+            bgImg.src = nextSrc;
+          };
+          pre.src = nextSrc;
+        } else {
+          bgImg.src = nextSrc;
+          bgImg.hidden = false;
+        }
+      } else {
+        bgImg.hidden = false;
+      }
+    } else {
+      bgLoadSeq += 1;
+      lastBgSrc = "";
+      lastBgTier = "";
+      bgImg.hidden = true;
+    }
+  }
+
   function syncFromPresenterState(state) {
     if (!state) {
       return;
     }
+    latestPresenterState = state;
     if (overlayWarnEl && state.overlay_status) {
       const ov = state.overlay_status;
       const fallbackActive = Boolean(ov.enabled && (ov.failed || ov.available === false));
@@ -1503,12 +1582,21 @@ export function createAnnotateController({
       }
     }
     if (state.annotation_slide_key && state.annotation_slide_key !== currentSlideKey) {
+      const shouldReset = hasSyncedSlideKey && !pinchState && activeTouches.size < 2;
       currentSlideKey = state.annotation_slide_key;
-      resetZoom();
+      hasSyncedSlideKey = true;
+      if (shouldReset) {
+        resetZoom();
+      }
       fetchAnnotations();
-    } else if (!initialFetched) {
-      initialFetched = true;
-      fetchAnnotations();
+    } else {
+      if (state.annotation_slide_key) {
+        hasSyncedSlideKey = true;
+      }
+      if (!initialFetched) {
+        initialFetched = true;
+        fetchAnnotations();
+      }
     }
     syncToolbarUi();
     scheduleDraw();
@@ -1528,27 +1616,7 @@ export function createAnnotateController({
         slideLabelEl.textContent = tot ? `Slide ${cur} / ${tot}` : `Slide ${cur}`;
       }
     }
-    if (bgImg && isOpen()) {
-      const deckId = state.deck_id || 0;
-      const cur = state.current_slide || 1;
-      let nextSrc = "";
-      if (presFocused && state.preview_source === "deck" && state.thumbs_ready && deckId > 0) {
-        nextSrc = `${basePath}/api/slides/${cur}/thumb?d=${deckId}`;
-      } else if (state.preview_available) {
-        const ver = state.preview_version || 0;
-        nextSrc = `${basePath}/api/preview?v=${ver}`;
-      }
-      if (nextSrc) {
-        if (nextSrc !== lastBgSrc) {
-          lastBgSrc = nextSrc;
-          bgImg.src = nextSrc;
-        }
-        bgImg.hidden = false;
-      } else {
-        lastBgSrc = "";
-        bgImg.hidden = true;
-      }
-    }
+    refreshBackgroundPreview(state);
   }
 
   function startPinchFromTouches() {
@@ -1595,7 +1663,7 @@ export function createAnnotateController({
       sendAnnotate({ op: "undo", slide_key: currentSlideKey });
       return;
     }
-    finishPointer();
+    finishPointer(null, { keepTouches: true });
   }
 
   function handlePointerDown(e) {
@@ -1604,10 +1672,19 @@ export function createAnnotateController({
     const isTouch = e.pointerType === "touch";
     if (isTouch) {
       activeTouches.set(pid, { x: e.clientX, y: e.clientY });
+      if (typeof canvas.setPointerCapture === "function" && e.pointerId !== undefined) {
+        try {
+          canvas.setPointerCapture(e.pointerId);
+        } catch (_) {}
+      }
       if (activeTouches.size >= 2) {
         e.preventDefault();
         abortIncipientStrokeForPinch();
         startPinchFromTouches();
+        return;
+      }
+      if (Date.now() < pinchCooldownUntil) {
+        e.preventDefault();
         return;
       }
     }
@@ -1817,16 +1894,17 @@ export function createAnnotateController({
     }
   }
 
-  function finishPointer(e) {
+  function finishPointer(e, { keepTouches = false } = {}) {
     if (e && e.pointerId !== undefined) {
       activeTouches.delete(e.pointerId);
       if (pinchState && activeTouches.size < 2) {
         pinchState = null;
+        pinchCooldownUntil = Date.now() + 180;
       }
       if (activePointerId !== null && e.pointerId !== activePointerId) {
         return;
       }
-    } else {
+    } else if (!keepTouches) {
       activeTouches.clear();
       pinchState = null;
     }
@@ -1884,6 +1962,46 @@ export function createAnnotateController({
     canvas.addEventListener("pointermove", handlePointerMove);
     canvas.addEventListener("pointerup", finishPointer);
     canvas.addEventListener("pointercancel", finishPointer);
+  }
+  const stageWrapEl = stageEl && stageEl.parentElement;
+  if (stageWrapEl && typeof stageWrapEl.addEventListener === "function") {
+    const isPinchWrapTouch = (e) => {
+      if (e.pointerType !== "touch") return false;
+      if (e.target === canvas) return false;
+      if (
+        e.target &&
+        typeof e.target.closest === "function" &&
+        (e.target.closest("button") || e.target.closest(".zoom-minimap"))
+      ) {
+        return false;
+      }
+      return true;
+    };
+    stageWrapEl.addEventListener("pointerdown", (e) => {
+      if (!isPinchWrapTouch(e)) return;
+      const pid = e.pointerId !== undefined ? e.pointerId : 1;
+      activeTouches.set(pid, { x: e.clientX, y: e.clientY });
+      if (typeof stageWrapEl.setPointerCapture === "function" && e.pointerId !== undefined) {
+        try {
+          stageWrapEl.setPointerCapture(e.pointerId);
+        } catch (_) {}
+      }
+      if (activeTouches.size >= 2) {
+        e.preventDefault();
+        abortIncipientStrokeForPinch();
+        startPinchFromTouches();
+      }
+    });
+    stageWrapEl.addEventListener("pointermove", (e) => {
+      if (e.pointerType !== "touch" || e.target === canvas) return;
+      handlePointerMove(e);
+    });
+    const finishWrapTouch = (e) => {
+      if (e.pointerType !== "touch" || e.target === canvas) return;
+      finishPointer(e);
+    };
+    stageWrapEl.addEventListener("pointerup", finishWrapTouch);
+    stageWrapEl.addEventListener("pointercancel", finishWrapTouch);
   }
   if (stageEl && typeof stageEl.addEventListener === "function") {
     stageEl.addEventListener("wheel", handleStageWheel, { passive: false });
@@ -2016,11 +2134,13 @@ export function createAnnotateController({
     const annotateHeader = modal.querySelector(".annotate-header");
     let dragStartX = null;
     let dragStartY = null;
+    let dragPointerId = null;
     let allowSwipeDown = false;
 
     const resetAnnotateDrag = () => {
       dragStartX = null;
       dragStartY = null;
+      dragPointerId = null;
       allowSwipeDown = false;
       if (annotateSheet) {
         annotateSheet.style.transform = "";
@@ -2028,72 +2148,145 @@ export function createAnnotateController({
       }
     };
 
+    let dragTouchId = null;
+    let lastTouchAt = 0;
     const bindSwipeCloseZone = (zoneEl) => {
       if (!zoneEl) {
         return;
       }
+      const startAnnDrag = (clientX, clientY, target) => {
+        if (
+          target instanceof HTMLElement &&
+          typeof target.closest === "function" &&
+          target.closest("button, input, select")
+        ) {
+          allowSwipeDown = false;
+          return false;
+        }
+        dragStartX = clientX;
+        dragStartY = clientY;
+        allowSwipeDown = true;
+        return true;
+      };
+      const moveAnnDrag = (clientX, clientY, e) => {
+        if (!allowSwipeDown || dragStartX === null || dragStartY === null) {
+          return;
+        }
+        const dx = clientX - dragStartX;
+        const dy = clientY - dragStartY;
+        if (dy > 8 && dy > Math.abs(dx) * 1.1) {
+          if (e.cancelable) e.preventDefault();
+          if (annotateSheet) {
+            annotateSheet.style.transition = "none";
+            annotateSheet.style.transform = `translateY(${Math.min(dy * 0.65, 220)}px)`;
+          }
+        }
+      };
+      const endAnnDrag = (clientX, clientY) => {
+        if (dragStartX === null || dragStartY === null) {
+          return;
+        }
+        const dx = clientX - dragStartX;
+        const dy = clientY - dragStartY;
+        const shouldClose = allowSwipeDown && dy > 55 && dy > Math.abs(dx) * 1.15;
+        if (shouldClose) {
+          dragStartX = null;
+          dragStartY = null;
+          dragPointerId = null;
+          dragTouchId = null;
+          allowSwipeDown = false;
+          haptic();
+          closeModal(modal, { fromDrag: true });
+        } else {
+          dragTouchId = null;
+          resetAnnotateDrag();
+        }
+      };
+
       zoneEl.addEventListener(
         "touchstart",
         (e) => {
-          if (e.touches.length !== 1) {
-            return;
+          if (!e.touches || e.touches.length !== 1 || dragTouchId !== null) return;
+          const touch = e.touches[0];
+          if (startAnnDrag(touch.clientX, touch.clientY, e.target)) {
+            lastTouchAt = Date.now();
+            dragTouchId = touch.identifier;
           }
-          const target = e.target;
-          if (
-            target instanceof HTMLElement &&
-            typeof target.closest === "function" &&
-            target.closest("button, input, select")
-          ) {
-            allowSwipeDown = false;
-            return;
-          }
-          dragStartX = e.touches[0].clientX;
-          dragStartY = e.touches[0].clientY;
-          allowSwipeDown = true;
         },
         { passive: true }
       );
       zoneEl.addEventListener(
         "touchmove",
         (e) => {
-          if (!allowSwipeDown || dragStartX === null || dragStartY === null || e.touches.length !== 1) {
-            return;
-          }
-          const dx = e.touches[0].clientX - dragStartX;
-          const dy = e.touches[0].clientY - dragStartY;
-          if (dy > 8 && dy > Math.abs(dx) * 1.1) {
-            e.preventDefault();
-            if (annotateSheet) {
-              annotateSheet.style.transition = "none";
-              annotateSheet.style.transform = `translateY(${Math.min(dy * 0.65, 220)}px)`;
-            }
-          }
+          if (dragTouchId === null || !e.touches) return;
+          const touch = Array.from(e.touches).find((t) => t.identifier === dragTouchId);
+          if (touch) moveAnnDrag(touch.clientX, touch.clientY, e);
         },
         { passive: false }
       );
       zoneEl.addEventListener(
         "touchend",
         (e) => {
-          if (dragStartX === null || dragStartY === null || e.changedTouches.length !== 1) {
-            resetAnnotateDrag();
-            return;
-          }
-          const dx = e.changedTouches[0].clientX - dragStartX;
-          const dy = e.changedTouches[0].clientY - dragStartY;
-          const shouldClose = allowSwipeDown && dy > 55 && dy > Math.abs(dx) * 1.15;
-          if (shouldClose) {
-            dragStartX = null;
-            dragStartY = null;
-            allowSwipeDown = false;
-            haptic();
-            closeModal(modal, { fromDrag: true });
-          } else {
-            resetAnnotateDrag();
+          if (dragTouchId === null || !e.changedTouches) return;
+          const touch = Array.from(e.changedTouches).find((t) => t.identifier === dragTouchId);
+          if (touch) {
+            lastTouchAt = Date.now();
+            endAnnDrag(touch.clientX, touch.clientY);
           }
         },
         { passive: true }
       );
-      zoneEl.addEventListener("touchcancel", resetAnnotateDrag);
+      zoneEl.addEventListener(
+        "touchcancel",
+        () => {
+          lastTouchAt = Date.now();
+          dragTouchId = null;
+          resetAnnotateDrag();
+        },
+        { passive: true }
+      );
+
+      zoneEl.addEventListener("pointerdown", (e) => {
+        if (dragTouchId !== null || dragPointerId !== null) {
+          return;
+        }
+        const isMouse = e.pointerType === "mouse";
+        if (!isMouse && Date.now() - lastTouchAt < 400) {
+          return;
+        }
+        if (isMouse && e.button !== 0) {
+          return;
+        }
+        if (startAnnDrag(e.clientX, e.clientY, e.target)) {
+          dragPointerId = e.pointerId;
+          if (typeof zoneEl.setPointerCapture === "function") {
+            try {
+              zoneEl.setPointerCapture(e.pointerId);
+            } catch (_) {}
+          }
+        }
+      });
+      zoneEl.addEventListener("pointermove", (e) => {
+        if (dragPointerId !== null && e.pointerId === dragPointerId) {
+          moveAnnDrag(e.clientX, e.clientY, e);
+        }
+      });
+      zoneEl.addEventListener("pointerup", (e) => {
+        if (dragPointerId === null || e.pointerId !== dragPointerId) {
+          return;
+        }
+        if (typeof zoneEl.releasePointerCapture === "function") {
+          try {
+            zoneEl.releasePointerCapture(e.pointerId);
+          } catch (_) {}
+        }
+        endAnnDrag(e.clientX, e.clientY);
+      });
+      zoneEl.addEventListener("pointercancel", (e) => {
+        if (dragPointerId !== null && e.pointerId === dragPointerId) {
+          resetAnnotateDrag();
+        }
+      });
     };
 
     bindSwipeCloseZone(dragHandle);

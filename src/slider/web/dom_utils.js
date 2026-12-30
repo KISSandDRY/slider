@@ -605,77 +605,78 @@ export function attachSheetSwipeToClose(
   let startX = 0;
   let startY = 0;
   let startAt = 0;
+  let activePointerId = null;
+  let activeTouchId = null;
+  let lastTouchAt = 0;
   let tracking = false;
   let lockedAxis = null;
   let lastDelta = 0;
 
-  sheet.addEventListener(
-    "touchstart",
-    (e) => {
-      if (!isModalVisible(modalEl) || e.touches.length !== 1) {
-        tracking = false;
-        return;
+  function canStartOnTarget(target, { isMouse = false } = {}) {
+    if (!isModalVisible(modalEl)) {
+      return false;
+    }
+    if (target && typeof target.closest === "function") {
+      if (isMouse && !target.closest(".drawer-handle, .modal-header")) {
+        return false;
       }
-      if (ignoreSelector && e.target && typeof e.target.closest === "function" && e.target.closest(ignoreSelector)) {
-        tracking = false;
-        return;
+      if (target.closest("button, a, input, select, textarea")) {
+        return false;
       }
-      if (scrollSelector && e.target && typeof e.target.closest === "function") {
-        const scroller = e.target.closest(scrollSelector);
+      if (ignoreSelector && target.closest(ignoreSelector)) {
+        return false;
+      }
+      if (scrollSelector) {
+        const scroller = target.closest(scrollSelector);
         if (scroller && !isUp && scroller.scrollTop > 2) {
-          tracking = false;
-          return;
+          return false;
         }
       }
-      startX = e.touches[0].clientX;
-      startY = e.touches[0].clientY;
-      startAt = Date.now();
-      tracking = true;
-      lockedAxis = null;
-      lastDelta = 0;
-    },
-    { passive: true }
-  );
+    }
+    return true;
+  }
 
-  sheet.addEventListener(
-    "touchmove",
-    (e) => {
-      if (!tracking || e.touches.length !== 1) {
+  function applyMove(clientX, clientY, e) {
+    const dx = clientX - startX;
+    const dy = clientY - startY;
+    if (!lockedAxis) {
+      if (Math.hypot(dx, dy) < 10) {
         return;
       }
-      const dx = e.touches[0].clientX - startX;
-      const dy = e.touches[0].clientY - startY;
-      if (!lockedAxis) {
-        if (Math.hypot(dx, dy) < 10) {
-          return;
-        }
-        lockedAxis = Math.abs(dy) >= Math.abs(dx) ? "y" : "x";
-        if (lockedAxis !== "y" || (isUp ? dy > 0 : dy < 0)) {
-          tracking = false;
-          return;
-        }
+      lockedAxis = Math.abs(dy) >= Math.abs(dx) ? "y" : "x";
+      if (lockedAxis !== "y" || (isUp ? dy > 0 : dy < 0)) {
+        tracking = false;
+        activePointerId = null;
+        activeTouchId = null;
+        return;
       }
-      const dist = isUp ? Math.min(0, dy) : Math.max(0, dy);
-      lastDelta = dist;
-      sheet.style.transition = "none";
-      sheet.style.transform = `translate3d(0, ${Math.round(dist)}px, 0)`;
-      if (backdrop) {
-        const progress = Math.min(1, Math.abs(dist) / 260);
-        backdrop.style.transition = "none";
-        backdrop.style.opacity = String(Math.max(0.12, 1 - progress * 0.78));
-      }
-      if (e.cancelable) {
-        e.preventDefault();
-      }
-    },
-    { passive: false }
-  );
+    }
+    const dist = isUp ? Math.min(0, dy) : Math.max(0, dy);
+    lastDelta = dist;
+    sheet.style.transition = "none";
+    sheet.style.transform = `translate3d(0, ${Math.round(dist)}px, 0)`;
+    if (backdrop) {
+      const progress = Math.min(1, Math.abs(dist) / 260);
+      backdrop.style.transition = "none";
+      backdrop.style.opacity = String(Math.max(0.12, 1 - progress * 0.78));
+    }
+    if (e.cancelable) {
+      e.preventDefault();
+    }
+  }
 
   function finishDrag() {
     if (!tracking) {
       return;
     }
+    if (activePointerId !== null && typeof sheet.releasePointerCapture === "function") {
+      try {
+        sheet.releasePointerCapture(activePointerId);
+      } catch (_) {}
+    }
     tracking = false;
+    activePointerId = null;
+    activeTouchId = null;
     const elapsed = Math.max(1, Date.now() - startAt);
     const velocity = Math.abs(lastDelta) / elapsed;
     const shouldDismiss = Math.abs(lastDelta) > 64 || (Math.abs(lastDelta) > 24 && velocity > 0.45);
@@ -691,8 +692,119 @@ export function attachSheetSwipeToClose(
     sheet.style.transform = "";
   }
 
-  sheet.addEventListener("touchend", finishDrag, { passive: true });
-  sheet.addEventListener("touchcancel", finishDrag, { passive: true });
+  // Touch events anywhere on the sheet (reliable over scrollable modal content)
+  sheet.addEventListener(
+    "touchstart",
+    (e) => {
+      if (!e.touches || e.touches.length !== 1 || activeTouchId !== null) {
+        return;
+      }
+      if (!canStartOnTarget(e.target, { isMouse: false })) {
+        tracking = false;
+        return;
+      }
+      const touch = e.touches[0];
+      lastTouchAt = Date.now();
+      activeTouchId = touch.identifier;
+      startX = touch.clientX;
+      startY = touch.clientY;
+      startAt = lastTouchAt;
+      tracking = true;
+      lockedAxis = null;
+      lastDelta = 0;
+    },
+    { passive: true }
+  );
+
+  sheet.addEventListener(
+    "touchmove",
+    (e) => {
+      if (!tracking || activeTouchId === null || !e.touches) {
+        return;
+      }
+      const touch = Array.from(e.touches).find((t) => t.identifier === activeTouchId);
+      if (!touch) {
+        return;
+      }
+      applyMove(touch.clientX, touch.clientY, e);
+    },
+    { passive: false }
+  );
+
+  sheet.addEventListener(
+    "touchend",
+    (e) => {
+      if (!tracking || activeTouchId === null) {
+        return;
+      }
+      if (e.changedTouches && !Array.from(e.changedTouches).some((t) => t.identifier === activeTouchId)) {
+        return;
+      }
+      lastTouchAt = Date.now();
+      finishDrag();
+    },
+    { passive: true }
+  );
+
+  sheet.addEventListener(
+    "touchcancel",
+    () => {
+      if (activeTouchId !== null) {
+        lastTouchAt = Date.now();
+        finishDrag();
+      }
+    },
+    { passive: true }
+  );
+
+  // Desktop mouse drag on handle/header + PointerEvent fallback when no native touchstart is active
+  sheet.addEventListener("pointerdown", (e) => {
+    if (activeTouchId !== null || activePointerId !== null) {
+      return;
+    }
+    const isMouse = e.pointerType === "mouse";
+    if (!isMouse && Date.now() - lastTouchAt < 400) {
+      return;
+    }
+    if (isMouse && e.button !== 0) {
+      return;
+    }
+    if (!canStartOnTarget(e.target, { isMouse })) {
+      tracking = false;
+      return;
+    }
+    activePointerId = e.pointerId;
+    startX = e.clientX;
+    startY = e.clientY;
+    startAt = Date.now();
+    tracking = true;
+    lockedAxis = null;
+    lastDelta = 0;
+    if (isMouse && typeof sheet.setPointerCapture === "function") {
+      try {
+        sheet.setPointerCapture(e.pointerId);
+      } catch (_) {}
+    }
+  });
+
+  sheet.addEventListener("pointermove", (e) => {
+    if (!tracking || activePointerId === null || e.pointerId !== activePointerId) {
+      return;
+    }
+    applyMove(e.clientX, e.clientY, e);
+  });
+
+  sheet.addEventListener("pointerup", (e) => {
+    if (activePointerId !== null && e.pointerId === activePointerId) {
+      finishDrag();
+    }
+  });
+
+  sheet.addEventListener("pointercancel", (e) => {
+    if (activePointerId !== null && e.pointerId === activePointerId) {
+      finishDrag();
+    }
+  });
 }
 
 export function syncPreviewSurfaceBar() {

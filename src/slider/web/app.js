@@ -9,6 +9,7 @@ import {
 } from "./dom_utils.js";
 import { createFullscreenController } from "./fullscreen.js";
 import { t } from "./i18n.js";
+import { createMediaDeckView, createNavJoystickView } from "./media_nav_ui.js";
 import { createPresenterController } from "./presenter.js";
 import { createAnnotateController } from "./presenter_annotate.js";
 import { createQaRehearsalController } from "./presenter_qa_rehearsal.js";
@@ -68,6 +69,31 @@ const hostStudioDiagOverlayEl = document.getElementById("host-studio-diag-overla
 const hostStudioDiagPhaseEl = document.getElementById("host-studio-diag-phase");
 const hostStudioNotesBodyEl = document.getElementById("host-studio-notes-body");
 const pinModalEl = document.getElementById("pin-modal");
+const settingsMediaVolSeg = document.getElementById("settings-media-vol-seg");
+const settingsMediaAudioBtn = document.getElementById("settings-media-audio-btn");
+const settingsNavStyleSeg = document.getElementById("settings-nav-style-seg");
+const settingsRemoteMediaBtn = document.getElementById("settings-remote-media-btn");
+let latestRemoteAudioState = { enabled: false, available: false };
+
+const MEDIA_VOL_STYLE_KEY = "slider_media_vol_style";
+const NAV_STYLE_KEY = "slider_nav_style";
+const REMOTE_MEDIA_CONTROLS_KEY = "slider_remote_media_controls";
+let mediaVolStyle = "slider";
+let navControlStyle = "arrows";
+let showRemoteMediaControls = false;
+try {
+  if (localStorage.getItem(MEDIA_VOL_STYLE_KEY) === "buttons") {
+    mediaVolStyle = "buttons";
+  }
+  if (localStorage.getItem(NAV_STYLE_KEY) === "joystick") {
+    navControlStyle = "joystick";
+  }
+  if (localStorage.getItem(REMOTE_MEDIA_CONTROLS_KEY) === "1") {
+    showRemoteMediaControls = true;
+  }
+} catch (_) {}
+let activeMediaDeck = null;
+let activeNavJoystick = null;
 const pinVerifyForm = document.getElementById("pin-verify-form");
 const pinVerifyInput = document.getElementById("pin-verify-input");
 const pinVerifyError = document.getElementById("pin-verify-error");
@@ -111,12 +137,13 @@ function syncBlankAvailability() {
   if (!blankBtnEl) {
     return;
   }
-  const unavailable = currentPresentationPhase === "deck_open";
-  blankBtnEl.classList.toggle("is-unavailable", unavailable);
-  blankBtnEl.setAttribute("aria-disabled", String(unavailable));
-  blankBtnEl.title = unavailable
-    ? "Black screen (B) only works in fullscreen slideshow mode (press F5 first)"
-    : "Toggle black screen (B) during fullscreen slideshow";
+  const inSlideshow = currentPresentationPhase === "presenting";
+  blankBtnEl.hidden = !inSlideshow;
+  blankBtnEl.classList.toggle("is-unavailable", !inSlideshow);
+  blankBtnEl.setAttribute("aria-disabled", String(!inSlideshow));
+  blankBtnEl.title = inSlideshow
+    ? "Toggle black screen (B) during fullscreen slideshow"
+    : "Black screen (B) only works in fullscreen slideshow mode (press F5 first)";
 }
 
 function setBlackScreenState(active) {
@@ -336,12 +363,138 @@ function describeAccessError(code, fallback) {
       return "Admin QR was already claimed by another device. Use a Presenter, Moderator, or Viewer link.";
     case "join_rejected":
       return "Host is currently rejecting new connections.";
+    case "server_standby":
+      return t("server_standby_banner", "Server in Standby — waiting to resume…");
     default:
       return fallback || "Server unreachable — reconnecting…";
   }
 }
 
 let lastAccessProbeAt = 0;
+let currentConnectionStatus = "connecting";
+let lastNotifiedConnState = "connected";
+let standbyPollTimer = null;
+let standbyMissCount = 0;
+let offlinePollTimer = null;
+
+function stopStandbyPoll() {
+  standbyMissCount = 0;
+  if (standbyPollTimer !== null) {
+    clearInterval(standbyPollTimer);
+    standbyPollTimer = null;
+  }
+}
+
+function stopOfflinePoll() {
+  if (offlinePollTimer !== null) {
+    clearInterval(offlinePollTimer);
+    offlinePollTimer = null;
+  }
+}
+
+function notifyConnectionTransition(nextState, msg) {
+  if (lastNotifiedConnState === nextState) {
+    return;
+  }
+  lastNotifiedConnState = nextState;
+  if (msg) {
+    showToast(msg);
+  }
+}
+
+function startOfflinePoll() {
+  if (offlinePollTimer !== null) {
+    return;
+  }
+  offlinePollTimer = setInterval(async () => {
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+      return;
+    }
+    try {
+      const resp = await fetch(`${basePath}/api/health`, { cache: "no-store" });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok) {
+        stopOfflinePoll();
+        setStatus("connected");
+        notifyConnectionTransition("connected", t("reconnected_to_server", "Reconnected to server"));
+        if (currentRouteIsAdmin && adminCtrl) {
+          adminCtrl.refreshIfOpen();
+        } else {
+          presenterCtrl.connectEvents();
+          presenterCtrl.fetchState();
+        }
+      } else if (resp.status === 503 && data && data.error_code === "server_standby") {
+        stopOfflinePoll();
+        handleServerStatusEvent({ status: "standby" });
+      }
+    } catch (_) {}
+  }, 4000);
+}
+
+function startStandbyPoll() {
+  stopOfflinePoll();
+  if (standbyPollTimer !== null) {
+    return;
+  }
+  standbyMissCount = 0;
+  standbyPollTimer = setInterval(async () => {
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+      return;
+    }
+    try {
+      const resp = await fetch(`${basePath}/api/health`, { cache: "no-store" });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok) {
+        stopStandbyPoll();
+        setStatus("connected");
+        notifyConnectionTransition("connected", t("reconnected_to_server", "Reconnected to server"));
+        if (currentRouteIsAdmin && adminCtrl) {
+          adminCtrl.refreshIfOpen();
+        } else {
+          presenterCtrl.connectEvents();
+          presenterCtrl.fetchState();
+        }
+        return;
+      }
+      if (resp.status === 503 && data && data.error_code === "server_standby") {
+        standbyMissCount = 0;
+        return;
+      }
+    } catch (_) {
+      standbyMissCount += 1;
+      if (standbyMissCount >= 2) {
+        // Host completely quit Slider (socket closed) -> transition orange -> red cleanly once
+        stopStandbyPoll();
+        const stoppedMsg = t("server_stopped_banner", "Server offline — Slider was closed");
+        setStatus("error", stoppedMsg);
+        notifyConnectionTransition("error", stoppedMsg);
+        startOfflinePoll();
+      }
+    }
+  }, 2200);
+}
+
+function handleServerStatusEvent(payload) {
+  const st = String((payload && payload.status) || "").toLowerCase();
+  if (st === "standby") {
+    stopOfflinePoll();
+    const msg = t("server_standby_banner", "Server in Standby — waiting to resume…");
+    setStatus("standby", msg);
+    notifyConnectionTransition("standby", msg);
+    startStandbyPoll();
+  } else if (st === "stopped") {
+    stopStandbyPoll();
+    const msg = t("server_stopped_banner", "Server offline — Slider was closed");
+    setStatus("error", msg);
+    notifyConnectionTransition("error", msg);
+    startOfflinePoll();
+  } else if (st === "running" || st === "online") {
+    stopStandbyPoll();
+    stopOfflinePoll();
+    setStatus("connected");
+    notifyConnectionTransition("connected", "");
+  }
+}
 
 async function probeConnectionDiagnosis() {
   const now = Date.now();
@@ -353,6 +506,8 @@ async function probeConnectionDiagnosis() {
     const resp = await fetch(`${basePath}/api/config`);
     const data = await resp.json().catch(() => ({}));
     if (resp.ok) {
+      stopStandbyPoll();
+      stopOfflinePoll();
       if (data && data.pin_required && !data.pin_verified && pinModalEl) {
         setStatus("connected");
         if (!isModalVisible(pinModalEl)) {
@@ -364,8 +519,17 @@ async function probeConnectionDiagnosis() {
       setStatus("connected");
       return;
     }
-    if (resp.status === 401 || resp.status === 403 || resp.status === 404) {
-      const code = data && data.error_code ? data.error_code : resp.status === 404 ? "token_expired" : "";
+    if (resp.status === 503 && data && data.error_code === "server_standby") {
+      handleServerStatusEvent({ status: "standby" });
+      return;
+    }
+    if (resp.status === 401 || resp.status === 403 || resp.status === 404 || resp.status === 410) {
+      const code =
+        data && data.error_code
+          ? data.error_code
+          : resp.status === 410
+            ? "token_expired"
+            : "";
       if (code === "pin_required" && pinModalEl) {
         setStatus("connected");
         if (!isModalVisible(pinModalEl)) {
@@ -374,30 +538,58 @@ async function probeConnectionDiagnosis() {
         }
         return;
       }
-      setStatus("error", describeAccessError(code, data && data.error));
+      setStatus(
+        "error",
+        describeAccessError(code, (data && data.error) || (resp.status === 404 ? "Endpoint not found (HTTP 404)" : ""))
+      );
       return;
     }
     setStatus("error", (data && data.error) || `Server error (HTTP ${resp.status})`);
   } catch (_) {
-    setStatus(
-      "error",
+    if (currentConnectionStatus === "standby") {
+      standbyMissCount += 1;
+      if (standbyMissCount < 2) {
+        startStandbyPoll();
+        return;
+      }
+      stopStandbyPoll();
+    }
+    const errMsg =
       typeof navigator !== "undefined" && navigator.onLine === false
         ? "Device offline — waiting for Wi-Fi…"
-        : "Server is offline or unreachable — retrying…"
-    );
+        : "Server is offline or unreachable — retrying…";
+    setStatus("error", errMsg);
+    notifyConnectionTransition("error", errMsg);
+    startOfflinePoll();
   }
 }
 
 function setStatus(state, detailMsg = "") {
+  currentConnectionStatus = state;
   statusDot.className = `status-dot ${state}`;
   tabMetaCtrl.update({ connectionStatus: state, isAdminRoute: currentRouteIsAdmin });
   if (statusTextEl) {
     statusTextEl.textContent =
-      state === "connected" ? "Connected" : state === "error" ? "Connection error" : "Connecting";
+      state === "connected"
+        ? "Connected"
+        : state === "standby"
+          ? "Standby"
+          : state === "error"
+            ? "Connection error"
+            : "Connecting";
   }
   if (offlineBannerEl) {
     if (state === "connected") {
+      stopStandbyPoll();
+      stopOfflinePoll();
+      lastNotifiedConnState = "connected";
       offlineBannerEl.hidden = true;
+    } else if (state === "standby") {
+      offlineBannerEl.hidden = false;
+      if (offlineBannerTextEl) {
+        offlineBannerTextEl.textContent =
+          detailMsg || t("server_standby_banner", "Server in Standby — waiting to resume…");
+      }
     } else if (state === "error") {
       offlineBannerEl.hidden = false;
       if (offlineBannerTextEl) {
@@ -612,13 +804,25 @@ async function postControlJson(path, payload = undefined) {
           if (pinVerifyInput) pinVerifyInput.focus();
         }
         return null;
-      } else if (resp.status === 403 || resp.status === 401 || resp.status === 404) {
+      } else if (resp.status === 503 && data && data.error_code === "server_standby") {
+        handleServerStatusEvent({ status: "standby" });
+        return null;
+      } else if (resp.status === 403 || resp.status === 401 || resp.status === 410) {
         const msg = describeAccessError(
-          (data && data.error_code) || (resp.status === 404 ? "token_expired" : ""),
+          (data && data.error_code) || (resp.status === 410 ? "token_expired" : ""),
           data && data.error
         );
         setStatus("error", msg);
         showToast(msg);
+        return null;
+      } else if (resp.status === 404) {
+        if (data && data.error_code === "token_expired") {
+          const msg = describeAccessError("token_expired", data.error);
+          setStatus("error", msg);
+          showToast(msg);
+        } else {
+          showToast((data && data.error) || "Action not available");
+        }
         return null;
       } else {
         setStatus("error");
@@ -921,19 +1125,40 @@ const presenterCtrl = createPresenterController({
     if (state && state.clipboard_enabled !== undefined) {
       syncClipboardUi(Boolean(state.clipboard_enabled), Boolean(state.is_admin), Boolean(state.pointer_mode));
     }
-    if (state && (state.client_paint_enabled !== undefined || state.client_paint_blocked !== undefined)) {
-      const role = state.client_role || (lastRenderedConfig && lastRenderedConfig.client_role) || "";
+    const role =
+      (state && state.client_role) || (lastRenderedConfig && lastRenderedConfig.client_role) || "";
+    const isAdminNow = Boolean(
+      (state && state.is_admin !== undefined ? state.is_admin : false) ||
+        (lastRenderedConfig && (lastRenderedConfig.is_admin || lastRenderedConfig.is_host_client)) ||
+        role === "admin" ||
+        role === "host"
+    );
+    if (state && typeof state.can_paint === "boolean") {
+      syncDrawButtonVisibility(Boolean(role !== "viewer" && (isAdminNow || state.can_paint)));
+    } else if (
+      state &&
+      (state.client_paint_enabled !== undefined || state.client_paint_blocked !== undefined)
+    ) {
       const paintEnabled =
         state.client_paint_enabled !== undefined
           ? Boolean(state.client_paint_enabled)
           : Boolean(lastRenderedConfig && lastRenderedConfig.can_paint !== false);
       const paintBlocked = Boolean(state.client_paint_blocked);
-      const canPaintNow = Boolean(
-        role !== "viewer" && (state.is_admin || (paintEnabled && !paintBlocked))
-      );
+      const canPaintNow = Boolean(role !== "viewer" && (isAdminNow || (paintEnabled && !paintBlocked)));
       syncDrawButtonVisibility(canPaintNow);
     } else {
       syncDrawButtonVisibility();
+    }
+    const laserWarnEl = document.getElementById("laser-overlay-warn");
+    if (laserWarnEl && state && state.overlay_status) {
+      const ov = state.overlay_status;
+      const showWarn = Boolean(!ov.enabled || !ov.available || ov.failed);
+      laserWarnEl.hidden = !showWarn;
+      if (showWarn) {
+        laserWarnEl.textContent = !ov.enabled
+          ? "Host screen overlay is disabled in settings."
+          : ov.fallback_reason || "Host screen overlay unavailable — laser dot cannot be drawn on host.";
+      }
     }
     if (state && typeof state.media_playing === "boolean") {
       setMediaPlayingState(state.media_playing);
@@ -947,6 +1172,12 @@ const presenterCtrl = createPresenterController({
     }
     if (stageUiCtrl) {
       stageUiCtrl.syncFromState(state);
+    }
+    if (state && state.remote_audio) {
+      syncSettingsMediaAudioBtn(state.remote_audio);
+    }
+    if (activeMediaDeck) {
+      activeMediaDeck.syncAudioStream();
     }
     tabMetaCtrl.update({
       isAdminRoute: currentRouteIsAdmin,
@@ -985,13 +1216,26 @@ const presenterCtrl = createPresenterController({
       stageUiCtrl.renderReactions(snap);
     }
   },
+  onMediaAudioUpdate(data) {
+    if (activeMediaDeck) {
+      activeMediaDeck.applyStatus(data);
+    }
+  },
   onTokenRotated(data) {
     if (!data || !data.new_base_path) return;
-    showToast(`Session link rotated (${data.grace_seconds || 60}s grace) — switching…`);
+    const grace = Number(data.grace_seconds);
+    const msg =
+      Number.isFinite(grace) && grace > 0
+        ? `Session link rotated (${grace}s grace) — switching…`
+        : "Session link rotated — switching…";
+    showToast(msg);
     const suffix = currentRouteIsAdmin ? "/admin" : "/";
     setTimeout(() => {
       window.location.replace(`${data.new_base_path}${suffix}`);
     }, 600);
+  },
+  onServerStatus(data) {
+    handleServerStatusEvent(data);
   },
   onRequestKeyframe() {
     return sendWs({ t: "kf" });
@@ -1094,6 +1338,66 @@ stageUiCtrl = createStageUiController({
         }
       : null,
 });
+stageUiCtrl.onAudioStateChange(() => {
+  if (activeMediaDeck) {
+    activeMediaDeck.syncAudioStream();
+  }
+});
+
+let lastSentWsTier = "";
+let wsViewportZoom = 1.0;
+let wsViewportDebounce = null;
+
+function sendWsViewport({ force = false } = {}) {
+  if (!isWsOpen()) {
+    return;
+  }
+  const previewCardNode = document.getElementById("preview-card");
+  const w =
+    previewCardNode && previewCardNode.clientWidth > 0
+      ? previewCardNode.clientWidth
+      : window.innerWidth || 0;
+  const h =
+    previewCardNode && previewCardNode.clientHeight > 0
+      ? previewCardNode.clientHeight
+      : window.innerHeight || 0;
+  const dpr = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
+  const zoom = Math.min(5, Math.max(1, wsViewportZoom || 1));
+  const tier =
+    presenterCtrl && typeof presenterCtrl.getPreviewTier === "function"
+      ? presenterCtrl.getPreviewTier()
+      : zoom > 1.35
+        ? "high"
+        : Math.max(w, h) * dpr <= 760
+          ? "low"
+          : Math.max(w, h) * dpr <= 1360
+            ? "med"
+            : "high";
+  if (!force && tier === lastSentWsTier) {
+    return;
+  }
+  lastSentWsTier = tier;
+  sendWs({
+    t: "vp",
+    w: Math.round(w),
+    h: Math.round(h),
+    dpr: Number(dpr.toFixed(2)),
+    zoom: Number(zoom.toFixed(2)),
+    tier,
+  });
+}
+
+function scheduleWsViewportSync(delayMs = 220) {
+  clearTimeout(wsViewportDebounce);
+  wsViewportDebounce = setTimeout(() => {
+    wsViewportDebounce = null;
+    sendWsViewport();
+  }, delayMs);
+}
+
+window.addEventListener("resize", () => {
+  scheduleWsViewportSync(250);
+});
 
 const pointerCtrl = createPointerController({
   sendWs,
@@ -1113,6 +1417,13 @@ const pointerCtrl = createPointerController({
       wsRetryMs = 800;
       connectControlSocket();
     }
+  },
+  onViewportZoomChange(scale) {
+    wsViewportZoom = Number(scale) || 1.0;
+    if (presenterCtrl && typeof presenterCtrl.setInspectZoomScale === "function") {
+      presenterCtrl.setInspectZoomScale(wsViewportZoom);
+    }
+    scheduleWsViewportSync(200);
   },
   isTouchDevice: isMobileTouchDevice,
 });
@@ -1284,10 +1595,10 @@ window.addEventListener("offline", () => {
 });
 
 [
-  { id: "rehearsal-modal", scroll: ".rehearsal-bars" },
+  { id: "rehearsal-modal", scroll: ".rehearsal-scroll" },
   { id: "qa-modal", scroll: ".qa-list", ignore: "textarea, input" },
   { id: "settings-modal", scroll: ".settings-scroll", ignore: "input, select, button" },
-  { id: "invite-modal", scroll: null },
+  { id: "invite-modal", scroll: ".invite-scroll" },
   { id: "report-export-modal", scroll: null },
   { id: "deck-info-modal", scroll: ".deck-info-body" },
   { id: "clipboard-modal", scroll: null, ignore: "textarea, input" },
@@ -1313,6 +1624,7 @@ adminCtrl = createAdminController({
   showToast,
   titleEl,
   controlsEl,
+  onServerStatus: handleServerStatusEvent,
   hideRemoteUi() {
     if (hostStudioPanelEl) {
       hostStudioPanelEl.hidden = true;
@@ -1360,6 +1672,8 @@ function connectControlSocket() {
     }
     wsOpenedOnce = true;
     wsRetryMs = 800;
+    lastSentWsTier = "";
+    sendWsViewport({ force: true });
     let lastWsRttMs = null;
     let lastPongAt = Date.now();
     let pingSentAt = 0;
@@ -1789,6 +2103,7 @@ function syncSettingsVisibility(config) {
   setHidden("settings-pointer-mode-row", !isRemote);
   setHidden("settings-pointer-speed-row", !showLaserSpeed);
   setHidden("settings-mouse-btns-row", !isRemote);
+  setHidden("settings-remote-media-row", !isRemote);
   setHidden("settings-scroll-dir-row", !isRemote);
   setHidden("settings-snail-row", !isRemote);
   setHidden("settings-palm-row", !isRemote);
@@ -1804,10 +2119,155 @@ function syncSettingsVisibility(config) {
   // Stage Handoff only in Presentation mode when enabled & not viewer
   const showHandoff = Boolean(isPres && config.stage_handoff_enabled && !isViewer);
   setHidden("settings-handoff-group", !showHandoff);
+
+  // Media & Navigation mode-scoped settings
+  const modeName = String(config.mode || "").toLowerCase();
+  const isMediaMode = modeName === "media" && !isViewer;
+  setHidden("settings-media-group", !isMediaMode);
+  setHidden("settings-media-audio-row", !(isMediaMode && Boolean(config.is_admin)));
+  if (config.remote_audio) {
+    syncSettingsMediaAudioBtn(config.remote_audio);
+  }
+  setHidden("settings-nav-group", !(modeName === "navigation" && !isViewer));
 }
 
+function syncSettingsMediaAudioBtn(audioInfo) {
+  if (audioInfo && typeof audioInfo === "object") {
+    latestRemoteAudioState = {
+      enabled: Boolean(audioInfo.enabled),
+      available: Boolean(audioInfo.available),
+    };
+  }
+  if (!settingsMediaAudioBtn) return;
+  const avail = Boolean(latestRemoteAudioState.available);
+  const enabled = Boolean(latestRemoteAudioState.enabled);
+  settingsMediaAudioBtn.disabled = !avail;
+  settingsMediaAudioBtn.setAttribute("aria-pressed", String(enabled));
+  settingsMediaAudioBtn.classList.toggle("primary", enabled && avail);
+  settingsMediaAudioBtn.textContent = !avail
+    ? t("disabled", "Unavailable")
+    : enabled
+      ? t("on", "On")
+      : t("off", "Off");
+}
+
+if (settingsMediaAudioBtn) {
+  settingsMediaAudioBtn.addEventListener("click", async () => {
+    if (settingsMediaAudioBtn.disabled) return;
+    haptic();
+    const next = !latestRemoteAudioState.enabled;
+    settingsMediaAudioBtn.disabled = true;
+    try {
+      const resp = await fetch(`${basePath}/api/admin/audio/toggle`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: next }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        showToast(data.error || `HTTP ${resp.status}`);
+      } else {
+        const info = data.remote_audio || { enabled: next, available: true };
+        syncSettingsMediaAudioBtn(info);
+        if (lastRenderedConfig) {
+          lastRenderedConfig.remote_audio = info;
+        }
+        if (stageUiCtrl) {
+          stageUiCtrl.syncFromState({ remote_audio: info });
+        }
+        if (activeMediaDeck) {
+          activeMediaDeck.syncAudioStream();
+        }
+        showToast(
+          info.enabled
+            ? t("host_audio_enabled_toast", "Host audio streaming enabled")
+            : t("host_audio_disabled_toast", "Host audio streaming disabled")
+        );
+      }
+    } catch (_) {
+      showToast("Failed to toggle host audio streaming");
+    } finally {
+      syncSettingsMediaAudioBtn();
+    }
+  });
+}
+
+function syncMediaNavSettingsButtons() {
+  if (settingsMediaVolSeg) {
+    settingsMediaVolSeg.querySelectorAll("[data-media-vol]").forEach((btn) => {
+      const active = btn.getAttribute("data-media-vol") === mediaVolStyle;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    });
+  }
+  if (settingsNavStyleSeg) {
+    settingsNavStyleSeg.querySelectorAll("[data-nav-style]").forEach((btn) => {
+      const active = btn.getAttribute("data-nav-style") === navControlStyle;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    });
+  }
+  if (settingsRemoteMediaBtn) {
+    settingsRemoteMediaBtn.classList.toggle("primary", showRemoteMediaControls);
+    settingsRemoteMediaBtn.setAttribute("aria-pressed", String(showRemoteMediaControls));
+    settingsRemoteMediaBtn.textContent = showRemoteMediaControls ? t("on", "On") : t("off", "Off");
+  }
+  syncSegmentedIndicators();
+}
+
+if (settingsRemoteMediaBtn) {
+  settingsRemoteMediaBtn.addEventListener("click", () => {
+    showRemoteMediaControls = !showRemoteMediaControls;
+    try {
+      localStorage.setItem(REMOTE_MEDIA_CONTROLS_KEY, showRemoteMediaControls ? "1" : "0");
+    } catch (_) {}
+    haptic();
+    syncMediaNavSettingsButtons();
+    if (lastRenderedConfig && lastRenderedConfig.mode === "remote") {
+      renderControls(lastRenderedConfig);
+    }
+  });
+}
+
+if (settingsMediaVolSeg) {
+  settingsMediaVolSeg.addEventListener("click", (ev) => {
+    const btn = ev.target.closest("[data-media-vol]");
+    if (!btn) return;
+    const next = btn.getAttribute("data-media-vol") === "buttons" ? "buttons" : "slider";
+    if (next === mediaVolStyle) return;
+    mediaVolStyle = next;
+    try {
+      localStorage.setItem(MEDIA_VOL_STYLE_KEY, mediaVolStyle);
+    } catch (_) {}
+    haptic();
+    syncMediaNavSettingsButtons();
+    if (activeMediaDeck) {
+      activeMediaDeck.setUseSlider(mediaVolStyle !== "buttons");
+    }
+  });
+}
+
+if (settingsNavStyleSeg) {
+  settingsNavStyleSeg.addEventListener("click", (ev) => {
+    const btn = ev.target.closest("[data-nav-style]");
+    if (!btn) return;
+    const next = btn.getAttribute("data-nav-style") === "joystick" ? "joystick" : "arrows";
+    if (next === navControlStyle) return;
+    navControlStyle = next;
+    try {
+      localStorage.setItem(NAV_STYLE_KEY, navControlStyle);
+    } catch (_) {}
+    haptic();
+    syncMediaNavSettingsButtons();
+    if (lastRenderedConfig && lastRenderedConfig.mode === "navigation") {
+      renderControls(lastRenderedConfig);
+    }
+  });
+}
+syncMediaNavSettingsButtons();
+
 function isSlideshowPresenting() {
-  return currentPresentationPhase === "presenting";
+  return currentPresentationPhase === "presenting" || currentPresentationPhase === "deck_open";
 }
 
 function syncDrawButtonVisibility(canPaintNow) {
@@ -1815,8 +2275,14 @@ function syncDrawButtonVisibility(canPaintNow) {
     return;
   }
   const prev = lastRenderedConfig.can_paint !== false;
+  const isAdminUser = Boolean(
+    lastRenderedConfig.is_admin ||
+      lastRenderedConfig.is_host_client ||
+      lastRenderedConfig.client_role === "admin" ||
+      lastRenderedConfig.client_role === "host"
+  );
   const effectiveCanPaint =
-    canPaintNow === undefined ? prev : Boolean(canPaintNow);
+    isAdminUser ? true : canPaintNow === undefined ? prev : Boolean(canPaintNow);
   lastRenderedConfig.can_paint = effectiveCanPaint;
   const isPres = Boolean(lastRenderedConfig.presentation_hud && !lastRenderedConfig.pointer_mode);
   const isViewer = (lastRenderedConfig.client_role || "") === "viewer";
@@ -1923,6 +2389,14 @@ function renderControls(config) {
   controlsEl.classList.toggle("compact-footer", pointerCtrl.isEnabled());
 
   controlsEl.replaceChildren();
+  if (activeMediaDeck) {
+    activeMediaDeck.destroy();
+    activeMediaDeck = null;
+  }
+  if (activeNavJoystick) {
+    activeNavJoystick.destroy();
+    activeNavJoystick = null;
+  }
   blankBtnEl = null;
   playPauseBtnEl = null;
   isBlackScreen = false;
@@ -1934,6 +2408,50 @@ function renderControls(config) {
     return;
   }
   const actions = Array.isArray(config.actions) ? config.actions : [];
+  if (config.mode === "remote") {
+    if (!showRemoteMediaControls) {
+      controlsEl.hidden = true;
+      return;
+    }
+    controlsEl.hidden = false;
+    activeMediaDeck = createMediaDeckView({
+      basePath,
+      actions,
+      makeButton,
+      useSlider: mediaVolStyle !== "buttons",
+      compactBar: true,
+      stageUiCtrl,
+      openConfirm: adminCtrl ? adminCtrl.confirmAction : null,
+      showToast,
+      haptic,
+    });
+    controlsEl.appendChild(activeMediaDeck.element);
+    return;
+  }
+  if (config.mode === "media") {
+    activeMediaDeck = createMediaDeckView({
+      basePath,
+      actions,
+      makeButton,
+      useSlider: mediaVolStyle !== "buttons",
+      stageUiCtrl,
+      openConfirm: adminCtrl ? adminCtrl.confirmAction : null,
+      showToast,
+      haptic,
+    });
+    controlsEl.appendChild(activeMediaDeck.element);
+    return;
+  }
+  if (config.mode === "navigation" && navControlStyle === "joystick") {
+    activeNavJoystick = createNavJoystickView({
+      actions,
+      makeButton,
+      triggerAction: (act) => triggerAction(typeof act === "string" ? act : act && act.id),
+      haptic,
+    });
+    controlsEl.appendChild(activeNavJoystick.element);
+    return;
+  }
   const large = actions.filter((a) => a.size === "large");
   const normal = actions.filter((a) => !a.size || a.size === "normal");
   const compact = actions.filter((a) => a.size === "compact");
@@ -1943,7 +2461,7 @@ function renderControls(config) {
   const showAnnotateBtn = Boolean(
     config.presentation_hud &&
       !config.pointer_mode &&
-      config.can_paint !== false &&
+      (config.is_admin || config.is_host_client || config.can_paint !== false) &&
       isSlideshowPresenting()
   );
 
@@ -2089,7 +2607,11 @@ document.addEventListener(
     }
     const inScrollable =
       e.target instanceof Element &&
-      Boolean(e.target.closest(".admin-page, .modal-sheet, .log-feed, .slides-grid, .speaker-notes-body"));
+      Boolean(
+        e.target.closest(
+          '.admin-page, .modal-sheet, .log-feed, .slides-grid, .speaker-notes-body, input, select, textarea, .media-slider-wrap, .media-compact-bar, .nav-joystick-pad'
+        )
+      );
     if (inScrollable) {
       touchStartX = null;
       touchStartY = null;
@@ -2413,7 +2935,11 @@ async function init() {
     const resp = await fetch(`${basePath}/api/config`);
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
-      const code = (data && data.error_code) || (resp.status === 404 ? "token_expired" : "");
+      if (resp.status === 503 && data && data.error_code === "server_standby") {
+        handleServerStatusEvent({ status: "standby" });
+        return;
+      }
+      const code = (data && data.error_code) || (resp.status === 410 ? "token_expired" : "");
       if (code === "pin_required" && pinModalEl) {
         setStatus("connected");
         openModal(pinModalEl);

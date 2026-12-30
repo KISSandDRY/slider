@@ -23,12 +23,11 @@ export function createAdminLogPanelController({
   const adminLogSearchModeEl = document.getElementById("admin-log-search-mode");
   const adminLogsWrapBtn = document.getElementById("admin-logs-wrap-btn");
   const adminLogsFollowBtn = document.getElementById("admin-logs-follow-btn");
+  const adminLogsLockSvg = document.getElementById("admin-logs-lock-svg");
   const adminLogsExportBtn = document.getElementById("admin-logs-export-btn");
   const adminLogsClearBtn = document.getElementById("admin-logs-clear-btn");
   const adminLogsCountEl = document.getElementById("admin-logs-count");
-  const adminLogsOlderBtn = document.getElementById("admin-logs-older-btn");
   const adminLogsTopBtn = document.getElementById("admin-logs-top-btn");
-  const adminLogsNewerBtn = document.getElementById("admin-logs-newer-btn");
   const adminLogsLiveBtn = document.getElementById("admin-logs-live-btn");
   const adminLogsFeedEl = document.getElementById("admin-logs-feed");
 
@@ -91,18 +90,96 @@ export function createAdminLogPanelController({
     }
   }
 
+  function toggleWrapLines() {
+    const anchor = findTopVisibleAnchor();
+    const wasAtBottom =
+      adminLogsFeedEl &&
+      adminLogsFeedEl.scrollHeight - adminLogsFeedEl.scrollTop - adminLogsFeedEl.clientHeight < 24;
+    wrapLines = !wrapLines;
+    withSuppressedLogScroll(() => {
+      syncLogModeButtons();
+      if (lockToLatest && wasAtBottom && adminLogsFeedEl) {
+        adminLogsFeedEl.scrollTop = adminLogsFeedEl.scrollHeight;
+      } else {
+        restoreVisibleAnchor(anchor);
+      }
+    });
+  }
+
+  function exportLogsFile() {
+    const level = encodeURIComponent(adminLogLevelEl.value || "ALL");
+    const q = encodeURIComponent((adminLogSearchEl.value || "").trim());
+    const link = document.createElement("a");
+    link.href = `${basePath}/api/admin/logs/export?level=${level}&q=${q}&search_mode=${encodeURIComponent(searchMode)}`;
+    link.download = `slider-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.log`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  }
+
+  async function requestClearLogs(triggerEl = null) {
+    const ok = await confirmAction({
+      title: "Clear buffered logs?",
+      message: "Remove all buffered server log lines from this session.",
+      confirmLabel: "Clear Logs",
+      danger: true,
+      triggerEl,
+    });
+    if (!ok) {
+      return;
+    }
+    try {
+      const resp = await fetch(`${basePath}/api/admin/logs/clear`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      if (!resp.ok) {
+        const data = await resp.json().catch(() => ({}));
+        showToast(data.error || `HTTP ${resp.status}`);
+        return;
+      }
+      lastLogSeq = 0;
+      cachedLogs = [];
+      logTotalCount = 0;
+      logHasOlder = false;
+      logHasNewer = false;
+      refreshLogsView();
+      showToast("Logs cleared");
+    } catch (_) {
+      showToast("Failed to clear logs");
+    }
+  }
+
   function syncLogModeButtons() {
     if (adminLogsWrapBtn) {
-      adminLogsWrapBtn.textContent = wrapLines
-        ? t("wrap_lines", "Wrap: On")
-        : t("wrap_off", "Wrap: Off");
+      const wrapTip = wrapLines ? t("wrap_lines", "Wrap: On") : t("wrap_off", "Wrap: Off");
       adminLogsWrapBtn.classList.toggle("primary", wrapLines);
       adminLogsWrapBtn.setAttribute("aria-pressed", String(wrapLines));
+      adminLogsWrapBtn.setAttribute("aria-label", wrapTip);
+      adminLogsWrapBtn.title = wrapTip;
+      if (!adminLogsWrapBtn.querySelector || !adminLogsWrapBtn.querySelector("svg")) {
+        adminLogsWrapBtn.textContent = wrapTip;
+      }
     }
     if (adminLogsFollowBtn) {
-      adminLogsFollowBtn.textContent = `${t("lock_latest", "Lock Latest")}: ${lockToLatest ? t("on", "On") : t("off", "Off")}`;
+      const stateWord = lockToLatest ? t("on", "On") : t("off", "Off");
+      const tip = `${t("lock_latest", "Lock Latest")}: ${stateWord}`;
       adminLogsFollowBtn.classList.toggle("primary", lockToLatest);
       adminLogsFollowBtn.setAttribute("aria-pressed", String(lockToLatest));
+      adminLogsFollowBtn.setAttribute("aria-label", tip);
+      adminLogsFollowBtn.title = tip;
+      if (adminLogsLockSvg) {
+        const shackle = adminLogsLockSvg.querySelector("path");
+        if (shackle) {
+          shackle.setAttribute(
+            "d",
+            lockToLatest ? "M8 11V7a4 4 0 0 1 8 0v4" : "M8 11V7a4 4 0 0 1 7.6-1.6"
+          );
+        }
+      } else {
+        adminLogsFollowBtn.textContent = tip;
+      }
     }
     if (adminLogsFeedEl && adminLogsFeedEl.classList) {
       adminLogsFeedEl.classList.toggle("is-nowrap", !wrapLines);
@@ -124,17 +201,9 @@ export function createAdminLogPanelController({
         adminLogsCountEl.textContent = `Showing ${shown} of ${total} logs`;
       }
     }
-    if (adminLogsOlderBtn) {
-      adminLogsOlderBtn.hidden = !logHasOlder;
-      adminLogsOlderBtn.disabled = logLoading;
-    }
     if (adminLogsTopBtn) {
       adminLogsTopBtn.hidden = !logHasOlder;
       adminLogsTopBtn.disabled = logLoading;
-    }
-    if (adminLogsNewerBtn) {
-      adminLogsNewerBtn.hidden = !logHasNewer;
-      adminLogsNewerBtn.disabled = logLoading;
     }
     if (adminLogsLiveBtn) {
       adminLogsLiveBtn.hidden = !logHasNewer;
@@ -385,52 +454,14 @@ export function createAdminLogPanelController({
       load({ reset: true });
     }, 200);
   });
-  adminLogsExportBtn.addEventListener("click", () => {
-    const level = encodeURIComponent(adminLogLevelEl.value || "ALL");
-    const q = encodeURIComponent((adminLogSearchEl.value || "").trim());
-    const link = document.createElement("a");
-    link.href = `${basePath}/api/admin/logs/export?level=${level}&q=${q}&search_mode=${encodeURIComponent(searchMode)}`;
-    link.download = `slider-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.log`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-  });
-  if (adminLogsOlderBtn) {
-    adminLogsOlderBtn.addEventListener("click", () => {
-      if (logHasOlder && cachedLogs.length > 0) {
-        load({ before: Number(cachedLogs[0].seq || 0) });
-      }
-    });
+  if (adminLogsExportBtn) {
+    adminLogsExportBtn.addEventListener("click", exportLogsFile);
   }
   if (adminLogsTopBtn) {
     adminLogsTopBtn.addEventListener("click", () => load({ fromStart: true }));
   }
-  if (adminLogsNewerBtn) {
-    adminLogsNewerBtn.addEventListener("click", () => {
-      if (logHasNewer && cachedLogs.length > 0) {
-        const newestSeq = Number(cachedLogs[cachedLogs.length - 1].seq || 0);
-        if (newestSeq > 0) {
-          load({ after: newestSeq });
-        }
-      }
-    });
-  }
   if (adminLogsWrapBtn) {
-    adminLogsWrapBtn.addEventListener("click", () => {
-      const anchor = findTopVisibleAnchor();
-      const wasAtBottom =
-        adminLogsFeedEl &&
-        adminLogsFeedEl.scrollHeight - adminLogsFeedEl.scrollTop - adminLogsFeedEl.clientHeight < 24;
-      wrapLines = !wrapLines;
-      withSuppressedLogScroll(() => {
-        syncLogModeButtons();
-        if (lockToLatest && wasAtBottom && adminLogsFeedEl) {
-          adminLogsFeedEl.scrollTop = adminLogsFeedEl.scrollHeight;
-        } else {
-          restoreVisibleAnchor(anchor);
-        }
-      });
-    });
+    adminLogsWrapBtn.addEventListener("click", toggleWrapLines);
   }
   if (adminLogsFollowBtn) {
     adminLogsFollowBtn.addEventListener("click", () => {
@@ -462,59 +493,25 @@ export function createAdminLogPanelController({
         if (suppressLogScroll || logSearchPending || logLoading) {
           return;
         }
-        const atBottom =
-          adminLogsFeedEl.scrollHeight - adminLogsFeedEl.scrollTop - adminLogsFeedEl.clientHeight < 28;
+        const distFromBottom =
+          adminLogsFeedEl.scrollHeight - adminLogsFeedEl.scrollTop - adminLogsFeedEl.clientHeight;
+        const atBottom = distFromBottom < 28;
         if (!atBottom && lockToLatest) {
           lockToLatest = false;
           syncLogModeButtons();
         }
-        if (adminLogsFeedEl.scrollTop <= 24 && logHasOlder && cachedLogs.length > 0) {
+        if (adminLogsFeedEl.scrollTop <= 96 && logHasOlder && cachedLogs.length > 0) {
           load({ before: Number(cachedLogs[0].seq || 0) });
+        } else if (distFromBottom <= 96 && logHasNewer && cachedLogs.length > 0) {
+          load({ after: Number(cachedLogs[cachedLogs.length - 1].seq || 0) });
         }
       },
       { passive: true }
     );
   }
-  adminLogsClearBtn.addEventListener("click", async () => {
-    if (typeof confirmAction === "function") {
-      const confirmed = await confirmAction({
-        title: "Clear server logs?",
-        description: "This removes all buffered log entries for the current session and cannot be undone.",
-        confirmLabel: "Clear Logs",
-        danger: true,
-        triggerEl: adminLogsClearBtn,
-      });
-      if (!confirmed) {
-        return;
-      }
-    }
-    clearTimeout(logSearchDebounce);
-    logSearchPending = false;
-    logRequestSeq += 1;
-    if (logAbortController) {
-      logAbortController.abort();
-      logAbortController = null;
-    }
-    logLoading = false;
-    try {
-      const resp = await fetch(`${basePath}/api/admin/logs/clear`, { method: "POST" });
-      const data = await resp.json().catch(() => ({}));
-      if (resp.ok) {
-        lastLogSeq = 0;
-        logGeneration = typeof data.generation === "number" ? data.generation : -1;
-        logTotalCount = 0;
-        logHasOlder = false;
-        logHasNewer = false;
-        cachedLogs = [];
-        refreshLogsView();
-        showToast("Server logs cleared");
-      } else {
-        showToast(data.error || `HTTP ${resp.status}`);
-      }
-    } catch (_) {
-      showToast("Failed to clear logs");
-    }
-  });
+  if (adminLogsClearBtn) {
+    adminLogsClearBtn.addEventListener("click", () => requestClearLogs(adminLogsClearBtn));
+  }
 
   function resetSession() {
     clearTimeout(logSearchDebounce);

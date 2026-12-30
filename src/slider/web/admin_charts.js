@@ -754,6 +754,18 @@ export function renderAdminHealthCharts(container, telemetry) {
     return;
   }
 
+  const existing = container._sliderChartsState;
+  const stillMounted = Boolean(
+    existing &&
+      existing.grid &&
+      (typeof container.contains !== "function" || container.contains(existing.grid))
+  );
+  if (existing && !stillMounted) {
+    existing.fpsChart.stopAnim();
+    existing.rttChart.stopAnim();
+    existing.encChart.stopAnim();
+    container._sliderChartsState = null;
+  }
   const firstPaint = !container._sliderChartsState;
   const st = container._sliderChartsState || mountChartsDashboard(container);
   container._sliderChartsState = st;

@@ -88,6 +88,7 @@ export function createPointerController({
   closeModal,
   onLaserOpen,
   onTouchEnsureWs,
+  onViewportZoomChange = null,
   isTouchDevice = () => true,
 }) {
   const pointerPanel = document.getElementById("pointer-panel");
@@ -441,6 +442,9 @@ export function createPointerController({
       mediaW,
       mediaH,
     });
+    if (typeof onViewportZoomChange === "function") {
+      onViewportZoomChange(inspectScale);
+    }
     syncPreviewSurfaceBar();
   }
 
@@ -1525,6 +1529,62 @@ export function createPointerController({
       };
       surfaceEl.addEventListener("touchend", finishLaser, { passive: false });
       surfaceEl.addEventListener("touchcancel", finishLaser);
+
+      // Also support stylus/pen and mouse dragging on tablets / touchscreen laptops
+      let laserPointerId = null;
+      surfaceEl.addEventListener("pointerdown", (e) => {
+        if (e.pointerType === "touch" || (e.pointerType === "mouse" && e.button !== 0)) {
+          return;
+        }
+        if (typeof e.preventDefault === "function") {
+          e.preventDefault();
+        }
+        if (onTouchEnsureWs) {
+          onTouchEnsureWs();
+        }
+        if (typeof surfaceEl.getBoundingClientRect === "function") {
+          laserRect = surfaceEl.getBoundingClientRect() || laserRect;
+        }
+        laserPointerId = e.pointerId;
+        prevLx = e.clientX;
+        prevLy = e.clientY;
+        if (typeof surfaceEl.setPointerCapture === "function") {
+          try {
+            surfaceEl.setPointerCapture(e.pointerId);
+          } catch (_) {}
+        }
+        sendVisualLaser(true, { force: true });
+      });
+      surfaceEl.addEventListener("pointermove", (e) => {
+        if (e.pointerType === "touch" || laserPointerId === null || e.pointerId !== laserPointerId) {
+          return;
+        }
+        if (typeof e.preventDefault === "function") {
+          e.preventDefault();
+        }
+        const dx = e.clientX - prevLx;
+        const dy = e.clientY - prevLy;
+        prevLx = e.clientX;
+        prevLy = e.clientY;
+        const w = Math.max(140, laserRect.width || 320);
+        const h = Math.max(140, laserRect.height || 320);
+        const normScale = Math.min(w, h);
+        const spd = effectiveSpeed();
+        laserX = Math.min(1, Math.max(0, laserX + (dx / normScale) * spd));
+        laserY = Math.min(1, Math.max(0, laserY + (dy / normScale) * spd));
+        sendVisualLaser(true);
+      });
+      const finishPointerLaser = (e) => {
+        if (e && e.pointerType === "touch") {
+          return;
+        }
+        if (laserPointerId !== null && (!e || e.pointerId === laserPointerId)) {
+          laserPointerId = null;
+          stopVisualLaser();
+        }
+      };
+      surfaceEl.addEventListener("pointerup", finishPointerLaser);
+      surfaceEl.addEventListener("pointercancel", finishPointerLaser);
     }
 
     attachTouchSurface(pointerSurface);
@@ -1565,11 +1625,15 @@ export function createPointerController({
       const laserSheet = laserModal.querySelector(".modal-sheet");
       let sheetStartX = null;
       let sheetStartY = null;
+      let sheetPointerId = null;
       let allowLaserSwipeUp = false;
 
+      let sheetTouchId = null;
       const resetLaserSheetDrag = () => {
         sheetStartX = null;
         sheetStartY = null;
+        sheetPointerId = null;
+        sheetTouchId = null;
         allowLaserSwipeUp = false;
         if (laserSheet) {
           laserSheet.style.transform = "";
@@ -1577,71 +1641,121 @@ export function createPointerController({
         }
       };
 
+      const startLaserDrag = (clientX, clientY, target, isMouse) => {
+        if (
+          target instanceof HTMLElement &&
+          (target.closest("#laser-surface") || target.closest("input, select, button"))
+        ) {
+          allowLaserSwipeUp = false;
+          return false;
+        }
+        if (
+          isMouse &&
+          target instanceof HTMLElement &&
+          !target.closest(".drawer-handle, .modal-header")
+        ) {
+          allowLaserSwipeUp = false;
+          return false;
+        }
+        sheetStartX = clientX;
+        sheetStartY = clientY;
+        allowLaserSwipeUp = true;
+        return true;
+      };
+
+      const moveLaserDrag = (clientX, clientY, e) => {
+        if (!allowLaserSwipeUp || sheetStartX === null || sheetStartY === null) {
+          return;
+        }
+        const dx = clientX - sheetStartX;
+        const dy = clientY - sheetStartY;
+        if (dy < -8 && -dy > Math.abs(dx) * 1.1) {
+          if (e.cancelable) e.preventDefault();
+          if (laserSheet) {
+            laserSheet.style.transition = "none";
+            laserSheet.style.transform = `translateY(${Math.max(dy * 0.55, -180)}px)`;
+          }
+        }
+      };
+
+      const endLaserDrag = (clientX, clientY) => {
+        if (sheetStartX === null || sheetStartY === null) {
+          return;
+        }
+        const dx = clientX - sheetStartX;
+        const dy = clientY - sheetStartY;
+        const shouldClose = allowLaserSwipeUp && dy < -45 && -dy > Math.abs(dx) * 1.15;
+        if (shouldClose) {
+          sheetStartX = null;
+          sheetStartY = null;
+          sheetPointerId = null;
+          sheetTouchId = null;
+          allowLaserSwipeUp = false;
+          haptic();
+          stopVisualLaser();
+          closeModal(laserModal, { fromDrag: true });
+        } else {
+          resetLaserSheetDrag();
+        }
+      };
+
       laserModal.addEventListener(
         "touchstart",
         (e) => {
-          if (e.touches.length !== 1) {
-            return;
+          if (!e.touches || e.touches.length !== 1 || sheetTouchId !== null) return;
+          const touch = e.touches[0];
+          if (startLaserDrag(touch.clientX, touch.clientY, e.target, false)) {
+            sheetTouchId = touch.identifier;
           }
-          const target = e.target;
-          if (
-            target instanceof HTMLElement &&
-            (target.closest("#laser-surface") || target.closest("input, select, button"))
-          ) {
-            allowLaserSwipeUp = false;
-            return;
-          }
-          sheetStartX = e.touches[0].clientX;
-          sheetStartY = e.touches[0].clientY;
-          allowLaserSwipeUp = true;
         },
         { passive: true }
       );
-
       laserModal.addEventListener(
         "touchmove",
         (e) => {
-          if (!allowLaserSwipeUp || sheetStartX === null || sheetStartY === null || e.touches.length !== 1) {
-            return;
-          }
-          const dx = e.touches[0].clientX - sheetStartX;
-          const dy = e.touches[0].clientY - sheetStartY;
-          if (dy < -8 && -dy > Math.abs(dx) * 1.1) {
-            e.preventDefault();
-            if (laserSheet) {
-              laserSheet.style.transition = "none";
-              laserSheet.style.transform = `translateY(${Math.max(dy * 0.55, -180)}px)`;
-            }
-          }
+          if (sheetTouchId === null || !e.touches) return;
+          const touch = Array.from(e.touches).find((t) => t.identifier === sheetTouchId);
+          if (touch) moveLaserDrag(touch.clientX, touch.clientY, e);
         },
         { passive: false }
       );
-
       laserModal.addEventListener(
         "touchend",
         (e) => {
-          if (sheetStartX === null || sheetStartY === null || e.changedTouches.length !== 1) {
-            resetLaserSheetDrag();
-            return;
-          }
-          const dx = e.changedTouches[0].clientX - sheetStartX;
-          const dy = e.changedTouches[0].clientY - sheetStartY;
-          const shouldClose = allowLaserSwipeUp && dy < -45 && -dy > Math.abs(dx) * 1.15;
-          if (shouldClose) {
-            sheetStartX = null;
-            sheetStartY = null;
-            allowLaserSwipeUp = false;
-            haptic();
-            stopVisualLaser();
-            closeModal(laserModal, { fromDrag: true });
-          } else {
-            resetLaserSheetDrag();
-          }
+          if (sheetTouchId === null || !e.changedTouches) return;
+          const touch = Array.from(e.changedTouches).find((t) => t.identifier === sheetTouchId);
+          if (touch) endLaserDrag(touch.clientX, touch.clientY);
         },
         { passive: true }
       );
+      laserModal.addEventListener("touchcancel", resetLaserSheetDrag, { passive: true });
 
-      laserModal.addEventListener("touchcancel", resetLaserSheetDrag);
+      laserModal.addEventListener("pointerdown", (e) => {
+        if (e.pointerType !== "mouse" || e.button !== 0 || sheetPointerId !== null) {
+          return;
+        }
+        if (startLaserDrag(e.clientX, e.clientY, e.target, true)) {
+          sheetPointerId = e.pointerId;
+        }
+      });
+
+      laserModal.addEventListener("pointermove", (e) => {
+        if (e.pointerType === "mouse" && e.pointerId === sheetPointerId) {
+          moveLaserDrag(e.clientX, e.clientY, e);
+        }
+      });
+
+      laserModal.addEventListener("pointerup", (e) => {
+        if (e.pointerType === "mouse" && e.pointerId === sheetPointerId) {
+          endLaserDrag(e.clientX, e.clientY);
+        }
+      });
+
+      laserModal.addEventListener("pointercancel", (e) => {
+        if (e.pointerType === "mouse" && e.pointerId === sheetPointerId) {
+          resetLaserSheetDrag();
+        }
+      });
     }
 
     if (mouseBtnsToggleBtn) {
@@ -1758,92 +1872,154 @@ export function createPointerController({
       }
     }
 
-    // Swipe-down-to-close on the keyboard drawer (handle or non-scrolling empty area)
+    // Swipe-down-to-close on the keyboard drawer (hybrid touch + desktop mouse handle)
     if (kbdDrawer) {
       let kbdDragStartX = null;
       let kbdDragStartY = null;
       let kbdDragStartAt = 0;
+      let kbdDragPointerId = null;
+      let kbdDragTouchId = null;
       let kbdDragging = false;
       const resetKbdDrag = () => {
         kbdDragStartX = null;
         kbdDragStartY = null;
+        kbdDragPointerId = null;
+        kbdDragTouchId = null;
         kbdDragging = false;
         kbdDrawer.style.transition = "transform 160ms ease, opacity 160ms ease";
         kbdDrawer.style.transform = "";
         kbdDrawer.style.opacity = "";
       };
+      const startKbdDrag = (clientX, clientY, target, isMouse) => {
+        if (isMouse) {
+          if (!(target instanceof HTMLElement) || !target.closest("#kbd-drag-handle")) {
+            return false;
+          }
+        } else if (
+          target instanceof HTMLElement &&
+          target.closest("#kbd-input, .kbd-shortcuts") &&
+          !target.closest("#kbd-drag-handle")
+        ) {
+          return false;
+        }
+        kbdDragStartX = clientX;
+        kbdDragStartY = clientY;
+        kbdDragStartAt = Date.now();
+        kbdDragging = false;
+        return true;
+      };
+      const moveKbdDrag = (clientX, clientY, e) => {
+        if (kbdDragStartX === null || kbdDragStartY === null) return;
+        const dx = clientX - kbdDragStartX;
+        const dy = clientY - kbdDragStartY;
+        if (!kbdDragging) {
+          if (dy > 10 && dy > Math.abs(dx) * 1.15) {
+            kbdDragging = true;
+          } else if (Math.abs(dx) > 14 || dy < -10) {
+            kbdDragStartX = null;
+            kbdDragStartY = null;
+            kbdDragPointerId = null;
+            kbdDragTouchId = null;
+            return;
+          }
+        }
+        if (kbdDragging) {
+          if (e.cancelable) e.preventDefault();
+          const offset = Math.max(0, Math.min(220, dy));
+          kbdDrawer.style.transition = "none";
+          kbdDrawer.style.transform = `translateY(${offset}px)`;
+          kbdDrawer.style.opacity = String(Math.max(0.25, 1 - offset / 180));
+        }
+      };
+      const endKbdDrag = (clientY) => {
+        if (!kbdDragging || kbdDragStartY === null) {
+          kbdDragStartX = null;
+          kbdDragStartY = null;
+          kbdDragPointerId = null;
+          kbdDragTouchId = null;
+          kbdDragging = false;
+          return;
+        }
+        const dy = clientY - kbdDragStartY;
+        const dt = Math.max(1, Date.now() - kbdDragStartAt);
+        const velocity = dy / dt;
+        kbdDragStartX = null;
+        kbdDragStartY = null;
+        kbdDragPointerId = null;
+        kbdDragTouchId = null;
+        kbdDragging = false;
+        if (dy > 48 || (dy > 24 && velocity > 0.35)) {
+          haptic();
+          kbdDrawer.style.transition = "transform 150ms ease, opacity 150ms ease";
+          kbdDrawer.style.transform = "translateY(140px)";
+          kbdDrawer.style.opacity = "0";
+          setTimeout(() => setKeyboardOpen(false), 140);
+        } else {
+          resetKbdDrag();
+        }
+      };
+
       kbdDrawer.addEventListener(
         "touchstart",
         (e) => {
-          if (e.touches.length !== 1) return;
-          const target = e.target;
-          if (
-            target instanceof HTMLElement &&
-            target.closest("#kbd-input, .kbd-shortcuts") &&
-            !target.closest("#kbd-drag-handle")
-          ) {
-            return;
+          if (!e.touches || e.touches.length !== 1 || kbdDragTouchId !== null) return;
+          const touch = e.touches[0];
+          if (startKbdDrag(touch.clientX, touch.clientY, e.target, false)) {
+            kbdDragTouchId = touch.identifier;
           }
-          kbdDragStartX = e.touches[0].clientX;
-          kbdDragStartY = e.touches[0].clientY;
-          kbdDragStartAt = Date.now();
-          kbdDragging = false;
         },
         { passive: true }
       );
       kbdDrawer.addEventListener(
         "touchmove",
         (e) => {
-          if (kbdDragStartX === null || kbdDragStartY === null || e.touches.length !== 1) return;
-          const dx = e.touches[0].clientX - kbdDragStartX;
-          const dy = e.touches[0].clientY - kbdDragStartY;
-          if (!kbdDragging) {
-            if (dy > 10 && dy > Math.abs(dx) * 1.15) {
-              kbdDragging = true;
-            } else if (Math.abs(dx) > 14 || dy < -10) {
-              kbdDragStartX = null;
-              kbdDragStartY = null;
-              return;
-            }
-          }
-          if (kbdDragging) {
-            e.preventDefault();
-            const offset = Math.max(0, Math.min(220, dy));
-            kbdDrawer.style.transition = "none";
-            kbdDrawer.style.transform = `translateY(${offset}px)`;
-            kbdDrawer.style.opacity = String(Math.max(0.25, 1 - offset / 180));
-          }
+          if (kbdDragTouchId === null || !e.touches) return;
+          const touch = Array.from(e.touches).find((t) => t.identifier === kbdDragTouchId);
+          if (touch) moveKbdDrag(touch.clientX, touch.clientY, e);
         },
         { passive: false }
       );
       kbdDrawer.addEventListener(
         "touchend",
         (e) => {
-          if (!kbdDragging || kbdDragStartY === null || e.changedTouches.length !== 1) {
-            kbdDragStartX = null;
-            kbdDragStartY = null;
-            kbdDragging = false;
-            return;
-          }
-          const dy = e.changedTouches[0].clientY - kbdDragStartY;
-          const dt = Math.max(1, Date.now() - kbdDragStartAt);
-          const velocity = dy / dt;
-          kbdDragStartX = null;
-          kbdDragStartY = null;
-          kbdDragging = false;
-          if (dy > 48 || (dy > 24 && velocity > 0.35)) {
-            haptic();
-            kbdDrawer.style.transition = "transform 150ms ease, opacity 150ms ease";
-            kbdDrawer.style.transform = "translateY(140px)";
-            kbdDrawer.style.opacity = "0";
-            setTimeout(() => setKeyboardOpen(false), 140);
-          } else {
-            resetKbdDrag();
-          }
+          if (kbdDragTouchId === null || !e.changedTouches) return;
+          const touch = Array.from(e.changedTouches).find((t) => t.identifier === kbdDragTouchId);
+          if (touch) endKbdDrag(touch.clientY);
         },
         { passive: true }
       );
-      kbdDrawer.addEventListener("touchcancel", resetKbdDrag);
+      kbdDrawer.addEventListener("touchcancel", resetKbdDrag, { passive: true });
+
+      kbdDrawer.addEventListener("pointerdown", (e) => {
+        if (e.pointerType !== "mouse" || e.button !== 0 || kbdDragPointerId !== null) return;
+        if (startKbdDrag(e.clientX, e.clientY, e.target, true)) {
+          kbdDragPointerId = e.pointerId;
+          if (typeof kbdDrawer.setPointerCapture === "function") {
+            try {
+              kbdDrawer.setPointerCapture(e.pointerId);
+            } catch (_) {}
+          }
+        }
+      });
+      kbdDrawer.addEventListener("pointermove", (e) => {
+        if (e.pointerType === "mouse" && e.pointerId === kbdDragPointerId) {
+          moveKbdDrag(e.clientX, e.clientY, e);
+        }
+      });
+      kbdDrawer.addEventListener("pointerup", (e) => {
+        if (e.pointerType !== "mouse" || e.pointerId !== kbdDragPointerId) return;
+        if (typeof kbdDrawer.releasePointerCapture === "function") {
+          try {
+            kbdDrawer.releasePointerCapture(e.pointerId);
+          } catch (_) {}
+        }
+        endKbdDrag(e.clientY);
+      });
+      kbdDrawer.addEventListener("pointercancel", (e) => {
+        if (e.pointerType === "mouse" && e.pointerId === kbdDragPointerId) {
+          resetKbdDrag();
+        }
+      });
     }
 
     kbdToggleBtn.addEventListener("click", () => {

@@ -50,6 +50,8 @@ export function computeBrowserTabTitle({
   const prefixes = [];
   if (connectionStatus === "error") {
     prefixes.push("[Offline]");
+  } else if (connectionStatus === "standby") {
+    prefixes.push("[Standby]");
   }
   const qaNum = Math.max(0, Number(qaCount) || 0);
   if (qaNum > 0) {
@@ -66,8 +68,9 @@ export function buildTabFaviconSvg({
   handoffPending = false,
 } = {}) {
   const isOffline = connectionStatus === "error";
+  const isStandby = connectionStatus === "standby";
   const isConnecting = connectionStatus === "connecting";
-  const statusColor = isOffline ? "#ef4444" : isConnecting ? "#f59e0b" : "#22c55e";
+  const statusColor = isOffline ? "#ef4444" : isStandby || isConnecting ? "#f59e0b" : "#22c55e";
   const qaNum = Math.max(0, Number(qaCount) || 0);
 
   let activityBadge = "";

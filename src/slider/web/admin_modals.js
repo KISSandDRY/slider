@@ -1,6 +1,6 @@
 // Admin Console modals: Share QR Invite, Admin Role Transfer prompt, and Confirmation dialog
 
-import { isModalVisible } from "./dom_utils.js";
+import { enhanceSelectDropdown, isModalVisible } from "./dom_utils.js";
 
 export function createAdminModalsController({
   basePath,
@@ -21,16 +21,18 @@ export function createAdminModalsController({
   const inviteModal = document.getElementById("invite-modal");
   const inviteLockBanner = document.getElementById("invite-lock-banner");
   const inviteUnlockBtn = document.getElementById("invite-unlock-btn");
+  const inviteModeSeg = document.getElementById("invite-mode-seg");
   const invitePresetBar = document.getElementById("invite-preset-bar");
+  const inviteOneUseRow = document.getElementById("invite-oneuse-row");
+  const inviteOneUseTtlSelect = document.getElementById("invite-oneuse-ttl-select");
+  const inviteOneUseTtlDropdown = enhanceSelectDropdown(inviteOneUseTtlSelect);
+  const inviteOneUseMintBtn = document.getElementById("invite-oneuse-mint-btn");
   const inviteQrFrame = document.getElementById("invite-qr-frame");
   const inviteUrlInput = document.getElementById("invite-url-input");
   const inviteCopyBtn = document.getElementById("invite-copy-btn");
   const inviteMdnsRow = document.getElementById("invite-mdns-row");
   const inviteMdnsInput = document.getElementById("invite-mdns-input");
   const inviteMdnsCopyBtn = document.getElementById("invite-mdns-copy-btn");
-  const inviteTlsBox = document.getElementById("invite-tls-box");
-  const inviteTlsInput = document.getElementById("invite-tls-input");
-  const inviteTlsCopyBtn = document.getElementById("invite-tls-copy-btn");
 
   const transferModal = document.getElementById("transfer-modal");
   const transferModalDesc = document.getElementById("transfer-modal-desc");
@@ -113,11 +115,77 @@ export function createAdminModalsController({
     confirmOkBtn.addEventListener("click", () => settleConfirm(true));
   }
 
+  let activeInviteMode = "roles"; // "roles" | "oneuse"
   let activeInviteKind = "preset";
   let activeInviteVal = "presenter";
 
+  function renderInviteQr(qrSvg, altText = "QR code to join remote") {
+    if (!inviteQrFrame) {
+      return;
+    }
+    inviteQrFrame.replaceChildren();
+    if (qrSvg) {
+      const qrImg = document.createElement("img");
+      qrImg.id = "invite-qr-img";
+      qrImg.className = "invite-qr-img";
+      qrImg.alt = altText;
+      qrImg.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(qrSvg)}`;
+      inviteQrFrame.appendChild(qrImg);
+      inviteQrFrame.hidden = false;
+    } else {
+      inviteQrFrame.hidden = true;
+    }
+  }
+
+  function syncInviteModeUi() {
+    const isOneUse = activeInviteMode === "oneuse";
+    if (inviteModeSeg) {
+      inviteModeSeg.querySelectorAll("[data-invite-mode]").forEach((btn) => {
+        const match = btn.getAttribute("data-invite-mode") === activeInviteMode;
+        btn.classList.toggle("active", match);
+        btn.setAttribute("aria-selected", String(match));
+      });
+    }
+    if (invitePresetBar) {
+      invitePresetBar.hidden = isOneUse;
+    }
+    if (inviteOneUseRow) {
+      inviteOneUseRow.hidden = !isOneUse;
+    }
+    if (inviteOneUseTtlDropdown) {
+      inviteOneUseTtlDropdown.sync();
+    }
+  }
+
+  async function mintViewerOneUseInvite({ open = false, triggerEl = null } = {}) {
+    const ttl = Math.max(30, Number(inviteOneUseTtlSelect && inviteOneUseTtlSelect.value) || 120);
+    const res = await postAdmin(
+      "invites",
+      { ttl_seconds: ttl, max_uses: 1, role: "viewer", view: "presenter", bypass_pin: true },
+      "Created 1-use Viewer invite",
+      triggerEl || inviteOneUseMintBtn
+    );
+    if (res && res.url) {
+      if (inviteUrlInput) inviteUrlInput.value = res.url;
+      if (inviteMdnsRow) inviteMdnsRow.hidden = true;
+      renderInviteQr(res.qr_svg, "One-use Viewer QR invite");
+      if (open) {
+        if (openModal) {
+          openModal(inviteModal, triggerEl || adminInviteBtn);
+        } else if (inviteModal) {
+          inviteModal.hidden = false;
+        }
+      }
+    }
+  }
+
   async function loadInvitePayload({ open = false } = {}) {
     if (!inviteModal || !checkIsAdmin()) {
+      return;
+    }
+    syncInviteModeUi();
+    if (activeInviteMode === "oneuse") {
+      await mintViewerOneUseInvite({ open });
       return;
     }
     const qs =
@@ -142,25 +210,7 @@ export function createAdminModalsController({
         inviteMdnsInput.value = mdnsVal;
         inviteMdnsRow.hidden = !mdnsVal;
       }
-      if (inviteTlsBox && inviteTlsInput) {
-        const fp = data.tls_sha256 || "";
-        inviteTlsInput.value = fp;
-        inviteTlsBox.hidden = !fp;
-      }
-      if (inviteQrFrame) {
-        inviteQrFrame.replaceChildren();
-        if (data.qr_svg) {
-          const qrImg = document.createElement("img");
-          qrImg.id = "invite-qr-img";
-          qrImg.className = "invite-qr-img";
-          qrImg.alt = "QR code to join remote";
-          qrImg.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(data.qr_svg)}`;
-          inviteQrFrame.appendChild(qrImg);
-          inviteQrFrame.hidden = false;
-        } else {
-          inviteQrFrame.hidden = true;
-        }
-      }
+      renderInviteQr(data.qr_svg, "QR code to join remote");
       if (inviteLockBanner) {
         inviteLockBanner.hidden = !data.lock_ip;
       }
@@ -172,18 +222,41 @@ export function createAdminModalsController({
         }
       }
     } catch (_) {
-      showToast("Failed to load invite QR");
+      showToast("Failed to load share QR");
     }
   }
 
   async function openInviteModal() {
+    activeInviteMode = "roles";
     await loadInvitePayload({ open: true });
+  }
+
+  if (inviteModeSeg) {
+    inviteModeSeg.addEventListener("click", (ev) => {
+      const btn = ev.target && ev.target.closest ? ev.target.closest("[data-invite-mode]") : null;
+      if (!btn) return;
+      const nextMode = btn.getAttribute("data-invite-mode") === "oneuse" ? "oneuse" : "roles";
+      if (nextMode === activeInviteMode) {
+        return;
+      }
+      activeInviteMode = nextMode;
+      loadInvitePayload({ open: false });
+    });
+  }
+
+  if (inviteOneUseMintBtn) {
+    inviteOneUseMintBtn.addEventListener("click", () => {
+      activeInviteMode = "oneuse";
+      syncInviteModeUi();
+      mintViewerOneUseInvite({ open: false, triggerEl: inviteOneUseMintBtn });
+    });
   }
 
   if (invitePresetBar) {
     invitePresetBar.addEventListener("click", (ev) => {
       const btn = ev.target && ev.target.closest ? ev.target.closest("[data-invite-kind]") : null;
       if (!btn) return;
+      activeInviteMode = "roles";
       activeInviteKind = btn.getAttribute("data-invite-kind") || "preset";
       activeInviteVal = btn.getAttribute("data-invite-val") || "presenter";
       for (const chip of invitePresetBar.querySelectorAll("[data-invite-kind]")) {
@@ -355,6 +428,9 @@ export function createAdminModalsController({
   }
 
   function syncLockIp(locked) {
+    if (adminInviteBtn) {
+      adminInviteBtn.hidden = Boolean(locked);
+    }
     if (inviteLockBanner) {
       inviteLockBanner.hidden = !locked;
     }
@@ -390,11 +466,6 @@ export function createAdminModalsController({
       copyInputValue(inviteMdnsInput, "mDNS URL copied")
     );
   }
-  if (inviteTlsCopyBtn && inviteTlsInput) {
-    inviteTlsCopyBtn.addEventListener("click", () =>
-      copyInputValue(inviteTlsInput, "TLS SHA-256 fingerprint copied")
-    );
-  }
 
   if (transferAcceptForm) {
     transferAcceptForm.addEventListener("submit", (e) => {
@@ -411,36 +482,14 @@ export function createAdminModalsController({
   function showCustomInvite({
     url = "",
     qrSvg = "",
-    tlsSha256 = "",
-    isTls = false,
     triggerEl = null,
   } = {}) {
     if (!inviteModal) return;
+    activeInviteMode = "oneuse";
+    syncInviteModeUi();
     if (inviteUrlInput) inviteUrlInput.value = url;
     if (inviteMdnsRow) inviteMdnsRow.hidden = true;
-    if (inviteTlsBox && inviteTlsInput) {
-      if (isTls && tlsSha256) {
-        inviteTlsInput.value = tlsSha256;
-        inviteTlsBox.hidden = false;
-      } else {
-        inviteTlsInput.value = "";
-        inviteTlsBox.hidden = true;
-      }
-    }
-    if (inviteQrFrame) {
-      inviteQrFrame.replaceChildren();
-      if (qrSvg) {
-        const qrImg = document.createElement("img");
-        qrImg.id = "invite-qr-img";
-        qrImg.className = "invite-qr-img";
-        qrImg.alt = "One-use QR invite";
-        qrImg.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(qrSvg)}`;
-        inviteQrFrame.appendChild(qrImg);
-        inviteQrFrame.hidden = false;
-      } else {
-        inviteQrFrame.hidden = true;
-      }
-    }
+    renderInviteQr(qrSvg, "One-use Viewer QR invite");
     if (openModal) {
       openModal(inviteModal, triggerEl || adminInviteBtn);
     } else {

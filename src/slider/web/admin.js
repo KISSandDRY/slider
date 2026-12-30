@@ -39,6 +39,7 @@ export function createAdminController({
   controlsEl,
   hideRemoteUi,
   onAdminAuthChange,
+  onServerStatus,
 }) {
   const checkAdminRoute =
     typeof isAdminRoute === "function" ? isAdminRoute : () => Boolean(isAdminRoute);
@@ -71,10 +72,19 @@ export function createAdminController({
   const adminRawEl = document.getElementById("admin-raw");
   const adminRawWrapEl = adminRawEl ? adminRawEl.closest("details") : null;
   const adminModeSwitchEl = document.getElementById("admin-mode-switch");
+  const adminQualityMorphEl = document.getElementById("admin-quality-morph");
   const adminQualityAutoBtn = document.getElementById("admin-quality-auto-btn");
   const adminQualityBarEl = document.getElementById("admin-quality-bar");
+  const adminQualitySvgEl = document.getElementById("admin-quality-svg");
+  const adminQualityTrackBgEl = document.getElementById("admin-quality-track-bg");
+  const adminQualityFillEl = document.getElementById("admin-quality-fill");
+  const adminQualityBridgeEl = document.getElementById("admin-quality-bridge");
+  const adminQualityGooEl = document.getElementById("admin-quality-goo");
+  const adminQualityPillEl = document.getElementById("admin-quality-pill");
   const adminQualitySlider = document.getElementById("admin-quality-slider");
   const adminQualityValEl = document.getElementById("admin-quality-val");
+  const adminAudienceSubblock = document.getElementById("admin-audience-subblock");
+  const adminMultiClientAccessSubblock = document.getElementById("admin-multiclient-access-subblock");
   const adminMonitorRowEl = document.getElementById("admin-monitor-row");
   const adminMonitorSelectEl = document.getElementById("admin-monitor-select");
   const adminMonitorDropdown = enhanceSelectDropdown(adminMonitorSelectEl);
@@ -481,29 +491,214 @@ export function createAdminController({
     adminAboutGridEl.replaceChildren(frag);
   }
 
+  const QUALITY_MIN = 40;
+  const QUALITY_MAX = 95;
+  const QUALITY_SPAN = QUALITY_MAX - QUALITY_MIN;
+  const GOO_H = 62;
+  const GOO_CY = 31;
+  const GOO_TRACK = 10;
+  const GOO_PAD_X = 16;
+  const GOO_AUTO_W = 58;
+  const GOO_AUTO_H = 32;
+  const GOO_CIRCLE = 36;
+  const GOO_STIFF = 180;
+  const GOO_DAMPING = 2 * Math.sqrt(GOO_STIFF) * 0.88;
+
+  let qualityDragActive = false;
+  let qualitySvgWidth = 360;
+  let qualityTargetPct = ((75 - QUALITY_MIN) / QUALITY_SPAN) * 100;
+  let qualityPosPct = qualityTargetPct;
+  let qualityVel = 0;
+  let qualityShapeT = 1; // 1 = auto pill (58x32), 0 = manual circle (36x36)
+  let qualityLastTs = 0;
+  let qualityRafId = 0;
+
+  function _qualityToPct(val) {
+    return Math.max(0, Math.min(100, ((Number(val) - QUALITY_MIN) / QUALITY_SPAN) * 100));
+  }
+
+  function _pctToQuality(pct) {
+    return QUALITY_MIN + (Math.max(0, Math.min(100, pct)) / 100) * QUALITY_SPAN;
+  }
+
+  function _syncQualitySvgViewport() {
+    if (!adminQualityBarEl || !adminQualitySvgEl) return;
+    const measured = Math.round(adminQualityBarEl.clientWidth || 0);
+    const w = Math.max(200, measured || qualitySvgWidth || 360);
+    qualitySvgWidth = w;
+    adminQualitySvgEl.setAttribute("viewBox", `0 0 ${w} ${GOO_H}`);
+    const minX = GOO_PAD_X;
+    const maxX = Math.max(minX + 60, w - GOO_PAD_X);
+    if (adminQualityTrackBgEl) {
+      adminQualityTrackBgEl.setAttribute("x", String(minX));
+      adminQualityTrackBgEl.setAttribute("width", String(maxX - minX));
+    }
+    if (adminQualityFillEl) {
+      adminQualityFillEl.setAttribute("x", String(minX));
+    }
+  }
+
+  function _renderQualityGooFrame() {
+    const wSvg = Math.max(200, qualitySvgWidth || 360);
+    const minX = GOO_PAD_X;
+    const maxX = Math.max(minX + 60, wSvg - GOO_PAD_X);
+    const span = maxX - minX;
+    const speed = Math.min(1, Math.abs(qualityVel) / 160);
+    const dir = Math.sign(qualityVel);
+
+    const w = GOO_CIRCLE + (GOO_AUTO_W - GOO_CIRCLE) * qualityShapeT + speed * 10;
+    const h = Math.max(
+      GOO_TRACK + 4,
+      GOO_CIRCLE + (GOO_AUTO_H - GOO_CIRCLE) * qualityShapeT - speed * 3
+    );
+
+    const rawX = minX + (qualityPosPct / 100) * span;
+    const pillX = Math.max(minX + w / 2, Math.min(maxX - w / 2, rawX));
+    const fillW = Math.max(0, Math.min(maxX, rawX) - minX);
+    const bridgeStart = minX + GOO_TRACK * 0.5;
+    const bridgeW = Math.max(0, pillX - bridgeStart);
+
+    if (adminQualityFillEl) {
+      adminQualityFillEl.setAttribute("width", fillW.toFixed(1));
+      adminQualityFillEl.setAttribute("opacity", fillW > 1 ? "1" : "0");
+    }
+    if (adminQualityBridgeEl) {
+      adminQualityBridgeEl.setAttribute("x", bridgeStart.toFixed(1));
+      adminQualityBridgeEl.setAttribute("width", bridgeW.toFixed(1));
+      adminQualityBridgeEl.setAttribute("opacity", bridgeW > 1 ? "1" : "0");
+    }
+    if (adminQualityPillEl) {
+      adminQualityPillEl.setAttribute("x", (pillX - w / 2).toFixed(1));
+      adminQualityPillEl.setAttribute("y", (GOO_CY - h / 2).toFixed(1));
+      adminQualityPillEl.setAttribute("width", w.toFixed(1));
+      adminQualityPillEl.setAttribute("height", h.toFixed(1));
+      adminQualityPillEl.setAttribute("rx", (h / 2).toFixed(1));
+    }
+    if (adminQualityGooEl) {
+      const blobX = Math.max(minX + 6, Math.min(maxX - 6, pillX - dir * speed * 24));
+      adminQualityGooEl.setAttribute("cx", blobX.toFixed(1));
+      adminQualityGooEl.setAttribute("cy", String(GOO_CY));
+      adminQualityGooEl.setAttribute("rx", (speed * 16).toFixed(1));
+      adminQualityGooEl.setAttribute("ry", (speed * GOO_TRACK * 0.8).toFixed(1));
+    }
+    if (adminQualityValEl) {
+      adminQualityValEl.setAttribute("x", pillX.toFixed(1));
+      adminQualityValEl.setAttribute("y", String(GOO_CY + 0.5));
+      const shownQual = Math.round(_pctToQuality(qualityPosPct));
+      adminQualityValEl.textContent =
+        currentQualityAuto && qualityShapeT > 0.55
+          ? t("auto_title_auto", "auto").toLowerCase()
+          : `${shownQual}%`;
+    }
+  }
+
+  function _stepQualitySpring(now) {
+    qualityRafId = 0;
+    const reduced =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const targetShape = currentQualityAuto ? 1 : 0;
+    if (reduced) {
+      qualityPosPct = qualityTargetPct;
+      qualityVel = 0;
+      qualityShapeT = targetShape;
+      _renderQualityGooFrame();
+      return;
+    }
+    const ts = typeof now === "number" ? now : performance.now();
+    const dt = Math.min(0.033, Math.max(0.001, (ts - (qualityLastTs || ts)) / 1000));
+    qualityLastTs = ts;
+
+    qualityVel += ((qualityTargetPct - qualityPosPct) * GOO_STIFF - qualityVel * GOO_DAMPING) * dt;
+    qualityPosPct += qualityVel * dt;
+    if (qualityPosPct < 0) {
+      qualityPosPct = 0;
+      qualityVel = Math.max(0, -qualityVel * 0.25);
+    }
+    if (qualityPosPct > 100) {
+      qualityPosPct = 100;
+      qualityVel = Math.min(0, -qualityVel * 0.25);
+    }
+
+    qualityShapeT += (targetShape - qualityShapeT) * (1 - Math.exp(-dt * 12));
+    _renderQualityGooFrame();
+
+    const settled =
+      !qualityDragActive &&
+      Math.abs(qualityTargetPct - qualityPosPct) < 0.06 &&
+      Math.abs(qualityVel) < 0.08 &&
+      Math.abs(targetShape - qualityShapeT) < 0.006;
+    if (settled) {
+      qualityPosPct = qualityTargetPct;
+      qualityVel = 0;
+      qualityShapeT = targetShape;
+      _renderQualityGooFrame();
+      return;
+    }
+    if (typeof requestAnimationFrame === "function") {
+      qualityRafId = requestAnimationFrame(_stepQualitySpring);
+    }
+  }
+
+  function _animateQualityTo(pct, { immediate = false } = {}) {
+    qualityTargetPct = Math.max(0, Math.min(100, pct));
+    _syncQualitySvgViewport();
+    if (immediate || typeof requestAnimationFrame !== "function") {
+      qualityPosPct = qualityTargetPct;
+      qualityVel = 0;
+      qualityShapeT = currentQualityAuto ? 1 : 0;
+      _renderQualityGooFrame();
+      return;
+    }
+    if (!qualityRafId) {
+      qualityLastTs = typeof performance !== "undefined" ? performance.now() : 0;
+      qualityRafId = requestAnimationFrame(_stepQualitySpring);
+    }
+  }
+
+  if (typeof ResizeObserver === "function" && adminQualityBarEl) {
+    const _qRo = new ResizeObserver(() => {
+      _syncQualitySvgViewport();
+      _renderQualityGooFrame();
+    });
+    _qRo.observe(adminQualityBarEl);
+  }
+
   function syncPreviewQualityUi(pq) {
     if (!pq) return;
     currentQualityAuto = Boolean(pq.auto);
     if (typeof pq.quality === "number") {
       currentQualityValue = pq.quality;
     }
+    const displayVal = currentQualityAuto
+      ? Number(pq.effective_quality || currentQualityValue || 75)
+      : Number(currentQualityValue || 75);
+    const labelText = currentQualityAuto
+      ? t("auto_title_auto", "auto").toLowerCase()
+      : `${Math.round(displayVal)}%`;
+    if (adminQualityMorphEl) {
+      adminQualityMorphEl.classList.toggle("is-auto", currentQualityAuto);
+      adminQualityMorphEl.classList.toggle("is-manual", !currentQualityAuto);
+    }
     if (adminQualityAutoBtn) {
-      adminQualityAutoBtn.classList.toggle("primary", currentQualityAuto);
+      adminQualityAutoBtn.classList.toggle("visible", !currentQualityAuto);
+      adminQualityAutoBtn.classList.toggle("is-visible", !currentQualityAuto);
       adminQualityAutoBtn.setAttribute("aria-pressed", String(currentQualityAuto));
-      adminQualityAutoBtn.textContent = currentQualityAuto
-        ? t("smart_auto", "Smart Auto")
-        : t("manual_mode", "Manual");
     }
     if (adminQualityBarEl) {
       adminQualityBarEl.classList.toggle("is-auto", currentQualityAuto);
+      adminQualityBarEl.classList.toggle("is-dragging", qualityDragActive);
+      adminQualityBarEl.setAttribute("aria-valuenow", String(Math.round(displayVal)));
+      adminQualityBarEl.setAttribute("aria-valuetext", labelText);
     }
-    if (adminQualitySlider && document.activeElement !== adminQualitySlider) {
-      adminQualitySlider.value = String(pq.effective_quality || currentQualityValue || 75);
+    if (adminQualitySlider && !qualityDragActive && document.activeElement !== adminQualitySlider) {
+      adminQualitySlider.value = String(Math.round(displayVal));
     }
-    if (adminQualityValEl) {
-      adminQualityValEl.textContent = currentQualityAuto
-        ? `${t("auto_title_auto", "Auto")} (${pq.effective_quality || 75}%)`
-        : `${currentQualityValue}%`;
+    if (!qualityDragActive) {
+      _animateQualityTo(_qualityToPct(displayVal));
+    } else {
+      _renderQualityGooFrame();
     }
   }
 
@@ -571,8 +766,26 @@ export function createAdminController({
     if (adminPresToolsCard) {
       adminPresToolsCard.hidden = currentMode !== "presentation";
     }
+    if (adminHandoffToggleBtn) {
+      adminHandoffToggleBtn.hidden = currentLockIp;
+    }
+    if (adminPaintToggleBtn) {
+      adminPaintToggleBtn.hidden = currentLockIp;
+    }
+    if (adminAudienceSubblock) {
+      adminAudienceSubblock.hidden = currentLockIp;
+    }
+    if (adminMultiClientAccessSubblock) {
+      adminMultiClientAccessSubblock.hidden = currentLockIp;
+    }
+    if (adminRotateKickToggle) {
+      adminRotateKickToggle.hidden = currentLockIp;
+    }
     if (adminRemoteToolsCard) {
-      adminRemoteToolsCard.hidden = currentMode !== "remote";
+      adminRemoteToolsCard.hidden = currentMode !== "remote" && currentMode !== "media";
+    }
+    if (adminClipboardToggleBtn) {
+      adminClipboardToggleBtn.hidden = currentMode !== "remote";
     }
     if (adminHealthChartsEl && data.telemetry) {
       renderAdminHealthCharts(adminHealthChartsEl, data.telemetry);
@@ -625,6 +838,8 @@ export function createAdminController({
       adminQaToggleBtn.setAttribute("aria-pressed", String(currentQaEnabled));
     }
     if (adminQaModToggleBtn) {
+      adminQaModToggleBtn.hidden = !currentQaEnabled;
+      adminQaModToggleBtn.disabled = !currentQaEnabled;
       adminQaModToggleBtn.textContent = `${t("qa_approval_label", "Q&A Approval")}: ${currentQaModEnabled ? onWord : offWord}`;
       adminQaModToggleBtn.classList.toggle("primary", currentQaModEnabled);
       adminQaModToggleBtn.setAttribute("aria-pressed", String(currentQaModEnabled));
@@ -754,6 +969,12 @@ export function createAdminController({
         return;
       }
       if (!resp.ok) {
+        if (resp.status === 503 && data && data.error_code === "server_standby") {
+          if (typeof onServerStatus === "function") {
+            onServerStatus({ status: "standby" });
+          }
+          return;
+        }
         if (resp.status === 403) {
           setAdminStatus(false);
           showToast(data.error || "Admin access revoked");
@@ -776,6 +997,9 @@ export function createAdminController({
       lastAdminHttpErr = "";
       if (adminConnDown) {
         adminConnDown = false;
+        if (typeof onServerStatus === "function") {
+          onServerStatus({ status: "running" });
+        }
         showToast("Reconnected to server");
       }
       renderAdminState(data);
@@ -784,7 +1008,11 @@ export function createAdminController({
         adminStatusCardsEl.textContent = "Failed to fetch admin telemetry.";
       } else if (!adminConnDown) {
         adminConnDown = true;
-        showToast("Connection hiccup — retrying…");
+        if (typeof onServerStatus === "function") {
+          onServerStatus({ status: "stopped" });
+        } else {
+          showToast("Connection hiccup — retrying…");
+        }
       }
     } finally {
       adminPollInFlight = false;
@@ -899,38 +1127,105 @@ export function createAdminController({
     });
   }
 
+  function _resetQualityToAuto() {
+    currentQualityAuto = true;
+    const autoTarget = 75;
+    syncPreviewQualityUi({ auto: true, quality: currentQualityValue, effective_quality: autoTarget });
+    _animateQualityTo(_qualityToPct(autoTarget));
+    postAdmin(
+      "preview-quality",
+      { auto: true, quality: currentQualityValue },
+      "Preview quality set to Smart Auto",
+      adminQualityAutoBtn
+    );
+  }
+
   if (adminQualityAutoBtn) {
-    adminQualityAutoBtn.addEventListener("click", () => {
-      const nextAuto = !currentQualityAuto;
-      postAdmin(
-        "preview-quality",
-        { auto: nextAuto, quality: currentQualityValue },
-        nextAuto ? "Preview quality set to Smart Auto" : `Preview quality pinned to ${currentQualityValue}%`,
-        adminQualityAutoBtn
-      );
+    adminQualityAutoBtn.addEventListener("click", _resetQualityToAuto);
+  }
+
+  function _commitManualQuality(rawVal, { snap = true, immediatePost = false } = {}) {
+    const clamped = Math.max(QUALITY_MIN, Math.min(QUALITY_MAX, Number(rawVal) || 75));
+    const snapped = snap ? Math.round(clamped / 5) * 5 : Math.round(clamped);
+    currentQualityValue = snapped;
+    currentQualityAuto = false;
+    if (adminQualitySlider) {
+      adminQualitySlider.value = String(snapped);
+    }
+    syncPreviewQualityUi({ auto: false, quality: snapped, effective_quality: snapped });
+    _animateQualityTo(_qualityToPct(clamped));
+    clearTimeout(qualityDebounceTimer);
+    if (immediatePost) {
+      _animateQualityTo(_qualityToPct(snapped));
+      postAdmin("preview-quality", { auto: false, quality: snapped }, "");
+    } else {
+      qualityDebounceTimer = setTimeout(() => {
+        postAdmin("preview-quality", { auto: false, quality: snapped }, "");
+      }, 160);
+    }
+  }
+
+  if (adminQualityBarEl) {
+    const _clientXToQuality = (clientX) => {
+      const rect = adminQualityBarEl.getBoundingClientRect();
+      const pad = GOO_PAD_X;
+      const span = Math.max(1, rect.width - pad * 2);
+      const frac = Math.max(0, Math.min(1, (clientX - rect.left - pad) / span));
+      return QUALITY_MIN + frac * QUALITY_SPAN;
+    };
+    adminQualityBarEl.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0 && ev.pointerType === "mouse") return;
+      ev.preventDefault();
+      qualityDragActive = true;
+      adminQualityBarEl.classList.add("is-dragging");
+      if (typeof adminQualityBarEl.setPointerCapture === "function") {
+        try {
+          adminQualityBarEl.setPointerCapture(ev.pointerId);
+        } catch (_) {}
+      }
+      _commitManualQuality(_clientXToQuality(ev.clientX), { snap: false, immediatePost: false });
+    });
+    adminQualityBarEl.addEventListener("pointermove", (ev) => {
+      if (!qualityDragActive) return;
+      ev.preventDefault();
+      _commitManualQuality(_clientXToQuality(ev.clientX), { snap: false, immediatePost: false });
+    });
+    const _endQualityDrag = (ev) => {
+      if (!qualityDragActive) return;
+      qualityDragActive = false;
+      adminQualityBarEl.classList.remove("is-dragging");
+      if (ev && typeof ev.clientX === "number") {
+        _commitManualQuality(_clientXToQuality(ev.clientX), { snap: true, immediatePost: true });
+      }
+    };
+    adminQualityBarEl.addEventListener("pointerup", _endQualityDrag);
+    adminQualityBarEl.addEventListener("pointercancel", _endQualityDrag);
+    adminQualityBarEl.addEventListener("keydown", (ev) => {
+      const base = currentQualityAuto ? 75 : currentQualityValue;
+      const step = ev.shiftKey ? 10 : 5;
+      if (ev.key === "ArrowRight" || ev.key === "ArrowUp") {
+        ev.preventDefault();
+        _commitManualQuality(base + step, { snap: true, immediatePost: true });
+      } else if (ev.key === "ArrowLeft" || ev.key === "ArrowDown") {
+        ev.preventDefault();
+        _commitManualQuality(base - step, { snap: true, immediatePost: true });
+      } else if (ev.key === "Home") {
+        ev.preventDefault();
+        _commitManualQuality(QUALITY_MIN, { snap: true, immediatePost: true });
+      } else if (ev.key === "End") {
+        ev.preventDefault();
+        _commitManualQuality(QUALITY_MAX, { snap: true, immediatePost: true });
+      } else if (ev.key === "r" || ev.key === "R") {
+        ev.preventDefault();
+        _resetQualityToAuto();
+      }
     });
   }
 
   if (adminQualitySlider) {
     adminQualitySlider.addEventListener("input", () => {
       const val = Number.parseInt(adminQualitySlider.value, 10) || 75;
-      currentQualityValue = val;
-      currentQualityAuto = false;
-      if (adminQualityBarEl) {
-        adminQualityBarEl.classList.remove("is-auto");
-      }
-      if (adminQualityValEl) {
-        adminQualityValEl.textContent = `${val}%`;
-      }
-      if (adminQualityAutoBtn) {
-        adminQualityAutoBtn.classList.remove("primary");
-        adminQualityAutoBtn.setAttribute("aria-pressed", "false");
-        adminQualityAutoBtn.textContent = "Manual";
-      }
-      clearTimeout(qualityDebounceTimer);
-      qualityDebounceTimer = setTimeout(() => {
-        postAdmin("preview-quality", { auto: false, quality: val }, "");
-      }, 180);
+      _commitManualQuality(val, { snap: true, immediatePost: false });
     });
   }
 
@@ -1037,7 +1332,7 @@ export function createAdminController({
       postAdmin(
         "audio/toggle",
         { enabled: next },
-        next ? "Host audio streaming enabled for Remote mode" : "Host audio streaming disabled",
+        next ? "Host audio streaming enabled" : "Host audio streaming disabled",
         adminAudioStreamToggleBtn
       );
     });
@@ -1335,14 +1630,17 @@ export function createAdminController({
     if (adminRotateKickToggle) {
       adminRotateKickToggle.setAttribute("aria-pressed", String(rotateKickGuests));
       adminRotateKickToggle.classList.toggle("danger", rotateKickGuests);
-      adminRotateKickToggle.textContent = `${t("kick_guests", "Kick Guests")}: ${rotateKickGuests ? t("on", "On") : t("off", "Off")}`;
+      adminRotateKickToggle.title =
+        "Disconnects all connected non-admin clients immediately on token rotate instead of granting a 60s grace window.";
+      adminRotateKickToggle.textContent = `${t("disconnect_on_rotate", "Disconnect on rotate")}: ${rotateKickGuests ? t("on", "On") : t("off", "Off")}`;
     }
     if (adminRotateTokenBtn) {
       adminRotateTokenBtn.textContent = rotateKickGuests
-        ? `${t("rotate_token", "Rotate Token")} (${t("action_kick", "Kick")})`
+        ? `${t("rotate_token", "Rotate Token")} (${t("action_disconnect", "Disconnect")})`
         : `${t("rotate_token", "Rotate Token")} (60s)`;
     }
   }
+  syncRotateKickUi();
 
   if (adminRotateKickToggle) {
     adminRotateKickToggle.addEventListener("click", () => {
@@ -1355,11 +1653,11 @@ export function createAdminController({
     adminRotateTokenBtn.addEventListener("click", async () => {
       const kick = rotateKickGuests;
       const ok = await modals.confirmAction({
-        title: kick ? "Rotate token and kick all guests?" : "Rotate session token?",
+        title: kick ? "Rotate token and disconnect clients?" : "Rotate session token?",
         message: kick
-          ? "Generate a brand-new URL token and disconnect every guest right now. Only you (admin) stay connected; others must scan the new QR."
+          ? "Generate a brand-new URL token and disconnect every non-admin client (co-presenters, moderators, and viewers) right now. Active admins stay connected; others must scan the new QR."
           : "Generate a brand-new URL token for the next talk. Existing devices keep working for a 60s grace window.",
-        confirmLabel: kick ? "Rotate & Kick" : "Rotate Token",
+        confirmLabel: kick ? "Rotate & Disconnect" : "Rotate Token",
         danger: kick,
         triggerEl: adminRotateTokenBtn,
       });
@@ -1367,7 +1665,7 @@ export function createAdminController({
       const res = await postAdmin(
         "security/rotate-token",
         { grace_seconds: kick ? 0 : 60, kick_guests: kick },
-        kick ? "Token rotated — guests disconnected" : "Token rotated (60s grace window)",
+        kick ? "Token rotated — non-admin clients disconnected" : "Token rotated (60s grace window)",
         adminRotateTokenBtn
       );
       if (res && res.new_base_path) {
@@ -1567,6 +1865,7 @@ export function createAdminController({
     setAdminStatus,
     handleTransferPrompt: modals.handleTransferPrompt,
     closeTransferPrompt: modals.closeTransferPrompt,
+    confirmAction: modals.confirmAction,
     closeConfirmModal: modals.closeConfirmModal,
     renderAdminRoute,
     stopPolling,
