@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import json
 import logging
+import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
+import sys
 from typing import Any
 
 from .._search import normalize_search_mode
@@ -16,7 +20,9 @@ from .i18n import normalize_language
 
 logger = logging.getLogger(__name__)
 
-VALID_THEMES: tuple[str, ...] = ("dark", "light", "high_contrast")
+VALID_THEMES: tuple[str, ...] = ("system", "dark", "light", "high_contrast")
+VALID_UI_PROFILES: tuple[str, ...] = ("simple", "advanced")
+_QSS_CACHE: dict[tuple[str, int], str] = {}
 _RGBA_RE = re.compile(
     r"^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*([0-9]*\.?[0-9]+))?\s*\)$",
     re.IGNORECASE,
@@ -194,9 +200,154 @@ THEMES: dict[str, ThemeTokens] = {
 }
 
 
-def get_theme(name: str) -> ThemeTokens:
-    """Resolve theme name safely, defaulting to Dark Slate."""
-    return THEMES.get((name or "").strip().lower(), THEMES["dark"])
+def _parse_ini_theme_file(path: Path) -> str | None:
+    """Inspect a GTK settings.ini or KDE kdeglobals file for an explicit dark/light preference."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    prefer_dark: bool | None = None
+    theme_name = ""
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("#", ";", "[")):
+            continue
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        k = key.strip().lower()
+        v = val.strip().strip("\"'").lower()
+        if k == "gtk-application-prefer-dark-theme":
+            if v in ("1", "true", "yes"):
+                prefer_dark = True
+            elif v in ("0", "false", "no"):
+                prefer_dark = False
+        elif k in ("gtk-theme-name", "colorscheme"):
+            theme_name = v
+    if prefer_dark is True:
+        return "dark"
+    if theme_name:
+        if "dark" in theme_name or "black" in theme_name or "night" in theme_name:
+            return "dark"
+        if "light" in theme_name:
+            return "light"
+    return None
+
+
+def _detect_linux_system_theme(
+    *,
+    env: dict[str, str] | None = None,
+    home: Path | None = None,
+) -> str | None:
+    """Detect dark/light preference on Linux (Wayland/Sway/Hyprland/GNOME/KDE/XFCE)."""
+    environ = env if env is not None else os.environ
+    gtk_env = (environ.get("GTK_THEME") or "").strip().lower()
+    if gtk_env:
+        if ":dark" in gtk_env or gtk_env.endswith("-dark") or "dark" in gtk_env:
+            return "dark"
+        if ":light" in gtk_env or gtk_env.endswith("-light"):
+            return "light"
+
+    home_dir = home if home is not None else Path.home()
+    xdg_cfg = Path(environ.get("XDG_CONFIG_HOME") or (home_dir / ".config"))
+    for candidate in (
+        xdg_cfg / "kdeglobals",
+        xdg_cfg / "gtk-4.0" / "settings.ini",
+        xdg_cfg / "gtk-3.0" / "settings.ini",
+    ):
+        found = _parse_ini_theme_file(candidate)
+        if found is not None:
+            return found
+
+    if env is None and home is None:
+        gsettings = shutil.which("gsettings")
+        if gsettings:
+            try:
+                res = subprocess.run(
+                    [gsettings, "get", "org.gnome.desktop.interface", "color-scheme"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=0.5,
+                    check=False,
+                )
+                out = res.stdout.strip().strip("'\"").lower()
+                if "dark" in out:
+                    return "dark"
+                if "light" in out:
+                    return "light"
+            except (OSError, subprocess.SubprocessError):
+                pass
+            try:
+                res = subprocess.run(
+                    [gsettings, "get", "org.gnome.desktop.interface", "gtk-theme"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=0.5,
+                    check=False,
+                )
+                out = res.stdout.strip().strip("'\"").lower()
+                if "dark" in out:
+                    return "dark"
+            except (OSError, subprocess.SubprocessError):
+                pass
+    return None
+
+
+def detect_system_theme(app: Any = None) -> str:
+    """Detect the OS light/dark preference using Qt 6 ``colorScheme()`` + Linux/Windows fallbacks."""
+    qt_scheme: str | None = None
+    try:
+        hints = app.styleHints() if (app is not None and hasattr(app, "styleHints")) else None
+        if hints is None:
+            from PySide6 import QtGui as _QtGui
+
+            hints = _QtGui.QGuiApplication.styleHints()
+        if hints is not None and hasattr(hints, "colorScheme"):
+            scheme = hints.colorScheme()
+            name = str(getattr(scheme, "name", scheme)).lower()
+            if "dark" in name:
+                qt_scheme = "dark"
+            elif "light" in name:
+                qt_scheme = "light"
+    except Exception:
+        pass
+
+    if qt_scheme == "dark":
+        return "dark"
+
+    if sys.platform.startswith("linux"):
+        # On Wayland/wlroots (e.g. Sway) without a dark portal bit, Qt often reports Light/Unknown
+        # even when GTK_THEME or gtk-3.0/gtk-4.0 settings specify a dark theme.
+        linux_pref = _detect_linux_system_theme()
+        if linux_pref is not None:
+            return linux_pref
+
+    if qt_scheme == "light":
+        return "light"
+
+    if sys.platform == "win32":
+        try:
+            import winreg  # type: ignore[import-not-found]
+
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            ) as key:
+                val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+                return "light" if int(val) == 1 else "dark"
+        except Exception:
+            pass
+    return "dark"
+
+
+def get_theme(name: str, *, app: Any = None) -> ThemeTokens:
+    """Resolve theme name safely (resolving ``'system'`` against OS preference)."""
+    cleaned = (name or "").strip().lower()
+    if cleaned == "system":
+        return THEMES[detect_system_theme(app)]
+    return THEMES.get(cleaned, THEMES["dark"])
 
 
 DEFAULT_UI_FONT_SIZE = 15
@@ -206,7 +357,7 @@ DEFAULT_UI_FONT_SIZE = 15
 class GuiPreferences:
     """Persistent host GUI settings (never written in ``--zero-trace`` mode)."""
 
-    theme: str = "dark"
+    theme: str = "system"
     ui_font_size: int = DEFAULT_UI_FONT_SIZE
     reduce_motion: bool = False
     smooth_scrolling: bool = True
@@ -220,13 +371,22 @@ class GuiPreferences:
     auto_start_server: bool = True
     default_search_mode: str = "regular"
     language: str = "en"
+    ui_profile: str = "simple"
+    use_native_titlebar: bool = False
+    palette_include_settings: bool = True
+    palette_include_moderation: bool = True
+    palette_search_mode: str = "fuzzy"
+    palette_recents: list[str] = field(default_factory=list)
 
     def normalized(self) -> GuiPreferences:
-        theme = self.theme if self.theme in VALID_THEMES else "dark"
+        theme = self.theme if self.theme in VALID_THEMES else "system"
         font_size = max(11, min(18, int(self.ui_font_size)))
         interval = max(250, min(5000, int(self.telemetry_interval_ms)))
         search_mode = normalize_search_mode(self.default_search_mode)
+        palette_search_mode = normalize_search_mode(self.palette_search_mode)
         lang = normalize_language(self.language)
+        profile = self.ui_profile if self.ui_profile in VALID_UI_PROFILES else "simple"
+        recents = [str(r)[:80] for r in (self.palette_recents or []) if str(r).strip()][:12]
         return GuiPreferences(
             theme=theme,
             ui_font_size=font_size,
@@ -242,6 +402,12 @@ class GuiPreferences:
             auto_start_server=bool(self.auto_start_server),
             default_search_mode=search_mode,
             language=lang,
+            ui_profile=profile,
+            use_native_titlebar=bool(self.use_native_titlebar),
+            palette_include_settings=bool(self.palette_include_settings),
+            palette_include_moderation=bool(self.palette_include_moderation),
+            palette_search_mode=palette_search_mode,
+            palette_recents=recents,
         )
 
 
@@ -256,8 +422,10 @@ def load_gui_preferences(*, ephemeral: bool = False, path: Path | None = None) -
         return GuiPreferences()
     if not isinstance(raw, dict):
         return GuiPreferences()
+    raw_recents = raw.get("palette_recents")
+    recents = list(raw_recents) if isinstance(raw_recents, list) else []
     return GuiPreferences(
-        theme=str(raw.get("theme") or "dark"),
+        theme=str(raw.get("theme") or "system"),
         ui_font_size=int(raw.get("ui_font_size", DEFAULT_UI_FONT_SIZE)),
         reduce_motion=bool(raw.get("reduce_motion", False)),
         smooth_scrolling=bool(raw.get("smooth_scrolling", True)),
@@ -271,6 +439,12 @@ def load_gui_preferences(*, ephemeral: bool = False, path: Path | None = None) -
         auto_start_server=bool(raw.get("auto_start_server", True)),
         default_search_mode=normalize_search_mode(str(raw.get("default_search_mode") or "regular")),
         language=normalize_language(str(raw.get("language") or "en")),
+        ui_profile=str(raw.get("ui_profile") or "simple"),
+        use_native_titlebar=bool(raw.get("use_native_titlebar", False)),
+        palette_include_settings=bool(raw.get("palette_include_settings", True)),
+        palette_include_moderation=bool(raw.get("palette_include_moderation", True)),
+        palette_search_mode=normalize_search_mode(str(raw.get("palette_search_mode") or "fuzzy")),
+        palette_recents=recents,
     ).normalized()
 
 
@@ -330,6 +504,11 @@ def build_stylesheet(tokens: ThemeTokens, *, font_size: int = DEFAULT_UI_FONT_SI
     metric_fs = fs + 7
     mono_fs = max(10, fs - 1)
     pill_fs = max(10, fs - 2)
+    btn_min_h = fs + 6
+    chip_min_h = max(18, muted_fs + 5)
+    card_hover_bg = (
+        "#141922" if tokens.name == "high_contrast" else ("#1d222b" if tokens.is_dark else "#f8fafc")
+    )
     return f"""
 QMainWindow, QDialog {{
     background: {tokens.bg};
@@ -362,7 +541,6 @@ QMenuBar::item:pressed {{
 }}
 QWidget {{
     color: {tokens.text};
-    font-size: {fs}px;
 }}
 QScrollArea {{
     background: transparent;
@@ -399,6 +577,16 @@ QFrame#ToastFrame {{
     border: {bw}px solid {tokens.border_strong};
     border-radius: 10px;
 }}
+QFrame#HintPopupCard {{
+    background: {tokens.surface};
+    border: {bw}px solid {tokens.border_strong};
+    border-radius: 10px;
+}}
+QFrame#ModePreviewCard {{
+    background: {tokens.surface};
+    border: {bw}px solid {tokens.accent_border};
+    border-radius: 12px;
+}}
 QFrame#DialogCard {{
     background: {tokens.surface};
     border: {bw}px solid {tokens.border_strong};
@@ -413,6 +601,11 @@ QFrame#PaletteFrame {{
     background: {tokens.surface};
     border: {bw}px solid {tokens.border_strong};
     border-radius: 14px;
+}}
+QFrame#QaActionDivider {{
+    background: {tokens.border};
+    border: none;
+    max-height: 1px;
 }}
 QLabel#PageTitle {{
     font-size: {title_fs}px;
@@ -456,13 +649,13 @@ QPushButton {{
     color: {tokens.text};
     border: {bw}px solid {tokens.border};
     border-radius: 9px;
-    padding: 7px 14px;
+    padding: 6px 14px;
     font-weight: 600;
-    min-height: 18px;
-    qproperty-iconSize: 17px 17px;
+    min-height: {btn_min_h}px;
+    qproperty-iconSize: 18px 18px;
 }}
-QPushButton:pressed {{
-    background: {tokens.nav_pill};
+QPushButton[headerPower="true"] {{
+    qproperty-iconSize: 28px 20px;
 }}
 QPushButton:focus {{
     outline: none;
@@ -481,21 +674,21 @@ QPushButton#ChipBtn {{
     color: {tokens.text};
     border: {bw}px solid {tokens.border};
     border-radius: 8px;
-    padding: 6px 12px;
+    padding: 5px 12px;
     font-size: {muted_fs}px;
     font-weight: 600;
-    min-height: 20px;
-    qproperty-iconSize: 16px 16px;
+    min-height: {chip_min_h}px;
+    qproperty-iconSize: 17px 17px;
 }}
 QPushButton#TogglePillBtn {{
     background: {tokens.surface_2};
     color: {tokens.muted};
     border: {bw}px solid {tokens.border};
     border-radius: 9px;
-    padding: 6px 12px;
+    padding: 5px 12px;
     font-size: {muted_fs}px;
     font-weight: 600;
-    min-height: 20px;
+    min-height: {chip_min_h}px;
 }}
 QPushButton#TogglePillBtn:checked {{
     background: {tokens.accent};
@@ -522,16 +715,21 @@ QPushButton#DangerBtn {{
     background: {tokens.err_bg};
     color: {tokens.err_text};
     border: {bw}px solid {tokens.err_border};
+    padding: 5px 12px;
+    min-height: {chip_min_h}px;
 }}
 QPushButton#WarnBtn {{
     background: {tokens.warn_bg};
     color: {tokens.warn_text};
     border: {bw}px solid {tokens.warn_border};
+    padding: 5px 12px;
+    min-height: {chip_min_h}px;
 }}
 QPushButton#GhostBtn {{
     background: transparent;
     border: {bw}px solid transparent;
-    padding: 6px 10px;
+    padding: 5px 10px;
+    min-height: {chip_min_h}px;
 }}
 QPushButton#HelpHintBtn {{
     background: {tokens.surface_2};
@@ -539,8 +737,10 @@ QPushButton#HelpHintBtn {{
     border: {bw}px solid {tokens.border_strong};
     border-radius: 12px;
     padding: 0px;
-    min-height: 0px;
-    min-width: 0px;
+    min-height: 24px;
+    max-height: 24px;
+    min-width: 24px;
+    max-width: 24px;
     font-size: 12px;
     font-weight: 700;
 }}
@@ -592,7 +792,7 @@ QComboBox:hover {{
 }}
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus,
 QPlainTextEdit:focus, QTextEdit:focus {{
-    border: 2px solid {tokens.accent};
+    border: {bw}px solid {tokens.border_strong};
 }}
 QComboBox::drop-down {{
     subcontrol-origin: padding;
@@ -761,16 +961,16 @@ QSplitter::handle {{
 QScrollBar:vertical {{
     background: transparent;
     border: none;
-    width: 12px;
+    width: 11px;
     padding: 2px;
 }}
 QScrollBar::handle:vertical {{
-    background: {tokens.surface_2};
+    background: transparent;
     border-radius: 4px;
     min-height: 32px;
 }}
 QScrollBar::handle:vertical:hover {{
-    background: {tokens.muted};
+    background: transparent;
 }}
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical,
 QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
@@ -787,16 +987,16 @@ QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
 QScrollBar:horizontal {{
     background: transparent;
     border: none;
-    height: 12px;
+    height: 11px;
     padding: 2px;
 }}
 QScrollBar::handle:horizontal {{
-    background: {tokens.surface_2};
+    background: transparent;
     border-radius: 4px;
     min-width: 32px;
 }}
 QScrollBar::handle:horizontal:hover {{
-    background: {tokens.muted};
+    background: transparent;
 }}
 QToolTip {{
     background: {tokens.surface_2};
@@ -871,11 +1071,11 @@ QFrame#ClientCard {{
     border-radius: 12px;
 }}
 QFrame#ClientCard:hover {{
-    background: {tokens.surface_2};
+    background: {card_hover_bg};
     border-color: {tokens.border_strong};
 }}
 QFrame#ClientCard[selected="true"] {{
-    background: {tokens.accent_soft};
+    background: {card_hover_bg};
     border: {bw}px solid {tokens.accent_border};
 }}
 QFrame#SettingsOutline {{
@@ -888,11 +1088,11 @@ QPushButton#OutlineItemBtn {{
     color: {tokens.muted};
     border: none;
     border-radius: 8px;
-    padding: 7px 11px;
+    padding: 6px 10px;
     text-align: left;
     font-size: {muted_fs}px;
     font-weight: 600;
-    min-height: 16px;
+    min-height: {chip_min_h}px;
 }}
 QPushButton#OutlineItemBtn:hover {{
     background: {tokens.surface_2};
@@ -903,18 +1103,72 @@ QPushButton#OutlineItemBtn[active="true"] {{
     color: {tokens.accent_text};
     font-weight: 700;
 }}
+QPushButton#SegBtn {{
+    background: transparent;
+    border: none;
+    border-radius: 7px;
+    padding: 2px 10px;
+    font-size: {muted_fs}px;
+    font-weight: 600;
+    min-height: 0px;
+    color: {tokens.muted};
+}}
+QPushButton#SegBtn[segActive="true"] {{
+    color: {tokens.text_on_accent};
+}}
+QPushButton#SegBtn[segVertical="true"] {{
+    text-align: left;
+    padding: 2px 10px;
+}}
+QPushButton#WinCtrlBtn {{
+    background: transparent;
+    border: none;
+    border-radius: 6px;
+    padding: 0px;
+    min-height: 26px;
+    min-width: 32px;
+    color: {tokens.muted};
+}}
+QPushButton#WinCtrlBtn:hover {{
+    color: {tokens.text};
+}}
+QPushButton#WinCloseBtn {{
+    background: transparent;
+    border: none;
+    border-radius: 6px;
+    padding: 0px;
+    min-height: 26px;
+    min-width: 32px;
+    color: {tokens.muted};
+}}
+QPushButton#WinCloseBtn:hover {{
+    color: #ffffff;
+}}
 """
 
 
 def apply_theme(
     app: Any, theme_name: str, qt_gui: Any, *, font_size: int = DEFAULT_UI_FONT_SIZE
 ) -> ThemeTokens:
-    """Apply ``QPalette``, scaled base font, and Design-Token QSS to *app*."""
-    tokens = get_theme(theme_name)
+    """Apply ``QPalette``, scaled base font (only when size changed), and cached Design-Token QSS."""
+    tokens = get_theme(theme_name, app=app)
     fs = max(11, min(18, int(font_size)))
-    base_font = qt_gui.QFont("Inter", fs)
-    base_font.setPixelSize(fs)
-    app.setFont(base_font)
+    prev_fs = app.property("_slider_font_px") if hasattr(app, "property") else None
+    if prev_fs != fs:
+        base_font = qt_gui.QFont("Inter", fs)
+        base_font.setPixelSize(fs)
+        app.setFont(base_font)
+        if hasattr(app, "setProperty"):
+            app.setProperty("_slider_font_px", fs)
     app.setPalette(build_palette(tokens, qt_gui))
-    app.setStyleSheet(build_stylesheet(tokens, font_size=fs))
+    cache_key = (tokens.name, fs)
+    qss = _QSS_CACHE.get(cache_key)
+    if qss is None:
+        qss = build_stylesheet(tokens, font_size=fs)
+        _QSS_CACHE[cache_key] = qss
+    # Clearing an active QSS before applying a new one avoids Qt 6's incremental
+    # old->new repolish cascade (~4.5x faster theme switches across ~1k widgets).
+    if hasattr(app, "styleSheet") and app.styleSheet():
+        app.setStyleSheet("")
+    app.setStyleSheet(qss)
     return tokens

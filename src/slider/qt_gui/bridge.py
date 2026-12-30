@@ -42,11 +42,12 @@ class CockpitBackend(Protocol):
     def remote_url(self) -> str: ...
 
     def snapshot(self) -> dict[str, Any]: ...
-    def invite_urls(self) -> dict[str, Any]: ...
+    def invite_urls(self, *, snapshot: dict[str, Any] | None = None) -> dict[str, Any]: ...
     def get_logs(
         self,
         *,
         since: int = 0,
+        before: int = 0,
         level: str = "ALL",
         query: str = "",
         fuzzy: bool = False,
@@ -56,12 +57,14 @@ class CockpitBackend(Protocol):
     def set_mode(self, mode: str) -> str: ...
     def set_join_policy(self, policy: str) -> str: ...
     def set_monitor(self, monitor: str) -> str: ...
-    def list_monitors(self) -> list[dict[str, str]]: ...
+    def list_monitors(self) -> list[dict[str, Any]]: ...
     def toggle_join_pin(
         self, enable: bool | None = None, *, pin: str | None = None
     ) -> dict[str, Any]: ...
     def rotate_token(self, *, kick_existing: bool = False) -> dict[str, Any]: ...
-    def mint_one_use_invite(self, *, role: str = "presenter") -> dict[str, Any]: ...
+    def mint_one_use_invite(
+        self, *, role: str = "presenter", ttl_seconds: float = 180.0
+    ) -> dict[str, Any]: ...
     def release_ip_lock(self) -> str | None: ...
     def reset_admin_claim(self) -> dict[str, Any]: ...
     def stop_standby(self) -> dict[str, Any]: ...
@@ -75,6 +78,7 @@ class CockpitBackend(Protocol):
     def set_client_role(self, ip: str, role: str) -> None: ...
     def set_client_paint_blocked(self, ip: str, blocked: bool) -> bool: ...
     def clear_client_paints(self, ip: str) -> int: ...
+    def delete_stroke(self, stroke_id: str, *, slide_key: str | None = None) -> bool: ...
     def transfer_admin(self, ip: str, *, password: str | None = None) -> dict[str, Any]: ...
     def cancel_admin_transfer(self) -> bool: ...
     def trust_mac(self, mac: str, *, label: str = "") -> bool: ...
@@ -140,8 +144,8 @@ class InProcessBackend:
     def snapshot(self) -> dict[str, Any]:
         return dict(self.state.get_admin_snapshot())
 
-    def invite_urls(self) -> dict[str, Any]:
-        snap = self.snapshot()
+    def invite_urls(self, *, snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
+        snap = snapshot if isinstance(snapshot, dict) else self.snapshot()
         base = str(snap.get("invite_url") or self.remote_url).rstrip("/")
         mdns = str(snap.get("mdns_url") or getattr(self.state, "mdns_url", "") or "").rstrip("/")
         role_links = as_dict(snap.get("role_links"))
@@ -162,6 +166,7 @@ class InProcessBackend:
         self,
         *,
         since: int = 0,
+        before: int = 0,
         level: str = "ALL",
         query: str = "",
         fuzzy: bool = False,
@@ -169,17 +174,34 @@ class InProcessBackend:
     ) -> dict[str, Any]:
         buf = getattr(self.state, "log_buffer", None)
         if buf is None:
-            return {"entries": [], "latest_seq": since, "total_count": 0}
-        page = buf.snapshot_page(since=since, min_level=level, query=query, fuzzy=fuzzy, limit=limit)
+            return {
+                "entries": [],
+                "latest_seq": since,
+                "oldest_seq": 0,
+                "has_older": False,
+                "total_count": 0,
+            }
+        page = buf.snapshot_page(
+            since=since,
+            before=before,
+            min_level=level,
+            query=query,
+            fuzzy=fuzzy,
+            limit=limit,
+        )
         if isinstance(page, dict):
             return {
                 "entries": list(page.get("entries") or []),
                 "latest_seq": int(page.get("latest_seq") or since),
+                "oldest_seq": int(page.get("oldest_seq") or 0),
+                "has_older": bool(page.get("has_older", False)),
                 "total_count": int(page.get("total_count") or 0),
             }
         return {
             "entries": list(getattr(page, "entries", [])),
             "latest_seq": int(getattr(page, "latest_seq", since)),
+            "oldest_seq": int(getattr(page, "oldest_seq", 0)),
+            "has_older": bool(getattr(page, "has_older", False)),
             "total_count": int(getattr(page, "total_count", 0)),
         }
 
@@ -198,7 +220,7 @@ class InProcessBackend:
     def set_monitor(self, monitor: str) -> str:
         return str(self.state.set_target_monitor(monitor))
 
-    def list_monitors(self) -> list[dict[str, str]]:
+    def list_monitors(self) -> list[dict[str, Any]]:
         return list(self.state.list_monitors())
 
     def toggle_join_pin(self, enable: bool | None = None, *, pin: str | None = None) -> dict[str, Any]:
@@ -228,9 +250,12 @@ class InProcessBackend:
                 self.state.mdns_url = f"{mp.scheme}://{mp.netloc}/{new_tok}/"
         return out
 
-    def mint_one_use_invite(self, *, role: str = "presenter") -> dict[str, Any]:
+    def mint_one_use_invite(
+        self, *, role: str = "presenter", ttl_seconds: float = 180.0
+    ) -> dict[str, Any]:
+        ttl = max(30.0, min(86400.0, float(ttl_seconds)))
         inv = self.state.create_short_lived_invite(
-            ttl_seconds=180.0,
+            ttl_seconds=ttl,
             max_uses=1,
             role=role,
             view="qa" if role == "viewer" else "presenter",
@@ -240,7 +265,13 @@ class InProcessBackend:
         parsed = urlsplit(base)
         origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else base
         url = f"{origin}/invite/{inv.token}"
-        return {"url": url, "id": inv.id, "role": inv.role, "expires_at_wall": inv.expires_at_wall}
+        return {
+            "url": url,
+            "id": inv.id,
+            "role": inv.role,
+            "ttl_seconds": int(ttl),
+            "expires_at_wall": inv.expires_at_wall,
+        }
 
     def release_ip_lock(self) -> str | None:
         rel = self.state.release_ip_lock()
@@ -289,6 +320,31 @@ class InProcessBackend:
 
     def clear_client_paints(self, ip: str) -> int:
         return int(self.state.clear_client_annotations(ip))
+
+    def delete_stroke(self, stroke_id: str, *, slide_key: str | None = None) -> bool:
+        return bool(self.state.delete_annotation_stroke(stroke_id, slide_key=slide_key))
+
+    def export_rehearsal_replay(self) -> dict[str, Any]:
+        import base64
+
+        pres = self.state.presentation
+        deck = pres.deck if pres is not None else None
+        thumbs: dict[int, str] = {}
+        if deck is not None and deck.thumbs_ready:
+            for s in deck.slides:
+                raw = deck.get_thumbnail_bytes(s.number)
+                if raw:
+                    thumbs[s.number] = base64.b64encode(raw).decode("ascii")
+        return dict(
+            self.state.rehearsal.export_replay_dict(
+                deck_name=deck.source_path.name if deck is not None else "",
+                total_slides=pres.total_slides if pres is not None else None,
+                slide_thumbnails=thumbs,
+            )
+        )
+
+    def load_rehearsal_replay(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return dict(self.state.rehearsal.load_replay_dict(payload))
 
     def transfer_admin(self, ip: str, *, password: str | None = None) -> dict[str, Any]:
         if password is not None:
@@ -446,14 +502,31 @@ class DaemonBackend:
     def snapshot(self) -> dict[str, Any]:
         return self.client.get_state()
 
-    def invite_urls(self) -> dict[str, Any]:
+    def invite_urls(self, *, snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
+        if isinstance(snapshot, dict) and snapshot.get("invite_url"):
+            base = str(snapshot.get("invite_url") or self._remote_url).rstrip("/")
+            self._remote_url = f"{base}/"
+            links = as_dict(snapshot.get("role_links"))
+            mdns = str(snapshot.get("mdns_url") or "").rstrip("/")
+            return {
+                "remote": f"{base}/",
+                "admin": str(links.get("admin") or f"{base}/admin"),
+                "mdns": f"{mdns}/" if mdns else "",
+                "presenter": f"{base}/",
+                "co_presenter": str(links.get("presenter") or f"{base}/?role=presenter"),
+                "moderator": str(links.get("moderator") or f"{base}/?role=moderator"),
+                "viewer": str(links.get("viewer") or f"{base}/?role=viewer&view=qa"),
+                "qa": f"{base}/?view=qa",
+                "confidence": f"{base}/?view=confidence",
+                "tls_sha256": str(snapshot.get("tls_sha256") or self.session.tls_sha256 or ""),
+            }
         inv = self.client.get_invite()
         base = str(inv.get("url") or self._remote_url).rstrip("/")
         self._remote_url = f"{base}/"
         links = inv.get("role_links") or inv.get("role_urls") or inv.get("deep_links") or {}
         return {
             "remote": f"{base}/",
-            "admin": f"{base}/admin",
+            "admin": str(links.get("admin") or f"{base}/admin"),
             "mdns": str(inv.get("mdns_url") or ""),
             "presenter": links.get("presenter", f"{base}/"),
             "co_presenter": links.get("co_presenter", links.get("presenter", f"{base}/?role=presenter")),
@@ -468,12 +541,15 @@ class DaemonBackend:
         self,
         *,
         since: int = 0,
+        before: int = 0,
         level: str = "ALL",
         query: str = "",
         fuzzy: bool = False,
         limit: int = 400,
     ) -> dict[str, Any]:
-        return self.client.get_logs_page(since=since, level=level, query=query, fuzzy=fuzzy, limit=limit)
+        return self.client.get_logs_page(
+            since=since, before=before, level=level, query=query, fuzzy=fuzzy, limit=limit
+        )
 
     def clear_logs(self) -> int:
         return self.client.clear_logs()
@@ -488,7 +564,7 @@ class DaemonBackend:
         res = self.client._request_json("POST", "api/monitor", body={"monitor": monitor})
         return str(res.get("monitor", monitor))
 
-    def list_monitors(self) -> list[dict[str, str]]:
+    def list_monitors(self) -> list[dict[str, Any]]:
         res = self.client._request_json("GET", "api/monitors")
         raw = res.get("monitors") or []
         return [dict(m) for m in raw if isinstance(m, dict)]
@@ -507,9 +583,27 @@ class DaemonBackend:
             self._remote_url = self.session.invite_url
         return res
 
-    def mint_one_use_invite(self, *, role: str = "presenter") -> dict[str, Any]:
-        url = self.client.create_one_use_invite(role=role)
-        return {"url": url, "role": role}
+    def mint_one_use_invite(
+        self, *, role: str = "presenter", ttl_seconds: float = 180.0
+    ) -> dict[str, Any]:
+        raw: Any = self.client.create_one_use_invite(role=role, ttl_seconds=ttl_seconds)
+        if not isinstance(raw, dict):
+            return {
+                "url": str(raw or ""),
+                "id": "",
+                "role": role,
+                "ttl_seconds": int(ttl_seconds),
+                "expires_at_wall": None,
+            }
+        inv_raw = raw.get("invite")
+        inv: dict[str, Any] = inv_raw if isinstance(inv_raw, dict) else {}
+        return {
+            "url": str(raw.get("url") or ""),
+            "id": str(inv.get("id") or ""),
+            "role": role,
+            "ttl_seconds": int(ttl_seconds),
+            "expires_at_wall": inv.get("expires_at_wall"),
+        }
 
     def release_ip_lock(self) -> str | None:
         return self.client.release_ip_lock()
@@ -560,6 +654,9 @@ class DaemonBackend:
     def clear_client_paints(self, ip: str) -> int:
         res = self.client._request_json("POST", "api/admin/annotations/clear-client", body={"ip": ip})
         return int(res.get("removed", res.get("cleared", 0)))
+
+    def delete_stroke(self, stroke_id: str, *, slide_key: str | None = None) -> bool:
+        return self.client.delete_annotation_stroke(stroke_id, slide_key=slide_key)
 
     def transfer_admin(self, ip: str, *, password: str | None = None) -> dict[str, Any]:
         payload: dict[str, Any] = {"ip": ip}

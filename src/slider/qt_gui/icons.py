@@ -50,10 +50,12 @@ ICON_MAP: dict[str, str] = {
     "clipboard": "ph.clipboard-text",
     "mdns": "ph.broadcast",
     "play": "ph.play",
+    "play_round": "ph.play-circle",
     "pause": "ph.pause",
     "prev": "ph.skip-back",
     "next": "ph.skip-forward",
     "stop": "ph.stop",
+    "stop_round": "ph.stop-circle",
     "pin": "ph.push-pin",
     "upvote": "ph.caret-up",
     "check": "ph.check",
@@ -77,9 +79,21 @@ ICON_MAP: dict[str, str] = {
     "tablet": "ph.device-tablet",
     "laptop": "ph.laptop",
     "chevron_down": "ph.caret-down",
+    "chevron_up": "ph.caret-up",
     "folder": "ph.folder-open",
     "wifi": "ph.wifi-high",
     "sparkle": "ph.sparkle",
+    "mode_presentation": "ph.presentation-chart",
+    "mode_remote": "ph.desktop",
+    "mode_media": "ph.play-circle",
+    "mode_navigation": "ph.arrows-out-cardinal",
+    "mode_simple": "ph.arrows-left-right",
+    "qa": "ph.chats-circle",
+    "rehearsal": "ph.timer",
+    "minimize": "ph.minus",
+    "maximize": "ph.corners-out",
+    "restore": "ph.corners-in",
+    "save": "ph.floppy-disk",
 }
 
 _SVG_PATHS: dict[str, str] = {
@@ -96,15 +110,34 @@ _SVG_PATHS: dict[str, str] = {
     "laptop": '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M1 19h22"/>',
     "desktop": '<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/>',
     "monitor": '<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/>',
-    "play": '<polygon points="6 4 20 12 6 20 6 4"/>',
-    "pause": '<rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/>',
+    "play": '<path d="M7 5.5a1.5 1.5 0 0 1 2.26-1.29l10.2 6.5a1.5 1.5 0 0 1 0 2.58l-10.2 6.5A1.5 1.5 0 0 1 7 18.5v-13z"/>',
+    "play_round": '<circle cx="12" cy="12" r="9.6" stroke-width="2.2"/><path d="M9.4 8.2a0.95 0.95 0 0 1 1.46-0.80l5.4 3.55a0.95 0.95 0 0 1 0 1.60l-5.4 3.55a0.95 0.95 0 0 1-1.46-0.80V8.2z" fill="currentColor" stroke="none"/>',
+    "stop_round": '<circle cx="12" cy="12" r="9.6" stroke-width="2.2"/><rect x="7.8" y="7.8" width="8.4" height="8.4" rx="2.2" fill="currentColor" stroke="none"/>',
+    "pause": '<rect x="6" y="4" width="4" height="16" rx="1.4"/><rect x="14" y="4" width="4" height="16" rx="1.4"/>',
     "prev": '<polygon points="19 20 9 12 19 4 19 20"/><line x1="5" y1="19" x2="5" y2="5"/>',
     "next": '<polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/>',
     "check": '<polyline points="20 6 9 17 4 12"/>',
     "pin": '<path d="M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1h1V4H7v2h1a1 1 0 0 1 1 1z"/>',
     "upvote": '<polyline points="18 15 12 9 6 15"/>',
+    "chevron_up": '<polyline points="18 15 12 9 6 15"/>',
+    "chevron_down": '<polyline points="6 9 12 15 18 9"/>',
+    "minimize": '<line x1="5" y1="12" x2="19" y2="12"/>',
+    "maximize": '<rect x="4" y="4" width="16" height="16" rx="2"/>',
+    "restore": '<rect x="7" y="7" width="13" height="13" rx="2"/><path d="M4 15V6a2 2 0 0 1 2-2h9"/>',
+    "save": '<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/>',
+    "search": '<circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>',
+    "mode_presentation": '<rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/>',
+    "mode_remote": '<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/>',
+    "mode_media": '<circle cx="12" cy="12" r="9"/><polygon points="10 8 16 12 10 16 10 8"/>',
+    "mode_navigation": '<polyline points="12 2 15 5 9 5 12 2"/><polyline points="12 22 15 19 9 19 12 22"/><polyline points="2 12 5 9 5 15 2 12"/><polyline points="22 12 19 9 19 15 22 12"/>',
+    "mode_simple": '<polyline points="8 7 3 12 8 17"/><polyline points="16 7 21 12 16 17"/><line x1="3" y1="12" x2="21" y2="12"/>',
+    "qa": '<path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/>',
+    "rehearsal": '<circle cx="12" cy="13" r="8"/><polyline points="12 9 12 13 15 15"/><line x1="9" y1="2" x2="15" y2="2"/>',
     "default": '<circle cx="12" cy="12" r="7"/>',
 }
+
+# Icons rendered directly via our custom bold SVGs so thin font glyphs never make them hard to read
+_PREFER_CUSTOM_SVG: frozenset[str] = frozenset({"stop_round", "play_round"})
 
 _icon_cache: dict[tuple[str, str], Any] = {}
 
@@ -117,49 +150,51 @@ def clear_icon_cache() -> None:
 def _fallback_svg_icon(name: str, color: str) -> Any:
     from PySide6 import QtCore, QtGui
 
-    body = _SVG_PATHS.get(name, _SVG_PATHS["default"])
+    body = _SVG_PATHS.get(name, _SVG_PATHS["default"]).replace("currentColor", color)
     svg = (
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" '
         f'fill="none" stroke="{color}" stroke-width="2" stroke-linecap="round" '
         f'stroke-linejoin="round">{body}</svg>'
     ).encode()
-    pixmap = QtGui.QPixmap(24, 24)
+    pixmap = QtGui.QPixmap(48, 48)
     pixmap.fill(QtCore.Qt.GlobalColor.transparent)
     try:
         from PySide6 import QtSvg
 
         renderer = QtSvg.QSvgRenderer(QtCore.QByteArray(svg))
         painter = QtGui.QPainter(pixmap)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
         renderer.render(painter)
         painter.end()
     except Exception:
         painter = QtGui.QPainter(pixmap)
         painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
-        pen = QtGui.QPen(QtGui.QColor(color), 2.0)
+        pen = QtGui.QPen(QtGui.QColor(color), 4.0)
         painter.setPen(pen)
-        painter.drawRoundedRect(4, 4, 16, 16, 4, 4)
+        painter.drawRoundedRect(8, 8, 32, 32, 8, 8)
         painter.end()
     return QtGui.QIcon(pixmap)
 
 
 def get_icon(name: str, *, color: str = "#f3f5f8") -> Any:
-    """Return a crisp vector ``QIcon`` using ``qtawesome`` with inline SVG fallback."""
+    """Return a crisp vector ``QIcon`` using ``qtawesome`` with custom/inline SVG support."""
     cache_key = (name, color)
     cached = _icon_cache.get(cache_key)
     if cached is not None:
         return cached
 
-    qta_name = ICON_MAP.get(name, name)
     icon_obj: Any = None
-    try:
-        os.environ.setdefault("QT_API", "pyside6")
-        import qtawesome as qta
+    if name not in _PREFER_CUSTOM_SVG:
+        qta_name = ICON_MAP.get(name, name)
+        try:
+            os.environ.setdefault("QT_API", "pyside6")
+            import qtawesome as qta
 
-        candidate = qta.icon(qta_name, color=color)
-        if not candidate.isNull():
-            icon_obj = candidate
-    except Exception:
-        icon_obj = None
+            candidate = qta.icon(qta_name, color=color)
+            if not candidate.isNull():
+                icon_obj = candidate
+        except Exception:
+            icon_obj = None
 
     if icon_obj is None:
         icon_obj = _fallback_svg_icon(name, color)
@@ -337,3 +372,101 @@ def build_qt_tray_icon(
 
     painter.end()
     return qt_gui_mod.QIcon(pixmap)
+
+
+def build_clear_button_icon(
+    *,
+    bg_color: str,
+    fg_color: str,
+    border_color: str,
+) -> Any:
+    """Paint a crisp HiDPI rounded circular clear icon for QLineEdit clear buttons."""
+    from PySide6 import QtCore, QtGui
+
+    cache_key = ("_styled_clear", f"{bg_color}|{fg_color}|{border_color}")
+    cached = _icon_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    size = 32
+    pixmap = QtGui.QPixmap(size, size)
+    pixmap.setDevicePixelRatio(2.0)
+    pixmap.fill(QtCore.Qt.GlobalColor.transparent)
+
+    p = QtGui.QPainter(pixmap)
+    p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+    # Logical 16x16 coordinates (2x HiDPI backing store)
+    circle = QtCore.QRectF(1.0, 1.0, 14.0, 14.0)
+    fill = QtGui.QColor(bg_color)
+    fill.setAlpha(215)
+    bd = QtGui.QColor(border_color)
+    bd.setAlpha(170)
+    p.setBrush(fill)
+    p.setPen(QtGui.QPen(bd, 0.9))
+    p.drawEllipse(circle)
+
+    cross_pen = QtGui.QPen(QtGui.QColor(fg_color), 1.65)
+    cross_pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
+    p.setPen(cross_pen)
+    p.drawLine(QtCore.QPointF(5.4, 5.4), QtCore.QPointF(10.6, 10.6))
+    p.drawLine(QtCore.QPointF(10.6, 5.4), QtCore.QPointF(5.4, 10.6))
+    p.end()
+
+    icon = QtGui.QIcon(pixmap)
+    if len(_icon_cache) >= 512:
+        _icon_cache.clear()
+    _icon_cache[cache_key] = icon
+    return icon
+
+
+def enable_styled_clear_button(
+    edit: Any,
+    tokens: Any = None,
+    *,
+    fg_color: str | None = None,
+) -> Any:
+    """Replace Qt's default clunky clear icon with a stylized rounded trailing clear action."""
+    from PySide6 import QtGui, QtWidgets
+
+    edit.setClearButtonEnabled(False)
+    if tokens is not None:
+        bg_c = tokens.surface_2
+        fg_c = fg_color or tokens.muted
+        bd_c = tokens.border_strong
+    else:
+        pal = edit.palette()
+        bg_c = pal.color(QtGui.QPalette.ColorRole.Button).name()
+        fg_c = fg_color or pal.color(QtGui.QPalette.ColorRole.PlaceholderText).name()
+        bd_c = pal.color(QtGui.QPalette.ColorRole.Mid).name()
+    icon = build_clear_button_icon(bg_color=bg_c, fg_color=fg_c, border_color=bd_c)
+    existing = getattr(edit, "_slider_clear_action", None)
+    if existing is not None:
+        existing.setIcon(icon)
+        existing.setVisible(bool(edit.text()))
+        return existing
+
+    act = edit.addAction(icon, QtWidgets.QLineEdit.ActionPosition.TrailingPosition)
+    act.setToolTip("Clear")
+    act.setVisible(bool(edit.text()))
+
+    def _clear_and_focus() -> None:
+        edit.clear()
+        edit.setFocus()
+
+    act.triggered.connect(_clear_and_focus)
+    edit.textChanged.connect(lambda txt, a=act: a.setVisible(bool(txt)))
+    edit._slider_clear_action = act
+    return act
+
+
+def update_clear_button_theme(edit: Any, tokens: Any) -> None:
+    """Refresh the stylized trailing clear button icon after a theme switch."""
+    existing = getattr(edit, "_slider_clear_action", None)
+    if existing is not None:
+        existing.setIcon(
+            build_clear_button_icon(
+                bg_color=tokens.surface_2,
+                fg_color=tokens.muted,
+                border_color=tokens.border_strong,
+            )
+        )

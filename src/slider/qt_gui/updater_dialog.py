@@ -151,7 +151,7 @@ class UpdaterDialog(QtWidgets.QDialog):
         self.open_rel_btn.setAutoDefault(False)
         self.open_rel_btn.setEnabled(False)
         self.open_rel_btn.clicked.connect(self._open_release)
-        self.dl_btn = QtWidgets.QPushButton(qt_text("Download & Verify Selected…"), container)
+        self.dl_btn = QtWidgets.QPushButton(qt_text("Download & Verify Selected"), container)
         self.dl_btn.setObjectName("PrimaryBtn")
         self.dl_btn.setAutoDefault(False)
         self.dl_btn.setEnabled(False)
@@ -178,7 +178,7 @@ class UpdaterDialog(QtWidgets.QDialog):
                 check_commits=True,
             )
             manifest: dict[str, str] = {}
-            if res.sha256_manifest_url:
+            if res.update_available and res.sha256_manifest_url:
                 manifest = fetch_sha256_manifest(res.sha256_manifest_url, timeout=8.0)
             return res, manifest
 
@@ -206,6 +206,11 @@ class UpdaterDialog(QtWidgets.QDialog):
             self.status_lbl.setText(
                 f"New release available: v{res.latest_version} (installed v{res.current_version}). "
                 "Downloads save safely to a folder you choose without interrupting your session."
+            )
+        elif res.local_ahead:
+            self.status_lbl.setText(
+                f"Your installed version (v{res.current_version}) is ahead of the latest published "
+                f"GitHub Release (v{res.latest_version})."
             )
         elif res.commits_ahead > 0:
             self.status_lbl.setText(

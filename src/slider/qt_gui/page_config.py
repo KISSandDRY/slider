@@ -6,18 +6,22 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..backends.factory import AVAILABLE_BACKENDS
 from ..config import DEFAULT_HOST, DEFAULT_PORT, ConfigError
-from ..config_lint import lint_config_file, migrate_config_file
-from .animations import MotionConfig, apply_primary_glow
+from ..config_lint import lint_config_file
+from ..join_security import generate_join_pin
+from .animations import MotionConfig
 from .bridge import CockpitBackend, InProcessBackend, build_config_from_gui_options
 from .i18n import LANGUAGE_LABELS
 from .icons import get_icon, qt_text
+from .page_session import MODE_ICONS
 from .theme import DEFAULT_UI_FONT_SIZE, GuiPreferences, ThemeTokens
 from .widgets import (
+    AnimatedRevealContainer,
     CardFrame,
+    FlowContainer,
     HelpHintButton,
     PillBadge,
     SegmentedControl,
@@ -25,15 +29,23 @@ from .widgets import (
     StyledDoubleSpinBox,
     StyledSpinBox,
     ToggleSwitch,
+    attach_search_icon,
     cap_field,
+    update_search_icon_theme,
 )
 
 LABEL_COL_WIDTH = 165
 
 THEME_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("system", "System"),
     ("dark", "Dark"),
     ("light", "Light"),
     ("high_contrast", "High Contrast"),
+)
+
+UI_PROFILE_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("simple", "Simple"),
+    ("advanced", "Advanced"),
 )
 
 SEARCH_MODE_OPTIONS: tuple[tuple[str, str], ...] = (
@@ -87,6 +99,7 @@ LOG_LEVEL_OPTIONS: tuple[tuple[str, str], ...] = (
 
 OUTLINE_SECTIONS: tuple[tuple[str, str], ...] = (
     ("appearance", "Appearance"),
+    ("command_palette", "Command Palette"),
     ("search", "Search"),
     ("session", "Session Mode"),
     ("rehearsal", "Rehearsal"),
@@ -192,8 +205,8 @@ class _FilePickerField(QtWidgets.QWidget):
             self.clear_btn.setVisible(False)
 
 
-class _AnimatedSettingRow(QtWidgets.QWidget):
-    """Collapsible setting row with smooth OutCubic height animation for conditional options."""
+class _AnimatedSettingRow(AnimatedRevealContainer):
+    """Collapsible setting row with strictly-clipped height + opacity reveal (never interrupted by refreshes)."""
 
     def __init__(
         self,
@@ -205,58 +218,22 @@ class _AnimatedSettingRow(QtWidgets.QWidget):
         label_width: int = LABEL_COL_WIDTH,
         parent: QtWidgets.QWidget | None = None,
     ) -> None:
-        super().__init__(parent)
-        self._motion = motion
-        self._shown = True
-        self._lay = QtWidgets.QHBoxLayout(self)
-        self._lay.setContentsMargins(0, 4, 0, 4)
-        self._lay.setSpacing(10)
+        inner = QtWidgets.QWidget()
+        lay = QtWidgets.QHBoxLayout(inner)
+        lay.setContentsMargins(0, 4, 0, 4)
+        lay.setSpacing(12)
         if label:
-            lbl = QtWidgets.QLabel(label, self)
+            lbl = QtWidgets.QLabel(label, inner)
             lbl.setFixedWidth(label_width)
             lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter)
-            self._lay.addWidget(lbl)
+            lay.addWidget(lbl)
         if field is not None:
-            self._lay.addWidget(field, 0)
+            lay.addWidget(field, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
         if hint:
-            self._lay.addWidget(HelpHintButton(hint, self))
-        self._lay.addStretch(1)
-
-        self._anim = QtCore.QPropertyAnimation(self, b"maximumHeight", self)
-        self._anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
-        self._anim.finished.connect(self._on_finished)
-
-    def _on_finished(self) -> None:
-        if self._shown:
-            self.setMaximumHeight(16777215)
-        else:
-            self.setVisible(False)
-
-    def set_revealed(self, show: bool, *, animate: bool = True) -> None:
-        want = bool(show)
-        if want == self._shown and (not want or self.isVisible()):
-            return
-        self._shown = want
-        dur = self._motion.duration(175) if animate else 0
-        self._anim.stop()
-        if dur <= 0:
-            self.setMaximumHeight(16777215 if want else 0)
-            self.setVisible(want)
-            return
-        if want:
-            self.setMaximumHeight(0)
-            self.setVisible(True)
-            target_h = max(34, self.sizeHint().height())
-            self._anim.setDuration(dur)
-            self._anim.setStartValue(0)
-            self._anim.setEndValue(target_h)
-            self._anim.start()
-        else:
-            cur_h = max(1, self.height())
-            self._anim.setDuration(dur)
-            self._anim.setStartValue(cur_h)
-            self._anim.setEndValue(0)
-            self._anim.start()
+            lay.addWidget(HelpHintButton(hint, inner), 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
+        lay.addStretch(1)
+        super().__init__(inner, motion, initially_visible=True, parent=parent)
+        self._lay = lay
 
 
 class ConfigStudioPage(QtWidgets.QWidget):
@@ -272,7 +249,6 @@ class ConfigStudioPage(QtWidgets.QWidget):
         prefs_getter: Callable[[], GuiPreferences] | None = None,
         on_apply_prefs: Callable[[GuiPreferences], None] | None = None,
         on_copy_debug: Callable[[], None] | None = None,
-        on_export_bundle: Callable[[], None] | None = None,
         on_purge_traces: Callable[[], None] | None = None,
         motion: MotionConfig | None = None,
         parent: QtWidgets.QWidget | None = None,
@@ -285,7 +261,6 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self._get_prefs = prefs_getter
         self._on_apply_prefs = on_apply_prefs
         self._on_copy_debug = on_copy_debug
-        self._on_export_bundle = on_export_bundle
         self._on_purge_traces = on_purge_traces
         self._motion = motion or MotionConfig()
         self._loading = False
@@ -294,6 +269,8 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self._segmented_controls: list[SegmentedControl] = []
         self._file_pickers: list[_FilePickerField] = []
         self._scroll_anim: QtCore.QPropertyAnimation | None = None
+        self._programmatic_scroll = False
+        self._last_loaded_opts: dict[str, Any] = {}
 
         self._auto_apply_timer = QtCore.QTimer(self)
         self._auto_apply_timer.setSingleShot(True)
@@ -301,6 +278,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self._auto_apply_timer.timeout.connect(self._apply_live_auto)
 
         self._build_ui()
+        self.sync_preferences_from_app()
         self._wire_auto_apply()
         self.load_from_backend()
 
@@ -309,7 +287,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
         root.setContentsMargins(18, 14, 18, 14)
         root.setSpacing(12)
 
-        # Clean header with inline quick settings search (Ctrl+F)
+        # Clean header
         hdr = QtWidgets.QHBoxLayout()
         hdr.setSpacing(12)
         title_col = QtWidgets.QVBoxLayout()
@@ -321,23 +299,16 @@ class ConfigStudioPage(QtWidgets.QWidget):
         title_col.addWidget(title)
         title_col.addWidget(sub)
         hdr.addLayout(title_col, 1)
-
-        self.settings_search_edit = QtWidgets.QLineEdit(self)
-        self.settings_search_edit.setPlaceholderText("Search settings… (Ctrl+F)")
-        self.settings_search_edit.setClearButtonEnabled(True)
-        self.settings_search_edit.setMinimumWidth(220)
-        self.settings_search_edit.setMaximumWidth(320)
-        self.settings_search_edit.textChanged.connect(self._filter_settings_sections)
-        hdr.addWidget(self.settings_search_edit, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
         root.addLayout(hdr)
 
-        # Two-pane outline + full-width scrollable content
+        # Two-pane outline + full-width scrollable content with pinned search bar flush above cards
         split = QtWidgets.QHBoxLayout()
         split.setSpacing(14)
 
         self.outline_frame = QtWidgets.QFrame(self)
         self.outline_frame.setObjectName("SettingsOutline")
-        self.outline_frame.setFixedWidth(182)
+        self.outline_frame.setMinimumWidth(196)
+        self.outline_frame.setMaximumWidth(216)
         out_lay = QtWidgets.QVBoxLayout(self.outline_frame)
         out_lay.setContentsMargins(8, 10, 8, 10)
         out_lay.setSpacing(3)
@@ -357,12 +328,37 @@ class ConfigStudioPage(QtWidgets.QWidget):
         out_lay.addStretch(1)
         split.addWidget(self.outline_frame, 0, QtCore.Qt.AlignmentFlag.AlignTop)
 
+        content_col = QtWidgets.QVBoxLayout()
+        content_col.setContentsMargins(0, 0, 0, 0)
+        content_col.setSpacing(10)
+
+        search_row = QtWidgets.QHBoxLayout()
+        search_row.setContentsMargins(0, 0, 0, 0)
+        search_row.setSpacing(8)
+        self.settings_search_edit = QtWidgets.QLineEdit(self)
+        self.settings_search_edit.setPlaceholderText("Search settings… (Ctrl+F)")
+        self.settings_search_edit.setMinimumWidth(260)
+        self.settings_search_edit.setMaximumWidth(420)
+        attach_search_icon(self.settings_search_edit, self._tokens)
+        self.settings_search_edit.textChanged.connect(self._filter_settings_sections)
+        search_row.addWidget(self.settings_search_edit, 1)
+        search_row.addStretch(1)
+        content_col.addLayout(search_row)
+
         self.scroll_area = QtWidgets.QScrollArea(self)
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        self.scroll_area.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll_area.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         self.scroll_area.verticalScrollBar().valueChanged.connect(self._on_scroll_changed)
+        self.scroll_area.verticalScrollBar().sliderPressed.connect(self._cancel_scroll_anim)
+        self.scroll_area.viewport().installEventFilter(self)
 
         self._scroll_body = QtWidgets.QWidget()
+        self._scroll_body.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Ignored,
+            QtWidgets.QSizePolicy.Policy.Preferred,
+        )
         self.scroll_area.setWidget(self._scroll_body)
         self._content_lay = QtWidgets.QVBoxLayout(self._scroll_body)
         self._content_lay.setContentsMargins(0, 0, 8, 24)
@@ -370,6 +366,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
 
         builders: list[tuple[str, Callable[[], QtWidgets.QWidget]]] = [
             ("appearance", self._build_appearance_section),
+            ("command_palette", self._build_command_palette_section),
             ("search", self._build_search_section),
             ("session", self._build_session_section),
             ("rehearsal", self._build_rehearsal_section),
@@ -387,11 +384,16 @@ class ConfigStudioPage(QtWidgets.QWidget):
         for key, builder in builders:
             section_widget = builder()
             section_widget.setMaximumWidth(980)
+            section_widget.setSizePolicy(
+                QtWidgets.QSizePolicy.Policy.Expanding,
+                QtWidgets.QSizePolicy.Policy.Maximum,
+            )
             self._sections[key] = section_widget
             self._content_lay.addWidget(section_widget)
         self._content_lay.addStretch(1)
 
-        split.addWidget(self.scroll_area, 1)
+        content_col.addWidget(self.scroll_area, 1)
+        split.addLayout(content_col, 1)
         root.addLayout(split, 1)
 
     @staticmethod
@@ -422,17 +424,21 @@ class ConfigStudioPage(QtWidgets.QWidget):
             if isinstance(field, QtWidgets.QLayout):
                 wrap.addLayout(field)
             else:
-                wrap.addWidget(field)
-            wrap.addWidget(HelpHintButton(hint, parent))
+                wrap.addWidget(field, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
+            wrap.addWidget(HelpHintButton(hint, parent), 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
             wrap.addStretch(1)
             form.addRow(lbl, wrap)
         else:
             form.addRow(lbl, field)
 
     def _make_segmented(
-        self, options: tuple[tuple[str, str], ...], parent: QtWidgets.QWidget | None = None
+        self,
+        options: tuple[tuple[str, str], ...],
+        parent: QtWidgets.QWidget | None = None,
+        *,
+        icons: dict[str, str] | None = None,
     ) -> SegmentedControl:
-        seg = SegmentedControl(options, self._motion, self._tokens, parent)
+        seg = SegmentedControl(options, self._motion, self._tokens, parent, icons=icons)
         self._segmented_controls.append(seg)
         return seg
 
@@ -443,60 +449,113 @@ class ConfigStudioPage(QtWidgets.QWidget):
         )
         form = self._make_form_layout()
 
+        self.ui_profile_seg = self._make_segmented(UI_PROFILE_OPTIONS, card)
+        cap_field(self.ui_profile_seg, 260)
+
         self.theme_seg = self._make_segmented(THEME_OPTIONS, card)
-        cap_field(self.theme_seg, 380)
+        cap_field(self.theme_seg, 460)
 
         self.font_size_combo = StyledComboBox(card, min_width=140, max_width=185)
         for px in range(11, 19):
             label = f"{px} px (Default)" if px == DEFAULT_UI_FONT_SIZE else f"{px} px"
             self.font_size_combo.addItem(label, px)
 
-        self.telemetry_combo = StyledComboBox(card, min_width=125, max_width=165)
-        for ms in (250, 500, 750, 1000, 2000):
-            self.telemetry_combo.addItem(f"{ms} ms", ms)
-
         self.language_combo = StyledComboBox(card, min_width=160, max_width=220)
         for code, lbl in LANGUAGE_LABELS:
             self.language_combo.addItem(lbl, code)
 
+        self._add_form_row(
+            form,
+            "Home Layout Profile:",
+            self.ui_profile_seg,
+            card,
+            hint="Simple keeps Home minimal with only essential controls and a large QR code. "
+            "Advanced adds a collapsible Session Actions menu on Home.",
+        )
         self._add_form_row(form, "Theme:", self.theme_seg, card)
         self._add_form_row(form, "Interface Language:", self.language_combo, card)
         self._add_form_row(form, "UI Font Size:", self.font_size_combo, card)
-        self._add_form_row(
-            form,
-            "UI Refresh Interval:",
-            self.telemetry_combo,
-            card,
-            hint="How often the Host GUI polls live telemetry, latency charts, client list, and stage status (250-2000 ms).",
-        )
         card.body_layout.addLayout(form)
 
-        toggles = QtWidgets.QGridLayout()
-        toggles.setHorizontalSpacing(24)
-        toggles.setVerticalSpacing(8)
+        # Clean, scannable sub-groups for Appearance toggles (no ragged multi-row wrapping)
         self.auto_start_chk = ToggleSwitch(
             "Start server automatically on launch", card, motion=self._motion
         )
         self.auto_start_chk.setChecked(True)
-        self.reduce_motion_chk = ToggleSwitch("Reduce UI animations", card, motion=self._motion)
-        self.smooth_scroll_chk = ToggleSwitch("Smooth inertial scrolling", card, motion=self._motion)
-        self.dev_mode_chk = ToggleSwitch("Enable Dev Mode workbench", card, motion=self._motion)
         self.close_tray_chk = ToggleSwitch("Minimize to tray on window close", card, motion=self._motion)
+        self.native_titlebar_chk = ToggleSwitch("Use native OS title bar", card, motion=self._motion)
+        self.smooth_scroll_chk = ToggleSwitch("Smooth inertial scrolling", card, motion=self._motion)
+        self.reduce_motion_chk = ToggleSwitch("Reduce UI animations", card, motion=self._motion)
+        self.dev_mode_chk = ToggleSwitch("Enable Dev Mode workbench", card, motion=self._motion)
         self.check_upd_chk = ToggleSwitch("Check GitHub Releases on startup", card, motion=self._motion)
         self.prerelease_chk = ToggleSwitch("Include pre-release builds", card, motion=self._motion)
-        toggles.addWidget(self.auto_start_chk, 0, 0)
-        toggles.addWidget(self.close_tray_chk, 0, 1)
-        toggles.addWidget(self.smooth_scroll_chk, 1, 0)
-        toggles.addWidget(self.reduce_motion_chk, 1, 1)
-        toggles.addWidget(self.dev_mode_chk, 2, 0)
-        toggles.addWidget(self.check_upd_chk, 2, 1)
-        t_wrap = QtWidgets.QHBoxLayout()
-        t_wrap.addLayout(toggles)
-        t_wrap.addStretch(1)
-        card.body_layout.addLayout(t_wrap)
 
+        def _add_toggle_group(heading: str, switches: list[ToggleSwitch]) -> QtWidgets.QVBoxLayout:
+            box = QtWidgets.QVBoxLayout()
+            box.setContentsMargins(0, 6, 0, 2)
+            box.setSpacing(8)
+            sep = QtWidgets.QFrame(card)
+            sep.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+            sep.setFixedHeight(1)
+            sep.setObjectName("QaActionDivider")
+            box.addWidget(sep)
+            hdr = QtWidgets.QLabel(heading, card)
+            hdr.setObjectName("MutedLabel")
+            hdr_f = QtGui.QFont(hdr.font())
+            hdr_f.setWeight(QtGui.QFont.Weight.DemiBold)
+            hdr.setFont(hdr_f)
+            box.addWidget(hdr)
+            for sw in switches:
+                box.addWidget(sw)
+            card.body_layout.addLayout(box)
+            return box
+
+        _add_toggle_group(
+            "Window & Startup",
+            [self.auto_start_chk, self.close_tray_chk, self.native_titlebar_chk],
+        )
+        _add_toggle_group(
+            "Motion & Input",
+            [self.smooth_scroll_chk, self.reduce_motion_chk],
+        )
+        dev_upd_box = _add_toggle_group(
+            "Developer & Updates",
+            [self.dev_mode_chk, self.check_upd_chk],
+        )
         self._prerelease_row = _AnimatedSettingRow(self._motion, field=self.prerelease_chk, parent=card)
-        card.body_layout.addWidget(self._prerelease_row)
+        dev_upd_box.addWidget(self._prerelease_row)
+        return card
+
+    def _build_command_palette_section(self) -> QtWidgets.QWidget:
+        card = CardFrame(
+            "Command Palette",
+            "Customize what appears inside the Ctrl+K quick launcher and how commands are matched.",
+        )
+        form = self._make_form_layout()
+        self.palette_search_mode_seg = self._make_segmented(SEARCH_MODE_OPTIONS, card)
+        cap_field(self.palette_search_mode_seg, 260)
+        self._add_form_row(
+            form,
+            "Palette Search Mode:",
+            self.palette_search_mode_seg,
+            card,
+            hint="Fuzzy uses smart word-aware matching (e.g. 'rot tok' -> Rotate Token). "
+            "Regular matches exact case-insensitive words.",
+        )
+        card.body_layout.addLayout(form)
+
+        toggles_flow = FlowContainer(h_spacing=20, v_spacing=8, parent=card)
+        self.palette_settings_chk = ToggleSwitch(
+            "Include Settings sections (/)", toggles_flow, motion=self._motion
+        )
+        self.palette_settings_chk.setChecked(True)
+        self.palette_moderation_chk = ToggleSwitch(
+            "Include client moderation actions (@)", toggles_flow, motion=self._motion
+        )
+        self.palette_moderation_chk.setChecked(True)
+        toggles_flow.add_widget(self.palette_settings_chk)
+        toggles_flow.add_widget(self.palette_moderation_chk)
+        card.body_layout.addWidget(toggles_flow)
         return card
 
     def _build_search_section(self) -> QtWidgets.QWidget:
@@ -518,8 +577,8 @@ class ConfigStudioPage(QtWidgets.QWidget):
         )
         form = self._make_form_layout()
 
-        self.mode_seg = self._make_segmented(MODE_OPTIONS, card)
-        cap_field(self.mode_seg, 490)
+        self.mode_seg = self._make_segmented(MODE_OPTIONS, card, icons=MODE_ICONS)
+        cap_field(self.mode_seg, 540)
         self.title_edit = QtWidgets.QLineEdit(card)
         self.title_edit.setPlaceholderText("Custom title (optional)")
         self.title_edit.setMinimumWidth(240)
@@ -539,12 +598,23 @@ class ConfigStudioPage(QtWidgets.QWidget):
         )
         card.body_layout.addLayout(form)
 
-        chk_row = QtWidgets.QHBoxLayout()
-        chk_row.setSpacing(22)
         self.qa_chk = ToggleSwitch(qt_text("Enable Live Audience Q&A"), card, motion=self._motion)
-        chk_row.addWidget(self.qa_chk)
-        chk_row.addStretch(1)
-        card.body_layout.addLayout(chk_row)
+        self._qa_row = _AnimatedSettingRow(
+            self._motion,
+            field=self.qa_chk,
+            hint="Available in Presentation Multi-Client mode so audience members can submit and upvote questions.",
+            parent=card,
+        )
+        card.body_layout.addWidget(self._qa_row)
+
+        self.audio_stream_chk = ToggleSwitch("Enable Host Audio Stream", card, motion=self._motion)
+        self._audio_stream_row = _AnimatedSettingRow(
+            self._motion,
+            field=self.audio_stream_chk,
+            hint="Streams live host desktop audio over LAN in Media and Remote modes (also powers the live Media spectrogram).",
+            parent=card,
+        )
+        card.body_layout.addWidget(self._audio_stream_row)
         return card
 
     def _build_rehearsal_section(self) -> QtWidgets.QWidget:
@@ -626,7 +696,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
         deck_row = QtWidgets.QHBoxLayout()
         deck_row.setSpacing(6)
         self._deck_picker = _FilePickerField(
-            "Browse Deck…",
+            "Browse Deck",
             self._tokens,
             on_browse=self._browse_deck,
             empty_text="Auto-discover open deck",
@@ -667,24 +737,25 @@ class ConfigStudioPage(QtWidgets.QWidget):
         )
         form = self._make_form_layout()
 
-        self.monitor_combo = StyledComboBox(card, min_width=130, max_width=210)
-        self.monitor_combo.addItems(["auto", "primary"])
+        self.monitor_combo = StyledComboBox(card, min_width=170, max_width=290)
+        self.monitor_combo.addItem("Auto (Active / Primary)", "auto")
+        self.monitor_combo.addItem("Primary Monitor", "primary")
 
         self._add_form_row(form, "Target Monitor:", self.monitor_combo, card)
         card.body_layout.addLayout(form)
 
-        chk_row = QtWidgets.QHBoxLayout()
-        chk_row.setSpacing(22)
-        self.enable_preview_chk = ToggleSwitch("Enable live desktop previews", card, motion=self._motion)
+        chk_flow = FlowContainer(h_spacing=20, v_spacing=8, parent=card)
+        self.enable_preview_chk = ToggleSwitch(
+            "Enable live desktop previews", chk_flow, motion=self._motion
+        )
         self.enable_preview_chk.setChecked(True)
         self.enable_overlay_chk = ToggleSwitch(
-            "Enable screen laser and ink overlay", card, motion=self._motion
+            "Enable screen laser and ink overlay", chk_flow, motion=self._motion
         )
         self.enable_overlay_chk.setChecked(True)
-        chk_row.addWidget(self.enable_preview_chk)
-        chk_row.addWidget(self.enable_overlay_chk)
-        chk_row.addStretch(1)
-        card.body_layout.addLayout(chk_row)
+        chk_flow.add_widget(self.enable_preview_chk)
+        chk_flow.add_widget(self.enable_overlay_chk)
+        card.body_layout.addWidget(chk_flow)
         return card
 
     def _build_input_section(self) -> QtWidgets.QWidget:
@@ -725,11 +796,44 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self.admin_pass_edit.setMinimumWidth(220)
         cap_field(self.admin_pass_edit, 320)
 
-        self.join_pin_edit = QtWidgets.QLineEdit(card)
-        self.join_pin_edit.setPlaceholderText("4-8 chars (blank = off)")
+        self.pin_enable_btn = QtWidgets.QPushButton("Enable PIN", card)
+        self.pin_enable_btn.setObjectName("ChipBtn")
+        self.pin_enable_btn.setIcon(get_icon("lock", color=self._tokens.text))
+        self.pin_enable_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.pin_enable_btn.clicked.connect(self._toggle_join_pin)
+
+        # Animated inline wrapper beside Enable/Disable PIN button
+        self._pin_input_wrap = QtWidgets.QWidget(card)
+        self._pin_input_wrap.setMaximumWidth(0)
+        self._pin_input_wrap.setVisible(False)
+        pin_in_lay = QtWidgets.QHBoxLayout(self._pin_input_wrap)
+        pin_in_lay.setContentsMargins(0, 0, 0, 0)
+        pin_in_lay.setSpacing(6)
+
+        self.join_pin_edit = QtWidgets.QLineEdit(self._pin_input_wrap)
+        self.join_pin_edit.setPlaceholderText("4-8 chars")
         self.join_pin_edit.setMaxLength(8)
-        self.join_pin_edit.setMinimumWidth(220)
-        cap_field(self.join_pin_edit, 260)
+        self.join_pin_edit.setMinimumWidth(140)
+        cap_field(self.join_pin_edit, 170)
+
+        self.pin_random_btn = QtWidgets.QPushButton("Random", self._pin_input_wrap)
+        self.pin_random_btn.setObjectName("ChipBtn")
+        self.pin_random_btn.setIcon(get_icon("refresh", color=self._tokens.text))
+        self.pin_random_btn.setToolTip("Generate a new random Join PIN")
+        self.pin_random_btn.clicked.connect(self._generate_random_pin)
+        pin_in_lay.addWidget(self.join_pin_edit)
+        pin_in_lay.addWidget(self.pin_random_btn)
+
+        # Compatibility alias for callers/tests inspecting pin_clear_btn
+        self.pin_clear_btn = self.pin_enable_btn
+        self._pin_anim: QtCore.QPropertyAnimation | None = None
+
+        pin_row = QtWidgets.QHBoxLayout()
+        pin_row.setContentsMargins(0, 0, 0, 0)
+        pin_row.setSpacing(8)
+        pin_row.addWidget(self.pin_enable_btn)
+        pin_row.addWidget(self._pin_input_wrap)
+        pin_row.addStretch(1)
 
         self.transfer_pass_edit = QtWidgets.QLineEdit(card)
         self.transfer_pass_edit.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
@@ -753,7 +857,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self._add_form_row(
             form,
             "Join PIN:",
-            self.join_pin_edit,
+            pin_row,
             card,
             hint="Optional 4-8 character PIN required for new phones/tablets to join the room. Leave blank to disable.",
         )
@@ -815,7 +919,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
             self.join_policy_combo.addItem(lbl, key)
 
         self._trust_store_picker = _FilePickerField(
-            "Choose File…",
+            "Choose File",
             self._tokens,
             on_browse=self._browse_trust_store,
             empty_text="Default OS config path",
@@ -885,31 +989,30 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self._add_form_row(form, "Bind Host:", self.host_edit, card)
         card.body_layout.addLayout(form)
 
-        toggles = QtWidgets.QGridLayout()
-        toggles.setHorizontalSpacing(22)
-        toggles.setVerticalSpacing(8)
-        self.random_port_chk = ToggleSwitch("Use randomized unused high port", card, motion=self._motion)
-        self.enable_mdns_chk = ToggleSwitch(
-            "Enable mDNS (.local) LAN discovery", card, motion=self._motion
-        )
-        self.enable_mdns_chk.setChecked(False)
-        self.no_firewall_chk = ToggleSwitch(
-            "Skip automatic firewall rule check", card, motion=self._motion
-        )
-        toggles.addWidget(self.random_port_chk, 0, 0)
-        toggles.addWidget(self.enable_mdns_chk, 0, 1)
-        toggles.addWidget(self.no_firewall_chk, 1, 0)
-        t_wrap = QtWidgets.QHBoxLayout()
-        t_wrap.addLayout(toggles)
-        t_wrap.addStretch(1)
-        card.body_layout.addLayout(t_wrap)
-
         self._port_row = _AnimatedSettingRow(
             self._motion,
             label="Listen Port:",
             field=self.port_spin,
             parent=card,
         )
+        card.body_layout.addWidget(self._port_row)
+
+        toggles_flow = FlowContainer(h_spacing=20, v_spacing=8, parent=card)
+        self.random_port_chk = ToggleSwitch(
+            "Use randomized unused high port", toggles_flow, motion=self._motion
+        )
+        self.enable_mdns_chk = ToggleSwitch(
+            "Enable mDNS (.local) LAN discovery", toggles_flow, motion=self._motion
+        )
+        self.enable_mdns_chk.setChecked(False)
+        self.no_firewall_chk = ToggleSwitch(
+            "Skip automatic firewall rule check", toggles_flow, motion=self._motion
+        )
+        toggles_flow.add_widget(self.random_port_chk)
+        toggles_flow.add_widget(self.enable_mdns_chk)
+        toggles_flow.add_widget(self.no_firewall_chk)
+        card.body_layout.addWidget(toggles_flow)
+
         self._mdns_name_row = _AnimatedSettingRow(
             self._motion,
             label="mDNS Hostname:",
@@ -917,7 +1020,6 @@ class ConfigStudioPage(QtWidgets.QWidget):
             hint="Advertises the server on your local Wi-Fi as http(s)://<hostname>.local when mDNS discovery is enabled.",
             parent=card,
         )
-        card.body_layout.addWidget(self._port_row)
         card.body_layout.addWidget(self._mdns_name_row)
         return card
 
@@ -931,7 +1033,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
         card.body_layout.addWidget(self.tls_chk)
 
         self._tls_cert_picker = _FilePickerField(
-            "Load Cert…",
+            "Load Cert",
             self._tokens,
             on_browse=self._browse_tls_cert,
             empty_text="Auto Local CA cert",
@@ -942,7 +1044,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self.tls_cert_edit = self._tls_cert_picker.backing_edit
 
         self._tls_key_picker = _FilePickerField(
-            "Load Key…",
+            "Load Key",
             self._tokens,
             on_browse=self._browse_tls_key,
             empty_text="Auto Local CA key",
@@ -983,23 +1085,18 @@ class ConfigStudioPage(QtWidgets.QWidget):
             "Privacy",
             "Data auto-purge on exit, public-PC zero-trace mode, and complete local trace erasure.",
         )
-        toggles = QtWidgets.QGridLayout()
-        toggles.setHorizontalSpacing(22)
-        toggles.setVerticalSpacing(8)
+        toggles_flow = FlowContainer(h_spacing=20, v_spacing=8, parent=card)
         self.purge_exit_chk = ToggleSwitch(
             qt_text("Auto-wipe Q&A, logs, and strokes on exit"),
-            card,
+            toggles_flow,
             motion=self._motion,
         )
         self.ephemeral_chk = ToggleSwitch(
-            "Public-PC zero-trace mode (no disk writes)", card, motion=self._motion
+            "Public-PC zero-trace mode (no disk writes)", toggles_flow, motion=self._motion
         )
-        toggles.addWidget(self.purge_exit_chk, 0, 0)
-        toggles.addWidget(self.ephemeral_chk, 0, 1)
-        t_wrap = QtWidgets.QHBoxLayout()
-        t_wrap.addLayout(toggles)
-        t_wrap.addStretch(1)
-        card.body_layout.addLayout(t_wrap)
+        toggles_flow.add_widget(self.purge_exit_chk)
+        toggles_flow.add_widget(self.ephemeral_chk)
+        card.body_layout.addWidget(toggles_flow)
 
         act_row = QtWidgets.QHBoxLayout()
         act_row.setSpacing(10)
@@ -1016,7 +1113,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
     def _build_diagnostics_section(self) -> QtWidgets.QWidget:
         card = CardFrame(
             "Logging & Diagnostics",
-            "Structured log verbosity, event tracing, and sanitized support bundles (secrets stripped).",
+            "Structured log verbosity, event tracing, and sanitized debug summary copy (secrets stripped).",
         )
         form = self._make_form_layout()
         self.log_level_combo = StyledComboBox(card, min_width=135, max_width=210)
@@ -1024,7 +1121,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
             self.log_level_combo.addItem(lbl, key)
 
         self._log_file_picker = _FilePickerField(
-            "Save Log As…",
+            "Save Log As",
             self._tokens,
             on_browse=self._browse_log_file,
             empty_text="In-memory ring buffer only",
@@ -1061,21 +1158,13 @@ class ConfigStudioPage(QtWidgets.QWidget):
         row = QtWidgets.QHBoxLayout()
         row.setSpacing(10)
 
-        self.export_bundle_btn = QtWidgets.QPushButton("Export Diagnostics .zip", card)
-        self.export_bundle_btn.setObjectName("PrimaryBtn")
-        self.export_bundle_btn.setIcon(get_icon("export", color=self._tokens.text_on_accent))
-        apply_primary_glow(self.export_bundle_btn, self._tokens.accent, self._motion)
-        if self._on_export_bundle is not None:
-            self.export_bundle_btn.clicked.connect(self._on_export_bundle)
-
         self.copy_debug_btn = QtWidgets.QPushButton("Copy Sanitized Debug", card)
         self.copy_debug_btn.setObjectName("ChipBtn")
         self.copy_debug_btn.setIcon(get_icon("bug", color=self._tokens.text))
         if self._on_copy_debug is not None:
             self.copy_debug_btn.clicked.connect(self._on_copy_debug)
 
-        for btn in (self.export_bundle_btn, self.copy_debug_btn):
-            row.addWidget(btn)
+        row.addWidget(self.copy_debug_btn)
         row.addStretch(1)
         card.body_layout.addLayout(row)
         return card
@@ -1083,41 +1172,43 @@ class ConfigStudioPage(QtWidgets.QWidget):
     def _build_config_file_section(self) -> QtWidgets.QWidget:
         card = CardFrame(
             "Config File",
-            "Validate .toml/.json config files with line diagnostics or migrate deprecated keys with a .bak backup.",
+            "Save your current settings to a portable .json/.toml file or load and automatically validate an existing config.",
         )
         row = QtWidgets.QHBoxLayout()
         row.setSpacing(8)
         self._config_file_picker = _FilePickerField(
-            "Select Config…",
+            "Load Config",
             self._tokens,
             on_browse=self._browse_config_file,
-            empty_text="No config file selected",
+            empty_text="No config file loaded",
             parent=card,
         )
         self._file_pickers.append(self._config_file_picker)
         self.config_file_edit = self._config_file_picker.backing_edit
-        lint_btn = QtWidgets.QPushButton("Lint", card)
-        lint_btn.setObjectName("ChipBtn")
-        lint_btn.clicked.connect(self._run_lint)
-        dry_mig = QtWidgets.QPushButton("Preview Migrate", card)
-        dry_mig.setObjectName("ChipBtn")
-        dry_mig.clicked.connect(lambda: self._run_migrate(dry_run=True))
-        mig_btn = QtWidgets.QPushButton("Migrate (.bak)", card)
-        mig_btn.setObjectName("WarnBtn")
-        mig_btn.clicked.connect(lambda: self._run_migrate(dry_run=False))
-        for w in (self._config_file_picker, lint_btn, dry_mig, mig_btn):
-            row.addWidget(w)
+        self.save_config_btn = QtWidgets.QPushButton("Save Config", card)
+        self.save_config_btn.setObjectName("ChipBtn")
+        self.save_config_btn.setIcon(get_icon("save", color=self._tokens.text))
+        self.save_config_btn.clicked.connect(self._save_config_file)
+        row.addWidget(self._config_file_picker)
+        row.addWidget(self.save_config_btn)
         row.addStretch(1)
         card.body_layout.addLayout(row)
 
+        self.config_banner = QtWidgets.QFrame(card)
+        self.config_banner.setObjectName("SubCard")
+        self.config_banner.setVisible(False)
+        b_lay = QtWidgets.QVBoxLayout(self.config_banner)
+        b_lay.setContentsMargins(12, 8, 12, 8)
+        b_lay.setSpacing(4)
+        self.config_banner_lbl = QtWidgets.QLabel("", self.config_banner)
+        self.config_banner_lbl.setWordWrap(True)
+        b_lay.addWidget(self.config_banner_lbl)
+        card.body_layout.addWidget(self.config_banner)
+
+        # Hidden backing text buffer kept for compatibility
         self.config_output = QtWidgets.QPlainTextEdit(card)
         self.config_output.setReadOnly(True)
-        self.config_output.setPlaceholderText(
-            "Select a .toml or .json config file and click Lint or Preview Migrate…"
-        )
-        self.config_output.setMinimumHeight(140)
-        self.config_output.setMaximumHeight(220)
-        card.body_layout.addWidget(self.config_output)
+        self.config_output.setVisible(False)
         return card
 
     def set_layout_mode(self, mode: str) -> None:
@@ -1129,10 +1220,12 @@ class ConfigStudioPage(QtWidgets.QWidget):
             seg.set_theme(tokens)
         for picker in self._file_pickers:
             picker.set_theme(tokens)
-        self.export_bundle_btn.setIcon(get_icon("export", color=tokens.text_on_accent))
-        apply_primary_glow(self.export_bundle_btn, tokens.accent, self._motion)
+        update_search_icon_theme(self.settings_search_edit, tokens)
         self.copy_debug_btn.setIcon(get_icon("bug", color=tokens.text))
         self.purge_traces_btn.setIcon(get_icon("trash", color=tokens.err_text))
+        self.save_config_btn.setIcon(get_icon("save", color=tokens.text))
+        self.pin_random_btn.setIcon(get_icon("refresh", color=tokens.text))
+        self._sync_pin_controls(animate=False)
 
     def focus_search(self) -> None:
         self.settings_search_edit.setFocus()
@@ -1168,6 +1261,15 @@ class ConfigStudioPage(QtWidgets.QWidget):
                 first_match = key
         if first_match is not None:
             self._set_active_outline(first_match)
+        self._sync_scroll_body_width()
+
+    def _sync_scroll_body_width(self) -> None:
+        vp_w = self.scroll_area.viewport().width()
+        if vp_w > 60:
+            self._scroll_body.setFixedWidth(vp_w)
+            card_w = min(980, max(280, vp_w - 10))
+            for sec in self._sections.values():
+                sec.setFixedWidth(card_w)
 
     def _set_active_outline(self, key: str) -> None:
         for k, btn in self._outline_btns.items():
@@ -1177,49 +1279,157 @@ class ConfigStudioPage(QtWidgets.QWidget):
                 btn.style().unpolish(btn)
                 btn.style().polish(btn)
 
+    def _cancel_scroll_anim(self) -> None:
+        if self._scroll_anim is not None:
+            self._scroll_anim.stop()
+            self._scroll_anim = None
+        self._programmatic_scroll = False
+
+    def eventFilter(self, watched: QtCore.QObject, event: QtCore.QEvent) -> bool:
+        if watched is self.scroll_area.viewport():
+            if event.type() == QtCore.QEvent.Type.Wheel:
+                self._cancel_scroll_anim()
+            elif event.type() == QtCore.QEvent.Type.Resize:
+                self._sync_scroll_body_width()
+        return bool(super().eventFilter(watched, event))
+
     def scroll_to_section(self, key: str) -> None:
         target = self._sections.get(key)
-        if target is None:
+        if target is None or target.isHidden():
             return
         self._set_active_outline(key)
         sb = self.scroll_area.verticalScrollBar()
         target_y = max(0, min(sb.maximum(), target.y() - 6))
         dur = self._motion.duration(220)
         if dur <= 0:
-            sb.setValue(target_y)
+            self._programmatic_scroll = True
+            try:
+                sb.setValue(target_y)
+            finally:
+                self._programmatic_scroll = False
             return
         if self._scroll_anim is not None:
             self._scroll_anim.stop()
+        self._programmatic_scroll = True
         anim = QtCore.QPropertyAnimation(sb, b"value", self)
         anim.setDuration(dur)
         anim.setStartValue(sb.value())
         anim.setEndValue(target_y)
         anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+
+        def _done() -> None:
+            self._programmatic_scroll = False
+
+        anim.finished.connect(_done)
         self._scroll_anim = anim
         anim.start()
 
     def _on_scroll_changed(self, value: int) -> None:
-        best_key = "appearance"
-        for key, _lbl in OUTLINE_SECTIONS:
+        if self._programmatic_scroll:
+            return
+        sb = self.scroll_area.verticalScrollBar()
+        visible_keys = [
+            k
+            for k, _lbl in OUTLINE_SECTIONS
+            if (w := self._sections.get(k)) is not None and not w.isHidden()
+        ]
+        if not visible_keys:
+            return
+        if sb.maximum() > 0 and value >= sb.maximum() - 4:
+            self._set_active_outline(visible_keys[-1])
+            return
+        best_key = visible_keys[0]
+        for key in visible_keys:
             w = self._sections.get(key)
-            if w is not None and w.y() <= value + 36:
+            if w is not None and w.y() <= value + 40:
                 best_key = key
         self._set_active_outline(best_key)
 
     def show_appearance_tab(self) -> None:
         self.scroll_to_section("appearance")
 
+    def _focus_pin_edit(self) -> None:
+        self.join_pin_edit.setFocus()
+        self.join_pin_edit.selectAll()
+
+    def _on_join_pin_finished(self) -> None:
+        self._sync_pin_controls(animate=True)
+        self._schedule_auto_apply(immediate=False)
+
+    def _toggle_join_pin(self) -> None:
+        if self.join_pin_edit.text().strip():
+            self._clear_join_pin()
+        else:
+            self._generate_random_pin()
+            QtCore.QTimer.singleShot(180, self._focus_pin_edit)
+
+    def _sync_pin_controls(self, *, animate: bool = True) -> None:
+        active = bool(self.join_pin_edit.text().strip())
+        if active:
+            self.pin_enable_btn.setText("Disable PIN")
+            self.pin_enable_btn.setObjectName("DangerBtn")
+            self.pin_enable_btn.setIcon(get_icon("lock", color=self._tokens.err_text))
+        else:
+            self.pin_enable_btn.setText("Enable PIN")
+            self.pin_enable_btn.setObjectName("ChipBtn")
+            self.pin_enable_btn.setIcon(get_icon("lock", color=self._tokens.text))
+        self.pin_enable_btn.style().unpolish(self.pin_enable_btn)
+        self.pin_enable_btn.style().polish(self.pin_enable_btn)
+
+        target_w = 290 if active else 0
+        dur = self._motion.duration(180) if (animate and not self._loading) else 0
+        if self._pin_anim is not None:
+            self._pin_anim.stop()
+            self._pin_anim = None
+        if dur <= 0:
+            self._pin_input_wrap.setMaximumWidth(target_w)
+            self._pin_input_wrap.setVisible(active)
+            return
+        if active:
+            self._pin_input_wrap.setVisible(True)
+        anim = QtCore.QPropertyAnimation(self._pin_input_wrap, b"maximumWidth", self)
+        anim.setDuration(dur)
+        anim.setStartValue(
+            self._pin_input_wrap.maximumWidth() if self._pin_input_wrap.isVisible() else 0
+        )
+        anim.setEndValue(target_w)
+        anim.setEasingCurve(
+            QtCore.QEasingCurve.Type.OutCubic if active else QtCore.QEasingCurve.Type.InCubic
+        )
+
+        def _done() -> None:
+            if not bool(self.join_pin_edit.text().strip()):
+                self._pin_input_wrap.setVisible(False)
+
+        anim.finished.connect(_done)
+        self._pin_anim = anim
+        anim.start()
+
+    def _generate_random_pin(self) -> None:
+        self.join_pin_edit.setText(generate_join_pin())
+        self._sync_pin_controls(animate=True)
+        self._schedule_auto_apply(immediate=True)
+
+    def _clear_join_pin(self) -> None:
+        self.join_pin_edit.clear()
+        self._sync_pin_controls(animate=True)
+        self._schedule_auto_apply(immediate=True)
+
     def _wire_auto_apply(self) -> None:
         # Desktop preferences apply & persist immediately
+        self.ui_profile_seg.selectionChanged.connect(lambda _k: self._apply_desktop_prefs())
         self.theme_seg.selectionChanged.connect(lambda _k: self._apply_desktop_prefs())
         self.search_mode_seg.selectionChanged.connect(lambda _k: self._apply_desktop_prefs())
+        self.palette_search_mode_seg.selectionChanged.connect(lambda _k: self._apply_desktop_prefs())
         self.font_size_combo.currentIndexChanged.connect(lambda _i: self._apply_desktop_prefs())
-        self.telemetry_combo.currentIndexChanged.connect(lambda _i: self._apply_desktop_prefs())
         self.language_combo.currentIndexChanged.connect(lambda _i: self._apply_desktop_prefs())
         for p_chk in (
             self.auto_start_chk,
             self.reduce_motion_chk,
             self.smooth_scroll_chk,
+            self.native_titlebar_chk,
+            self.palette_settings_chk,
+            self.palette_moderation_chk,
             self.dev_mode_chk,
             self.close_tray_chk,
             self.check_upd_chk,
@@ -1228,6 +1438,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
             p_chk.toggled.connect(lambda _v: self._apply_desktop_prefs())
 
         # Conditional visibility with smooth expand/collapse animations
+        self.mode_seg.selectionChanged.connect(lambda _k: self._sync_dynamic_rows(animate=True))
         self.rehearsal_chk.toggled.connect(lambda _v: self._sync_dynamic_rows(animate=True))
         self.admin_mode_seg.selectionChanged.connect(self._on_admin_mode_changed)
         self.room_mode_seg.selectionChanged.connect(lambda _k: self._sync_dynamic_rows(animate=True))
@@ -1236,6 +1447,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self.enable_mdns_chk.toggled.connect(lambda _v: self._sync_dynamic_rows(animate=True))
         self.tls_chk.toggled.connect(lambda _v: self._sync_dynamic_rows(animate=True))
         self.check_upd_chk.toggled.connect(lambda _v: self._sync_dynamic_rows(animate=True))
+        self.audio_stream_chk.toggled.connect(self._on_audio_stream_toggled)
 
         # Live server controls apply immediately (segmented / combos / switches) or debounced (text / spin)
         for seg in (
@@ -1282,7 +1494,6 @@ class ConfigStudioPage(QtWidgets.QWidget):
             self.title_edit,
             self.deck_edit,
             self.admin_pass_edit,
-            self.join_pin_edit,
             self.transfer_pass_edit,
             self.token_edit,
             self.trust_store_edit,
@@ -1291,6 +1502,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
             self.mdns_name_edit,
         ):
             edit.editingFinished.connect(lambda: self._schedule_auto_apply(immediate=False))
+        self.join_pin_edit.editingFinished.connect(self._on_join_pin_finished)
         for picker in (
             self._deck_picker,
             self._trust_store_picker,
@@ -1328,8 +1540,31 @@ class ConfigStudioPage(QtWidgets.QWidget):
             return
         self._apply_live(silent_ok=True)
 
+    def _on_audio_stream_toggled(self, checked: bool) -> None:
+        if self._loading:
+            return
+        try:
+            self._get_backend().set_feature_flag("audio_stream", bool(checked))
+            self._notify(
+                "Host audio streaming enabled." if checked else "Host audio streaming disabled.",
+                "ok" if checked else "info",
+            )
+            self._on_mutated()
+        except Exception as exc:
+            self._notify(f"Audio stream toggle failed: {exc}", "error")
+            prev = self._loading
+            self._loading = True
+            try:
+                self.audio_stream_chk.setChecked(not checked)
+            finally:
+                self._loading = prev
+
     def _sync_dynamic_rows(self, *, animate: bool = True) -> None:
         anim = animate and not self._loading
+        cur_mode = (self.mode_seg.current_key() or "presentation").lower()
+        is_single = (self.room_mode_seg.current_key() or "single") == "single"
+        self._qa_row.set_revealed(cur_mode == "presentation" and not is_single, animate=anim)
+        self._audio_stream_row.set_revealed(cur_mode in ("remote", "media"), animate=anim)
         self._prerelease_row.set_revealed(self.check_upd_chk.isChecked(), animate=anim)
         reh_on = self.rehearsal_chk.isChecked()
         self._target_min_row.set_revealed(reh_on, animate=anim)
@@ -1342,7 +1577,6 @@ class ConfigStudioPage(QtWidgets.QWidget):
             self._admin_pass_hint.setVisible(False)
         self._transfer_pass_row.set_revealed(not is_pw, animate=anim)
         self._transfer_timeout_row.set_revealed(not is_pw, animate=anim)
-        is_single = (self.room_mode_seg.current_key() or "single") == "single"
         self._join_policy_row.set_revealed(not is_single, animate=anim)
         self._trust_store_row.set_revealed(self.use_trust_store_chk.isChecked(), animate=anim)
         self._port_row.set_revealed(not self.random_port_chk.isChecked(), animate=anim)
@@ -1360,20 +1594,22 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self._loading = True
         try:
             prefs = self._get_prefs()
+            self.ui_profile_seg.set_current(prefs.ui_profile, emit=False)
             self.theme_seg.set_current(prefs.theme, emit=False)
             self.search_mode_seg.set_current(prefs.default_search_mode, emit=False)
+            self.palette_search_mode_seg.set_current(prefs.palette_search_mode, emit=False)
             f_idx = self.font_size_combo.findData(prefs.ui_font_size)
             if f_idx >= 0:
                 self.font_size_combo.setCurrentIndex(f_idx)
-            r_idx = self.telemetry_combo.findData(prefs.telemetry_interval_ms)
-            if r_idx >= 0:
-                self.telemetry_combo.setCurrentIndex(r_idx)
             l_idx = self.language_combo.findData(prefs.language)
             if l_idx >= 0:
                 self.language_combo.setCurrentIndex(l_idx)
             self.auto_start_chk.setChecked(prefs.auto_start_server)
             self.reduce_motion_chk.setChecked(prefs.reduce_motion)
             self.smooth_scroll_chk.setChecked(prefs.smooth_scrolling)
+            self.native_titlebar_chk.setChecked(prefs.use_native_titlebar)
+            self.palette_settings_chk.setChecked(prefs.palette_include_settings)
+            self.palette_moderation_chk.setChecked(prefs.palette_include_moderation)
             self.dev_mode_chk.setChecked(prefs.dev_mode)
             self.close_tray_chk.setChecked(prefs.close_to_tray)
             self.check_upd_chk.setChecked(prefs.check_updates_opt_in)
@@ -1385,12 +1621,14 @@ class ConfigStudioPage(QtWidgets.QWidget):
     def _apply_desktop_prefs(self) -> None:
         if self._loading or self._on_apply_prefs is None:
             return
-        theme = self.theme_seg.current_key() or "dark"
+        theme = self.theme_seg.current_key() or "system"
+        ui_profile = self.ui_profile_seg.current_key() or "simple"
         font_sz = int(self.font_size_combo.currentData() or DEFAULT_UI_FONT_SIZE)
-        interval = int(self.telemetry_combo.currentData() or 750)
         search_mode = self.search_mode_seg.current_key() or "regular"
+        palette_search_mode = self.palette_search_mode_seg.current_key() or "fuzzy"
         lang = str(self.language_combo.currentData() or "en")
         cur_prefs = self._get_prefs() if self._get_prefs is not None else GuiPreferences()
+        interval = cur_prefs.telemetry_interval_ms
         prefs = GuiPreferences(
             theme=theme,
             ui_font_size=font_sz,
@@ -1406,6 +1644,12 @@ class ConfigStudioPage(QtWidgets.QWidget):
             auto_start_server=self.auto_start_chk.isChecked(),
             default_search_mode=search_mode,
             language=lang,
+            ui_profile=ui_profile,
+            use_native_titlebar=self.native_titlebar_chk.isChecked(),
+            palette_include_settings=self.palette_settings_chk.isChecked(),
+            palette_include_moderation=self.palette_moderation_chk.isChecked(),
+            palette_search_mode=palette_search_mode,
+            palette_recents=list(cur_prefs.palette_recents),
         ).normalized()
         self._on_apply_prefs(prefs)
 
@@ -1417,6 +1661,10 @@ class ConfigStudioPage(QtWidgets.QWidget):
             backend = self._get_backend()
             snap = backend.snapshot()
             self.mode_seg.set_current(str(snap.get("mode") or "presentation"), emit=False)
+            rem_audio = snap.get("remote_audio")
+            if isinstance(rem_audio, dict):
+                self.audio_stream_chk.setChecked(bool(rem_audio.get("enabled", False)))
+                self.audio_stream_chk.setEnabled(bool(rem_audio.get("available", True)))
             at_idx = self.auto_title_combo.findData(str(snap.get("auto_title_mode") or "off"))
             if at_idx >= 0:
                 self.auto_title_combo.setCurrentIndex(at_idx)
@@ -1426,24 +1674,34 @@ class ConfigStudioPage(QtWidgets.QWidget):
             pol_idx = self.join_policy_combo.findData(str(snap.get("join_policy") or "allow"))
             if pol_idx >= 0:
                 self.join_policy_combo.setCurrentIndex(pol_idx)
-            monitors = snapshot_monitors = snap.get("monitors") or []
-            mon_ids = ["auto", "primary"] + [
-                str(m.get("id"))
-                for m in snapshot_monitors
-                if isinstance(m, dict) and m.get("id") not in ("auto", "primary")
+            snapshot_monitors = snap.get("monitors") or []
+            desired: list[tuple[str, str]] = []
+            seen_mids: set[str] = set()
+            for m in snapshot_monitors:
+                if isinstance(m, dict) and m.get("id"):
+                    mid = str(m["id"])
+                    if mid not in seen_mids:
+                        seen_mids.add(mid)
+                        desired.append((mid, str(m.get("label") or mid)))
+            if not desired:
+                desired = [("auto", "Auto (Active / Primary)"), ("primary", "Primary Monitor")]
+            cur_ids = [
+                str(self.monitor_combo.itemData(i) or "") for i in range(self.monitor_combo.count())
             ]
-            if [self.monitor_combo.itemText(i) for i in range(self.monitor_combo.count())] != mon_ids:
+            if cur_ids != [d[0] for d in desired]:
                 self.monitor_combo.clear()
-                self.monitor_combo.addItems(mon_ids)
+                for mid, mlbl in desired:
+                    self.monitor_combo.addItem(mlbl, mid)
+            sel_mon = str(snap.get("selected_monitor") or "auto")
             if isinstance(backend, InProcessBackend):
                 cfg = backend.state.config
+                sel_mon = cfg.target_monitor or sel_mon
                 self.title_edit.setText(cfg.title or "")
                 at_cfg_idx = self.auto_title_combo.findData(cfg.auto_title_mode or "off")
                 if at_cfg_idx >= 0:
                     self.auto_title_combo.setCurrentIndex(at_cfg_idx)
                 self.deck_edit.setText(cfg.deck_path or "")
                 self.slide_spin.setValue(int(cfg.initial_slide))
-                self.monitor_combo.setCurrentText(cfg.target_monitor or "auto")
                 self.jump_mode_seg.set_current(cfg.jump_mode, emit=False)
                 self.enable_preview_chk.setChecked(cfg.enable_preview)
                 self.enable_overlay_chk.setChecked(cfg.enable_overlay)
@@ -1475,10 +1733,21 @@ class ConfigStudioPage(QtWidgets.QWidget):
                 self.ephemeral_chk.setChecked(bool(cfg.ephemeral))
                 self.backend_combo.setCurrentText(cfg.backend)
                 self.auto_daemon_chk.setChecked(bool(cfg.auto_start_daemon))
-                _ = monitors
+            else:
+                sec_raw = snap.get("security")
+                sec_map: dict[str, Any] = sec_raw if isinstance(sec_raw, dict) else {}
+                pin_raw = sec_map.get("pin")
+                pin_map: dict[str, Any] = pin_raw if isinstance(pin_raw, dict) else {}
+                if pin_map.get("pin"):
+                    self.join_pin_edit.setText(str(pin_map.get("pin") or ""))
+            m_idx = self.monitor_combo.findData(sel_mon)
+            if m_idx >= 0:
+                self.monitor_combo.setCurrentIndex(m_idx)
             self.sync_preferences_from_app()
         finally:
             self._loading = prev
+        self._last_loaded_opts = dict(self.collect_options())
+        self._sync_pin_controls(animate=False)
         self._sync_dynamic_rows(animate=False)
 
     def collect_options(self) -> dict[str, Any]:
@@ -1491,7 +1760,10 @@ class ConfigStudioPage(QtWidgets.QWidget):
             "auto_title_mode": str(self.auto_title_combo.currentData() or "off"),
             "deck_path": self.deck_edit.text().strip() or None,
             "slide": self.slide_spin.value(),
-            "monitor": self.monitor_combo.currentText().strip() or "auto",
+            "monitor": str(
+                self.monitor_combo.currentData() or self.monitor_combo.currentText() or "auto"
+            ).strip()
+            or "auto",
             "jump_mode": self.jump_mode_seg.current_key() or "digits_enter",
             "no_preview": not self.enable_preview_chk.isChecked(),
             "no_overlay": not self.enable_overlay_chk.isChecked(),
@@ -1561,27 +1833,47 @@ class ConfigStudioPage(QtWidgets.QWidget):
             self._notify(f"Validation Error: {exc}", "err")
             return
         backend = self._get_backend()
+        diff_opts = {
+            k: v
+            for k, v in opts.items()
+            if k not in self._last_loaded_opts or self._last_loaded_opts.get(k) != v
+        }
+        if not diff_opts:
+            return
+        self._last_loaded_opts = dict(opts)
+
+        def _finish(res: Any) -> None:
+            self._on_mutated()
+            rebound = bool(res.get("rebound")) if isinstance(res, dict) else False
+            restart_req = bool(res.get("restart_required")) if isinstance(res, dict) else False
+            if restart_req:
+                reason = str(
+                    res.get("restart_reason")
+                    or "TLS change saved. Stop and Start Server to apply encryption changes."
+                )
+                self._notify(f"TLS Restart Required: {reason}", "warn")
+            elif not silent_ok or rebound:
+                self._notify(
+                    "Listener Rebound: Applied live changes and rebound server listener seamlessly."
+                    if rebound
+                    else "Settings Saved: Changes applied live.",
+                    "ok",
+                )
+
+        runner = getattr(self.window(), "_runner", None) if self.isVisible() else None
+        if runner is not None and hasattr(runner, "submit"):
+            runner.submit(
+                lambda: backend.apply_live_config(diff_opts),
+                on_done=_finish,
+                on_error=lambda e: self._notify(f"Apply Error: {e}", "err"),
+            )
+            return
         try:
-            res = backend.apply_live_config(opts)
+            res = backend.apply_live_config(diff_opts)
         except Exception as exc:
             self._notify(f"Apply Error: {exc}", "err")
             return
-        self._on_mutated()
-        rebound = bool(res.get("rebound")) if isinstance(res, dict) else False
-        restart_req = bool(res.get("restart_required")) if isinstance(res, dict) else False
-        if restart_req:
-            reason = str(
-                res.get("restart_reason")
-                or "TLS change saved. Stop and Start Server to apply encryption changes."
-            )
-            self._notify(f"TLS Restart Required: {reason}", "warn")
-        elif not silent_ok or rebound:
-            self._notify(
-                "Listener Rebound: Applied live changes and rebound server listener seamlessly."
-                if rebound
-                else "Settings Saved: Changes applied live.",
-                "ok",
-            )
+        _finish(res)
 
     def _browse_deck(self) -> None:
         path, _ = QtWidgets.QFileDialog.getOpenFileName(
@@ -1645,45 +1937,130 @@ class ConfigStudioPage(QtWidgets.QWidget):
 
     def _browse_config_file(self) -> None:
         path, _ = QtWidgets.QFileDialog.getOpenFileName(
-            self, "Select Config File", "", "Config (*.toml *.json);;All Files (*)"
+            self, "Load Config File", "", "Config (*.toml *.json);;All Files (*)"
         )
         if path:
             self._config_file_picker.set_path(path, emit=True)
+            self._auto_lint_loaded_config(Path(path))
 
-    def _run_lint(self) -> None:
-        raw = self.config_file_edit.text().strip()
-        if not raw:
-            self._notify("Choose a .toml or .json config file first.", "warn")
-            return
-        report = lint_config_file(Path(raw).expanduser())
+    def _auto_lint_loaded_config(self, target: Path) -> None:
+        report = lint_config_file(target.expanduser())
         lines = [d.format_line() for d in report.diagnostics]
-        if report.ok:
-            lines.append(f"OK: passed config lint (schema v{report.schema_version}).")
-        self.config_output.setPlainText("\n".join(lines))
-        self._notify(
-            "Config lint passed." if report.ok else "Config lint found issues.",
-            "ok" if report.ok else "warn",
-        )
-
-    def _run_migrate(self, *, dry_run: bool) -> None:
-        raw = self.config_file_edit.text().strip()
-        if not raw:
-            self._notify("Choose a config file to migrate.", "warn")
-            return
-        try:
-            res = migrate_config_file(Path(raw).expanduser(), dry_run=dry_run)
-        except Exception as exc:
-            self.config_output.setPlainText(f"Migration error: {exc}")
-            self._notify(f"Migration error: {exc}", "err")
-            return
-        if not res.get("changed"):
-            self.config_output.setPlainText("No migration needed — file is already up to date.")
-            self._notify("Config already up to date.", "info")
-            return
-        out = str(res.get("diff") or "")
-        if dry_run:
-            out += "\nDry run only — no files modified."
+        self.config_output.setPlainText("\n".join(lines) if lines else "OK")
+        t = self._tokens
+        if report.ok and not lines:
+            self.config_banner.setVisible(False)
+            self._apply_loaded_config_file(target.expanduser())
+            self._notify(f"Loaded & validated {target.name}.", "ok")
         else:
-            out += f"\nMigrated successfully (backup: {res.get('backup_path')})."
-        self.config_output.setPlainText(out)
-        self._notify("Preview generated." if dry_run else "Config migrated with .bak backup.", "ok")
+            bg, bd, fg = (
+                (t.warn_bg, t.warn_border, t.warn_text)
+                if report.ok
+                else (t.err_bg, t.err_border, t.err_text)
+            )
+            self.config_banner.setStyleSheet(
+                f"QFrame#SubCard {{ background: {bg}; border: 1px solid {bd}; border-radius: 10px; }}"
+            )
+            self.config_banner_lbl.setStyleSheet(f"color: {fg}; font-weight: 600;")
+            self.config_banner_lbl.setText("\n".join(lines[:6]))
+            self.config_banner.setVisible(True)
+            if report.ok:
+                self._apply_loaded_config_file(target.expanduser())
+            self._notify(
+                f"Config {target.name} loaded with warnings — see banner."
+                if report.ok
+                else f"Config {target.name} has errors — see banner.",
+                "warn" if report.ok else "err",
+            )
+
+    def _apply_loaded_config_file(self, target: Path) -> None:
+        """Apply validated fields from a loaded .json/.toml config file live."""
+        from ..config import build_config
+
+        try:
+            loaded = build_config(config_path=target)
+        except (ConfigError, OSError, ValueError) as exc:
+            self.config_banner.setStyleSheet(
+                f"QFrame#SubCard {{ background: {self._tokens.err_bg}; "
+                f"border: 1px solid {self._tokens.err_border}; border-radius: 10px; }}"
+            )
+            self.config_banner_lbl.setStyleSheet(f"color: {self._tokens.err_text}; font-weight: 600;")
+            self.config_banner_lbl.setText(str(exc))
+            self.config_banner.setVisible(True)
+            return
+        prev = self._loading
+        self._loading = True
+        try:
+            self.mode_seg.set_current(loaded.mode, emit=False)
+            self.title_edit.setText(loaded.title or "")
+            at_idx = self.auto_title_combo.findData(loaded.auto_title_mode or "off")
+            if at_idx >= 0:
+                self.auto_title_combo.setCurrentIndex(at_idx)
+            self.host_edit.setText(loaded.host)
+            self.port_spin.setValue(int(loaded.port))
+            self.random_port_chk.setChecked(bool(loaded.random_port))
+            self.room_mode_seg.set_current("single" if loaded.lock_ip else "multi", emit=False)
+            pol_idx = self.join_policy_combo.findData(loaded.join_policy)
+            if pol_idx >= 0:
+                self.join_policy_combo.setCurrentIndex(pol_idx)
+            self.admin_mode_seg.set_current(loaded.admin_mode, emit=False)
+            self.jump_mode_seg.set_current(loaded.jump_mode, emit=False)
+            self.enable_preview_chk.setChecked(bool(loaded.enable_preview))
+            self.enable_overlay_chk.setChecked(bool(loaded.enable_overlay))
+            self.enable_mdns_chk.setChecked(bool(loaded.enable_mdns))
+            self.mdns_name_edit.setText(loaded.mdns_name)
+            self.tls_chk.setChecked(bool(loaded.tls))
+            self.qa_chk.setChecked(bool(loaded.qa_enabled))
+            self.rehearsal_chk.setChecked(bool(loaded.rehearsal_mode))
+            if loaded.target_minutes is not None:
+                self.target_min_spin.setValue(float(loaded.target_minutes))
+            self.purge_exit_chk.setChecked(bool(loaded.purge_on_exit))
+            self.backend_combo.setCurrentText(loaded.backend)
+            self.auto_daemon_chk.setChecked(bool(loaded.auto_start_daemon))
+        finally:
+            self._loading = prev
+        self._sync_dynamic_rows(animate=False)
+        self._schedule_auto_apply(immediate=True)
+
+    def _save_config_file(self) -> None:
+        import json as _json
+
+        dest, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Save Config File", "slider-config.json", "JSON Config (*.json);;All Files (*)"
+        )
+        if not dest:
+            return
+        opts = self.collect_options()
+        export_data = {
+            "schema_version": 2,
+            "mode": opts["mode"],
+            "title": opts["title"],
+            "auto_title_mode": opts["auto_title_mode"],
+            "host": opts["host"],
+            "port": opts["port"],
+            "random_port": opts["random_port"],
+            "lock_ip": not opts["no_ip_lock"],
+            "join_policy": opts["join_policy"],
+            "admin_mode": opts["admin_mode"],
+            "target_monitor": opts["monitor"],
+            "jump_mode": opts["jump_mode"],
+            "enable_preview": not opts["no_preview"],
+            "enable_overlay": not opts["no_overlay"],
+            "enable_mdns": not opts["no_mdns"],
+            "mdns_name": opts["mdns_name"],
+            "tls": opts["tls"],
+            "qa_enabled": opts["qa"],
+            "rehearsal_mode": opts["rehearsal"],
+            "target_minutes": opts["target_minutes"],
+            "purge_on_exit": opts["purge_on_exit"],
+            "backend": opts["backend"],
+            "auto_start_daemon": not opts["no_auto_daemon"],
+        }
+        try:
+            target = Path(dest)
+            target.write_text(_json.dumps(export_data, indent=2) + "\n", encoding="utf-8")
+            self._config_file_picker.set_path(str(target), emit=False)
+            self.config_banner.setVisible(False)
+            self._notify(f"Saved configuration to {target.name}.", "ok")
+        except OSError as exc:
+            self._notify(f"Could not save config: {exc}", "err")

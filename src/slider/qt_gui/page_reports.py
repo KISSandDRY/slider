@@ -23,6 +23,8 @@ from .widgets import (
     SegmentedTabsAdapter,
     StyledComboBox,
     ToggleSwitch,
+    attach_search_icon,
+    update_search_icon_theme,
 )
 
 _QA_SEARCH_MODES: tuple[tuple[str, str], ...] = (
@@ -135,8 +137,23 @@ def _qa_status_spec(status: str, pinned: bool, tokens: ThemeTokens) -> tuple[str
     return (st.capitalize(), "neutral", tokens.border_strong)
 
 
+def _qa_effective_status(question: dict[str, Any]) -> str:
+    """Resolve effective display status (honoring ``answered=True`` even when ``status=='approved'``)."""
+    raw = str(question.get("status") or "approved").strip().lower()
+    if raw == "declined":
+        return "declined"
+    if bool(question.get("answered")) or raw == "answered":
+        return "answered"
+    return raw or "approved"
+
+
+def _qa_is_pinned(question: dict[str, Any]) -> bool:
+    """Return True when a Q&A item is starred/pinned under either schema key."""
+    return bool(question.get("starred") or question.get("pinned"))
+
+
 class QaQuestionCard(QtWidgets.QFrame):
-    """Animated, in-place updatable Q&A moderation card with contextual inline actions."""
+    """YouTube-comment-style Q&A moderation card with left borderless upvote, header Pin & action divider."""
 
     actionRequested = QtCore.Signal(str, str)  # (question_id, action)
 
@@ -154,6 +171,8 @@ class QaQuestionCard(QtWidgets.QFrame):
         self._hover_t = 0.0
         self._last_sig: tuple[Any, ...] = ()
         self._border_hex = tokens.border
+        self._is_pinned = False
+        self._busy = False
         self.setObjectName("Card")
         self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Maximum)
 
@@ -161,18 +180,19 @@ class QaQuestionCard(QtWidgets.QFrame):
         self._hover_anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
 
         outer = QtWidgets.QHBoxLayout(self)
-        outer.setContentsMargins(12, 10, 12, 10)
+        outer.setContentsMargins(12, 12, 14, 12)
         outer.setSpacing(12)
 
-        # Left upvote counter badge column
-        self._vote_box = QtWidgets.QFrame(self)
-        self._vote_box.setFixedWidth(52)
+        # Left end: borderless rounded upvote pill (priority metric scannable at a glance)
+        self._vote_box = QtWidgets.QWidget(self)
+        self._vote_box.setObjectName("QaVotePill")
+        self._vote_box.setMinimumWidth(44)
         self._vote_box.setSizePolicy(
-            QtWidgets.QSizePolicy.Policy.Fixed, QtWidgets.QSizePolicy.Policy.Maximum
+            QtWidgets.QSizePolicy.Policy.Fixed, QtWidgets.QSizePolicy.Policy.Fixed
         )
         v_lay = QtWidgets.QVBoxLayout(self._vote_box)
-        v_lay.setContentsMargins(4, 6, 4, 6)
-        v_lay.setSpacing(1)
+        v_lay.setContentsMargins(8, 6, 8, 6)
+        v_lay.setSpacing(2)
         self._vote_icon = QtWidgets.QLabel(self._vote_box)
         self._vote_icon.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         self._vote_lbl = QtWidgets.QLabel("0", self._vote_box)
@@ -182,63 +202,90 @@ class QaQuestionCard(QtWidgets.QFrame):
         v_lay.addWidget(self._vote_lbl)
         outer.addWidget(self._vote_box, 0, QtCore.Qt.AlignmentFlag.AlignTop)
 
-        # Center question text + metadata chips + contextual inline action row
+        # Main comment column: Header (avatar + author + chips + Pin) -> Message -> Divider -> Actions
         center = QtWidgets.QVBoxLayout()
         center.setContentsMargins(0, 0, 0, 0)
-        center.setSpacing(6)
+        center.setSpacing(0)
 
+        meta_row = QtWidgets.QHBoxLayout()
+        meta_row.setContentsMargins(0, 0, 0, 0)
+        meta_row.setSpacing(7)
+
+        self._avatar_lbl = QtWidgets.QLabel("?", self)
+        self._avatar_lbl.setFixedSize(26, 26)
+        self._avatar_lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+
+        self._author_lbl = QtWidgets.QLabel("Guest", self)
+        self._author_lbl.setObjectName("CardTitle")
+        self._author_badge = self._author_lbl  # compatibility alias
+        self._meta_dot = QtWidgets.QLabel("·", self)
+        self._meta_dot.setObjectName("MutedLabel")
+        self._slide_badge = PillBadge("Slide 1", tokens, tone="info", parent=self)
+        self._tag_badge = PillBadge("", tokens, tone="purple", parent=self)
+        self._status_badge = PillBadge("Pending", tokens, tone="warn", parent=self)
+
+        # Header-right utility slot: Pin / Unpin button
+        self._btn_pin = QtWidgets.QPushButton("Pin", self)
+        self._btn_pin.setObjectName("GhostBtn")
+        self._btn_pin.setMinimumHeight(26)
+        self._btn_pin.clicked.connect(
+            lambda _c=False: self._emit("unstar" if self._is_pinned else "star")
+        )
+
+        meta_row.addWidget(self._avatar_lbl)
+        meta_row.addWidget(self._author_lbl)
+        meta_row.addWidget(self._meta_dot)
+        meta_row.addWidget(self._slide_badge)
+        meta_row.addWidget(self._tag_badge)
+        meta_row.addWidget(self._status_badge)
+        meta_row.addStretch(1)
+        meta_row.addWidget(self._btn_pin)
+        center.addLayout(meta_row)
+
+        # Question message body
+        center.addSpacing(8)
         self._text_lbl = QtWidgets.QLabel("", self)
         self._text_lbl.setWordWrap(True)
         self._text_lbl.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
         center.addWidget(self._text_lbl)
 
-        meta_row = QtWidgets.QHBoxLayout()
-        meta_row.setContentsMargins(0, 0, 0, 0)
-        meta_row.setSpacing(6)
-        self._status_badge = PillBadge("Pending", tokens, tone="warn", parent=self)
-        self._author_badge = PillBadge("Guest", tokens, tone="neutral", parent=self)
-        self._slide_badge = PillBadge("Slide 1", tokens, tone="info", parent=self)
-        self._tag_badge = PillBadge("", tokens, tone="purple", parent=self)
-        meta_row.addWidget(self._status_badge)
-        meta_row.addWidget(self._author_badge)
-        meta_row.addWidget(self._slide_badge)
-        meta_row.addWidget(self._tag_badge)
-        meta_row.addStretch(1)
-        center.addLayout(meta_row)
+        # Subtle hairline divider separating question body cleanly from action buttons
+        center.addSpacing(10)
+        self._action_divider = QtWidgets.QFrame(self)
+        self._action_divider.setObjectName("QaActionDivider")
+        self._action_divider.setFrameShape(QtWidgets.QFrame.Shape.HLine)
+        self._action_divider.setFixedHeight(1)
+        center.addWidget(self._action_divider)
 
+        center.addSpacing(9)
         act_row = QtWidgets.QHBoxLayout()
-        act_row.setContentsMargins(0, 2, 0, 0)
-        act_row.setSpacing(6)
+        act_row.setContentsMargins(0, 0, 0, 0)
+        act_row.setSpacing(8)
         self._btn_approve = QtWidgets.QPushButton("Approve", self)
         self._btn_approve.setObjectName("PrimaryBtn")
-        self._btn_approve.setFixedHeight(28)
         self._btn_approve.clicked.connect(lambda _c=False: self._emit("approve"))
 
         self._btn_decline = QtWidgets.QPushButton("Decline", self)
         self._btn_decline.setObjectName("DangerBtn")
-        self._btn_decline.setFixedHeight(28)
         self._btn_decline.clicked.connect(lambda _c=False: self._emit("decline"))
-
-        self._btn_pin = QtWidgets.QPushButton("Pin", self)
-        self._btn_pin.setObjectName("ChipBtn")
-        self._btn_pin.setFixedHeight(28)
-        self._btn_pin.clicked.connect(lambda _c=False: self._emit("pin"))
 
         self._btn_answer = QtWidgets.QPushButton("Mark Answered", self)
         self._btn_answer.setObjectName("PrimaryBtn")
-        self._btn_answer.setFixedHeight(28)
         self._btn_answer.clicked.connect(lambda _c=False: self._emit("answer"))
+
+        self._btn_reopen = QtWidgets.QPushButton("Reopen", self)
+        self._btn_reopen.setObjectName("ChipBtn")
+        self._btn_reopen.clicked.connect(lambda _c=False: self._emit("reopen"))
 
         self._btn_dismiss = QtWidgets.QPushButton("Dismiss", self)
         self._btn_dismiss.setObjectName("GhostBtn")
-        self._btn_dismiss.setFixedHeight(28)
         self._btn_dismiss.clicked.connect(lambda _c=False: self._emit("dismiss"))
 
         for btn in (
             self._btn_approve,
             self._btn_decline,
-            self._btn_pin,
             self._btn_answer,
+            self._btn_reopen,
             self._btn_dismiss,
         ):
             act_row.addWidget(btn)
@@ -261,9 +308,22 @@ class QaQuestionCard(QtWidgets.QFrame):
     def question_id(self) -> str:
         return str(self._q.get("id") or "")
 
+    def set_busy(self, busy: bool) -> None:
+        self._busy = bool(busy)
+        for btn in (
+            self._btn_pin,
+            self._btn_approve,
+            self._btn_decline,
+            self._btn_answer,
+            self._btn_reopen,
+            self._btn_dismiss,
+        ):
+            btn.setEnabled(not self._busy)
+
     def _emit(self, action: str) -> None:
         qid = self.question_id
-        if qid:
+        if qid and not self._busy:
+            self.set_busy(True)
             self.actionRequested.emit(qid, action)
 
     def _animate_hover(self, entering: bool) -> None:
@@ -315,11 +375,11 @@ class QaQuestionCard(QtWidgets.QFrame):
         if tokens is not None:
             self._tokens = tokens
         self._q = dict(question)
+        self.set_busy(False)
         tk = self._tokens
-        status = str(
-            question.get("status") or ("answered" if question.get("answered") else "approved")
-        ).lower()
-        pinned = bool(question.get("pinned"))
+        status = _qa_effective_status(question)
+        pinned = _qa_is_pinned(question)
+        self._is_pinned = pinned
         votes = int(question.get("upvotes", question.get("votes", 0)) or 0)
         author = str(question.get("author") or "Anonymous").strip()
         tags = [str(t).strip() for t in (question.get("tags") or []) if str(t).strip()]
@@ -337,23 +397,45 @@ class QaQuestionCard(QtWidgets.QFrame):
         lbl, tone, border_hex = _qa_status_spec(status, pinned, tk)
         self._border_hex = border_hex
 
+        initial = (author[:1] or "?").upper()
+        self._avatar_lbl.setText(initial)
+        self._avatar_lbl.setStyleSheet(
+            f"background: {tk.accent_soft if pinned else tk.surface_2};"
+            f"color: {tk.accent_text if pinned else tk.text};"
+            f"border: 1px solid {tk.accent_border if pinned else tk.border};"
+            f"border-radius: 13px;"
+            f"font-weight: 700;"
+            f"font-size: 12px;"
+        )
+
+        # Borderless rounded upvote pill on the LEFT end of the card
         self._vote_lbl.setText(str(votes))
-        vote_accent = tk.accent_text if (pinned or votes >= 3) else tk.text
-        self._vote_icon.setPixmap(get_icon("upvote", color=vote_accent).pixmap(14, 14))
+        highlighted_vote = pinned or votes >= 2
+        vote_fg = tk.accent_text if highlighted_vote else tk.muted
+        vote_bg = tk.accent_soft if highlighted_vote else tk.surface_2
+        self._vote_icon.setPixmap(get_icon("upvote", color=vote_fg).pixmap(14, 14))
+        self._vote_lbl.setStyleSheet(
+            f"color: {vote_fg}; background: transparent; border: none; font-weight: 700; font-size: 14px;"
+        )
+        self._vote_icon.setStyleSheet("background: transparent; border: none;")
         self._vote_box.setStyleSheet(
-            f"background: {tk.accent_soft if (pinned or votes >= 3) else tk.surface_well};"
-            f"border: 1px solid {tk.accent_border if (pinned or votes >= 3) else tk.border};"
-            f"border-radius: 10px;"
+            f"QWidget#QaVotePill {{ background: {vote_bg}; border: none; border-radius: 10px; }}"
         )
 
         self._text_lbl.setText(text)
+        self._text_lbl.setStyleSheet(
+            f"color: {tk.text}; font-size: 15px; line-height: 1.45; background: transparent;"
+        )
+        self._action_divider.setStyleSheet(
+            f"QFrame#QaActionDivider {{ background: {tk.border}; border: none; }}"
+        )
         self._status_badge.setText(lbl)
         self._status_badge.apply_tone(tone, tk)
-        self._author_badge.setText(author)
-        self._author_badge.apply_tone("neutral", tk)
+        self._author_lbl.setText(author)
 
         has_slide = slide_val is not None and str(slide_val).strip() not in ("", "-", "0")
         self._slide_badge.setVisible(has_slide)
+        self._meta_dot.setVisible(has_slide or bool(tag_str))
         if has_slide:
             self._slide_badge.setText(f"Slide {slide_val}")
             self._slide_badge.apply_tone("info", tk)
@@ -363,21 +445,26 @@ class QaQuestionCard(QtWidgets.QFrame):
             self._tag_badge.setText(f"#{tag_str}")
             self._tag_badge.apply_tone("purple", tk)
 
-        # Contextual actions tailored to current question state
+        # Contextual actions tailored to current question state (Pin stays cleanly in header slot)
         is_pending = status == "pending"
         is_answered = status == "answered"
         is_declined = status == "declined"
-        self._btn_approve.setVisible(is_pending)
+        self._btn_approve.setVisible(is_pending or is_declined)
         self._btn_decline.setVisible(is_pending)
         self._btn_pin.setVisible(not is_pending and not is_answered and not is_declined)
         self._btn_pin.setText("Unpin" if pinned else "Pin")
+        self._btn_pin.setObjectName("ChipBtn" if pinned else "GhostBtn")
+        self._btn_pin.style().unpolish(self._btn_pin)
+        self._btn_pin.style().polish(self._btn_pin)
         self._btn_answer.setVisible(not is_pending and not is_answered and not is_declined)
+        self._btn_reopen.setVisible(is_answered)
         self._btn_dismiss.setVisible(True)
 
         self._btn_approve.setIcon(get_icon("check", color=tk.text_on_accent))
         self._btn_decline.setIcon(get_icon("close", color=tk.err_text))
-        self._btn_pin.setIcon(get_icon("pin", color=tk.accent_text if pinned else tk.text))
+        self._btn_pin.setIcon(get_icon("pin", color=tk.accent_text if pinned else tk.muted))
         self._btn_answer.setIcon(get_icon("ok", color=tk.text_on_accent))
+        self._btn_reopen.setIcon(get_icon("refresh", color=tk.text))
         self._btn_dismiss.setIcon(get_icon("trash", color=tk.muted))
         self.update()
 
@@ -603,11 +690,52 @@ class ReportsQaPage(QtWidgets.QWidget):
             self._pages_stack.setCurrentIndexAnimated(self._tab_keys.index(key))
 
     def attach_stage_tab(self, stage_widget: QtWidgets.QWidget) -> None:
-        """Embed Active Stage & Pacing as the leading tab so Stage & Reports are unified."""
-        self._tab_keys.insert(0, "stage")
-        self._tab_labels.insert(0, qt_text("Stage & Pacing"))
+        """Embed Rehearsal analytics player as the leading tab (legacy single-tab helper)."""
+        self._tab_keys.insert(0, "rehearsal")
+        self._tab_labels.insert(0, "Rehearsal")
         self._pages_stack.insertWidget(0, stage_widget)
         self._rebuild_tab_bar(active_idx=0)
+
+    def attach_live_and_rehearsal_tabs(
+        self, live_widget: QtWidgets.QWidget, rehearsal_widget: QtWidgets.QWidget
+    ) -> None:
+        """Embed dedicated Live preview/moderation (Tab 0) and Rehearsal player (Tab 1) in Stage."""
+        self._tab_keys = ["live", "rehearsal", *self._tab_keys]
+        self._tab_labels = ["Live", "Rehearsal", *self._tab_labels]
+        self._pages_stack.insertWidget(0, rehearsal_widget)
+        self._pages_stack.insertWidget(0, live_widget)
+        self._rebuild_tab_bar(active_idx=0)
+
+    def select_tab(self, key: str) -> None:
+        if key in self._tab_keys:
+            idx = self._tab_keys.index(key)
+            self.stage_seg.set_current(key, emit=False)
+            self._pages_stack.setCurrentIndexAnimated(idx)
+
+    def detach_moderation_tab(self) -> QtWidgets.QWidget | None:
+        """Extract the Moderation feed widget so Dev Workbench can host it as 'Moderation Log'."""
+        if "moderation" not in self._tab_keys:
+            return None
+        idx = self._tab_keys.index("moderation")
+        mod_w = self._pages_stack.widget(idx)
+        if mod_w is None:
+            return None
+        self._pages_stack.removeWidget(mod_w)
+        self._tab_keys.pop(idx)
+        self._tab_labels.pop(idx)
+        self._rebuild_tab_bar(active_idx=0)
+        return mod_w
+
+    def focus_moderation_search(self) -> bool:
+        self.mod_search_edit.setFocus(QtCore.Qt.FocusReason.ShortcutFocusReason)
+        self.mod_search_edit.selectAll()
+        return True
+
+    def refresh_moderation(self, snapshot: dict[str, Any]) -> None:
+        """Update the Moderation Log cards even when embedded inside Dev Workbench."""
+        events = [e for e in (snapshot.get("moderation_events") or []) if isinstance(e, dict)]
+        self._last_mod_events = events
+        self._rebuild_mod_cards(force=False)
 
     def _build_qa_tab(self) -> QtWidgets.QWidget:
         w = QtWidgets.QWidget()
@@ -619,9 +747,9 @@ class ReportsQaPage(QtWidgets.QWidget):
         top.setSpacing(10)
         self.qa_search_edit = QtWidgets.QLineEdit(w)
         self.qa_search_edit.setPlaceholderText("Search Q&A… (Ctrl+F)")
-        self.qa_search_edit.setClearButtonEnabled(True)
         self.qa_search_edit.setMinimumWidth(220)
         self.qa_search_edit.setMaximumWidth(320)
+        attach_search_icon(self.qa_search_edit, self._tokens)
         self.qa_search_edit.textChanged.connect(lambda _t: self._sync_qa_cards())
 
         self.qa_search_mode_seg = SegmentedControl(
@@ -641,7 +769,6 @@ class ReportsQaPage(QtWidgets.QWidget):
 
         self.qa_toggle_btn = QtWidgets.QPushButton(qt_text("Disable Q&A"), w)
         self.qa_toggle_btn.setObjectName("ChipBtn")
-        self.qa_toggle_btn.setFixedHeight(32)
         self.qa_toggle_btn.setVisible(False)
         self.qa_toggle_btn.clicked.connect(self._toggle_qa_enabled)
 
@@ -710,9 +837,9 @@ class ReportsQaPage(QtWidgets.QWidget):
         top.setSpacing(10)
         self.mod_search_edit = QtWidgets.QLineEdit(w)
         self.mod_search_edit.setPlaceholderText("Filter events… (Ctrl+F)")
-        self.mod_search_edit.setClearButtonEnabled(True)
         self.mod_search_edit.setMinimumWidth(220)
         self.mod_search_edit.setMaximumWidth(320)
+        attach_search_icon(self.mod_search_edit, self._tokens)
         self.mod_search_edit.textChanged.connect(lambda _t: self._rebuild_mod_cards(force=True))
 
         chips_host = FlowContainer(h_spacing=6, v_spacing=6, parent=w)
@@ -786,11 +913,11 @@ class ReportsQaPage(QtWidgets.QWidget):
         self.fmt_combo.addItems(["md", "json", "csv"])
         self.redact_chk = ToggleSwitch(qt_text("Redact IPs & MACs (recommended)"), motion=self._motion)
         self.redact_chk.setChecked(True)
-        save_btn = QtWidgets.QPushButton("Export File…")
-        save_btn.setObjectName("PrimaryBtn")
-        save_btn.setMinimumHeight(34)
-        save_btn.setIcon(get_icon("export", color=self._tokens.text_on_accent))
-        save_btn.clicked.connect(self._save_report)
+        self._save_report_btn = QtWidgets.QPushButton("Export File")
+        self._save_report_btn.setObjectName("PrimaryBtn")
+        self._save_report_btn.setMinimumHeight(34)
+        self._save_report_btn.setIcon(get_icon("export", color=self._tokens.text_on_accent))
+        self._save_report_btn.clicked.connect(self._save_report)
         for item in (
             QtWidgets.QLabel("Scope:"),
             self.scope_combo,
@@ -800,7 +927,7 @@ class ReportsQaPage(QtWidgets.QWidget):
         ):
             ctrl.addWidget(item)
         ctrl.addStretch(1)
-        ctrl.addWidget(save_btn)
+        ctrl.addWidget(self._save_report_btn)
         card.body_layout.addLayout(ctrl)
 
         prev_hdr = QtWidgets.QHBoxLayout()
@@ -823,6 +950,7 @@ class ReportsQaPage(QtWidgets.QWidget):
         card.body_layout.addLayout(prev_hdr)
 
         self.report_preview = QtWidgets.QPlainTextEdit()
+        self.report_preview.setProperty("noHoverAnim", True)
         self.report_preview.setReadOnly(True)
         self.report_preview.setPlaceholderText(
             "Click 'Generate Preview' to inspect your scoped Markdown, JSON, or CSV report before exporting…"
@@ -854,12 +982,16 @@ class ReportsQaPage(QtWidgets.QWidget):
 
     def set_theme(self, tokens: ThemeTokens) -> None:
         self._tokens = tokens
+        update_search_icon_theme(self.qa_search_edit, tokens)
+        update_search_icon_theme(self.mod_search_edit, tokens)
         if hasattr(self, "stage_seg"):
             self.stage_seg.set_theme(tokens)
         if hasattr(self, "qa_search_mode_seg"):
             self.qa_search_mode_seg.set_theme(tokens)
         if hasattr(self, "_copy_report_btn"):
             self._copy_report_btn.setIcon(get_icon("copy", color=tokens.text))
+        if hasattr(self, "_save_report_btn"):
+            self._save_report_btn.setIcon(get_icon("export", color=tokens.text_on_accent))
         self.qa_empty.set_theme(tokens)
         self.mod_empty.set_theme(tokens)
         for card in self._qa_cards_by_id.values():
@@ -917,8 +1049,8 @@ class ReportsQaPage(QtWidgets.QWidget):
         fuzzy = self.qa_search_mode_seg.current_key() == "fuzzy"
         scored: list[tuple[int, dict[str, Any]]] = []
         for q in items:
-            st = str(q.get("status") or ("answered" if q.get("answered") else "approved")).lower()
-            pinned = bool(q.get("pinned"))
+            st = _qa_effective_status(q)
+            pinned = _qa_is_pinned(q)
             if self._qa_filter == "pinned":
                 if not pinned:
                     continue
@@ -945,8 +1077,8 @@ class ReportsQaPage(QtWidgets.QWidget):
         # Sort: When fuzzy-searching, prioritize relevance score; otherwise Pending -> Pinned -> Votes desc
         def _qa_sort_key(pair: tuple[int, dict[str, Any]]) -> tuple[int, int, int, int]:
             sc, q = pair
-            st = str(q.get("status") or "approved").lower()
-            rank = 0 if st == "pending" else (1 if q.get("pinned") else (2 if st == "approved" else 3))
+            st = _qa_effective_status(q)
+            rank = 0 if st == "pending" else (1 if _qa_is_pinned(q) else (2 if st == "approved" else 3))
             votes = int(q.get("upvotes", q.get("votes", 0)) or 0)
             rel = -sc if (fuzzy and query) else 0
             return (rel, rank, -votes, 0)
@@ -1089,13 +1221,31 @@ class ReportsQaPage(QtWidgets.QWidget):
             return
 
         def _done(_r: Any) -> None:
+            card = self._qa_cards_by_id.get(qid)
+            if card is not None:
+                card.set_busy(False)
             self._on_mutated()
-            self._notify(f"Q&A {action} applied.", "ok")
+            friendly = {
+                "answer": "Question marked answered.",
+                "reopen": "Question reopened.",
+                "star": "Question pinned.",
+                "unstar": "Question unpinned.",
+                "approve": "Question approved.",
+                "decline": "Question declined.",
+                "dismiss": "Question dismissed.",
+            }.get(action, f"Q&A {action} applied.")
+            self._notify(friendly, "ok")
+
+        def _err(msg: str) -> None:
+            card = self._qa_cards_by_id.get(qid)
+            if card is not None:
+                card.set_busy(False)
+            self._notify(msg, "err")
 
         self._runner.submit(
             lambda: self._get_backend().moderate_qa(qid, action),
             on_done=_done,
-            on_error=lambda e: self._notify(e, "err"),
+            on_error=_err,
         )
 
     def _preview_report(self) -> None:

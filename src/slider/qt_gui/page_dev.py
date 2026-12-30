@@ -25,8 +25,10 @@ from .widgets import (
     SegmentedControl,
     SegmentedTabsAdapter,
     StyledComboBox,
+    attach_search_icon,
     cap_field,
     configure_table_headers,
+    update_search_icon_theme,
 )
 
 
@@ -91,6 +93,7 @@ class DevWorkbenchPage(QtWidgets.QWidget):
         self._doctor_in_flight = False
         self._last_report: dict[str, Any] = {}
         self._embedded_logs_page: Any = None
+        self._embedded_mod_focus_fn: Callable[[], bool] | None = None
         self.trace_chk: Any = None
         self._build_ui()
 
@@ -177,6 +180,20 @@ class DevWorkbenchPage(QtWidgets.QWidget):
         self._pages_stack.insertWidget(0, tel_w)
         self._rebuild_tab_bar(active_idx=0)
 
+    def attach_moderation_tab(
+        self,
+        mod_widget: QtWidgets.QWidget,
+        *,
+        on_focus_search: Callable[[], bool] | None = None,
+    ) -> None:
+        """Host the Moderation Log feed inside Dev Workbench right beside Logs."""
+        self._embedded_mod_focus_fn = on_focus_search
+        insert_at = self._tab_keys.index("logs") + 1 if "logs" in self._tab_keys else len(self._tab_keys)
+        self._tab_keys.insert(insert_at, "moderation")
+        self._tab_labels.insert(insert_at, "Moderation Log")
+        self._pages_stack.insertWidget(insert_at, mod_widget)
+        self._rebuild_tab_bar(active_idx=0)
+
     def _build_doctor_tab(self) -> QtWidgets.QWidget:
         scroll = QtWidgets.QScrollArea()
         scroll.setWidgetResizable(True)
@@ -240,9 +257,9 @@ class DevWorkbenchPage(QtWidgets.QWidget):
         bar.setSpacing(8)
         self.state_filter = QtWidgets.QLineEdit()
         self.state_filter.setPlaceholderText("Filter fields… (Ctrl+F)")
-        self.state_filter.setClearButtonEnabled(True)
         self.state_filter.setMinimumWidth(220)
         cap_field(self.state_filter, 320)
+        attach_search_icon(self.state_filter, self._tokens)
         self.state_filter.textChanged.connect(self._apply_state_filter)
 
         refresh_btn = QtWidgets.QPushButton("Refresh Snapshot")
@@ -288,6 +305,7 @@ class DevWorkbenchPage(QtWidgets.QWidget):
         self.raw_source_combo.setVisible(False)
 
         self.raw_json_out = QtWidgets.QPlainTextEdit(box)
+        self.raw_json_out.setProperty("noHoverAnim", True)
         self.raw_json_out.setReadOnly(True)
         self.raw_json_out.setMaximumHeight(200)
         self.raw_json_out.setFont(QtGui.QFont("JetBrains Mono, Cascadia Mono, Consolas, monospace", 10))
@@ -330,6 +348,7 @@ class DevWorkbenchPage(QtWidgets.QWidget):
 
     def set_theme(self, tokens: ThemeTokens) -> None:
         self._tokens = tokens
+        update_search_icon_theme(self.state_filter, tokens)
         if hasattr(self, "dev_seg"):
             self.dev_seg.set_theme(tokens)
         if hasattr(self, "diag_updated_badge"):
@@ -632,6 +651,22 @@ class DevWorkbenchPage(QtWidgets.QWidget):
         snap = getattr(self, "_last_redacted_snap", None)
         if isinstance(snap, dict):
             self._populate_state_tree(snap, query)
+
+    def focus_search(self) -> bool:
+        """Focus the active Dev sub-tab's search input on Ctrl+F."""
+        cur = self.tabs.currentIndex()
+        if 0 <= cur < len(self._tab_keys):
+            key = self._tab_keys[cur]
+            if key == "logs" and self._embedded_logs_page is not None:
+                if hasattr(self._embedded_logs_page, "focus_search"):
+                    return bool(self._embedded_logs_page.focus_search())
+            elif key == "moderation" and self._embedded_mod_focus_fn is not None:
+                return bool(self._embedded_mod_focus_fn())
+            elif key == "state":
+                self.state_filter.setFocus()
+                self.state_filter.selectAll()
+                return True
+        return False
 
     def refresh_trace_tail(self) -> None:
         """Delegate trace refresh to the unified Logs view."""

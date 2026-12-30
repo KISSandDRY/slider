@@ -12,7 +12,7 @@ from typing import Any, cast
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from .icons import get_icon, qt_text
+from .icons import get_icon
 from .theme import ThemeTokens, parse_qcolor
 
 logger = logging.getLogger(__name__)
@@ -52,8 +52,111 @@ def is_reduced_motion(motion: MotionConfig | None = None) -> bool:
     return app is not None and bool(app.property("slider_reduce_motion"))
 
 
+class _AnimatedNavButton(QtWidgets.QPushButton):
+    """Custom-painted sidebar button keeping icon anchor fixed while fading label smoothly."""
+
+    _ICON_ANCHOR_X = 13  # Centers 22px icon inside 48px collapsed button (64px rail - 16px margins)
+    _ICON_SIZE = 22
+    _LABEL_X = 44
+
+    def __init__(
+        self,
+        label: str,
+        icon: QtGui.QIcon,
+        tokens: ThemeTokens,
+        parent: QtWidgets.QWidget | None = None,
+    ) -> None:
+        super().__init__("", parent)
+        self.setObjectName("NavItemBtn")
+        self._label_text = str(label)
+        self._tokens = tokens
+        self._active = False
+        self._label_opacity = 1.0
+        self.setIcon(icon)
+        self.setIconSize(QtCore.QSize(self._ICON_SIZE, self._ICON_SIZE))
+        self.setMinimumHeight(40)
+        self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.setProperty("active", False)
+        self.setProperty("collapsed", False)
+
+    def text(self) -> str:
+        return self._label_text
+
+    def setText(self, text: str) -> None:
+        self._label_text = str(text).replace("&&", "&")
+        self.update()
+
+    def set_theme(self, tokens: ThemeTokens) -> None:
+        self._tokens = tokens
+        self.update()
+
+    def set_active(self, active: bool) -> None:
+        want = bool(active)
+        if want != self._active:
+            self._active = want
+            self.setProperty("active", want)
+            self.update()
+
+    def set_label_opacity(self, progress: float) -> None:
+        # Ramp label opacity smoothly from 0 -> 1 over [0.10, 0.85] of width expansion
+        p = max(0.0, min(1.0, float(progress)))
+        alpha = max(0.0, min(1.0, (p - 0.10) / 0.75))
+        if abs(alpha - self._label_opacity) > 0.005:
+            self._label_opacity = alpha
+            self.update()
+
+    def sizeHint(self) -> QtCore.QSize:
+        fm = QtGui.QFontMetrics(self.font())
+        h = max(40, fm.height() + 18)
+        return QtCore.QSize(max(48, self._LABEL_X + fm.horizontalAdvance(self._label_text) + 16), h)
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        w = self.width()
+        h = self.height()
+        rtl = self.layoutDirection() == QtCore.Qt.LayoutDirection.RightToLeft
+
+        # 1. Fixed-anchor icon (never teleports when rail collapses/expands)
+        ic_sz = self._ICON_SIZE
+        ic_x = (w - self._ICON_ANCHOR_X - ic_sz) if rtl else self._ICON_ANCHOR_X
+        ic_y = (h - ic_sz) // 2
+        icon = self.icon()
+        if not icon.isNull():
+            mode = QtGui.QIcon.Mode.Normal if self.isEnabled() else QtGui.QIcon.Mode.Disabled
+            pm = icon.pixmap(QtCore.QSize(ic_sz, ic_sz), mode)
+            p.drawPixmap(ic_x, ic_y, ic_sz, ic_sz, pm)
+
+        # 2. Smoothly fading & clipped label text
+        if self._label_opacity > 0.01 and self._label_text and w > self._LABEL_X + 6:
+            p.save()
+            if rtl:
+                text_rect = QtCore.QRectF(10.0, 0.0, max(0.0, float(w - self._LABEL_X - 10)), float(h))
+                align = QtCore.Qt.AlignmentFlag.AlignVCenter | QtCore.Qt.AlignmentFlag.AlignRight
+            else:
+                text_rect = QtCore.QRectF(
+                    float(self._LABEL_X), 0.0, max(0.0, float(w - self._LABEL_X - 10)), float(h)
+                )
+                align = QtCore.Qt.AlignmentFlag.AlignVCenter | QtCore.Qt.AlignmentFlag.AlignLeft
+            p.setClipRect(text_rect)
+            fg = parse_qcolor(
+                self._tokens.text if self._active else self._tokens.muted,
+                QtGui,
+            )
+            fg.setAlphaF(fg.alphaF() * self._label_opacity)
+            p.setPen(fg)
+            font = QtGui.QFont(self.font())
+            font.setWeight(QtGui.QFont.Weight.Bold if self._active else QtGui.QFont.Weight.DemiBold)
+            p.setFont(font)
+            p.drawText(text_rect, int(align | QtCore.Qt.TextFlag.TextSingleLine), self._label_text)
+            p.restore()
+        p.end()
+
+
 class AnimatedNavRail(QtWidgets.QFrame):
-    """Collapsible sidebar navigation rail with a smooth sliding active-indicator pill."""
+    """Collapsible sidebar navigation rail with fixed-anchor icons and smooth sliding active pill."""
 
     pageSelected = QtCore.Signal(str)
 
@@ -71,7 +174,7 @@ class AnimatedNavRail(QtWidgets.QFrame):
         self.setFixedWidth(self._expanded_width)
         self._motion = motion
         self._tokens = tokens
-        self._buttons: dict[str, QtWidgets.QPushButton] = {}
+        self._buttons: dict[str, _AnimatedNavButton] = {}
         self._labels: dict[str, str] = {}
         self._order: list[str] = []
         self._active_key = ""
@@ -100,11 +203,20 @@ class AnimatedNavRail(QtWidgets.QFrame):
 
     pillY = QtCore.Property(float, _get_pill_y, _set_pill_y)
 
+    def _sync_button_label_opacities(self, width_px: int) -> None:
+        span = max(1, self._expanded_width - self._collapsed_width)
+        progress = max(0.0, min(1.0, (width_px - self._collapsed_width) / float(span)))
+        for btn in self._buttons.values():
+            btn.set_label_opacity(progress)
+
     def _get_rail_width(self) -> int:
         return int(self.width())
 
     def _set_rail_width(self, value: int) -> None:
-        self.setFixedWidth(max(self._collapsed_width, int(value)))
+        clamped = max(self._collapsed_width, int(value))
+        self.setFixedWidth(clamped)
+        self._sync_button_label_opacities(clamped)
+        self.update()
 
     railWidth = QtCore.Property(int, _get_rail_width, _set_rail_width)
 
@@ -116,6 +228,7 @@ class AnimatedNavRail(QtWidgets.QFrame):
         self._expanded_width = max(164, int(width))
         if not self._collapsed:
             self.setFixedWidth(self._expanded_width)
+            self._sync_button_label_opacities(self._expanded_width)
 
     def set_collapsed(self, collapsed: bool) -> None:
         want = bool(collapsed)
@@ -123,15 +236,15 @@ class AnimatedNavRail(QtWidgets.QFrame):
             return
         self._collapsed = want
         for k, btn in self._buttons.items():
-            btn.setText("" if want else qt_text(self._labels[k]))
+            btn.setToolTip(self._labels[k] if want else "")
             btn.setProperty("collapsed", want)
-            btn.style().unpolish(btn)
-            btn.style().polish(btn)
         target_w = self._collapsed_width if want else self._expanded_width
-        dur = self._motion.duration(180)
+        dur = self._motion.duration(200)
         if dur <= 0:
             self._width_anim.stop()
             self.setFixedWidth(target_w)
+            self._sync_button_label_opacities(target_w)
+            self.update()
         else:
             self._width_anim.stop()
             self._width_anim.setDuration(dur)
@@ -142,19 +255,16 @@ class AnimatedNavRail(QtWidgets.QFrame):
 
     def set_theme(self, tokens: ThemeTokens) -> None:
         self._tokens = tokens
+        for btn in self._buttons.values():
+            btn.set_theme(tokens)
         self.update()
 
     def add_item(self, key: str, label: str, icon: QtGui.QIcon) -> QtWidgets.QPushButton:
         self._labels[key] = label
-        btn = QtWidgets.QPushButton("" if self._collapsed else qt_text(label), self)
-        btn.setObjectName("NavItemBtn")
-        btn.setIcon(icon)
-        btn.setIconSize(QtCore.QSize(22, 22))
-        btn.setMinimumHeight(40)
-        btn.setToolTip(label)
-        btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        btn.setProperty("active", False)
+        btn = _AnimatedNavButton(label, icon, self._tokens, self)
+        btn.setToolTip(label if self._collapsed else "")
         btn.setProperty("collapsed", self._collapsed)
+        btn.set_label_opacity(0.0 if self._collapsed else 1.0)
         btn.clicked.connect(lambda _checked=False, k=key: self.select(k, emit=True))
         insert_idx = len(self._order)
         self._layout.insertWidget(insert_idx, btn)
@@ -178,19 +288,15 @@ class AnimatedNavRail(QtWidgets.QFrame):
             return
         self._labels[key] = label
         btn = self._buttons[key]
-        btn.setToolTip(label)
-        if not self._collapsed:
-            btn.setText(qt_text(label))
+        btn.setToolTip(label if self._collapsed else "")
+        btn.setText(label)
 
     def select(self, key: str, *, emit: bool = False) -> None:
         if key not in self._buttons:
             return
         self._active_key = key
         for k, btn in self._buttons.items():
-            is_act = k == key
-            btn.setProperty("active", is_act)
-            btn.style().unpolish(btn)
-            btn.style().polish(btn)
+            btn.set_active(k == key)
         target_btn = self._buttons[key]
         target_y = float(target_btn.y())
         self._pill_h = float(max(34, target_btn.height()))
@@ -209,11 +315,14 @@ class AnimatedNavRail(QtWidgets.QFrame):
             self.pageSelected.emit(key)
 
     def _snap_pill(self) -> None:
-        btn = self._buttons.get(self._active_key)
-        if btn is not None and btn.isVisible():
-            self._pill_y = float(btn.y())
-            self._pill_h = float(max(34, btn.height()))
-            self.update()
+        try:
+            btn = self._buttons.get(self._active_key)
+            if btn is not None and btn.isVisible():
+                self._pill_y = float(btn.y())
+                self._pill_h = float(max(34, btn.height()))
+                self.update()
+        except RuntimeError:
+            pass
 
     def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
         super().resizeEvent(event)
@@ -336,9 +445,14 @@ class AnimatedStackedWidget(QtWidgets.QStackedWidget):
             super().setCurrentIndex(index)
             return
         prev_w = self.widget(prev_idx)
+        next_w = self.widget(index)
+        for root_w in (prev_w, next_w):
+            if root_w is not None:
+                for child_btn in root_w.findChildren(QtWidgets.QPushButton):
+                    if isinstance(child_btn.graphicsEffect(), _PressScaleEffect):
+                        _clear_effect(child_btn)
         old_pix = prev_w.grab() if prev_w is not None else QtGui.QPixmap()
         super().setCurrentIndex(index)
-        next_w = self.widget(index)
         if old_pix.isNull() or next_w is None:
             return
         new_pix = next_w.grab()
@@ -537,9 +651,9 @@ class _DraggableToastFrame(QtWidgets.QFrame):
         self._timer.timeout.connect(self._on_timeout)
         self._timer.start()
 
-    def set_anchor_pos(self, pos: QtCore.QPoint) -> None:
+    def set_anchor_pos(self, pos: QtCore.QPoint, *, move_now: bool = True) -> None:
         self._anchor_pos = QtCore.QPoint(pos)
-        if not self._dragging:
+        if move_now and not self._dragging:
             self.move(pos)
 
     def _on_timeout(self) -> None:
@@ -630,9 +744,32 @@ class ToastManager(QtCore.QObject):
         self._motion = motion
         self._tokens = tokens
         self._toasts: list[QtWidgets.QFrame] = []
+        self._toast_parts: dict[
+            int, tuple[QtWidgets.QLabel, QtWidgets.QLabel, QtWidgets.QFrame, QtWidgets.QPushButton, str]
+        ] = {}
 
     def set_theme(self, tokens: ThemeTokens) -> None:
         self._tokens = tokens
+        accent_map = {
+            "ok": tokens.ok,
+            "warn": tokens.warn,
+            "err": tokens.err,
+            "info": tokens.accent,
+        }
+        for frame in list(self._toasts):
+            parts = self._toast_parts.get(id(frame))
+            if parts is None:
+                continue
+            title_lbl, body_lbl, stripe, close_btn, kind = parts
+            stripe_col = accent_map.get(kind, tokens.accent)
+            with contextlib.suppress(RuntimeError):
+                stripe.setStyleSheet(f"background: {stripe_col}; border-radius: 2px; border: none;")
+                title_lbl.setStyleSheet(f"font-weight: 700; font-size: 14px; color: {tokens.text};")
+                body_lbl.setStyleSheet(f"font-size: 13px; color: {tokens.muted};")
+                close_btn.setIcon(get_icon("close", color=tokens.muted))
+                frame.style().unpolish(frame)
+                frame.style().polish(frame)
+                frame.update()
 
     @staticmethod
     def _split_title_body(message: str, kind: str, explicit_title: str | None) -> tuple[str, str]:
@@ -716,7 +853,8 @@ class ToastManager(QtCore.QObject):
         while len(self._toasts) >= 3:
             self._dismiss(self._toasts[0])
         self._toasts.append(frame)
-        self._reposition()
+        self._toast_parts[id(frame)] = (title_lbl, body_lbl, stripe, close_btn, kind)
+        self._reposition(animate=True, skip_frame=frame)
         frame.show()
         frame.raise_()
 
@@ -746,32 +884,52 @@ class ToastManager(QtCore.QObject):
             group.start()
             _attach_anim(frame, "_slider_toast_in", group)
 
-    def _reposition(self) -> None:
+    def _reposition(
+        self,
+        *,
+        animate: bool = False,
+        skip_frame: QtWidgets.QFrame | None = None,
+    ) -> None:
         margin_right = 18
         y = 88
         host_w = max(360, self._host.width())
+        dur = self._motion.duration(180) if animate else 0
         for frame in self._toasts:
             frame.adjustSize()
             x = max(12, host_w - frame.width() - margin_right)
             target = QtCore.QPoint(x, y)
-            if isinstance(frame, _DraggableToastFrame):
-                frame.set_anchor_pos(target)
-            else:
-                frame.move(target)
+            is_dragging = isinstance(frame, _DraggableToastFrame) and frame._dragging
+            if frame is skip_frame or not frame.isVisible() or dur <= 0 or is_dragging:
+                if isinstance(frame, _DraggableToastFrame):
+                    frame.set_anchor_pos(target, move_now=not is_dragging)
+                else:
+                    frame.move(target)
+            elif frame.pos() != target:
+                if isinstance(frame, _DraggableToastFrame):
+                    frame.set_anchor_pos(target, move_now=False)
+                anim = QtCore.QPropertyAnimation(frame, b"pos", frame)
+                anim.setDuration(dur)
+                anim.setStartValue(frame.pos())
+                anim.setEndValue(target)
+                anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+                anim.start()
+                _attach_anim(frame, "_slider_toast_reflow", anim)
             y += frame.height() + 8
 
     def on_host_resized(self) -> None:
-        self._reposition()
+        self._reposition(animate=False)
 
     def _dismiss(self, frame: QtWidgets.QFrame, *, slide_dir: int = 0) -> None:
         if frame not in self._toasts:
             return
         self._toasts.remove(frame)
+        self._toast_parts.pop(id(frame), None)
+        # Immediately glide remaining lower notifications upward while this toast fades out
+        self._reposition(animate=True)
         dur = self._motion.duration(150)
         if dur <= 0:
             frame.hide()
             frame.deleteLater()
-            self._reposition()
             return
         effect = frame.graphicsEffect()
         if not isinstance(effect, QtWidgets.QGraphicsOpacityEffect):
@@ -796,7 +954,6 @@ class ToastManager(QtCore.QObject):
         def _finish() -> None:
             frame.hide()
             frame.deleteLater()
-            self._reposition()
 
         group.finished.connect(_finish)
         group.start()
@@ -893,6 +1050,40 @@ def fade_in_staggered(widgets: list[QtWidgets.QWidget], motion: MotionConfig) ->
         _attach_anim(widget, "_slider_stagger_anim", group)
 
 
+_FOCUSABLE_INPUT_TYPES = (
+    QtWidgets.QLineEdit,
+    QtWidgets.QAbstractSpinBox,
+    QtWidgets.QPlainTextEdit,
+    QtWidgets.QTextEdit,
+)
+
+_ANIMATED_FOCUS_TYPES = (
+    QtWidgets.QLineEdit,
+    QtWidgets.QComboBox,
+    QtWidgets.QSpinBox,
+    QtWidgets.QDoubleSpinBox,
+    QtWidgets.QPlainTextEdit,
+    QtWidgets.QTextEdit,
+)
+
+
+def _is_internal_child_edit(widget: QtWidgets.QWidget) -> bool:
+    return isinstance(widget, QtWidgets.QLineEdit) and isinstance(
+        widget.parent(), (QtWidgets.QAbstractSpinBox, QtWidgets.QComboBox)
+    )
+
+
+def _is_inside_focusable_input(widget: QtCore.QObject | None) -> bool:
+    cur = widget
+    for _ in range(5):
+        if cur is None:
+            return False
+        if isinstance(cur, (*_FOCUSABLE_INPUT_TYPES, QtWidgets.QMenu)):
+            return True
+        cur = cur.parent()
+    return False
+
+
 def _hover_tint_for_widget(
     widget: QtWidgets.QWidget, tokens: ThemeTokens
 ) -> tuple[QtGui.QColor, QtGui.QColor, float] | None:
@@ -902,6 +1093,16 @@ def _hover_tint_for_widget(
         name = widget.objectName() or ""
         if name == "NavItemBtn" and bool(widget.property("active")):
             return None
+        if name == "WinCloseBtn":
+            fill = p(tokens.err)
+            fill.setAlpha(96 if tokens.is_dark else 80)
+            return fill, p(tokens.err), 6.0
+        if name == "WinCtrlBtn":
+            fill = p(tokens.text)
+            fill.setAlpha(24 if tokens.is_dark else 30)
+            bd = QtGui.QColor(fill)
+            bd.setAlpha(0)
+            return fill, bd, 6.0
         if name == "DangerBtn":
             fill = p(tokens.err)
             fill.setAlpha(64)
@@ -911,34 +1112,31 @@ def _hover_tint_for_widget(
             fill.setAlpha(60)
             return fill, p(tokens.warn), 9.0
         if name == "PrimaryBtn" or (name == "TogglePillBtn" and widget.isChecked()):
-            fill = QtGui.QColor("#ffffff")
-            fill.setAlpha(32)
+            fill = QtGui.QColor("#ffffff" if tokens.is_dark else "#000000")
+            fill.setAlpha(34 if tokens.is_dark else 38)
             return fill, p(tokens.accent_hover), 9.0
         if name == "FilterChip":
             fill = p(tokens.accent)
-            fill.setAlpha(36)
+            fill.setAlpha(36 if tokens.is_dark else 42)
             return fill, p(tokens.accent_border), 10.0
         if name in ("GhostBtn", "NavItemBtn", "ToastCloseBtn"):
             fill = p(tokens.text)
-            fill.setAlpha(20 if tokens.is_dark else 16)
+            fill.setAlpha(20 if tokens.is_dark else 28)
             bd = QtGui.QColor(fill)
             bd.setAlpha(0)
             return fill, bd, 10.0
         fill = p(tokens.accent)
-        fill.setAlpha(32 if tokens.is_dark else 24)
+        fill.setAlpha(32 if tokens.is_dark else 40)
         return fill, p(tokens.accent_border), 9.0
-    if isinstance(
-        widget,
-        (QtWidgets.QLineEdit, QtWidgets.QComboBox, QtWidgets.QSpinBox, QtWidgets.QDoubleSpinBox),
-    ):
+    if isinstance(widget, _ANIMATED_FOCUS_TYPES):
         fill = p(tokens.accent)
-        fill.setAlpha(14 if tokens.is_dark else 10)
+        fill.setAlpha(14 if tokens.is_dark else 20)
         return fill, p(tokens.accent_border), 8.0
     return None
 
 
 class _HoverTintOverlay(QtWidgets.QWidget):
-    """Mouse-transparent painted hover overlay (zero QSS thrashing, zero black flash)."""
+    """Mouse-transparent painted overlay for hover tint, tactile press shade, and smooth focus ring."""
 
     def __init__(
         self,
@@ -946,6 +1144,10 @@ class _HoverTintOverlay(QtWidgets.QWidget):
         border: QtGui.QColor,
         radius: float,
         parent: QtWidgets.QWidget,
+        *,
+        focus_color: QtGui.QColor,
+        is_dark: bool,
+        is_button: bool,
     ) -> None:
         super().__init__(parent)
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
@@ -953,39 +1155,145 @@ class _HoverTintOverlay(QtWidgets.QWidget):
         self._fill = QtGui.QColor(fill)
         self._border = QtGui.QColor(border)
         self._radius = radius
+        self._focus_color = QtGui.QColor(focus_color)
+        self._is_dark = is_dark
+        self._is_button = is_button
         self._progress = 0.0
+        self._press_progress = 0.0
+        self._focus_progress = 0.0
         self.setGeometry(parent.rect())
 
-    def set_spec(self, fill: QtGui.QColor, border: QtGui.QColor, radius: float) -> None:
+    def set_spec(
+        self,
+        fill: QtGui.QColor,
+        border: QtGui.QColor,
+        radius: float,
+        *,
+        focus_color: QtGui.QColor | None = None,
+    ) -> None:
         self._fill = QtGui.QColor(fill)
         self._border = QtGui.QColor(border)
         self._radius = radius
+        if focus_color is not None:
+            self._focus_color = QtGui.QColor(focus_color)
 
-    def set_progress(self, val: float) -> None:
-        self._progress = max(0.0, min(1.0, float(val)))
+    def _sync_geom(self) -> None:
         parent_w = self.parentWidget()
         if parent_w is not None:
             self.setGeometry(parent_w.rect())
+
+    def set_progress(self, val: float) -> None:
+        self._progress = max(0.0, min(1.0, float(val)))
+        self._sync_geom()
+        self.update()
+
+    def set_press_progress(self, val: float) -> None:
+        self._press_progress = max(0.0, min(1.0, float(val)))
+        self._sync_geom()
+        self.update()
+
+    def set_focus_progress(self, val: float) -> None:
+        self._focus_progress = max(0.0, min(1.0, float(val)))
+        self._sync_geom()
         self.update()
 
     def paintEvent(self, event: QtGui.QPaintEvent) -> None:
-        if self._progress <= 0.005:
+        if self._progress <= 0.005 and self._press_progress <= 0.005 and self._focus_progress <= 0.005:
             return
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
-        fill = QtGui.QColor(self._fill)
-        fill.setAlpha(round(fill.alpha() * self._progress))
-        bd = QtGui.QColor(self._border)
-        bd.setAlpha(round(bd.alpha() * self._progress))
-        rect = QtCore.QRectF(0.5, 0.5, max(1.0, self.width() - 1.0), max(1.0, self.height() - 1.0))
-        p.setBrush(fill)
-        p.setPen(QtGui.QPen(bd, 1.0) if bd.alpha() > 0 else QtCore.Qt.PenStyle.NoPen)
-        p.drawRoundedRect(rect, self._radius, self._radius)
+        w = float(self.width())
+        h = float(self.height())
+        rect = QtCore.QRectF(0.5, 0.5, max(1.0, w - 1.0), max(1.0, h - 1.0))
+
+        # 1. Hover tint & border strictly inside the button's rounded contour
+        if self._progress > 0.005:
+            fill = QtGui.QColor(self._fill)
+            fill.setAlpha(round(fill.alpha() * self._progress))
+            bd = QtGui.QColor(self._border)
+            bd.setAlpha(round(bd.alpha() * self._progress))
+            p.setBrush(fill)
+            p.setPen(QtGui.QPen(bd, 1.0) if bd.alpha() > 0 else QtCore.Qt.PenStyle.NoPen)
+            p.drawRoundedRect(rect, self._radius, self._radius)
+
+        # 2. Tactile press darkening & subtle inner rim strictly inside rounded corners
+        #    (never paints outside rounded edges -> zero corner-box artifacts on any background)
+        if self._is_button and self._press_progress > 0.005:
+            shade = QtGui.QColor(0, 0, 0, round((52 if self._is_dark else 32) * self._press_progress))
+            p.setPen(QtCore.Qt.PenStyle.NoPen)
+            p.setBrush(shade)
+            p.drawRoundedRect(rect, self._radius, self._radius)
+
+            inner_rim = QtGui.QColor(
+                0, 0, 0, round((70 if self._is_dark else 42) * self._press_progress)
+            )
+            p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+            p.setPen(QtGui.QPen(inner_rim, 1.25))
+            inset_rect = QtCore.QRectF(1.25, 1.25, max(1.0, w - 2.5), max(1.0, h - 2.5))
+            p.drawRoundedRect(inset_rect, max(2.0, self._radius - 0.75), max(2.0, self._radius - 0.75))
+
+        # 3. Smooth animated 2px focus ring for text/combo/spin inputs
+        if self._focus_progress > 0.005:
+            fc = QtGui.QColor(self._focus_color)
+            fc.setAlpha(round(255 * self._focus_progress))
+            frect = QtCore.QRectF(1.0, 1.0, max(1.0, w - 2.0), max(1.0, h - 2.0))
+            p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+            p.setPen(QtGui.QPen(fc, 2.0))
+            p.drawRoundedRect(frect, self._radius, self._radius)
+
         p.end()
 
 
+class _PressScaleEffect(QtWidgets.QGraphicsEffect):
+    """Transient HiDPI center-scaling effect (CSS ``transform: scale(0.95)``) installed only while pressed."""
+
+    def __init__(self, parent: QtCore.QObject | None = None) -> None:
+        super().__init__(parent)
+        self._scale = 1.0
+
+    def set_scale(self, scale: float) -> None:
+        clamped = max(0.80, min(1.0, float(scale)))
+        if abs(clamped - self._scale) > 0.0005:
+            self._scale = clamped
+            self.update()
+
+    def scale_factor(self) -> float:
+        return self._scale
+
+    def draw(self, painter: QtGui.QPainter) -> None:
+        if not painter.isActive():
+            return
+        if self._scale >= 0.999:
+            self.drawSource(painter)
+            return
+        offset = QtCore.QPoint()
+        if self.sourceIsPixmap():
+            pix = self.sourcePixmap(QtCore.Qt.CoordinateSystem.LogicalCoordinates, offset)
+        else:
+            pix = self.sourcePixmap(QtCore.Qt.CoordinateSystem.DeviceCoordinates, offset)
+        if not painter.isActive():
+            return
+        if pix.isNull():
+            self.drawSource(painter)
+            return
+        painter.save()
+        if not self.sourceIsPixmap():
+            painter.setWorldTransform(QtGui.QTransform())
+        painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform, True)
+        dpr = max(1.0, float(pix.devicePixelRatio()))
+        logical_w = float(pix.width()) / dpr if self.sourceIsPixmap() else float(pix.width())
+        logical_h = float(pix.height()) / dpr if self.sourceIsPixmap() else float(pix.height())
+        cx = float(offset.x()) + logical_w * 0.5
+        cy = float(offset.y()) + logical_h * 0.5
+        painter.translate(cx, cy)
+        painter.scale(self._scale, self._scale)
+        painter.translate(-cx, -cy)
+        painter.drawPixmap(offset, pix)
+        painter.restore()
+
+
 class SmoothHoverFilter(QtCore.QObject):
-    """Zero-flicker 60fps painted hover filter for buttons, inputs, combos, and spinboxes."""
+    """Zero-flicker 60fps painted hover, CSS-like scale(0.95) press, focus ring, and click-outside blur."""
 
     def __init__(
         self,
@@ -998,62 +1306,177 @@ class SmoothHoverFilter(QtCore.QObject):
         self._tokens = tokens
         self._anims: dict[int, QtCore.QVariantAnimation] = {}
         self._progress: dict[int, float] = {}
+        self._press_anims: dict[int, QtCore.QVariantAnimation] = {}
+        self._press_progress: dict[int, float] = {}
+        self._press_effects: dict[int, _PressScaleEffect] = {}
+        self._press_widgets: dict[int, QtWidgets.QPushButton] = {}
+        self._focus_anims: dict[int, QtCore.QVariantAnimation] = {}
+        self._focus_progress: dict[int, float] = {}
         self._overlays: dict[int, _HoverTintOverlay] = {}
 
     def set_theme(self, tokens: ThemeTokens) -> None:
         self._tokens = tokens
-        self.cancel_all()
+        focus_col = parse_qcolor(tokens.accent, QtGui)
+        for key, ov in list(self._overlays.items()):
+            if key in self._press_anims:
+                # Preserve active press-release bounce (e.g. clicking the header theme toggle button)
+                with contextlib.suppress(RuntimeError):
+                    parent_w = ov.parentWidget()
+                    if parent_w is not None:
+                        spec = _hover_tint_for_widget(parent_w, tokens)
+                        if spec is not None:
+                            ov.set_spec(spec[0], spec[1], spec[2], focus_color=focus_col)
+                            ov.update()
+                continue
+            self._cancel(key)
 
     def cancel_all(self) -> None:
-        for key in list(self._overlays):
-            self._cancel(key)
-        for key in list(self._anims):
+        keys = (
+            set(self._overlays)
+            | set(self._anims)
+            | set(self._press_anims)
+            | set(self._focus_anims)
+            | set(self._press_effects)
+        )
+        for key in list(keys):
             self._cancel(key)
 
+    def _clear_press_scale(self, key: int) -> None:
+        eff = self._press_effects.pop(key, None)
+        btn = self._press_widgets.pop(key, None)
+        if btn is not None:
+            with contextlib.suppress(RuntimeError):
+                if eff is not None and btn.graphicsEffect() is eff:
+                    _clear_effect(btn)
+
+    def _apply_press_scale(self, key: int, btn: QtWidgets.QPushButton, progress: float) -> None:
+        """Apply smooth uniform center scale (0.86 for compact icon-only buttons, 0.95 for labeled buttons)."""
+        p = max(0.0, min(1.0, float(progress)))
+        is_compact_icon = not (btn.text() or "").strip() and max(btn.width(), btn.height()) <= 44
+        shrink = 0.14 if is_compact_icon else 0.05
+        scale = 1.0 - (shrink * p)
+        if scale >= 0.999 and key not in self._press_anims:
+            self._clear_press_scale(key)
+            return
+        with contextlib.suppress(RuntimeError):
+            eff = self._press_effects.get(key)
+            cur_eff = btn.graphicsEffect()
+            if eff is None or cur_eff is not eff:
+                if cur_eff is not None and not isinstance(cur_eff, _PressScaleEffect):
+                    return
+                eff = _PressScaleEffect(btn)
+                btn.setGraphicsEffect(eff)
+                self._press_effects[key] = eff
+                self._press_widgets[key] = btn
+            eff.set_scale(scale)
+
     def _cancel(self, key: int) -> None:
-        anim = self._anims.pop(key, None)
-        if anim is not None:
-            anim.stop()
-            anim.deleteLater()
+        for store in (self._anims, self._press_anims, self._focus_anims):
+            anim = store.pop(key, None)
+            if anim is not None:
+                anim.stop()
+                anim.deleteLater()
+        self._clear_press_scale(key)
         self._progress.pop(key, None)
+        self._press_progress.pop(key, None)
+        self._focus_progress.pop(key, None)
         ov = self._overlays.pop(key, None)
         if ov is not None:
             with contextlib.suppress(RuntimeError):
                 ov.hide()
                 ov.deleteLater()
 
-    def _start_hover(self, widget: QtWidgets.QWidget, *, entering: bool) -> None:
-        if bool(widget.property("noHoverAnim")) or not widget.isEnabled():
-            return
-        dur = self._motion.duration(130 if entering else 170)
-        if dur <= 0:
-            return
+    def _maybe_cleanup(self, key: int) -> None:
+        if (
+            key not in self._anims
+            and key not in self._press_anims
+            and key not in self._focus_anims
+            and self._progress.get(key, 0.0) <= 0.005
+            and self._press_progress.get(key, 0.0) <= 0.005
+            and self._focus_progress.get(key, 0.0) <= 0.005
+        ):
+            self._clear_press_scale(key)
+            self._progress.pop(key, None)
+            self._press_progress.pop(key, None)
+            self._focus_progress.pop(key, None)
+            ov = self._overlays.pop(key, None)
+            if ov is not None:
+                with contextlib.suppress(RuntimeError):
+                    ov.hide()
+                    ov.deleteLater()
+
+    def _ensure_overlay(self, widget: QtWidgets.QWidget) -> _HoverTintOverlay | None:
         spec = _hover_tint_for_widget(widget, self._tokens)
         if spec is None:
-            return
+            return None
         fill, border, radius = spec
+        focus_col = parse_qcolor(self._tokens.accent, QtGui)
+        is_btn = isinstance(widget, QtWidgets.QPushButton)
         key = id(widget)
-        old = self._anims.pop(key, None)
-        if old is not None:
-            old.stop()
-            old.deleteLater()
-        start_v = self._progress.get(key, 0.0 if entering else 1.0)
-        end_v = 1.0 if entering else 0.0
-        if abs(start_v - end_v) < 0.01:
-            if not entering:
-                self._cancel(key)
-            return
         ov = self._overlays.get(key)
         if ov is None:
-            ov = _HoverTintOverlay(fill, border, radius, widget)
+            ov = _HoverTintOverlay(
+                fill,
+                border,
+                radius,
+                widget,
+                focus_color=focus_col,
+                is_dark=self._tokens.is_dark,
+                is_button=is_btn,
+            )
             ov.show()
             ov.raise_()
             self._overlays[key] = ov
         else:
-            ov.set_spec(fill, border, radius)
+            ov.set_spec(fill, border, radius, focus_color=focus_col)
             ov.setGeometry(widget.rect())
             ov.show()
             ov.raise_()
+        return ov
+
+    def _start_hover(self, widget: QtWidgets.QWidget, *, entering: bool) -> None:
+        key = id(widget)
+        if entering and (bool(widget.property("noHoverAnim")) or not widget.isEnabled()):
+            return
+        dur = self._motion.duration(130 if entering else 170)
+        old = self._anims.pop(key, None)
+        if old is not None:
+            old.stop()
+            old.deleteLater()
+        if not entering:
+            # Always fade/clear any existing hover overlay on Leave even if the widget
+            # just became active (e.g. NavItemBtn active=True where hover spec is now None).
+            ov = self._overlays.get(key)
+            if ov is None:
+                self._progress.pop(key, None)
+                self._maybe_cleanup(key)
+                return
+            if dur <= 0:
+                self._progress[key] = 0.0
+                with contextlib.suppress(RuntimeError):
+                    ov.set_progress(0.0)
+                self._maybe_cleanup(key)
+                return
+        else:
+            if dur <= 0:
+                ov = self._ensure_overlay(widget)
+                if ov is not None:
+                    self._progress[key] = 1.0
+                    ov.set_progress(1.0)
+                return
+            ov = self._ensure_overlay(widget)
+            if ov is None:
+                return
+
+        start_v = self._progress.get(key, 0.0 if entering else 1.0)
+        end_v = 1.0 if entering else 0.0
+        if abs(start_v - end_v) < 0.01:
+            self._progress[key] = end_v
+            with contextlib.suppress(RuntimeError):
+                ov.set_progress(end_v)
+            if not entering:
+                self._maybe_cleanup(key)
+            return
 
         anim = QtCore.QVariantAnimation(self)
         anim.setDuration(dur)
@@ -1069,52 +1492,252 @@ class SmoothHoverFilter(QtCore.QObject):
                 with contextlib.suppress(RuntimeError):
                     cur.set_progress(fv)
 
-        def _done(k: int = key, is_enter: bool = entering) -> None:
-            if not is_enter:
-                self._cancel(k)
-            else:
-                self._anims.pop(k, None)
+        def _done(k: int = key) -> None:
+            self._anims.pop(k, None)
+            self._maybe_cleanup(k)
 
         anim.valueChanged.connect(_step)
         anim.finished.connect(_done)
         self._anims[key] = anim
         anim.start()
 
-    def eventFilter(self, watched: QtCore.QObject, event: QtCore.QEvent) -> bool:
-        if isinstance(
-            watched,
-            (
-                QtWidgets.QPushButton,
-                QtWidgets.QLineEdit,
-                QtWidgets.QComboBox,
-                QtWidgets.QSpinBox,
-                QtWidgets.QDoubleSpinBox,
-            ),
-        ):
-            # Never paint an inner hover border on internal QLineEdit children of SpinBox/ComboBox
-            if isinstance(watched, QtWidgets.QLineEdit) and isinstance(
-                watched.parent(), (QtWidgets.QAbstractSpinBox, QtWidgets.QComboBox)
-            ):
-                return False
-            et = event.type()
-            if et == QtCore.QEvent.Type.Enter:
-                self._start_hover(watched, entering=True)
-            elif et == QtCore.QEvent.Type.Leave:
-                self._start_hover(watched, entering=False)
-            elif et == QtCore.QEvent.Type.Resize:
-                ov = self._overlays.get(id(watched))
+    def _start_press(self, widget: QtWidgets.QPushButton, *, pressing: bool) -> None:
+        if bool(widget.property("noHoverAnim")) or not widget.isEnabled():
+            return
+        key = id(widget)
+        cur_p = self._press_progress.get(key, 0.0)
+        if not pressing and cur_p <= 0.005 and key not in self._press_anims:
+            return
+        old = self._press_anims.pop(key, None)
+        if old is not None:
+            old.stop()
+            old.deleteLater()
+        dur = self._motion.duration(140)
+        if dur <= 0:
+            self._press_progress[key] = 0.0
+            self._clear_press_scale(key)
+            ov = self._overlays.get(key)
+            if ov is not None:
+                with contextlib.suppress(RuntimeError):
+                    ov.set_press_progress(0.0)
+            self._maybe_cleanup(key)
+            return
+        if pressing:
+            ov = self._ensure_overlay(widget)
+            if ov is None:
+                return
+        else:
+            ov = self._overlays.get(key)
+        start_v = max(0.25, cur_p) if pressing else cur_p
+        end_v = 1.0 if pressing else 0.0
+        if pressing:
+            self._press_progress[key] = start_v
+            self._apply_press_scale(key, widget, start_v)
+            if ov is not None:
+                with contextlib.suppress(RuntimeError):
+                    ov.set_press_progress(start_v)
+        if abs(start_v - end_v) < 0.01:
+            self._press_progress[key] = end_v
+            if ov is not None:
+                with contextlib.suppress(RuntimeError):
+                    ov.set_press_progress(end_v)
+            self._apply_press_scale(key, widget, end_v)
+            if not pressing:
+                self._maybe_cleanup(key)
+            return
+
+        anim = QtCore.QVariantAnimation(self)
+        anim.setDuration(dur)
+        anim.setStartValue(float(start_v))
+        anim.setEndValue(float(end_v))
+        anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+
+        def _step(val: Any, k: int = key, b: QtWidgets.QPushButton = widget) -> None:
+            fv = max(0.0, min(1.0, float(val)))
+            self._press_progress[k] = fv
+            self._apply_press_scale(k, b, fv)
+            cur = self._overlays.get(k)
+            if cur is not None:
+                with contextlib.suppress(RuntimeError):
+                    cur.set_press_progress(fv)
+
+        def _done(k: int = key, b: QtWidgets.QPushButton = widget, is_p: bool = pressing) -> None:
+            self._press_anims.pop(k, None)
+            if not is_p:
+                self._apply_press_scale(k, b, 0.0)
+            self._maybe_cleanup(k)
+
+        anim.valueChanged.connect(_step)
+        anim.finished.connect(_done)
+        self._press_anims[key] = anim
+        anim.start()
+
+    def _start_focus(self, widget: QtWidgets.QWidget, *, focused: bool) -> None:
+        if bool(widget.property("noHoverAnim")) or not widget.isEnabled():
+            return
+        key = id(widget)
+        old = self._focus_anims.pop(key, None)
+        if old is not None:
+            old.stop()
+            old.deleteLater()
+        dur = self._motion.duration(140 if focused else 160)
+        if dur <= 0:
+            if focused:
+                ov = self._ensure_overlay(widget)
+                if ov is not None:
+                    self._focus_progress[key] = 1.0
+                    ov.set_focus_progress(1.0)
+            else:
+                self._focus_progress[key] = 0.0
+                ov = self._overlays.get(key)
                 if ov is not None:
                     with contextlib.suppress(RuntimeError):
-                        ov.setGeometry(watched.rect())
-            elif et in (
-                QtCore.QEvent.Type.Hide,
-                QtCore.QEvent.Type.EnabledChange,
-                QtCore.QEvent.Type.MouseButtonRelease,
-                QtCore.QEvent.Type.Destroy,
+                        ov.set_focus_progress(0.0)
+                self._maybe_cleanup(key)
+            return
+        ov = self._ensure_overlay(widget)
+        if ov is None:
+            return
+        start_v = self._focus_progress.get(key, 0.0 if focused else 1.0)
+        end_v = 1.0 if focused else 0.0
+        if abs(start_v - end_v) < 0.01:
+            self._focus_progress[key] = end_v
+            ov.set_focus_progress(end_v)
+            if not focused:
+                self._maybe_cleanup(key)
+            return
+
+        anim = QtCore.QVariantAnimation(self)
+        anim.setDuration(dur)
+        anim.setStartValue(float(start_v))
+        anim.setEndValue(float(end_v))
+        anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+
+        def _step(val: Any, k: int = key) -> None:
+            fv = float(val)
+            self._focus_progress[k] = fv
+            cur = self._overlays.get(k)
+            if cur is not None:
+                with contextlib.suppress(RuntimeError):
+                    cur.set_focus_progress(fv)
+
+        def _done(k: int = key) -> None:
+            self._focus_anims.pop(k, None)
+            self._maybe_cleanup(k)
+
+        anim.valueChanged.connect(_step)
+        anim.finished.connect(_done)
+        self._focus_anims[key] = anim
+        anim.start()
+
+    def _refresh_button_spec_after_click(self, widget: QtWidgets.QPushButton) -> None:
+        with contextlib.suppress(RuntimeError):
+            key = id(widget)
+            if key not in self._overlays or not widget.isVisible() or not widget.isEnabled():
+                return
+            if _hover_tint_for_widget(widget, self._tokens) is None:
+                # Widget transitioned to active NavItemBtn -> clear hover overlay immediately
+                self._start_hover(widget, entering=False)
+                return
+            self._ensure_overlay(widget)
+
+    def _has_state(self, key: int) -> bool:
+        return (
+            key in self._overlays
+            or key in self._anims
+            or key in self._press_anims
+            or key in self._focus_anims
+            or key in self._press_effects
+        )
+
+    def _handle_button_release(self, btn: QtWidgets.QPushButton, event: QtCore.QEvent) -> None:
+        self._start_press(btn, pressing=False)
+        inside = False
+        with contextlib.suppress(RuntimeError):
+            me = cast(QtGui.QMouseEvent, event)
+            pos = me.position().toPoint()
+            inside = btn.rect().contains(pos) or btn.underMouse()
+        if inside and _hover_tint_for_widget(btn, self._tokens) is not None:
+            self._start_hover(btn, entering=True)
+            QtCore.QTimer.singleShot(0, lambda w=btn: self._refresh_button_spec_after_click(w))
+        else:
+            self._start_hover(btn, entering=False)
+
+    def _sync_overlay_size(self, key: int, watched: QtWidgets.QWidget) -> None:
+        ov = self._overlays.get(key)
+        if ov is not None:
+            with contextlib.suppress(RuntimeError):
+                ov.setGeometry(watched.rect())
+
+    _HANDLED_EVENTS = frozenset(
+        {
+            QtCore.QEvent.Type.Enter,
+            QtCore.QEvent.Type.Leave,
+            QtCore.QEvent.Type.MouseButtonPress,
+            QtCore.QEvent.Type.MouseButtonDblClick,
+            QtCore.QEvent.Type.MouseButtonRelease,
+            QtCore.QEvent.Type.FocusIn,
+            QtCore.QEvent.Type.FocusOut,
+            QtCore.QEvent.Type.Resize,
+            QtCore.QEvent.Type.Move,
+            QtCore.QEvent.Type.Hide,
+            QtCore.QEvent.Type.Destroy,
+        }
+    )
+
+    def eventFilter(self, watched: QtCore.QObject, event: QtCore.QEvent) -> bool:
+        et = event.type()
+        if et not in self._HANDLED_EVENTS:
+            return False
+
+        # Click-outside blur: clicking any non-input surface clears keyboard focus from active text/spin inputs
+        if et == QtCore.QEvent.Type.MouseButtonPress and isinstance(watched, QtWidgets.QWidget):
+            fw = QtWidgets.QApplication.focusWidget()
+            if (
+                fw is not None
+                and isinstance(fw, _FOCUSABLE_INPUT_TYPES)
+                and not _is_inside_focusable_input(watched)
             ):
-                key = id(watched)
-                if key in self._overlays or key in self._anims:
-                    self._cancel(key)
+                fw.clearFocus()
+
+        if not isinstance(watched, (QtWidgets.QPushButton, *_ANIMATED_FOCUS_TYPES)):
+            return False
+        if _is_internal_child_edit(watched):
+            return False
+
+        key = id(watched)
+        btn = watched if isinstance(watched, QtWidgets.QPushButton) else None
+        if et == QtCore.QEvent.Type.Enter:
+            self._start_hover(watched, entering=True)
+        elif et == QtCore.QEvent.Type.Leave:
+            self._start_hover(watched, entering=False)
+            if btn is not None and self._press_progress.get(key, 0.0) > 0.005:
+                self._start_press(btn, pressing=False)
+        elif (
+            et
+            in (
+                QtCore.QEvent.Type.MouseButtonPress,
+                QtCore.QEvent.Type.MouseButtonDblClick,
+            )
+            and btn is not None
+        ):
+            me = cast(QtGui.QMouseEvent, event)
+            if me.button() == QtCore.Qt.MouseButton.LeftButton:
+                self._start_press(btn, pressing=True)
+        elif et == QtCore.QEvent.Type.MouseButtonRelease and btn is not None:
+            self._handle_button_release(btn, event)
+        elif et == QtCore.QEvent.Type.FocusIn and btn is None:
+            self._start_focus(watched, focused=True)
+        elif et == QtCore.QEvent.Type.FocusOut and btn is None:
+            self._start_focus(watched, focused=False)
+        elif et == QtCore.QEvent.Type.Resize:
+            self._sync_overlay_size(key, watched)
+        elif et in (
+            QtCore.QEvent.Type.Hide,
+            QtCore.QEvent.Type.EnabledChange,
+            QtCore.QEvent.Type.Destroy,
+        ) and self._has_state(key):
+            self._cancel(key)
         return False
 
 
@@ -1147,12 +1770,12 @@ class SmoothScrollFilter(QtCore.QObject):
     """
 
     _MAX_OVERSCROLL_PX = 48.0
-    _VELOCITY_WINDOW_S = 0.130
-    _IDLE_FLING_S = 0.050
-    _TOUCH_FRICTION = 2.65
-    _WHEEL_FRICTION = 5.8
-    _MAX_VEL_PX_S = 4400.0
-    _STOP_VEL_PX_S = 18.0
+    _VELOCITY_WINDOW_S = 0.125
+    _IDLE_FLING_S = 0.045
+    _TOUCH_FRICTION = 3.25
+    _WHEEL_FRICTION = 8.6
+    _MAX_VEL_PX_S = 6800.0
+    _STOP_VEL_PX_S = 28.0
 
     def __init__(
         self,
@@ -1247,13 +1870,13 @@ class SmoothScrollFilter(QtCore.QObject):
         if px_y != 0:
             mag = abs(px_y)
             if sys.platform != "darwin":
-                gain = 1.45 if mag <= 6 else (1.30 if mag <= 18 else 1.15)
+                gain = 1.70 if mag <= 6 else (1.50 if mag <= 18 else 1.30)
             else:
-                gain = 1.20 if mag <= 8 else 1.05
+                gain = 1.30 if mag <= 8 else 1.15
             return float(-px_y) * gain
         if ang_y != 0:
             # Wayland wl_pointer v8 value120 / Windows precision touchpad high-res angleDelta
-            return (-float(ang_y) / 120.0) * 68.0
+            return (-float(ang_y) / 120.0) * 82.0
         return 0.0
 
     @staticmethod
@@ -1298,7 +1921,7 @@ class SmoothScrollFilter(QtCore.QObject):
         if len(active) == 1:
             # Fast single-frame flick (e.g. quick swipe emitting ScrollBegin -> ScrollEnd)
             dt_single = max(0.014, min(0.040, now_s - active[0][0] + 0.014))
-            launch = (active[0][1] / dt_single) * 1.20
+            launch = (active[0][1] / dt_single) * 1.35
         else:
             span_s = max(0.016, active[-1][0] - active[0][0])
             avg_vel = sum(dy for _, dy in active) / span_s
@@ -1315,7 +1938,7 @@ class SmoothScrollFilter(QtCore.QObject):
                 cand = acc / sub_span
                 if abs(cand) > abs(peak_vel):
                     peak_vel = cand
-            launch = (avg_vel * 0.40 + peak_vel * 0.60) * 1.22
+            launch = (avg_vel * 0.40 + peak_vel * 0.60) * 1.38
 
         if abs(launch) < 55.0:
             return 0.0
@@ -1544,17 +2167,23 @@ class SmoothScrollFilter(QtCore.QObject):
             self._timer.start()
 
     def eventFilter(self, watched: QtCore.QObject, event: QtCore.QEvent) -> bool:
+        et = event.type()
+        if et != QtCore.QEvent.Type.Wheel and et != QtCore.QEvent.Type.MouseButtonPress:
+            return False
         if not self._enabled or self._motion.is_reduced:
             return False
-        et = event.type()
-        if et == QtCore.QEvent.Type.MouseButtonPress and isinstance(watched, QtWidgets.QScrollBar):
-            st = self._states.get(id(watched))
-            if st is not None:
-                st.vel_px_s = 0.0
-                st.gesture_active = False
+        if et == QtCore.QEvent.Type.MouseButtonPress:
+            if isinstance(watched, QtWidgets.QScrollBar):
+                st = self._states.get(id(watched))
+                if st is not None:
+                    st.vel_px_s = 0.0
+                    st.gesture_active = False
             return False
-        if et != QtCore.QEvent.Type.Wheel:
-            return False
+        if isinstance(watched, QtWidgets.QWidget):
+            with contextlib.suppress(Exception):
+                from .widgets import AnimatedHintPopup
+
+                AnimatedHintPopup.dismiss_for_window(watched.window(), animate=True)
         wheel = cast(QtGui.QWheelEvent, event)
         if wheel.modifiers() & QtCore.Qt.KeyboardModifier.ControlModifier:
             return False
@@ -1575,7 +2204,7 @@ class SmoothScrollFilter(QtCore.QObject):
         if ang_y == 0 and px_y == 0:
             return False
         notches = (-float(ang_y) / 120.0) if ang_y != 0 else (-float(px_y) / 48.0)
-        impulse_px_s = notches * 920.0
+        impulse_px_s = notches * 1780.0
         key = id(vbar)
         st = self._states.get(key)
         if st is None:
@@ -1600,7 +2229,7 @@ class SmoothScrollFilter(QtCore.QObject):
                 st.pos_rem = 0.0
             else:
                 st.vel_px_s = max(
-                    -self._MAX_VEL_PX_S, min(self._MAX_VEL_PX_S, st.vel_px_s + impulse_px_s * 0.85)
+                    -self._MAX_VEL_PX_S, min(self._MAX_VEL_PX_S, st.vel_px_s + impulse_px_s * 0.95)
                 )
         if not self._timer.isActive():
             self._timer.start()
@@ -1655,60 +2284,222 @@ class BusySpinnerWidget(QtWidgets.QWidget):
         p.end()
 
 
-class ThemeCrossfadeOverlay(QtWidgets.QWidget):
-    """Smooth 240ms QPainter crossfade overlay when switching light/dark themes."""
+class _AutoHideScrollOverlay(QtWidgets.QWidget):
+    """Sleek mouse-transparent pill thumb overlay that smoothly fades in on scroll/hover and hides when idle."""
 
-    def __init__(self, old_pix: QtGui.QPixmap, parent: QtWidgets.QWidget) -> None:
-        super().__init__(parent)
+    def __init__(
+        self,
+        bar: QtWidgets.QScrollBar,
+        tokens: ThemeTokens,
+        motion: MotionConfig,
+    ) -> None:
+        super().__init__(bar)
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_NoSystemBackground, True)
-        self._old_pix = old_pix
-        self._alpha = 1.0
-        self.setGeometry(parent.rect())
+        self._bar = bar
+        self._tokens = tokens
+        self._motion = motion
+        self._alpha = 0.0
+        self._hovered = False
+        self._dragging = False
+        self._anim: QtCore.QVariantAnimation | None = None
+        self._hide_timer = QtCore.QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.setInterval(950)
+        self._hide_timer.timeout.connect(self._on_idle_timeout)
+        self.setGeometry(bar.rect())
+        self.show()
+        self.raise_()
 
-    def _get_alpha(self) -> float:
-        return self._alpha
-
-    def _set_alpha(self, val: float) -> None:
-        self._alpha = max(0.0, min(1.0, float(val)))
+    def set_theme(self, tokens: ThemeTokens) -> None:
+        self._tokens = tokens
         self.update()
 
-    fadeAlpha = QtCore.Property(float, _get_alpha, _set_alpha)
+    def reveal(self, *, hovered: bool | None = None, dragging: bool | None = None) -> None:
+        if hovered is not None:
+            self._hovered = hovered
+        if dragging is not None:
+            self._dragging = dragging
+        if self._bar.maximum() <= self._bar.minimum():
+            self._fade_to(0.0, dur_ms=100)
+            return
+        target = 0.90 if (self._hovered or self._dragging) else 0.62
+        self._fade_to(target, dur_ms=110)
+        if self._hovered or self._dragging:
+            self._hide_timer.stop()
+        else:
+            self._hide_timer.start()
+
+    def on_leave(self) -> None:
+        self._hovered = False
+        if not self._dragging:
+            self._hide_timer.start(550)
+
+    def _on_idle_timeout(self) -> None:
+        if not self._hovered and not self._dragging:
+            self._fade_to(0.0, dur_ms=340)
+
+    def _fade_to(self, target: float, *, dur_ms: int) -> None:
+        if self._anim is not None:
+            self._anim.stop()
+            self._anim.deleteLater()
+            self._anim = None
+        dur = self._motion.duration(dur_ms)
+        if dur <= 0 or abs(self._alpha - target) < 0.01:
+            self._alpha = target
+            self.update()
+            return
+        anim = QtCore.QVariantAnimation(self)
+        anim.setDuration(dur)
+        anim.setStartValue(float(self._alpha))
+        anim.setEndValue(float(target))
+        anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+
+        def _step(val: Any) -> None:
+            self._alpha = max(0.0, min(1.0, float(val)))
+            self.update()
+
+        anim.valueChanged.connect(_step)
+        self._anim = anim
+        anim.start()
 
     def paintEvent(self, event: QtGui.QPaintEvent) -> None:
-        if self._alpha <= 0.005 or self._old_pix.isNull():
+        if self._alpha <= 0.005 or self._bar.maximum() <= self._bar.minimum():
+            return
+        opt = QtWidgets.QStyleOptionSlider()
+        self._bar.initStyleOption(opt)
+        handle = self._bar.style().subControlRect(
+            QtWidgets.QStyle.ComplexControl.CC_ScrollBar,
+            opt,
+            QtWidgets.QStyle.SubControl.SC_ScrollBarSlider,
+            self._bar,
+        )
+        if not handle.isValid():
             return
         p = QtGui.QPainter(self)
-        p.setOpacity(self._alpha)
-        p.drawPixmap(0, 0, self._old_pix)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        base_col = parse_qcolor(
+            self._tokens.muted if (self._hovered or self._dragging) else self._tokens.border_strong,
+            QtGui,
+        )
+        col = QtGui.QColor(base_col)
+        col.setAlphaF(min(1.0, self._alpha))
+        p.setPen(QtCore.Qt.PenStyle.NoPen)
+        p.setBrush(col)
+        if self._bar.orientation() == QtCore.Qt.Orientation.Vertical:
+            pill_w = 6.0 if (self._hovered or self._dragging) else 4.5
+            x = self.width() - pill_w - 2.5
+            r = QtCore.QRectF(
+                x, float(handle.y()) + 2.0, pill_w, max(24.0, float(handle.height()) - 4.0)
+            )
+            p.drawRoundedRect(r, pill_w / 2.0, pill_w / 2.0)
+        else:
+            pill_h = 6.0 if (self._hovered or self._dragging) else 4.5
+            y = self.height() - pill_h - 2.5
+            r = QtCore.QRectF(float(handle.x()) + 2.0, y, max(24.0, float(handle.width()) - 4.0), pill_h)
+            p.drawRoundedRect(r, pill_h / 2.0, pill_h / 2.0)
         p.end()
 
 
-def run_theme_crossfade(
-    window: QtWidgets.QWidget,
-    old_pix: QtGui.QPixmap,
-    motion: MotionConfig,
-) -> None:
-    """Fade out *old_pix* over the newly themed *window* cleanly."""
-    dur = motion.duration(240)
-    if dur <= 0 or old_pix.isNull() or not window.isVisible():
-        return
-    ov = ThemeCrossfadeOverlay(old_pix, window)
-    ov.show()
-    ov.raise_()
-    anim = QtCore.QPropertyAnimation(ov, b"fadeAlpha", ov)
-    anim.setDuration(dur)
-    anim.setStartValue(1.0)
-    anim.setEndValue(0.0)
-    anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+class AutoHideScrollBarFilter(QtCore.QObject):
+    """App-wide filter that gives every QScrollBar smooth auto-hide overlay behavior."""
 
-    def _cleanup() -> None:
-        ov.hide()
-        ov.deleteLater()
+    def __init__(
+        self,
+        motion: MotionConfig,
+        tokens: ThemeTokens,
+        parent: QtCore.QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._motion = motion
+        self._tokens = tokens
+        self._overlays: dict[int, _AutoHideScrollOverlay] = {}
 
-    anim.finished.connect(_cleanup)
-    anim.start()
-    _attach_anim(ov, "_slider_theme_fade", anim)
+    def set_theme(self, tokens: ThemeTokens) -> None:
+        self._tokens = tokens
+        for key in list(self._overlays):
+            ov = self._overlays.get(key)
+            if ov is not None:
+                try:
+                    ov.set_theme(tokens)
+                except RuntimeError:
+                    self._overlays.pop(key, None)
+
+    def _ensure(self, bar: QtWidgets.QScrollBar) -> _AutoHideScrollOverlay:
+        key = id(bar)
+        ov = self._overlays.get(key)
+        if ov is not None:
+            try:
+                ov.setGeometry(bar.rect())
+                return ov
+            except RuntimeError:
+                self._overlays.pop(key, None)
+        ov = _AutoHideScrollOverlay(bar, self._tokens, self._motion)
+        self._overlays[key] = ov
+        bar.valueChanged.connect(lambda _v, k=key: self._on_bar_activity(k))
+        bar.rangeChanged.connect(lambda _lo, _hi, k=key: self._on_bar_range(k))
+        return ov
+
+    def _on_bar_activity(self, key: int) -> None:
+        ov = self._overlays.get(key)
+        if ov is not None:
+            try:
+                ov.reveal()
+            except RuntimeError:
+                self._overlays.pop(key, None)
+
+    def _on_bar_range(self, key: int) -> None:
+        ov = self._overlays.get(key)
+        if ov is not None:
+            try:
+                if ov._bar.maximum() <= ov._bar.minimum():
+                    ov._fade_to(0.0, dur_ms=80)
+                else:
+                    ov.update()
+            except RuntimeError:
+                self._overlays.pop(key, None)
+
+    _HANDLED_EVENTS = frozenset(
+        {
+            QtCore.QEvent.Type.Show,
+            QtCore.QEvent.Type.Resize,
+            QtCore.QEvent.Type.Enter,
+            QtCore.QEvent.Type.Leave,
+            QtCore.QEvent.Type.MouseButtonPress,
+            QtCore.QEvent.Type.MouseButtonRelease,
+            QtCore.QEvent.Type.Destroy,
+        }
+    )
+
+    def eventFilter(self, watched: QtCore.QObject, event: QtCore.QEvent) -> bool:
+        et = event.type()
+        if et not in self._HANDLED_EVENTS or not isinstance(watched, QtWidgets.QScrollBar):
+            return False
+        key = id(watched)
+        if et == QtCore.QEvent.Type.Show:
+            self._ensure(watched)
+        elif et == QtCore.QEvent.Type.Resize:
+            ov = self._overlays.get(key)
+            if ov is not None:
+                with contextlib.suppress(RuntimeError):
+                    ov.setGeometry(watched.rect())
+        elif et == QtCore.QEvent.Type.Enter:
+            self._ensure(watched).reveal(hovered=True)
+        elif et == QtCore.QEvent.Type.Leave:
+            ov = self._overlays.get(key)
+            if ov is not None:
+                with contextlib.suppress(RuntimeError):
+                    ov.on_leave()
+        elif et == QtCore.QEvent.Type.MouseButtonPress:
+            self._ensure(watched).reveal(dragging=True)
+        elif et == QtCore.QEvent.Type.MouseButtonRelease:
+            ov = self._overlays.get(key)
+            if ov is not None:
+                with contextlib.suppress(RuntimeError):
+                    ov.reveal(dragging=False)
+        elif et == QtCore.QEvent.Type.Destroy:
+            self._overlays.pop(key, None)
+        return False
 
 
 def apply_primary_glow(

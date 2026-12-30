@@ -12,7 +12,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from .. import format_version
 from . import detect_qt_capability
 from .animations import MotionConfig, animate_dialog_entrance
-from .icons import build_qt_tray_icon, get_icon, qt_text
+from .icons import build_qt_tray_icon, enable_styled_clear_button, get_icon, qt_text
 from .theme import ThemeTokens
 
 
@@ -465,7 +465,7 @@ class JoinPinDialog(QtWidgets.QDialog):
         self.pin_edit = QtWidgets.QLineEdit(current_pin, container)
         self.pin_edit.setPlaceholderText("Enter 4-8 char PIN or click Random")
         self.pin_edit.setMaxLength(8)
-        self.pin_edit.setClearButtonEnabled(True)
+        enable_styled_clear_button(self.pin_edit, tokens)
         self.pin_edit.returnPressed.connect(self._on_enable)
         self.random_btn = QtWidgets.QPushButton("Random", container)
         self.random_btn.setObjectName("ChipBtn")
@@ -535,3 +535,174 @@ class JoinPinDialog(QtWidgets.QDialog):
     def showEvent(self, event: QtGui.QShowEvent) -> None:
         super().showEvent(event)
         animate_dialog_entrance(self, self._motion)
+
+
+class OneUseInviteDialog(QtWidgets.QDialog):
+    """Modal dialog to mint a role-scoped, time-limited single-use QR invite."""
+
+    _TTL_OPTIONS: tuple[tuple[str, int], ...] = (
+        ("1 minute", 60),
+        ("2 minutes", 120),
+        ("5 minutes", 300),
+        ("15 minutes", 900),
+        ("1 hour", 3600),
+    )
+
+    _ROLE_OPTIONS: tuple[tuple[str, str], ...] = (
+        ("Viewer / Q&A", "viewer"),
+        ("Co-Presenter", "presenter"),
+        ("Moderator (Q&A)", "moderator"),
+    )
+
+    def __init__(
+        self,
+        *,
+        on_mint: Callable[[str, int], dict[str, Any]],
+        tokens: ThemeTokens,
+        motion: MotionConfig,
+        task_runner: Any = None,
+        parent: QtWidgets.QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("1-Use Invite Link")
+        self.setModal(True)
+        self.setMinimumSize(460, 610)
+        self.resize(480, 620)
+        self._on_mint = on_mint
+        self._tokens = tokens
+        self._motion = motion
+        self._runner = task_runner
+        self._current_url = ""
+        self._build_ui()
+        center_on_parent(self, parent)
+        self._mint_now()
+
+    def _build_ui(self) -> None:
+        from .icons import render_qr_matrix_to_pixmap
+        from .widgets import ElidedLabel, StyledComboBox
+
+        self._render_qr = render_qr_matrix_to_pixmap
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(12)
+
+        title = QtWidgets.QLabel("Single-Use Invite Link", self)
+        title.setObjectName("CardTitle")
+        sub = QtWidgets.QLabel(
+            "Works once and expires automatically. Ideal for handing a guest temporary access without sharing the main room URL.",
+            self,
+        )
+        sub.setObjectName("MutedLabel")
+        sub.setWordWrap(True)
+        lay.addWidget(title)
+        lay.addWidget(sub)
+
+        form = QtWidgets.QGridLayout()
+        form.setHorizontalSpacing(10)
+        form.setVerticalSpacing(8)
+        form.addWidget(QtWidgets.QLabel("Role:", self), 0, 0)
+        self.role_combo = StyledComboBox(self, min_width=150, max_width=220)
+        for lbl, key in self._ROLE_OPTIONS:
+            self.role_combo.addItem(qt_text(lbl), key)
+        form.addWidget(self.role_combo, 0, 1)
+
+        form.addWidget(QtWidgets.QLabel("Expires in:", self), 1, 0)
+        self.ttl_combo = StyledComboBox(self, min_width=150, max_width=220)
+        for lbl, secs in self._TTL_OPTIONS:
+            self.ttl_combo.addItem(lbl, secs)
+        self.ttl_combo.setCurrentIndex(1)  # 2 minutes default
+        form.addWidget(self.ttl_combo, 1, 1)
+
+        self.mint_btn = QtWidgets.QPushButton("Generate New", self)
+        self.mint_btn.setObjectName("PrimaryBtn")
+        self.mint_btn.setIcon(get_icon("refresh", color=self._tokens.text_on_accent))
+        self.mint_btn.clicked.connect(self._mint_now)
+        form.addWidget(self.mint_btn, 0, 2, 2, 1, QtCore.Qt.AlignmentFlag.AlignVCenter)
+        form.setColumnStretch(1, 1)
+        lay.addLayout(form)
+
+        qr_frame = QtWidgets.QFrame(self)
+        qr_frame.setObjectName("QrCard")
+        qfl = QtWidgets.QVBoxLayout(qr_frame)
+        qfl.setContentsMargins(14, 14, 14, 14)
+        qfl.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.qr_lbl = QtWidgets.QLabel("Generating…", qr_frame)
+        self.qr_lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.qr_lbl.setFixedSize(216, 216)
+        self.qr_lbl.setStyleSheet("color: #0f172a; background: #ffffff;")
+        qfl.addWidget(self.qr_lbl)
+        qcenter = QtWidgets.QHBoxLayout()
+        qcenter.addStretch(1)
+        qcenter.addWidget(qr_frame)
+        qcenter.addStretch(1)
+        lay.addLayout(qcenter)
+
+        self.meta_lbl = QtWidgets.QLabel("", self)
+        self.meta_lbl.setObjectName("MutedLabel")
+        self.meta_lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(self.meta_lbl)
+
+        url_box = QtWidgets.QFrame(self)
+        url_box.setObjectName("SubCard")
+        ul = QtWidgets.QHBoxLayout(url_box)
+        ul.setContentsMargins(10, 8, 10, 8)
+        ul.setSpacing(8)
+        self.url_lbl = ElidedLabel("", parent=url_box)
+        self.url_lbl.setObjectName("MonoLabel")
+        self.copy_btn = QtWidgets.QPushButton("Copy", url_box)
+        self.copy_btn.setObjectName("ChipBtn")
+        self.copy_btn.setMinimumHeight(32)
+        self.copy_btn.setIcon(get_icon("copy", color=self._tokens.text))
+        self.copy_btn.clicked.connect(self._copy_url)
+        ul.addWidget(self.url_lbl, 1)
+        ul.addWidget(self.copy_btn)
+        lay.addWidget(url_box)
+
+        btns = QtWidgets.QHBoxLayout()
+        btns.addStretch(1)
+        close_btn = QtWidgets.QPushButton("Close", self)
+        close_btn.setObjectName("ChipBtn")
+        close_btn.setMinimumHeight(32)
+        close_btn.clicked.connect(self.accept)
+        btns.addWidget(close_btn)
+        lay.addLayout(btns)
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        animate_dialog_entrance(self, self._motion)
+
+    def _mint_now(self) -> None:
+        role = str(self.role_combo.currentData() or "presenter")
+        ttl_s = int(self.ttl_combo.currentData() or 120)
+        self.mint_btn.setEnabled(False)
+
+        def _apply(res: dict[str, Any]) -> None:
+            self.mint_btn.setEnabled(True)
+            url = str(res.get("url") or "")
+            self._current_url = url
+            if url:
+                self.url_lbl.setText(url)
+                self.qr_lbl.setPixmap(self._render_qr(url, size_px=216))
+                ttl_lbl = self.ttl_combo.currentText()
+                role_lbl = self.role_combo.currentText()
+                self.meta_lbl.setText(f"1 use · {role_lbl} · expires in {ttl_lbl}")
+            else:
+                self.meta_lbl.setText("Could not generate invite URL.")
+
+        def _err(msg: str) -> None:
+            self.mint_btn.setEnabled(True)
+            self.meta_lbl.setText(f"Error: {msg}")
+
+        if self._runner is not None:
+            self._runner.submit(lambda: self._on_mint(role, ttl_s), on_done=_apply, on_error=_err)
+        else:
+            try:
+                _apply(self._on_mint(role, ttl_s))
+            except Exception as exc:
+                _err(str(exc))
+
+    def _copy_url(self) -> None:
+        if self._current_url:
+            QtWidgets.QApplication.clipboard().setText(self._current_url)
+            self.copy_btn.setText("Copied")
+            QtCore.QTimer.singleShot(1400, lambda: self.copy_btn.setText("Copy"))

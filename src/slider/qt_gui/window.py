@@ -19,13 +19,13 @@ from ..config import MODES, VALID_JOIN_POLICIES
 from .animations import (
     AnimatedNavRail,
     AnimatedStackedWidget,
+    AutoHideScrollBarFilter,
     BusySpinnerWidget,
     MotionConfig,
     PulseStatusDot,
     SmoothHoverFilter,
     SmoothScrollFilter,
     ToastManager,
-    run_theme_crossfade,
 )
 from .bridge import CockpitBackend, DaemonBackend, InProcessBackend, as_dict, create_task_runner
 from .dialogs import AboutDialog, HelpDialog, TlsCertDialog
@@ -36,7 +36,7 @@ from .page_config import ConfigStudioPage
 from .page_dev import DevWorkbenchPage
 from .page_logs_telemetry import LogsTelemetryPage
 from .page_reports import ReportsQaPage
-from .page_room import RoomToolsPage
+from .page_room import LiveStagePage, RoomToolsPage
 from .page_session import SessionHomePage
 from .palette import CommandPaletteDialog, PaletteAction
 from .theme import (
@@ -50,10 +50,16 @@ from .theme import (
 )
 from .tray import QtTrayController
 from .updater_dialog import UpdaterDialog
-from .widgets import AnimatedMenuBar, DraggableTopBar, PillBadge, confirm_danger
+from .widgets import (
+    AnimatedMenuBar,
+    DraggableTopBar,
+    HeaderPowerButton,
+    PillBadge,
+    confirm_danger,
+)
 
 NAV_ITEMS: tuple[tuple[str, str, str], ...] = (
-    ("home", "Home", "home"),
+    ("home", "Setup", "home"),
     ("room", "Stage", "room"),
     ("clients", "Clients", "clients"),
     ("config", "Settings", "config"),
@@ -91,13 +97,107 @@ def _format_uptime(seconds: float) -> str:
 
 
 def _theme_icon_and_tip(theme_name: str) -> tuple[str, str]:
-    """Return distinct (icon_name, tooltip) for Dark Slate, Light, and High Contrast themes."""
-    key = (theme_name or "dark").strip().lower()
+    """Return distinct (icon_name, tooltip) for System, Dark, Light, and High Contrast themes."""
+    key = (theme_name or "system").strip().lower()
+    if key == "system":
+        return "monitor", "Theme: System (Auto) — click to switch"
     if key == "light":
         return "sun", "Theme: Light — click to switch"
     if key == "high_contrast":
         return "contrast", "Theme: High Contrast — click to switch"
-    return "moon", "Theme: Dark Slate — click to switch"
+    return "moon", "Theme: Dark — click to switch"
+
+
+class _FramelessResizeFilter(QtCore.QObject):
+    """Edge/corner hit-test filter calling ``QWindow.startSystemResize`` when frameless."""
+
+    _EDGE = 6
+    _CORNER = 10
+
+    def __init__(self, win: QtWidgets.QMainWindow) -> None:
+        super().__init__(win)
+        self._win = win
+        self._enabled = False
+
+    def set_enabled(self, enabled: bool) -> None:
+        self._enabled = bool(enabled)
+        if not self._enabled:
+            self._win.unsetCursor()
+
+    def _edges_at(self, pos: QtCore.QPoint) -> QtCore.Qt.Edge:
+        if self._win.isMaximized() or self._win.isFullScreen():
+            return QtCore.Qt.Edge(0)
+        w = self._win.width()
+        h = self._win.height()
+        x, y = pos.x(), pos.y()
+        edges = QtCore.Qt.Edge(0)
+        near_l = x <= self._EDGE
+        near_r = x >= w - self._EDGE
+        near_t = y <= self._EDGE
+        near_b = y >= h - self._EDGE
+        if (x <= self._CORNER and y <= self._CORNER) or near_l:
+            edges |= QtCore.Qt.Edge.LeftEdge
+        if (x >= w - self._CORNER and y <= self._CORNER) or near_r:
+            edges |= QtCore.Qt.Edge.RightEdge
+        if (
+            (x <= self._CORNER and y <= self._CORNER)
+            or (x >= w - self._CORNER and y <= self._CORNER)
+            or near_t
+        ):
+            edges |= QtCore.Qt.Edge.TopEdge
+        if (
+            (x <= self._CORNER and y >= h - self._CORNER)
+            or (x >= w - self._CORNER and y >= h - self._CORNER)
+            or near_b
+        ):
+            edges |= QtCore.Qt.Edge.BottomEdge
+        return edges
+
+    @staticmethod
+    def _cursor_for(edges: QtCore.Qt.Edge) -> QtCore.Qt.CursorShape | None:
+        left = bool(edges & QtCore.Qt.Edge.LeftEdge)
+        right = bool(edges & QtCore.Qt.Edge.RightEdge)
+        top = bool(edges & QtCore.Qt.Edge.TopEdge)
+        bottom = bool(edges & QtCore.Qt.Edge.BottomEdge)
+        if (left and top) or (right and bottom):
+            return QtCore.Qt.CursorShape.SizeFDiagCursor
+        if (right and top) or (left and bottom):
+            return QtCore.Qt.CursorShape.SizeBDiagCursor
+        if left or right:
+            return QtCore.Qt.CursorShape.SizeHorCursor
+        if top or bottom:
+            return QtCore.Qt.CursorShape.SizeVerCursor
+        return None
+
+    def eventFilter(self, watched: QtCore.QObject, event: QtCore.QEvent) -> bool:
+        if not self._enabled:
+            return False
+        et = event.type()
+        if et not in (QtCore.QEvent.Type.MouseMove, QtCore.QEvent.Type.MouseButtonPress):
+            return False
+        if not isinstance(watched, QtWidgets.QWidget) or watched.window() is not self._win:
+            return False
+        if et == QtCore.QEvent.Type.MouseMove and isinstance(event, QtGui.QMouseEvent):
+            if event.buttons() == QtCore.Qt.MouseButton.NoButton:
+                pos = self._win.mapFromGlobal(event.globalPosition().toPoint())
+                cur = self._cursor_for(self._edges_at(pos))
+                if cur is not None:
+                    self._win.setCursor(cur)
+                else:
+                    self._win.unsetCursor()
+        elif (
+            et == QtCore.QEvent.Type.MouseButtonPress
+            and isinstance(event, QtGui.QMouseEvent)
+            and event.button() == QtCore.Qt.MouseButton.LeftButton
+        ):
+            pos = self._win.mapFromGlobal(event.globalPosition().toPoint())
+            edges = self._edges_at(pos)
+            if edges:
+                wh = self._win.windowHandle()
+                if wh is not None:
+                    wh.startSystemResize(edges)
+                    return True
+        return False
 
 
 class SliderMainWindow(QtWidgets.QMainWindow):
@@ -122,12 +222,15 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         self._applied_theme = self._prefs.theme
         self._applied_font_size = self._prefs.ui_font_size
         self._applied_language = self._prefs.language
+        self._applied_native_titlebar = self._prefs.use_native_titlebar
         self._tokens: ThemeTokens = apply_theme(
             app, self._prefs.theme, QtGui, font_size=self._prefs.ui_font_size
         )
         self._motion = MotionConfig(reduce_motion=self._prefs.reduce_motion)
         app.setProperty("slider_reduce_motion", bool(self._prefs.reduce_motion))
         self._runner = create_task_runner()
+        self._refresh_in_flight = False
+        self._refresh_pending = False
         self._force_quit = False
         self._palette_dlg: CommandPaletteDialog | None = None
         self._backend_offline = False
@@ -136,6 +239,8 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         self._dirty_theme_pages: set[str] = set()
         self._last_snapshot: dict[str, Any] = {}
         self._last_urls: dict[str, Any] = {}
+        self._seen_qa_ids: set[str] | None = None
+        self._notified_firewall_sig: str = ""
         self._manual_rail_collapse: bool | None = None
         self._layout_mode = "wide"
         self._bus_sub: Any = None
@@ -150,6 +255,9 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         self._menu_bar = AnimatedMenuBar(self)
         self._menu_bar.set_theme(self._tokens)
         self.setMenuBar(self._menu_bar)
+        self._resize_filter = _FramelessResizeFilter(self)
+        self._build_window_controls()
+        self._apply_titlebar_mode(self._prefs.use_native_titlebar, initial=True)
         self._apply_layout_direction()
 
         self._toast = ToastManager(self, self._motion, self._tokens)
@@ -157,8 +265,15 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         self._scroll_filter = SmoothScrollFilter(
             self._motion, enabled=self._prefs.smooth_scrolling, parent=self
         )
+        self._scrollbar_filter = AutoHideScrollBarFilter(self._motion, self._tokens, self)
         self._app.installEventFilter(self._hover_filter)
         self._app.installEventFilter(self._scroll_filter)
+        self._app.installEventFilter(self._scrollbar_filter)
+        self._app.installEventFilter(self._resize_filter)
+        self._color_scheme_connected = False
+        with contextlib.suppress(AttributeError, RuntimeError):
+            self._app.styleHints().colorSchemeChanged.connect(self._on_system_color_scheme_changed)
+            self._color_scheme_connected = True
         self._build_ui()
         self._build_status_bar()
         self._build_menu_bar()
@@ -170,7 +285,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         self._coalesce_timer = QtCore.QTimer(self)
         self._coalesce_timer.setSingleShot(True)
         self._coalesce_timer.setInterval(110)
-        self._coalesce_timer.timeout.connect(self.refresh_now)
+        self._coalesce_timer.timeout.connect(self.refresh_async)
 
         self._poll_timer = QtCore.QTimer(self)
         self._poll_timer.setInterval(self._prefs.telemetry_interval_ms)
@@ -183,6 +298,88 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         self.refresh_now()
         if self._prefs.check_updates_opt_in:
             QtCore.QTimer.singleShot(1500, self._background_update_check)
+
+    def _build_window_controls(self) -> None:
+        bar = QtWidgets.QWidget(self._menu_bar)
+        lay = QtWidgets.QHBoxLayout(bar)
+        lay.setContentsMargins(0, 1, 4, 1)
+        lay.setSpacing(2)
+
+        self._win_min_btn = QtWidgets.QPushButton("", bar)
+        self._win_min_btn.setObjectName("WinCtrlBtn")
+        self._win_min_btn.setFixedSize(32, 26)
+        self._win_min_btn.setIconSize(QtCore.QSize(13, 13))
+        self._win_min_btn.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        self._win_min_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self._win_min_btn.setToolTip("Minimize")
+        self._win_min_btn.clicked.connect(self.showMinimized)
+
+        self._win_max_btn = QtWidgets.QPushButton("", bar)
+        self._win_max_btn.setObjectName("WinCtrlBtn")
+        self._win_max_btn.setFixedSize(32, 26)
+        self._win_max_btn.setIconSize(QtCore.QSize(13, 13))
+        self._win_max_btn.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        self._win_max_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self._win_max_btn.setToolTip("Maximize")
+        self._win_max_btn.clicked.connect(self._toggle_maximize_window)
+
+        self._win_close_btn = QtWidgets.QPushButton("", bar)
+        self._win_close_btn.setObjectName("WinCloseBtn")
+        self._win_close_btn.setFixedSize(32, 26)
+        self._win_close_btn.setIconSize(QtCore.QSize(13, 13))
+        self._win_close_btn.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        self._win_close_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self._win_close_btn.setToolTip("Close")
+        self._win_close_btn.clicked.connect(self.close)
+
+        for b in (self._win_min_btn, self._win_max_btn, self._win_close_btn):
+            lay.addWidget(b)
+        self._win_ctrl_bar = bar
+        self._refresh_window_control_icons()
+        self._menu_bar.setCornerWidget(self._win_ctrl_bar, QtCore.Qt.Corner.TopRightCorner)
+
+    def _toggle_maximize_window(self) -> None:
+        if self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
+        self._refresh_window_control_icons()
+
+    def _refresh_window_control_icons(self) -> None:
+        if not hasattr(self, "_win_min_btn"):
+            return
+        self._win_min_btn.setIcon(get_icon("minimize", color=self._tokens.text))
+        is_max = self.isMaximized()
+        self._win_max_btn.setIcon(get_icon("restore" if is_max else "maximize", color=self._tokens.text))
+        self._win_max_btn.setToolTip("Restore" if is_max else "Maximize")
+        self._win_close_btn.setIcon(get_icon("close", color=self._tokens.text))
+
+    def _apply_titlebar_mode(self, use_native: bool, *, initial: bool = False) -> None:
+        self._applied_native_titlebar = bool(use_native)
+        was_visible = self.isVisible()
+        flags = (
+            QtCore.Qt.WindowType.Window
+            | QtCore.Qt.WindowType.WindowSystemMenuHint
+            | QtCore.Qt.WindowType.WindowMinimizeButtonHint
+            | QtCore.Qt.WindowType.WindowMaximizeButtonHint
+            | QtCore.Qt.WindowType.WindowCloseButtonHint
+        )
+        if not use_native:
+            flags |= QtCore.Qt.WindowType.FramelessWindowHint
+        self.setWindowFlags(flags)
+        self._win_ctrl_bar.setVisible(not use_native)
+        self._resize_filter.set_enabled(not use_native)
+        if not initial and was_visible:
+            self.show()
+
+    def _on_system_color_scheme_changed(self, _scheme: Any = None) -> None:
+        if self._prefs.theme == "system":
+            self._apply_theme_tokens("system", animate=False)
+
+    def changeEvent(self, event: QtCore.QEvent) -> None:
+        super().changeEvent(event)
+        if event.type() == QtCore.QEvent.Type.WindowStateChange:
+            self._refresh_window_control_icons()
 
     def _apply_layout_direction(self) -> None:
         direction = (
@@ -217,11 +414,11 @@ class SliderMainWindow(QtWidgets.QMainWindow):
                 self.stop_attached_daemon,
             )
         m_session.addAction(
-            qt_text(tr("act_rotate_token", "Rotate Session Token…")),
+            qt_text(tr("act_rotate_token", "Rotate Session Token")),
             self.page_home._rotate_token,
         )
         m_session.addAction(
-            qt_text(tr("act_reset_admin", "Reset Admin Claim…")),
+            qt_text(tr("act_reset_admin", "Reset Admin Claim")),
             self.page_home._reset_admin_claim,
         )
         m_session.addAction(
@@ -256,9 +453,16 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         m_view.addAction(
             qt_text(tr("act_toggle_sidebar", "Toggle Sidebar (Ctrl+B)")), self.toggle_sidebar
         )
+        m_profile = m_view.addMenu(qt_text(tr("act_ui_profile", "Home Layout Profile")))
+        for p_key, p_lbl in (
+            ("simple", "Simple (Default)"),
+            ("advanced", "Advanced"),
+        ):
+            m_profile.addAction(qt_text(p_lbl), partial(self._set_ui_profile_direct, p_key))
         m_theme = m_view.addMenu(qt_text(tr("act_theme", "Appearance Theme")))
         for t_key, t_lbl in (
-            ("dark", "Dark Slate"),
+            ("system", "System (Auto)"),
+            ("dark", "Dark"),
             ("light", "Light"),
             ("high_contrast", "High Contrast"),
         ):
@@ -283,7 +487,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             self.page_home._panic_clear,
         )
         m_tools.addAction(
-            qt_text(tr("act_purge_session", "Purge Session Data…")),
+            qt_text(tr("act_purge_session", "Purge Session Data")),
             self.page_home._purge_session,
         )
 
@@ -296,10 +500,6 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             qt_text(tr("act_copy_debug", "Copy Sanitized Debug JSON")),
             self.page_home._copy_debug,
         )
-        self._diag_menu.addAction(
-            qt_text(tr("act_export_diag", "Export Diagnostics Bundle (.zip)…")),
-            self.page_home._export_debug_bundle,
-        )
 
         m_about = mb.addMenu(qt_text(tr("menu_about", "About")))
         m_about.addAction(qt_text(tr("act_about_slider", "About Slider")), self.open_about)
@@ -307,7 +507,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         m_about.addAction(qt_text(tr("act_local_docs", "Local HTML Docs")), self.open_local_docs)
         m_about.addAction(qt_text(tr("act_github_docs", "GitHub Documentation")), self.open_github_docs)
         m_about.addSeparator()
-        m_about.addAction(qt_text(tr("act_check_updates", "Check for Updates…")), self.open_updater)
+        m_about.addAction(qt_text(tr("act_check_updates", "Check for Updates")), self.open_updater)
 
         self._sync_dev_mode_visibility(self._prefs.dev_mode)
 
@@ -370,9 +570,6 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         self.status_dot.setToolTip("Server Online")
         brand = QtWidgets.QLabel("Slider", bar)
         brand.setStyleSheet("font-size: 16px; font-weight: 800;")
-        self.hdr_ver = PillBadge(
-            f"v{format_version().split()[0]}", self._tokens, tone="accent", parent=bar
-        )
         self.hdr_mode = PillBadge("Presentation", self._tokens, tone="neutral", parent=bar)
         self.hdr_status = PillBadge("", self._tokens, tone="warn", parent=bar)
         self.hdr_status.setVisible(False)
@@ -394,7 +591,6 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         row.addWidget(self.sidebar_btn)
         row.addWidget(self.status_dot)
         row.addWidget(brand)
-        row.addWidget(self.hdr_ver)
         row.addWidget(self.hdr_mode)
         row.addWidget(self.hdr_status)
         row.addWidget(self.hdr_access)
@@ -438,10 +634,9 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         self.reconnect_btn.setVisible(False)
         self.reconnect_btn.clicked.connect(self._try_reconnect_daemon)
 
-        self.stop_btn = QtWidgets.QPushButton(tr("act_stop_server", "Stop Server"), bar)
-        self.stop_btn.setObjectName("DangerBtn")
-        self.stop_btn.setIconSize(QtCore.QSize(17, 17))
-        self.stop_btn.setIcon(get_icon("stop", color=self._tokens.err_text))
+        self.stop_btn = HeaderPowerButton(self._motion, self._tokens, bar)
+        self.stop_btn.setText(tr_text("Stop"))
+        self.stop_btn.setToolTip("Stop server into Standby mode")
         self.stop_btn.clicked.connect(self._on_stop_button_clicked)
 
         for w in (
@@ -450,8 +645,8 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             self.settings_btn,
             self.detach_btn,
             self.reconnect_btn,
-            self.stop_btn,
             self.tls_lock_btn,
+            self.stop_btn,
         ):
             row.addWidget(w)
         return bar
@@ -564,6 +759,16 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             on_open_settings=self.open_settings,
             on_toggle_standby=self.toggle_server_standby,
             on_inspect_tls=self.open_tls_cert_dialog,
+            ui_profile=self._prefs.ui_profile,
+        )
+        self.page_live = LiveStagePage(
+            lambda: self._backend,
+            self._motion,
+            self._tokens,
+            self._runner,
+            self.show_toast,
+            self.refresh_now,
+            self.stack,
         )
         self.page_room = RoomToolsPage(
             lambda: self._backend,
@@ -592,8 +797,8 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             self.stack,
             motion=self._motion,
         )
-        # Unify Stage & Reports cleanly (Active Stage & Pacing as Tab 0 of Stage, Q&A & Reports)
-        self.page_reports.attach_stage_tab(self.page_room)
+        # Split Stage cleanly into Live (preview + drawing moderation), Rehearsal, Live Q&A, Reports
+        self.page_reports.attach_live_and_rehearsal_tabs(self.page_live, self.page_room)
 
         self.page_logs = LogsTelemetryPage(
             lambda: self._backend,
@@ -611,7 +816,6 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             prefs_getter=lambda: self._prefs,
             on_apply_prefs=self._apply_preferences,
             on_copy_debug=self.page_home._copy_debug,
-            on_export_bundle=self.page_home._export_debug_bundle,
             on_purge_traces=self.page_home._purge_local_traces,
             motion=self._motion,
             parent=self.stack,
@@ -625,8 +829,13 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             self.stack,
             motion=self._motion,
         )
-        # Embed Live Telemetry & Spooled Logs cleanly inside Dev Mode
+        # Embed Live Telemetry, Spooled Logs & Moderation Log cleanly inside Dev Mode
         self.page_dev.attach_telemetry_and_logs(self.page_logs)
+        mod_tab_w = self.page_reports.detach_moderation_tab()
+        if mod_tab_w is not None:
+            self.page_dev.attach_moderation_tab(
+                mod_tab_w, on_focus_search=self.page_reports.focus_moderation_search
+            )
         self.page_logs.hide()
         self.page_clients.set_default_search_mode(self._prefs.default_search_mode)
         self.page_logs.set_default_search_mode(self._prefs.default_search_mode)
@@ -674,6 +883,8 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             self.page_config.focus_search()
             return True
         if cur_idx == self._page_indices.get("dev"):
+            if hasattr(self.page_dev, "focus_search") and self.page_dev.focus_search():
+                return True
             if hasattr(self.page_logs, "log_search") and self.page_logs.log_search.isVisible():
                 self.page_logs.log_search.setFocus()
                 self.page_logs.log_search.selectAll()
@@ -718,6 +929,14 @@ class SliderMainWindow(QtWidgets.QMainWindow):
 
         threading.Thread(target=_pump, name="slider-qt-bus", daemon=True).start()
 
+    def _disconnect_color_scheme(self) -> None:
+        if getattr(self, "_color_scheme_connected", False):
+            self._color_scheme_connected = False
+            with contextlib.suppress(AttributeError, RuntimeError):
+                self._app.styleHints().colorSchemeChanged.disconnect(
+                    self._on_system_color_scheme_changed
+                )
+
     def _unsubscribe_event_bus(self) -> None:
         self._bus_stop.set()
         sub = self._bus_sub
@@ -726,6 +945,9 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             with contextlib.suppress(Exception):
                 sub.push(None)
                 sub.close()
+        if self._force_quit:
+            self._set_app_filters_installed(False)
+            self._disconnect_color_scheme()
 
     def _schedule_coalesced_refresh(self) -> None:
         if not self._coalesce_timer.isActive():
@@ -733,7 +955,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
 
     def _on_periodic_tick(self) -> None:
         if self.isVisible() or self._tray.available:
-            self.refresh_now()
+            self.refresh_async()
 
     def _on_stop_button_clicked(self) -> None:
         if self._owned_server:
@@ -811,29 +1033,39 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         translate_qt_tree(dlg, lang=self._prefs.language)
         dlg.exec()
 
+    @staticmethod
+    def _make_header_power_icon(name: str, color: str) -> QtGui.QIcon:
+        """Render a bold, crisp rounded Start/Stop icon with trailing breathing room before text."""
+        base_pm = get_icon(name, color=color).pixmap(20, 20)
+        dpr = max(1.0, float(base_pm.devicePixelRatio()))
+        w_px = round(28 * dpr)
+        h_px = round(20 * dpr)
+        padded = QtGui.QPixmap(w_px, h_px)
+        padded.fill(QtCore.Qt.GlobalColor.transparent)
+        padded.setDevicePixelRatio(dpr)
+        p = QtGui.QPainter(padded)
+        p.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform, True)
+        p.drawPixmap(0, 0, 20, 20, base_pm)
+        p.end()
+        return QtGui.QIcon(padded)
+
     def _sync_standby_button(self) -> None:
-        short = self._layout_mode in ("compact", "tiled")
         self.detach_btn.setVisible(not self._owned_server)
         if not self._owned_server:
             self.stop_btn.setVisible(not self._backend_offline)
-            self.stop_btn.setText(tr_text("Stop") if short else tr("act_stop_server", "Stop Server"))
-            self.stop_btn.setObjectName("DangerBtn")
-            self.stop_btn.setIcon(get_icon("stop", color=self._tokens.err_text))
-            self.stop_btn.style().unpolish(self.stop_btn)
-            self.stop_btn.style().polish(self.stop_btn)
+            self.stop_btn.setText(tr_text("Stop"))
+            self.stop_btn.setToolTip("Stop running Slider server")
+            self.stop_btn.set_standby(False, animate=True)
             return
         standby = bool(getattr(self._backend, "is_standby", False))
         self.stop_btn.setVisible(True)
         if standby:
-            self.stop_btn.setText(tr_text("Start") if short else tr("act_start_server", "Start Server"))
-            self.stop_btn.setObjectName("PrimaryBtn")
-            self.stop_btn.setIcon(get_icon("play", color=self._tokens.text_on_accent))
+            self.stop_btn.setText(tr_text("Start"))
+            self.stop_btn.setToolTip("Start server from Standby")
         else:
-            self.stop_btn.setText(tr_text("Stop") if short else tr("act_stop_server", "Stop Server"))
-            self.stop_btn.setObjectName("DangerBtn")
-            self.stop_btn.setIcon(get_icon("stop", color=self._tokens.err_text))
-        self.stop_btn.style().unpolish(self.stop_btn)
-        self.stop_btn.style().polish(self.stop_btn)
+            self.stop_btn.setText(tr_text("Stop"))
+            self.stop_btn.setToolTip("Stop server into Standby mode")
+        self.stop_btn.set_standby(standby, animate=True)
         if hasattr(self, "_act_standby"):
             self._act_standby.setText(
                 qt_text(
@@ -905,26 +1137,67 @@ class SliderMainWindow(QtWidgets.QMainWindow):
                 self._backend.start_from_standby, on_done=_done_start, on_error=_err_start
             )
 
+    def refresh_async(self) -> None:
+        """Fetch snapshot + invite URLs off the Qt UI thread so Windows never hits Not Responding."""
+        if self._refresh_in_flight:
+            self._refresh_pending = True
+            return
+        self._refresh_in_flight = True
+        self._refresh_pending = False
+        self._refresh_gen = getattr(self, "_refresh_gen", 0) + 1
+        gen = self._refresh_gen
+        backend = self._backend
+
+        def _work() -> tuple[dict[str, Any], dict[str, Any]]:
+            snap = backend.snapshot()
+            urls = backend.invite_urls(snapshot=snap)
+            return snap, urls
+
+        def _done(res: tuple[dict[str, Any], dict[str, Any]]) -> None:
+            self._refresh_in_flight = False
+            if gen == getattr(self, "_refresh_gen", 0):
+                snap, urls = res
+                self._apply_refresh_result(snap, urls)
+            if self._refresh_pending:
+                self._refresh_pending = False
+                self.refresh_async()
+
+        def _err(err_msg: str) -> None:
+            self._refresh_in_flight = False
+            if gen == getattr(self, "_refresh_gen", 0):
+                self._apply_refresh_error(err_msg)
+            if self._refresh_pending:
+                self._refresh_pending = False
+
+        self._runner.submit(_work, on_done=_done, on_error=_err)
+
     def refresh_now(self) -> None:
+        self._refresh_gen = getattr(self, "_refresh_gen", 0) + 1
         try:
             snap = self._backend.snapshot()
-            urls = self._backend.invite_urls()
+            urls = self._backend.invite_urls(snapshot=snap)
         except Exception as exc:
-            was_offline = self._backend_offline
-            self._backend_offline = True
-            self.status_dot.set_state("offline")
-            self.status_dot.setToolTip("Server Disconnected")
-            self.hdr_status.setText("Disconnected")
-            self.hdr_status.apply_tone("err", self._tokens)
-            self.hdr_status.setVisible(True)
-            self.tls_lock_btn.setVisible(False)
-            if not self._owned_server:
-                self.reconnect_btn.setVisible(True)
-                self.stop_btn.setVisible(False)
-                self._poll_timer.stop()
-            if not was_offline:
-                self.show_toast(f"Server disconnected: {exc}", "err")
+            self._apply_refresh_error(str(exc))
             return
+        self._apply_refresh_result(snap, urls)
+
+    def _apply_refresh_error(self, exc_text: str) -> None:
+        was_offline = self._backend_offline
+        self._backend_offline = True
+        self.status_dot.set_state("offline")
+        self.status_dot.setToolTip("Server Disconnected")
+        self.hdr_status.setText("Disconnected")
+        self.hdr_status.apply_tone("err", self._tokens)
+        self.hdr_status.setVisible(True)
+        self.tls_lock_btn.setVisible(False)
+        if not self._owned_server:
+            self.reconnect_btn.setVisible(True)
+            self.stop_btn.setVisible(False)
+            self._poll_timer.stop()
+        if not was_offline:
+            self.show_toast(f"Server disconnected: {exc_text}", "err")
+
+    def _apply_refresh_result(self, snap: dict[str, Any], urls: dict[str, Any]) -> None:
 
         if self._backend_offline:
             self._backend_offline = False
@@ -989,9 +1262,12 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             is_online=not is_standby,
         )
 
+        self._notify_firewall_issue(snap)
+        self._notify_new_qa_questions(snap)
         self.page_home.refresh(snap, urls)
         cur_idx = self.stack.currentIndex()
         if cur_idx == self._page_indices["room"]:
+            self.page_live.refresh(snap)
             self.page_room.refresh(snap)
             self.page_reports.refresh(snap)
         elif cur_idx == self._page_indices["clients"]:
@@ -999,11 +1275,65 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         elif cur_idx == self._page_indices["dev"]:
             self.page_logs.refresh_telemetry(snap)
             self.page_logs.reload_logs(full=False)
+            self.page_reports.refresh_moderation(snap)
+
+    def _notify_firewall_issue(self, snap: dict[str, Any]) -> None:
+        """Notify the host user in-app if automatic temporary firewall port opening failed."""
+        fw = as_dict(snap.get("firewall"))
+        if not fw.get("failed"):
+            if fw.get("opened"):
+                self._notified_firewall_sig = ""
+            return
+        mgr = str(fw.get("manager") or "firewall").strip()
+        port = int(fw.get("port") or 0)
+        reason_raw = str(fw.get("reason") or "Permission denied").strip()
+        reason_line = " ".join(part.strip() for part in reason_raw.splitlines() if part.strip())
+        if len(reason_line) > 120:
+            reason_line = reason_line[:119] + "…"
+        cmd = str(fw.get("command") or "").strip()
+        sig = f"{mgr}:{port}:{reason_line}"
+        if sig == self._notified_firewall_sig:
+            return
+        self._notified_firewall_sig = sig
+        port_txt = f"TCP port {port}" if port > 0 else "the server port"
+        body = f"Could not auto-open {port_txt} ({mgr}): {reason_line}."
+        if cmd:
+            body += f" Run manually: {cmd}"
+        self.show_toast(body, "warn", title="Firewall Port Not Opened", duration_ms=9500)
+
+    def _notify_new_qa_questions(self, snap: dict[str, Any]) -> None:
+        """Show a non-intrusive in-app Qt toast when a client submits a new Q&A question."""
+        qa = as_dict(snap.get("qa"))
+        raw_items = qa.get("items") or qa.get("questions") or []
+        questions = [q for q in raw_items if isinstance(q, dict)]
+        cur_ids = {str(q.get("id") or "") for q in questions if q.get("id")}
+        if self._seen_qa_ids is None:
+            self._seen_qa_ids = cur_ids
+            return
+        new_qs = [
+            q for q in questions if str(q.get("id") or "") and str(q.get("id")) not in self._seen_qa_ids
+        ]
+        self._seen_qa_ids = cur_ids
+        if not new_qs:
+            return
+        if len(new_qs) == 1:
+            q0 = new_qs[0]
+            author = str(q0.get("author") or "Audience").strip() or "Audience"
+            excerpt = str(q0.get("text") or "").strip().replace("\n", " ")
+            if len(excerpt) > 76:
+                excerpt = excerpt[:75] + "…"
+            self.show_toast(f"{author}: {excerpt}", "info", title="New Q&A Question")
+        else:
+            self.show_toast(
+                f"{len(new_qs)} new audience questions received — open Stage → Live Q&A.",
+                "info",
+                title="New Q&A Questions",
+            )
 
     def navigate_to(self, key: str) -> None:
         if key == "reports":
             key = "room"
-            self.page_reports.tabs.setCurrentIndex(1)
+            self.page_reports.select_tab("reports")
         elif key == "logs":
             key = "dev"
             if self.page_dev.tabs.count() >= 2:
@@ -1026,8 +1356,15 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         if self._prefs.language != "en":
             translate_qt_tree(self._pages[key], lang=self._prefs.language)
 
-    def show_toast(self, message: str, kind: str = "info", title: str | None = None) -> None:
-        self._toast.show_toast(message, kind=kind, title=title)
+    def show_toast(
+        self,
+        message: str,
+        kind: str = "info",
+        title: str | None = None,
+        *,
+        duration_ms: int = 3800,
+    ) -> None:
+        self._toast.show_toast(message, kind=kind, title=title, duration_ms=duration_ms)
 
     def toggle_sidebar(self) -> None:
         want = not self.nav_rail.is_collapsed
@@ -1044,12 +1381,11 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         self._layout_mode = mode
 
         short_stop = "Stop" if self._owned_server else "Detach"
-        full_stop = "Stop Server" if self._owned_server else "Detach GUI"
+        full_stop = "Stop" if self._owned_server else "Detach"
 
         # Rail auto-collapse for narrow/half-tile WM widths unless user explicitly toggled
         if mode == "compact":
             self.nav_rail.set_collapsed(True)
-            self.hdr_ver.setVisible(False)
             self.hdr_mode.setVisible(False)
             self.hdr_access.setVisible(False)
             self.palette_btn.setText("")
@@ -1061,7 +1397,6 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             self.nav_rail.set_expanded_width(184)
             if self._manual_rail_collapse is None:
                 self.nav_rail.set_collapsed(False)
-            self.hdr_ver.setVisible(True)
             self.hdr_mode.setVisible(True)
             self.hdr_access.setVisible(True)
             self.palette_btn.setText("Ctrl+K")
@@ -1073,15 +1408,21 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             self.nav_rail.set_expanded_width(196)
             if self._manual_rail_collapse is None:
                 self.nav_rail.set_collapsed(False)
-            self.hdr_ver.setVisible(True)
             self.hdr_mode.setVisible(True)
             self.hdr_access.setVisible(True)
             self.palette_btn.setText("Command Palette  Ctrl+K")
+            self.palette_btn.setToolTip("")
             self.stop_btn.setText(full_stop)
             self._sb_sep3.setVisible(True)
             self.sb_endpoint.setVisible(True)
 
-        for page in (self.page_home, self.page_room, self.page_clients, self.page_config):
+        for page in (
+            self.page_home,
+            self.page_live,
+            self.page_room,
+            self.page_clients,
+            self.page_config,
+        ):
             if hasattr(page, "set_layout_mode"):
                 page.set_layout_mode(mode)
         self._sync_standby_button()
@@ -1149,72 +1490,368 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         translate_qt_tree(dlg, lang=self._prefs.language)
         dlg.exec()
 
+    def _record_palette_recent(self, action_id: str) -> None:
+        clean = (action_id or "").strip()[:80]
+        if not clean:
+            return
+        recents = [r for r in self._prefs.palette_recents if r != clean]
+        recents.insert(0, clean)
+        self._prefs.palette_recents = recents[:10]
+        save_gui_preferences(self._prefs, ephemeral=self._backend.is_ephemeral)
+
     def open_command_palette(self) -> None:
         if self._palette_dlg is not None and self._palette_dlg.isVisible():
             self._palette_dlg.reject()
             return
+        snap = self._last_snapshot
+        is_standby = bool(getattr(self._backend, "is_standby", False))
+        is_offline = bool(self._backend_offline)
+        live_ok = (not is_standby) and (not is_offline)
+        cur_mode = str(snap.get("mode") or "presentation")
+        cur_pol = str(snap.get("join_policy") or "allow")
+        sec = as_dict(snap.get("security"))
+        pin_on = bool(as_dict(sec.get("pin")).get("enabled", sec.get("pin_enabled", False)))
+        lock_ip = bool(snap.get("lock_ip", True))
+        disabled_why = "Offline" if is_offline else ("Standby" if is_standby else "")
+
         actions: list[PaletteAction] = [
-            PaletteAction(f"Go to {label}", "Navigate", f"Ctrl+{i}", partial(self.navigate_to, key))
+            PaletteAction(
+                f"Go to {label}",
+                "Navigate",
+                f"Ctrl+{i}",
+                partial(self.navigate_to, key),
+                action_id=f"nav:{key}",
+                aliases=("tab", "page", key, label.lower()),
+                scope="command",
+            )
             for i, (key, label, _ic) in enumerate(NAV_ITEMS, start=1)
+            if key != "dev" or self._prefs.dev_mode
         ]
         actions.extend(
-            PaletteAction(f"Switch mode to {m}", "Mode", "", partial(self._switch_mode_quick, m))
+            PaletteAction(
+                f"Switch mode to {m.title()}",
+                "Mode",
+                "",
+                partial(self._switch_mode_quick, m),
+                action_id=f"mode:{m}",
+                aliases=("mode", m),
+                badge="Active" if cur_mode == m else "",
+                badge_tone="ok" if cur_mode == m else "neutral",
+                scope="mode",
+                enabled=live_ok,
+                disabled_reason=disabled_why,
+            )
             for m in sorted(MODES)
         )
         actions.extend(
-            PaletteAction(f"Set join policy to {p}", "Security", "", partial(self._set_policy_quick, p))
+            PaletteAction(
+                f"Set join policy to {p.title()}",
+                "Security",
+                "",
+                partial(self._set_policy_quick, p),
+                action_id=f"policy:{p}",
+                aliases=("policy", "join", p),
+                badge="Active" if cur_pol == p else "",
+                badge_tone="accent" if cur_pol == p else "neutral",
+                scope="mode",
+                enabled=live_ok,
+                disabled_reason=disabled_why,
+            )
             for p in sorted(VALID_JOIN_POLICIES)
         )
+
+        # Live connected remote clients (@ prefix, opt-in via Command Palette settings)
+        if self._prefs.palette_include_moderation:
+            for c in snap.get("clients") or []:
+                if not isinstance(c, dict) or str(c.get("role") or "") == "host":
+                    continue
+                cip = str(c.get("ip") or "")
+                cname = str(c.get("display_name") or cip)
+                if not cip:
+                    continue
+                is_muted = bool(c.get("muted"))
+                is_banned = bool(c.get("banned"))
+                actions.append(
+                    PaletteAction(
+                        f"{'Unmute' if is_muted else 'Mute'} {cname} ({cip})",
+                        "Client",
+                        "",
+                        partial(self._quick_toggle_client_mute, cip, not is_muted),
+                        action_id=f"client:mute:{cip}",
+                        aliases=("client", "mute", cname.lower(), cip),
+                        badge="Muted" if is_muted else ("Online" if c.get("online") else "Away"),
+                        badge_tone="warn" if is_muted else ("ok" if c.get("online") else "neutral"),
+                        scope="client",
+                        enabled=live_ok,
+                        disabled_reason=disabled_why,
+                    )
+                )
+                actions.append(
+                    PaletteAction(
+                        f"Kick {cname} ({cip})",
+                        "Client",
+                        "",
+                        partial(self._quick_kick_client, cip),
+                        action_id=f"client:kick:{cip}",
+                        aliases=("client", "kick", "disconnect", cname.lower(), cip),
+                        badge=str(c.get("role") or "presenter").title(),
+                        badge_tone="err",
+                        scope="client",
+                        destructive=True,
+                        enabled=live_ok,
+                        disabled_reason=disabled_why,
+                    )
+                )
+                actions.append(
+                    PaletteAction(
+                        f"{'Unban' if is_banned else 'Ban'} {cname} ({cip})",
+                        "Client",
+                        "",
+                        partial(self._quick_toggle_client_ban, cip, not is_banned),
+                        action_id=f"client:ban:{cip}",
+                        aliases=("client", "ban", "unban", "block", cname.lower(), cip),
+                        badge="Banned" if is_banned else str(c.get("role") or "presenter").title(),
+                        badge_tone="err",
+                        scope="client",
+                        destructive=not is_banned,
+                        enabled=live_ok,
+                        disabled_reason=disabled_why,
+                    )
+                )
+
         actions.extend(
             [
-                PaletteAction("Toggle Sidebar", "Navigate", "Ctrl+B", self.toggle_sidebar),
-                PaletteAction("Start / Stop Server (Standby)", "Server", "", self.toggle_server_standby),
-                PaletteAction("Reset Admin Claim", "Security", "", self.page_home._reset_admin_claim),
-                PaletteAction("Panic Clear Screen Overlay", "Room", "", self.page_home._panic_clear),
-                PaletteAction("Toggle Join PIN", "Security", "", self.page_home._toggle_pin),
-                PaletteAction("Rotate Session Token", "Security", "", self.page_home._rotate_token),
                 PaletteAction(
-                    "Copy Sanitized Debug JSON", "Diagnostics", "", self.page_home._copy_debug
+                    "Toggle Sidebar",
+                    "Navigate",
+                    "Ctrl+B",
+                    self.toggle_sidebar,
+                    action_id="cmd:sidebar",
+                    aliases=("rail", "nav", "collapse"),
                 ),
                 PaletteAction(
-                    "Export Diagnostics Bundle (.zip)",
+                    "Start Server" if is_standby else "Stop Server (Standby)",
+                    "Server",
+                    "",
+                    self.toggle_server_standby,
+                    action_id="cmd:standby",
+                    aliases=("stop", "start", "standby", "server"),
+                    badge="Standby" if is_standby else "Online",
+                    badge_tone="warn" if is_standby else "ok",
+                    destructive=not is_standby,
+                    enabled=not is_offline,
+                    disabled_reason=disabled_why,
+                ),
+                PaletteAction(
+                    "Toggle Single / Multi-Client Room",
+                    "Security",
+                    "",
+                    self.page_home._release_ip_lock,
+                    action_id="cmd:room_access",
+                    aliases=("lock", "single", "multi", "unlock"),
+                    badge="Single" if lock_ip else "Multi",
+                    badge_tone="accent",
+                    enabled=live_ok,
+                    disabled_reason=disabled_why,
+                ),
+                PaletteAction(
+                    "Open 1-Use Invite Link",
+                    "Security",
+                    "",
+                    self.page_home._open_one_use_dialog,
+                    action_id="cmd:one_use_invite",
+                    aliases=("qr", "invite", "guest", "once", "link"),
+                    enabled=live_ok,
+                    disabled_reason=disabled_why,
+                ),
+                PaletteAction(
+                    "Reset Admin Claim",
+                    "Security",
+                    "",
+                    self.page_home._reset_admin_claim,
+                    action_id="cmd:reset_admin",
+                    aliases=("admin", "claim", "reset"),
+                    destructive=True,
+                    enabled=live_ok,
+                    disabled_reason=disabled_why,
+                ),
+                PaletteAction(
+                    "Panic Clear Screen Overlay",
+                    "Room",
+                    "",
+                    self.page_home._panic_clear,
+                    action_id="cmd:panic_clear",
+                    aliases=("draw", "paint", "ink", "clear", "laser", "overlay"),
+                    enabled=live_ok,
+                    disabled_reason=disabled_why,
+                ),
+                PaletteAction(
+                    "Toggle Join PIN",
+                    "Security",
+                    "",
+                    self.page_home._toggle_pin,
+                    action_id="cmd:pin",
+                    aliases=("pin", "code", "lock", "security"),
+                    badge="On" if pin_on else "Off",
+                    badge_tone="ok" if pin_on else "neutral",
+                    enabled=live_ok,
+                    disabled_reason=disabled_why,
+                ),
+                PaletteAction(
+                    "Rotate Session Token",
+                    "Security",
+                    "",
+                    self.page_home._rotate_token,
+                    action_id="cmd:rotate_token",
+                    aliases=("rotate", "token", "qr", "kick", "disconnect"),
+                    destructive=True,
+                    enabled=live_ok,
+                    disabled_reason=disabled_why,
+                ),
+                PaletteAction(
+                    "Purge Session Data",
+                    "Security",
+                    "",
+                    self.page_home._purge_session,
+                    action_id="cmd:purge_session",
+                    aliases=("purge", "wipe", "clear", "qa", "logs"),
+                    destructive=True,
+                    enabled=live_ok,
+                    disabled_reason=disabled_why,
+                ),
+                PaletteAction(
+                    "Copy Sanitized Debug JSON",
                     "Diagnostics",
                     "",
-                    self.page_home._export_debug_bundle,
+                    self.page_home._copy_debug,
+                    action_id="cmd:copy_debug",
+                    aliases=("debug", "json", "diag", "copy"),
                 ),
-                PaletteAction("Check GitHub Releases Updates", "Updates", "", self.open_updater),
                 PaletteAction(
-                    "Attach to Running Daemon (-d)", "Daemon", "", self._attach_running_daemon
+                    "Home Layout: Simple",
+                    "Appearance",
+                    "",
+                    partial(self._set_ui_profile_direct, "simple"),
+                    action_id="pref:profile:simple",
+                    aliases=("layout", "simple", "profile"),
+                    badge="Active" if self._prefs.ui_profile == "simple" else "",
+                    badge_tone="ok",
                 ),
-                PaletteAction("Cycle Appearance Theme", "Appearance", "", self._cycle_theme),
+                PaletteAction(
+                    "Home Layout: Advanced",
+                    "Appearance",
+                    "",
+                    partial(self._set_ui_profile_direct, "advanced"),
+                    action_id="pref:profile:advanced",
+                    aliases=("layout", "advanced", "profile"),
+                    badge="Active" if self._prefs.ui_profile == "advanced" else "",
+                    badge_tone="ok",
+                ),
+                PaletteAction(
+                    "Check GitHub Releases Updates",
+                    "Updates",
+                    "",
+                    self.open_updater,
+                    action_id="cmd:updates",
+                    aliases=("update", "release", "version"),
+                ),
+                PaletteAction(
+                    "Attach to Running Daemon (-d)",
+                    "Daemon",
+                    "",
+                    self._attach_running_daemon,
+                    action_id="cmd:attach",
+                    aliases=("daemon", "attach", "connect"),
+                ),
+                PaletteAction(
+                    "Cycle Appearance Theme",
+                    "Appearance",
+                    "",
+                    self._cycle_theme,
+                    action_id="cmd:theme",
+                    aliases=("theme", "dark", "light", "system", "contrast"),
+                    badge=self._prefs.theme.replace("_", " ").title(),
+                    badge_tone="accent",
+                ),
                 PaletteAction(
                     "Increase UI Font Size",
                     "Appearance",
                     "Ctrl++",
                     partial(self._adjust_font_size, 1),
+                    action_id="cmd:font_up",
+                    aliases=("font", "zoom", "bigger"),
                 ),
                 PaletteAction(
                     "Decrease UI Font Size",
                     "Appearance",
                     "Ctrl+-",
                     partial(self._adjust_font_size, -1),
+                    action_id="cmd:font_down",
+                    aliases=("font", "zoom", "smaller"),
                 ),
                 PaletteAction(
                     f"Reset UI Font Size ({DEFAULT_UI_FONT_SIZE}px)",
                     "Appearance",
                     "Ctrl+0",
                     self._reset_font_size,
+                    action_id="cmd:font_reset",
+                    aliases=("font", "reset"),
                 ),
-                PaletteAction("Open Integrated Settings", "Settings", "", self.open_settings),
-                PaletteAction("Host Guide & Shortcuts", "Settings", "", self.open_help),
-                PaletteAction("About Slider", "Settings", "", self.open_about),
-                PaletteAction("Stop Server & Quit", "Server", "", self.request_stop_and_quit),
+                PaletteAction(
+                    "Open Settings",
+                    "Settings",
+                    "",
+                    self.open_settings,
+                    action_id="cmd:settings",
+                    aliases=("prefs", "config", "options"),
+                ),
+                PaletteAction(
+                    "About Slider",
+                    "Settings",
+                    "",
+                    self.open_about,
+                    action_id="cmd:about",
+                    aliases=("about", "version", "docs"),
+                ),
+                PaletteAction(
+                    "Stop Server & Quit",
+                    "Server",
+                    "",
+                    self.request_stop_and_quit,
+                    action_id="cmd:quit",
+                    aliases=("quit", "exit", "stop"),
+                    destructive=True,
+                ),
             ]
         )
+
+        # Optional Settings section jump entries (/ prefix)
+        if self._prefs.palette_include_settings:
+            from .page_config import OUTLINE_SECTIONS
+
+            for sec_key, sec_lbl in OUTLINE_SECTIONS:
+                actions.append(
+                    PaletteAction(
+                        f"Setting: {sec_lbl}",
+                        "Settings",
+                        "",
+                        partial(self._jump_to_setting_section, sec_key),
+                        action_id=f"setting:{sec_key}",
+                        aliases=("setting", "config", sec_key, sec_lbl.lower()),
+                        scope="setting",
+                    )
+                )
+
         dlg = CommandPaletteDialog(
             actions,
             motion=self._motion,
+            tokens=self._tokens,
             icon_color=self._tokens.muted,
+            search_mode=self._prefs.palette_search_mode,
+            include_settings=self._prefs.palette_include_settings,
+            include_moderation=self._prefs.palette_include_moderation,
+            recent_ids=self._prefs.palette_recents,
+            on_executed=self._record_palette_recent,
             parent=self,
         )
         self._palette_dlg = dlg
@@ -1223,6 +1860,46 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         finally:
             if self._palette_dlg is dlg:
                 self._palette_dlg = None
+
+    def _jump_to_setting_section(self, section_key: str) -> None:
+        self.navigate_to("config")
+        QtCore.QTimer.singleShot(
+            max(0, self._motion.duration(180)),
+            lambda k=section_key: self.page_config.scroll_to_section(k),
+        )
+
+    def _quick_toggle_client_mute(self, ip: str, muted: bool) -> None:
+        def _done(_r: object) -> None:
+            self.refresh_async()
+            self.show_toast(f"{'Muted' if muted else 'Unmuted'} {ip}.", "ok")
+
+        self._runner.submit(
+            lambda: self._backend.mute_client(ip, muted),
+            on_done=_done,
+            on_error=lambda e: self.show_toast(e, "err"),
+        )
+
+    def _quick_kick_client(self, ip: str) -> None:
+        def _done(_r: object) -> None:
+            self.refresh_async()
+            self.show_toast(f"Kicked {ip}.", "info")
+
+        self._runner.submit(
+            lambda: self._backend.kick_client(ip),
+            on_done=_done,
+            on_error=lambda e: self.show_toast(e, "err"),
+        )
+
+    def _quick_toggle_client_ban(self, ip: str, banned: bool) -> None:
+        def _done(_r: object) -> None:
+            self.refresh_async()
+            self.show_toast(f"{'Banned' if banned else 'Unbanned'} {ip}.", "warn" if banned else "ok")
+
+        self._runner.submit(
+            lambda: self._backend.ban_client(ip, banned),
+            on_done=_done,
+            on_error=lambda e: self.show_toast(e, "err"),
+        )
 
     def _set_policy_quick(self, policy: str) -> None:
         def _done(_r: object) -> None:
@@ -1269,6 +1946,8 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         if hasattr(self.page_logs, "rtt_chart"):
             self.page_logs.rtt_chart.canvas.refresh_motion()
             self.page_logs.fps_chart.canvas.refresh_motion()
+        if hasattr(self.page_live, "refresh_motion"):
+            self.page_live.refresh_motion()
         if hasattr(self.page_room, "refresh_motion"):
             self.page_room.refresh_motion()
         self._poll_timer.setInterval(prefs.telemetry_interval_ms)
@@ -1276,7 +1955,9 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         if not prefs.dev_mode and self.stack.currentIndex() == self._page_indices["dev"]:
             self.navigate_to("home")
         if prefs.theme != prev_theme or prefs.ui_font_size != prev_font:
-            self._apply_theme_tokens(prefs.theme, animate=(prefs.theme != prev_theme))
+            self._apply_theme_tokens(prefs.theme, animate=False)
+        if prefs.use_native_titlebar != self._applied_native_titlebar:
+            self._apply_titlebar_mode(prefs.use_native_titlebar, initial=False)
         if prefs.language != prev_lang:
             self.retranslate_ui()
         if hasattr(self.page_clients, "set_default_search_mode"):
@@ -1285,7 +1966,17 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             self.page_logs.set_default_search_mode(prefs.default_search_mode)
         if hasattr(self.page_reports, "set_default_search_mode"):
             self.page_reports.set_default_search_mode(prefs.default_search_mode)
+        self.page_home.set_ui_profile(prefs.ui_profile)
         self.page_config.sync_preferences_from_app()
+
+    def _set_ui_profile_direct(self, profile: str) -> None:
+        if profile == self._prefs.ui_profile:
+            return
+        self._prefs.ui_profile = profile
+        save_gui_preferences(self._prefs, ephemeral=self._backend.is_ephemeral)
+        self.page_home.set_ui_profile(profile)
+        self.page_config.sync_preferences_from_app()
+        self.show_toast(f"Home Layout Profile: {profile.title()}", "info")
 
     def _set_theme_direct(self, theme_name: str) -> None:
         if theme_name == self._prefs.theme:
@@ -1341,6 +2032,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         if page is not None and hasattr(page, "set_theme"):
             page.set_theme(self._tokens)
         if key == "room":
+            self.page_live.set_theme(self._tokens)
             self.page_reports.set_theme(self._tokens)
         elif key == "dev":
             self.page_logs.set_theme(self._tokens)
@@ -1353,19 +2045,30 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         if self._dirty_theme_pages:
             QtCore.QTimer.singleShot(20, self._flush_remaining_dirty_themes)
 
+    def _set_app_filters_installed(self, installed: bool) -> None:
+        for flt in (
+            self._hover_filter,
+            self._scroll_filter,
+            self._scrollbar_filter,
+            self._resize_filter,
+        ):
+            with contextlib.suppress(RuntimeError):
+                if installed:
+                    self._app.installEventFilter(flt)
+                else:
+                    self._app.removeEventFilter(flt)
+
     def _apply_theme_tokens(self, theme_name: str, *, animate: bool = False) -> None:
+        _ = animate
         self._applied_theme = theme_name
         self._applied_font_size = self._prefs.ui_font_size
-        old_pix = (
-            self.grab()
-            if (animate and not self._motion.reduce_motion and self.isVisible())
-            else QtGui.QPixmap()
-        )
-        # Keep icon cache warm (keyed by (name, color)) and batch repaints for instant theme switches
+        # Instant theme switch: pause app input filters during setStyleSheet to avoid 100k+ Python calls.
         self.setUpdatesEnabled(False)
+        self._set_app_filters_installed(False)
         try:
             self._tokens = apply_theme(self._app, theme_name, QtGui, font_size=self._prefs.ui_font_size)
             self._menu_bar.set_theme(self._tokens)
+            self._refresh_window_control_icons()
             self.nav_rail.set_theme(self._tokens)
             for key, _lbl, ic in NAV_ITEMS:
                 self.nav_rail.update_item_icon(key, get_icon(ic, color=self._tokens.text))
@@ -1378,26 +2081,25 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             self.detach_btn.setIcon(get_icon("close", color=self._tokens.text))
             self.tls_lock_btn.setIcon(get_icon("lock", color=self._tokens.ok))
             self.busy_spinner.set_theme(self._tokens)
+            self.stop_btn.set_theme(self._tokens)
             self._sync_standby_button()
-            self.hdr_ver.set_theme(self._tokens)
             self.hdr_mode.set_theme(self._tokens)
             self.hdr_status.set_theme(self._tokens)
             self.hdr_access.set_theme(self._tokens)
 
             self._hover_filter.set_theme(self._tokens)
+            self._scrollbar_filter.set_theme(self._tokens)
             self._toast.set_theme(self._tokens)
 
-            # Re-theme the active visible page synchronously; defer hidden pages to keep switches snappy
             cur_idx = self.stack.currentIndex()
             active_key = next((k for k, idx in self._page_indices.items() if idx == cur_idx), "home")
             self._dirty_theme_pages = set(self._page_theme_map().keys())
             self._flush_dirty_theme_for_page(active_key)
         finally:
+            self._set_app_filters_installed(True)
             self.setUpdatesEnabled(True)
-        if not old_pix.isNull():
-            run_theme_crossfade(self, old_pix, self._motion)
         if self._dirty_theme_pages:
-            QtCore.QTimer.singleShot(45, self._flush_remaining_dirty_themes)
+            QtCore.QTimer.singleShot(25, self._flush_remaining_dirty_themes)
 
     def _attach_running_daemon(self) -> None:
         daemon = DaemonBackend.try_detect(exclude_pid=os.getpid())
@@ -1425,8 +2127,8 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         self._force_quit = True
         self._poll_timer.stop()
         self._unsubscribe_event_bus()
-        self._app.removeEventFilter(self._hover_filter)
-        self._app.removeEventFilter(self._scroll_filter)
+        self._set_app_filters_installed(False)
+        self._disconnect_color_scheme()
         self._tray.hide()
         self.close()
         self._app.quit()
@@ -1490,6 +2192,8 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         self._unsubscribe_event_bus()
         self._app.removeEventFilter(self._hover_filter)
         self._app.removeEventFilter(self._scroll_filter)
+        self._app.removeEventFilter(self._scrollbar_filter)
+        self._app.removeEventFilter(self._resize_filter)
         self._tray.hide()
         if self._owned_server:
             with contextlib.suppress(Exception):
@@ -1517,8 +2221,8 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         self._force_quit = True
         self._poll_timer.stop()
         self._unsubscribe_event_bus()
-        self._app.removeEventFilter(self._hover_filter)
-        self._app.removeEventFilter(self._scroll_filter)
+        self._set_app_filters_installed(False)
+        self._disconnect_color_scheme()
         self._tray.hide()
         if not is_standby:
             with contextlib.suppress(Exception):
@@ -1531,12 +2235,27 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         self._apply_responsive_layout(event.size().width())
         self._toast.on_host_resized()
 
+    def _stop_window_timers(self) -> None:
+        self._poll_timer.stop()
+        with contextlib.suppress(RuntimeError):
+            self.status_dot.set_state("offline")
+        with contextlib.suppress(RuntimeError):
+            self.busy_spinner.stop()
+        with contextlib.suppress(RuntimeError):
+            self._scroll_filter.set_enabled(False)
+        with contextlib.suppress(RuntimeError):
+            self._hover_filter.cancel_all()
+        if hasattr(self, "page_logs") and hasattr(self.page_logs, "rtt_chart"):
+            for chart in (self.page_logs.rtt_chart, self.page_logs.fps_chart):
+                with contextlib.suppress(RuntimeError, AttributeError):
+                    chart.canvas._scroll_timer.stop()
+
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         if not self._owned_server:
-            self._poll_timer.stop()
+            self._stop_window_timers()
             self._unsubscribe_event_bus()
-            self._app.removeEventFilter(self._hover_filter)
-            self._app.removeEventFilter(self._scroll_filter)
+            self._set_app_filters_installed(False)
+            self._disconnect_color_scheme()
             self._tray.hide()
             event.accept()
             return
@@ -1551,10 +2270,10 @@ class SliderMainWindow(QtWidgets.QMainWindow):
                     "Use the system tray icon to reopen or stop Slider.",
                 )
             return
-        self._poll_timer.stop()
+        self._stop_window_timers()
         self._unsubscribe_event_bus()
-        self._app.removeEventFilter(self._hover_filter)
-        self._app.removeEventFilter(self._scroll_filter)
+        self._set_app_filters_installed(False)
+        self._disconnect_color_scheme()
         self._tray.hide()
         if not self._force_quit:
             with contextlib.suppress(Exception):

@@ -45,7 +45,8 @@ class SettingsDialog(QtWidgets.QDialog):
         form.setSpacing(10)
 
         self.theme_combo = StyledComboBox(self)
-        self.theme_combo.addItem("Dark Slate (Default)", "dark")
+        self.theme_combo.addItem("System (Auto)", "system")
+        self.theme_combo.addItem("Dark", "dark")
         self.theme_combo.addItem("Light", "light")
         self.theme_combo.addItem("High Contrast", "high_contrast")
         idx = self.theme_combo.findData(self._prefs.theme)

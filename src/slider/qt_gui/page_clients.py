@@ -18,11 +18,14 @@ from .widgets import (
     CardFrame,
     EmptyStateWidget,
     FlowContainer,
+    HelpHintButton,
     PillBadge,
     SegmentedControl,
     StyledComboBox,
+    attach_search_icon,
     cap_field,
     confirm_danger,
+    update_search_icon_theme,
 )
 
 CLIENT_FILTER_TAGS: tuple[tuple[str, str], ...] = (
@@ -251,16 +254,13 @@ class ClientCardWidget(QtWidgets.QFrame):
 
         self._meta_lbl = QtWidgets.QLabel("", self._header_wrap)
         self._meta_lbl.setObjectName("MutedLabel")
-        self._mac_help_btn = QtWidgets.QPushButton("?", self._header_wrap)
-        self._mac_help_btn.setObjectName("GhostBtn")
-        self._mac_help_btn.setFixedSize(22, 22)
-        self._mac_help_btn.setToolTip(
-            "MAC addresses are only visible on the same Layer-2 LAN subnet; routers, VPNs, or OS privacy settings hide remote MACs."
+        self._mac_help_btn = HelpHintButton(
+            "MAC addresses are only visible on the same Layer-2 LAN subnet; routers, VPNs, or OS privacy settings hide remote MACs.",
+            self._header_wrap,
         )
 
         self._expand_btn = QtWidgets.QPushButton("Details", self._header_wrap)
         self._expand_btn.setObjectName("GhostBtn")
-        self._expand_btn.setFixedHeight(26)
         self._expand_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         self._expand_btn.clicked.connect(
             lambda _c=False: self.set_expanded(not self._expanded, emit=True)
@@ -325,26 +325,22 @@ class ClientCardWidget(QtWidgets.QFrame):
 
         self._kick_btn = QtWidgets.QPushButton("Kick", self._actions_wrap)
         self._kick_btn.setObjectName("WarnBtn")
-        self._kick_btn.setFixedHeight(30)
         self._kick_btn.clicked.connect(lambda _c=False: self.kickRequested.emit(self.client_ip))
 
         self._ban_btn = QtWidgets.QPushButton("Ban", self._actions_wrap)
         self._ban_btn.setObjectName("DangerBtn")
-        self._ban_btn.setFixedHeight(30)
         self._ban_btn.clicked.connect(
             lambda _c=False: self.banRequested.emit(self.client_ip, not bool(self._client.get("banned")))
         )
 
         self._clear_paints_btn = QtWidgets.QPushButton("Clear Paints", self._actions_wrap)
         self._clear_paints_btn.setObjectName("ChipBtn")
-        self._clear_paints_btn.setFixedHeight(30)
         self._clear_paints_btn.clicked.connect(
             lambda _c=False: self.clearPaintsRequested.emit(self.client_ip)
         )
 
         self._block_draw_btn = QtWidgets.QPushButton("Block Drawing", self._actions_wrap)
         self._block_draw_btn.setObjectName("ChipBtn")
-        self._block_draw_btn.setFixedHeight(30)
         self._block_draw_btn.clicked.connect(
             lambda _c=False: self.paintBlockRequested.emit(
                 self.client_ip, not bool(self._client.get("paint_blocked"))
@@ -353,12 +349,10 @@ class ClientCardWidget(QtWidgets.QFrame):
 
         self._trust_btn = QtWidgets.QPushButton("Trust MAC", self._actions_wrap)
         self._trust_btn.setObjectName("ChipBtn")
-        self._trust_btn.setFixedHeight(30)
         self._trust_btn.clicked.connect(self._emit_trust)
 
         self._transfer_btn = QtWidgets.QPushButton("Make Admin", self._actions_wrap)
         self._transfer_btn.setObjectName("ChipBtn")
-        self._transfer_btn.setFixedHeight(30)
         self._transfer_btn.clicked.connect(lambda _c=False: self.transferRequested.emit(self.client_ip))
 
         for w in (
@@ -432,20 +426,20 @@ class ClientCardWidget(QtWidgets.QFrame):
         base_col = parse_qcolor(border_hex, QtGui)
         rect = QtCore.QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75)
 
-        # Subtle role-tinted hover wash (kept low alpha so row text stays high-contrast)
+        # Ultra-subtle role-tinted hover wash preserving sharp text legibility in all themes
         if self._hover_progress > 0.01:
             fill = QtGui.QColor(base_col)
-            fill.setAlpha(round((8 if self._tokens.is_dark else 6) * self._hover_progress))
+            fill.setAlpha(round((8 if self._tokens.is_dark else 10) * self._hover_progress))
             p.setBrush(fill)
         else:
             p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
 
-        # Crisp full rounded role border: visible at rest, brightens on hover or selection
-        rest_alpha = 195 if self._expanded else (115 if self._tokens.is_dark else 105)
-        hover_boost = round((235 - rest_alpha) * self._hover_progress)
+        # Crisp full rounded role border: visible at rest, brightens cleanly on hover or selection
+        rest_alpha = 205 if self._expanded else (118 if self._tokens.is_dark else 135)
+        hover_boost = round((245 - rest_alpha) * self._hover_progress)
         bd = QtGui.QColor(base_col)
         bd.setAlpha(min(255, rest_alpha + hover_boost))
-        pen_w = 1.6 if self._expanded else (1.25 + 0.35 * self._hover_progress)
+        pen_w = 1.75 if self._expanded else (1.35 + 0.45 * self._hover_progress)
         p.setPen(QtGui.QPen(bd, pen_w))
         p.drawRoundedRect(rect, 12.0, 12.0)
         p.end()
@@ -643,7 +637,8 @@ class ClientCardWidget(QtWidgets.QFrame):
         mac_part = f"MAC: {mac}" + (f" ({vendor})" if vendor else "") if has_mac else "MAC: N/A"
         self._mac_help_btn.setVisible(not has_mac)
         if not has_mac and client.get("mac_unavailable_reason"):
-            self._mac_help_btn.setToolTip(str(client["mac_unavailable_reason"]))
+            self._mac_help_btn.set_hint_text(str(client["mac_unavailable_reason"]))
+            self._mac_help_btn.setToolTip("")
 
         host_str = str(client.get("hostname") or "").strip()
         meta_parts = []
@@ -763,9 +758,9 @@ class ClientsTrustPage(QtWidgets.QWidget):
         toolbar.setSpacing(8)
         self.search_edit = QtWidgets.QLineEdit(self)
         self.search_edit.setPlaceholderText("Search name, IP, hostname, MAC, vendor, or role…")
-        self.search_edit.setClearButtonEnabled(True)
         self.search_edit.setMinimumWidth(180)
         self.search_edit.setMaximumWidth(420)
+        attach_search_icon(self.search_edit, self._tokens)
         toolbar.addWidget(self.search_edit, 1)
 
         self.search_mode_seg = SegmentedControl(
@@ -961,6 +956,7 @@ class ClientsTrustPage(QtWidgets.QWidget):
 
     def set_theme(self, tokens: ThemeTokens) -> None:
         self._tokens = tokens
+        update_search_icon_theme(self.search_edit, tokens)
         self.search_mode_seg.set_theme(tokens)
         self.clients_empty.set_theme(tokens)
         self._apply_role_chip_styles()

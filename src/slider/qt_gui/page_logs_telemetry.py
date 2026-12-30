@@ -16,16 +16,18 @@ from .bridge import CockpitBackend, InProcessBackend, as_dict
 from .charts import EncodeHistogramChart, FpsBandwidthChart, RttJitterChart
 from .icons import get_icon
 from .models import LogsListModel
-from .theme import ThemeTokens
+from .theme import ThemeTokens, parse_qcolor
 from .widgets import (
     EmptyStateWidget,
     MetricTile,
     SegmentedControl,
     StyledComboBox,
     ToggleSwitch,
+    attach_search_icon,
     cap_field,
     configure_table_headers,
     confirm_danger,
+    update_search_icon_theme,
 )
 
 LOG_SEARCH_MODES: tuple[tuple[str, str], ...] = (
@@ -114,13 +116,19 @@ class LogsTelemetryPage(QtWidgets.QWidget):
         lay.addWidget(lbl)
 
         self.client_rtt_stack = QtWidgets.QStackedWidget(body)
-        self.client_rtt_stack.setMinimumHeight(110)
+        self.client_rtt_stack.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding,
+            QtWidgets.QSizePolicy.Policy.MinimumExpanding,
+        )
         self.client_rtt_empty = EmptyStateWidget(
             "wifi",
             "No Client RTT Samples Yet",
             "Connect a phone/tablet or click 'Run Local Latency Probe' above to measure round-trip latency.",
             self._tokens,
             parent=self.client_rtt_stack,
+        )
+        self.client_rtt_stack.setMinimumHeight(
+            max(168, self.client_rtt_empty.minimumSizeHint().height() + 12)
         )
         self.client_rtt_table = QtWidgets.QTableWidget(0, 5, self.client_rtt_stack)
         self.client_rtt_table.setHorizontalHeaderLabels(
@@ -152,9 +160,9 @@ class LogsTelemetryPage(QtWidgets.QWidget):
 
         self.log_search = QtWidgets.QLineEdit()
         self.log_search.setPlaceholderText("Filter logs… (Ctrl+F)")
-        self.log_search.setClearButtonEnabled(True)
         self.log_search.setMinimumWidth(210)
         cap_field(self.log_search, 340)
+        attach_search_icon(self.log_search, self._tokens)
         self.log_search.textChanged.connect(lambda _t: self.reload_logs(full=True))
 
         self.log_search_mode_seg = SegmentedControl(
@@ -214,12 +222,21 @@ class LogsTelemetryPage(QtWidgets.QWidget):
             parent=self.logs_stack,
         )
         self.logs_model = LogsListModel(parent=self)
-        self.logs_view = QtWidgets.QListView(self.logs_stack)
-        self.logs_view.setModel(self.logs_model)
-        self.logs_view.setUniformItemSizes(True)
+        self._oldest_log_seq = 0
+        self._has_older_logs = False
+        self._loading_older = False
+        self.logs_view = QtWidgets.QPlainTextEdit(self.logs_stack)
+        self.logs_view.setProperty("noHoverAnim", True)
+        self.logs_view.setReadOnly(True)
+        self.logs_view.setMaximumBlockCount(2000)
+        self.logs_view.setLineWrapMode(QtWidgets.QPlainTextEdit.LineWrapMode.NoWrap)
+        self.logs_view.setTextInteractionFlags(
+            QtCore.Qt.TextInteractionFlag.TextSelectableByMouse
+            | QtCore.Qt.TextInteractionFlag.TextSelectableByKeyboard
+        )
         self.logs_view.setFont(QtGui.QFont("JetBrains Mono, Cascadia Mono, Consolas, monospace", 10))
-        self.logs_view.setHorizontalScrollMode(QtWidgets.QAbstractItemView.ScrollMode.ScrollPerPixel)
-        self.logs_view.setVerticalScrollMode(QtWidgets.QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.logs_view.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
+        self.logs_view.customContextMenuRequested.connect(self._show_logs_context_menu)
         log_vbar = self.logs_view.verticalScrollBar()
         log_vbar.valueChanged.connect(self._on_logs_scroll_changed)
         log_vbar.sliderPressed.connect(self._on_logs_user_scroll_start)
@@ -227,6 +244,103 @@ class LogsTelemetryPage(QtWidgets.QWidget):
         self.logs_stack.addWidget(self.logs_view)
         lay.addWidget(self.logs_stack, 1)
         return w
+
+    def _copy_all_visible_logs(self) -> None:
+        QtWidgets.QApplication.clipboard().setText(self.logs_view.toPlainText())
+        self._notify("Copied visible logs to clipboard.", "ok")
+
+    def _show_logs_context_menu(self, pos: QtCore.QPoint) -> None:
+        menu = self.logs_view.createStandardContextMenu(pos)
+        menu.addSeparator()
+        copy_all = menu.addAction("Copy All Visible Logs")
+        copy_all.triggered.connect(self._copy_all_visible_logs)
+        menu.exec(self.logs_view.mapToGlobal(pos))
+
+    def _format_log_entry_line(self, entry: dict[str, Any]) -> tuple[str, str]:
+        ts = str(entry.get("time") or entry.get("ts") or "")
+        lvl = str(entry.get("level") or "INFO").upper()
+        logger_name = str(entry.get("logger") or entry.get("name") or "")
+        msg = str(entry.get("message") or entry.get("text") or "")
+        if ts and logger_name:
+            line = f"{ts} [{lvl:<7}] {logger_name}: {msg}"
+        elif ts:
+            line = f"{ts} [{lvl:<7}] {msg}"
+        else:
+            line = f"[{lvl:<7}] {msg}"
+        return line, lvl
+
+    def _level_text_format(self, level: str) -> QtGui.QTextCharFormat:
+        fmt = QtGui.QTextCharFormat()
+        lvl = (level or "INFO").upper()
+        if lvl in ("ERROR", "CRITICAL"):
+            fmt.setForeground(parse_qcolor(self._tokens.err_text, QtGui))
+        elif lvl == "WARNING":
+            fmt.setForeground(parse_qcolor(self._tokens.warn_text, QtGui))
+        elif lvl == "DEBUG":
+            fmt.setForeground(parse_qcolor(self._tokens.muted, QtGui))
+        else:
+            fmt.setForeground(parse_qcolor(self._tokens.text, QtGui))
+        return fmt
+
+    def _insert_colored_log_entry(self, cursor: QtGui.QTextCursor, entry: dict[str, Any]) -> None:
+        ts = str(entry.get("time") or entry.get("ts") or "")
+        lvl = str(entry.get("level") or "INFO").upper()
+        logger_name = str(entry.get("logger") or entry.get("name") or "")
+        msg = str(entry.get("message") or entry.get("text") or "")
+
+        ts_fmt = QtGui.QTextCharFormat()
+        ts_fmt.setForeground(parse_qcolor(self._tokens.muted, QtGui))
+
+        lvl_fmt = QtGui.QTextCharFormat()
+        lvl_fmt.setFontWeight(QtGui.QFont.Weight.DemiBold)
+        if lvl in ("ERROR", "CRITICAL"):
+            lvl_fmt.setForeground(parse_qcolor(self._tokens.err_text, QtGui))
+        elif lvl == "WARNING":
+            lvl_fmt.setForeground(parse_qcolor(self._tokens.warn_text, QtGui))
+        elif lvl == "DEBUG":
+            lvl_fmt.setForeground(parse_qcolor(self._tokens.muted, QtGui))
+        else:
+            lvl_fmt.setForeground(parse_qcolor(self._tokens.info_text, QtGui))
+
+        mod_fmt = QtGui.QTextCharFormat()
+        mod_fmt.setForeground(parse_qcolor(self._tokens.accent_text, QtGui))
+
+        msg_fmt = QtGui.QTextCharFormat()
+        if lvl in ("ERROR", "CRITICAL"):
+            msg_fmt.setForeground(parse_qcolor(self._tokens.err_text, QtGui))
+        elif lvl == "DEBUG":
+            msg_fmt.setForeground(parse_qcolor(self._tokens.muted, QtGui))
+        else:
+            msg_fmt.setForeground(parse_qcolor(self._tokens.text, QtGui))
+
+        if ts:
+            cursor.insertText(f"{ts} ", ts_fmt)
+        cursor.insertText(f"[{lvl:<7}] ", lvl_fmt)
+        if logger_name:
+            cursor.insertText(f"{logger_name}: ", mod_fmt)
+        cursor.insertText(msg, msg_fmt)
+
+    def _append_entries_to_editor(self, entries: list[dict[str, Any]], *, replace: bool) -> None:
+        vbar = self.logs_view.verticalScrollBar()
+        prev_val = vbar.value()
+        had_selection = self.logs_view.textCursor().hasSelection()
+        self._auto_scrolling_logs = True
+        try:
+            if replace:
+                self.logs_view.clear()
+            cursor = self.logs_view.textCursor()
+            cursor.movePosition(QtGui.QTextCursor.MoveOperation.End)
+            has_existing = bool(self.logs_view.document().characterCount() > 1)
+            for idx, entry in enumerate(entries):
+                if has_existing or idx > 0:
+                    cursor.insertBlock()
+                self._insert_colored_log_entry(cursor, entry)
+            if self.lock_chk.isChecked() and not had_selection:
+                vbar.setValue(vbar.maximum())
+            elif not replace:
+                vbar.setValue(prev_val)
+        finally:
+            self._auto_scrolling_logs = False
 
     def _on_logs_user_scroll_start(self) -> None:
         if self.lock_chk.isChecked():
@@ -238,11 +352,64 @@ class LogsTelemetryPage(QtWidgets.QWidget):
         vbar = self.logs_view.verticalScrollBar()
         if vbar.maximum() > 0 and value < (vbar.maximum() - 4) and self.lock_chk.isChecked():
             self.lock_chk.setChecked(False)
+        if value <= 24 and self._has_older_logs and not self._loading_older and self._oldest_log_seq > 1:
+            self._load_older_logs()
+
+    def _load_older_logs(self) -> None:
+        if self._loading_older or not self._has_older_logs or self._oldest_log_seq <= 1:
+            return
+        self._loading_older = True
+        level = self.level_combo.currentText()
+        query = self.log_search.text().strip()
+        fuzzy = self.log_search_mode_seg.current_key() == "fuzzy"
+        before_seq = self._oldest_log_seq
+
+        def _work() -> dict[str, Any]:
+            return self._get_backend().get_logs(
+                since=0, before=before_seq, level=level, query=query, fuzzy=fuzzy, limit=250
+            )
+
+        def _done(page: Any) -> None:
+            self._loading_older = False
+            if not isinstance(page, dict):
+                return
+            older = [e for e in (page.get("entries") or []) if isinstance(e, dict)]
+            self._has_older_logs = bool(page.get("has_older", False))
+            if not older:
+                return
+            new_oldest = int(page.get("oldest_seq") or 0)
+            if new_oldest > 0:
+                self._oldest_log_seq = new_oldest
+            elif older and older[0].get("seq"):
+                self._oldest_log_seq = int(older[0]["seq"])
+            vbar = self.logs_view.verticalScrollBar()
+            old_max = vbar.maximum()
+            old_val = vbar.value()
+            merged = older + list(self.logs_model._entries)
+            self.logs_model.replace_entries(merged)
+            self._auto_scrolling_logs = True
+            try:
+                self.logs_view.clear()
+                cur = self.logs_view.textCursor()
+                for idx, entry in enumerate(merged):
+                    if idx > 0:
+                        cur.insertBlock()
+                    self._insert_colored_log_entry(cur, entry)
+                delta = max(0, vbar.maximum() - old_max)
+                vbar.setValue(old_val + delta)
+            finally:
+                self._auto_scrolling_logs = False
+
+        def _err(_msg: str) -> None:
+            self._loading_older = False
+
+        self._runner.submit(_work, on_done=_done, on_error=_err)
 
     def _scroll_logs_to_bottom(self) -> None:
         self._auto_scrolling_logs = True
         try:
-            self.logs_view.scrollToBottom()
+            vbar = self.logs_view.verticalScrollBar()
+            vbar.setValue(vbar.maximum())
         finally:
             self._auto_scrolling_logs = False
 
@@ -254,6 +421,7 @@ class LogsTelemetryPage(QtWidgets.QWidget):
 
     def set_theme(self, tokens: ThemeTokens) -> None:
         self._tokens = tokens
+        update_search_icon_theme(self.log_search, tokens)
         self.log_search_mode_seg.set_theme(tokens)
         self.rtt_chart.set_theme(tokens)
         self.encode_chart.set_theme(tokens)
@@ -261,6 +429,8 @@ class LogsTelemetryPage(QtWidgets.QWidget):
         self.client_rtt_empty.set_theme(tokens)
         self.logs_empty.set_theme(tokens)
         self.probe_btn.setIcon(get_icon("pulse", color=tokens.info))
+        if self.logs_model.rowCount() > 0:
+            self._append_entries_to_editor(list(self.logs_model._entries), replace=True)
 
     def _run_latency_probe(self) -> None:
         def _work() -> float:
@@ -339,13 +509,21 @@ class LogsTelemetryPage(QtWidgets.QWidget):
         latest_seq = int(page.get("latest_seq") or self._last_log_seq)
         if full:
             self.logs_model.replace_entries(entries)
+            self._append_entries_to_editor(entries, replace=True)
             self._last_log_seq = latest_seq
+            self._oldest_log_seq = int(
+                page.get("oldest_seq") or (entries[0].get("seq", 0) if entries else 0)
+            )
+            self._has_older_logs = bool(page.get("has_older", False))
         elif entries:
             self.logs_model.append_entries(entries)
+            self._append_entries_to_editor(entries, replace=False)
             self._last_log_seq = latest_seq
+            if self._oldest_log_seq == 0:
+                self._oldest_log_seq = int(page.get("oldest_seq") or entries[0].get("seq", 0) or 0)
         has_rows = self.logs_model.rowCount() > 0
         self.logs_stack.setCurrentWidget(self.logs_view if has_rows else self.logs_empty)
-        if self.lock_chk.isChecked() and has_rows:
+        if self.lock_chk.isChecked() and has_rows and not self.logs_view.textCursor().hasSelection():
             self._scroll_logs_to_bottom()
 
     def _toggle_trace(self, enabled: bool) -> None:
@@ -353,10 +531,11 @@ class LogsTelemetryPage(QtWidgets.QWidget):
         self._notify(f"SSE / WebSocket event tracing {'enabled' if enabled else 'disabled'}.", "info")
 
     def _on_wrap_toggled(self, wrap: bool) -> None:
-        top_idx = self.logs_view.indexAt(QtCore.QPoint(4, 4))
-        anchor_row = top_idx.row() if top_idx.isValid() else -1
-        self.logs_view.setUniformItemSizes(not wrap)
-        self.logs_view.setWordWrap(wrap)
+        self.logs_view.setLineWrapMode(
+            QtWidgets.QPlainTextEdit.LineWrapMode.WidgetWidth
+            if wrap
+            else QtWidgets.QPlainTextEdit.LineWrapMode.NoWrap
+        )
         self.logs_view.setHorizontalScrollBarPolicy(
             QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff
             if wrap
@@ -364,11 +543,6 @@ class LogsTelemetryPage(QtWidgets.QWidget):
         )
         if self.lock_chk.isChecked():
             self._scroll_logs_to_bottom()
-        elif anchor_row >= 0:
-            self.logs_view.scrollTo(
-                self.logs_model.index(anchor_row, 0),
-                QtWidgets.QAbstractItemView.ScrollHint.PositionAtTop,
-            )
 
     def _clear_logs(self) -> None:
         if not confirm_danger(
@@ -380,6 +554,7 @@ class LogsTelemetryPage(QtWidgets.QWidget):
             return
         cleared = self._get_backend().clear_logs()
         self.logs_model.clear()
+        self.logs_view.clear()
         self._last_log_seq = 0
         self.logs_stack.setCurrentWidget(self.logs_empty)
         self._notify(f"Cleared {cleared} log entries.", "info")
