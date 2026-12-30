@@ -295,8 +295,9 @@ def build_qt_tray_icon(
     size_px: int | None = None,
     client_count: int = 0,
     is_online: bool = True,
+    status: str | None = None,
 ) -> Any:
-    """Build a crisp split-panel Slider Qt tray/window ``QIcon`` with optional client count badge."""
+    """Build a crisp split-panel Slider Qt tray/window ``QIcon`` with status dot & client badge."""
     qt_core = _qt_core_or_shim()
 
     if isinstance(size_or_qt_gui, int):
@@ -349,16 +350,25 @@ def build_qt_tray_icon(
     )
     painter.setClipping(False)
 
-    # Status/client count badge in bottom-right corner
-    if client_count > 0 or not is_online:
-        badge_r = size * 0.21
+    # Paint the live status indicator dot in the bottom-right corner
+    # (green = online/attached, orange = standby, red = offline) unless status="none".
+    eff_status = (status or ("online" if is_online else "offline")).strip().lower()
+    if eff_status != "none":
+        if eff_status == "standby":
+            dot_hex = "#f59e0b"
+        elif eff_status == "offline":
+            dot_hex = "#ef4444"
+        else:
+            dot_hex = "#22c55e"
+
+        badge_r = size * (0.23 if client_count > 0 else 0.20)
         bx = size - badge_r - 2
         by = size - badge_r - 2
-        badge_color = qt_gui_mod.QColor("#22c55e" if is_online else "#ef4444")
-        painter.setPen(qt_gui_mod.QPen(qt_gui_mod.QColor("#0f1115"), max(1.5, size * 0.04)))
+        badge_color = qt_gui_mod.QColor(dot_hex)
+        painter.setPen(qt_gui_mod.QPen(qt_gui_mod.QColor("#0f1115"), max(1.8, size * 0.045)))
         painter.setBrush(badge_color)
         painter.drawEllipse(qt_core.QPointF(bx, by), badge_r, badge_r)
-        if client_count > 0:
+        if client_count > 0 and eff_status in ("online", "attached"):
             font = qt_gui_mod.QFont("Sans", max(7, int(size * 0.21)))
             font.setBold(True)
             painter.setFont(font)

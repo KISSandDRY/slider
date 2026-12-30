@@ -1521,7 +1521,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
             if not opts.get("admin_password"):
                 # Reveal and focus the password field without firing a premature error toast
                 self._admin_pass_hint.setVisible(True)
-                QtCore.QTimer.singleShot(185, self.admin_pass_edit.setFocus)
+                QtCore.QTimer.singleShot(185, self, self.admin_pass_edit.setFocus)
                 return
         self._admin_pass_hint.setVisible(False)
         self._schedule_auto_apply(immediate=True)
@@ -1551,7 +1551,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
             )
             self._on_mutated()
         except Exception as exc:
-            self._notify(f"Audio stream toggle failed: {exc}", "error")
+            self._notify(f"Audio stream toggle failed: {exc}", "err")
             prev = self._loading
             self._loading = True
             try:
@@ -1840,9 +1840,10 @@ class ConfigStudioPage(QtWidgets.QWidget):
         }
         if not diff_opts:
             return
-        self._last_loaded_opts = dict(opts)
+        applied_opts = dict(opts)
 
         def _finish(res: Any) -> None:
+            self._last_loaded_opts = applied_opts
             self._on_mutated()
             rebound = bool(res.get("rebound")) if isinstance(res, dict) else False
             restart_req = bool(res.get("restart_required")) if isinstance(res, dict) else False

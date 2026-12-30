@@ -1238,7 +1238,7 @@ class ClientsTrustPage(QtWidgets.QWidget):
 
     def _cancel_transfer(self) -> None:
         backend = self._get_backend()
-        cancel_fn = getattr(backend, "cancel_transfer", None)
+        cancel_fn = getattr(backend, "cancel_admin_transfer", None)
         if not callable(cancel_fn):
             return
         self._runner.submit(

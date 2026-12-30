@@ -67,12 +67,7 @@ class LogsTelemetryPage(QtWidgets.QWidget):
         hdr = QtWidgets.QHBoxLayout()
         title = QtWidgets.QLabel("Logs & Live Telemetry", self)
         title.setObjectName("PageTitle")
-        self.probe_btn = QtWidgets.QPushButton("Run Local Latency Probe", self)
-        self.probe_btn.setObjectName("ChipBtn")
-        self.probe_btn.setIcon(get_icon("pulse", color=self._tokens.info))
-        self.probe_btn.clicked.connect(self._run_latency_probe)
         hdr.addWidget(title, 1)
-        hdr.addWidget(self.probe_btn)
         root.addLayout(hdr)
 
         self.tabs = QtWidgets.QTabWidget(self)
@@ -89,6 +84,16 @@ class LogsTelemetryPage(QtWidgets.QWidget):
         lay = QtWidgets.QVBoxLayout(body)
         lay.setContentsMargins(0, 4, 0, 8)
         lay.setSpacing(12)
+
+        top_bar = QtWidgets.QHBoxLayout()
+        top_bar.setContentsMargins(0, 0, 0, 0)
+        top_bar.addStretch(1)
+        self.probe_btn = QtWidgets.QPushButton("Run Local Latency Probe", body)
+        self.probe_btn.setObjectName("ChipBtn")
+        self.probe_btn.setIcon(get_icon("pulse", color=self._tokens.info))
+        self.probe_btn.clicked.connect(self._run_latency_probe)
+        top_bar.addWidget(self.probe_btn)
+        lay.addLayout(top_bar)
 
         kpi_row = QtWidgets.QHBoxLayout()
         kpi_row.setSpacing(10)
@@ -521,6 +526,8 @@ class LogsTelemetryPage(QtWidgets.QWidget):
             self._last_log_seq = latest_seq
             if self._oldest_log_seq == 0:
                 self._oldest_log_seq = int(page.get("oldest_seq") or entries[0].get("seq", 0) or 0)
+            if since == 0:
+                self._has_older_logs = bool(page.get("has_older", False))
         has_rows = self.logs_model.rowCount() > 0
         self.logs_stack.setCurrentWidget(self.logs_view if has_rows else self.logs_empty)
         if self.lock_chk.isChecked() and has_rows and not self.logs_view.textCursor().hasSelection():
@@ -556,6 +563,8 @@ class LogsTelemetryPage(QtWidgets.QWidget):
         self.logs_model.clear()
         self.logs_view.clear()
         self._last_log_seq = 0
+        self._oldest_log_seq = 0
+        self._has_older_logs = False
         self.logs_stack.setCurrentWidget(self.logs_empty)
         self._notify(f"Cleared {cleared} log entries.", "info")
 
@@ -571,5 +580,9 @@ class LogsTelemetryPage(QtWidgets.QWidget):
             if txt:
                 lines.append(str(txt))
         target = Path(dest)
-        target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        try:
+            target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        except OSError as exc:
+            self._notify(f"Could not export logs: {exc}", "err")
+            return
         self._notify(f"Exported {len(lines)} log line(s) to {target}.", "ok")

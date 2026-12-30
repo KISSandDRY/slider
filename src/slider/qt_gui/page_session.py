@@ -1474,6 +1474,7 @@ class SessionHomePage(QtWidgets.QWidget):
         self.purge_btn.setIcon(get_icon("trash", color=tokens.err_text))
         self.adv_pin_btn.setIcon(get_icon("key", color=tokens.text))
         self.adv_copy_debug_btn.setIcon(get_icon("copy", color=tokens.text))
+        self.mint_btn.setIcon(get_icon("key", color=tokens.text))
 
     def active_qr_role(self) -> str:
         if self._lock_ip_active:
@@ -1548,7 +1549,7 @@ class SessionHomePage(QtWidgets.QWidget):
                 bool(react_obj.get("enabled", snapshot.get("reactions_enabled", True)))
             )
 
-            audio_obj = as_dict(snapshot.get("audio"))
+            audio_obj = as_dict(snapshot.get("remote_audio") or snapshot.get("audio"))
             audio_on = bool(audio_obj.get("enabled", False))
             self.quick_remote_audio_chk.setChecked(audio_on)
             self.quick_media_audio_chk.setChecked(audio_on)
@@ -1688,6 +1689,7 @@ class SessionHomePage(QtWidgets.QWidget):
         self._policy_reveal.set_revealed(not want_lock, animate=True)
         self._role_reveal.set_revealed(not want_lock, animate=True)
         self._sync_pres_feature_cells()
+        self._qr_resize_timer.start()
 
         def _done(_r: Any) -> None:
             self._on_mutated()
@@ -1696,10 +1698,14 @@ class SessionHomePage(QtWidgets.QWidget):
                 "ok",
             )
 
+        def _err(e: str) -> None:
+            self._notify(e, "err")
+            self._on_mutated()
+
         self._runner.submit(
             lambda: self._get_backend().set_lock_ip(want_lock),
             on_done=_done,
-            on_error=lambda e: self._notify(e, "err"),
+            on_error=_err,
         )
 
     def _on_policy_changed(self, policy: str) -> None:
@@ -1943,9 +1949,10 @@ class SessionHomePage(QtWidgets.QWidget):
         else:
             import json
 
-            snap = backend.snapshot()
-            snap.pop("token", None)
-            text = json.dumps(snap, indent=2, sort_keys=True)
+            from .bridge import sanitize_snapshot_for_export
+
+            snap = sanitize_snapshot_for_export(backend.snapshot())
+            text = json.dumps(snap, indent=2, sort_keys=True, default=str)
         QtWidgets.QApplication.clipboard().setText(text)
         self._notify("Copied sanitized debug JSON (tokens redacted).", "ok")
 

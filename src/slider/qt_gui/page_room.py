@@ -2080,8 +2080,14 @@ class RoomToolsPage(QtWidgets.QWidget):
                 by_author[ip] = (str(c.get("display_name") or ip), [])
 
         sig = (
+            self._review_slide,
             tuple(
-                (ip, nm, len(sts), any(str(c.get("ip") or "") == ip for c in blocked_clients))
+                (
+                    ip,
+                    nm,
+                    tuple(str(s.get("id") or "") for s in sts),
+                    any(str(c.get("ip") or "") == ip for c in blocked_clients),
+                )
                 for ip, (nm, sts) in sorted(by_author.items())
             ),
             len(strokes),
@@ -2295,7 +2301,15 @@ class RoomToolsPage(QtWidgets.QWidget):
         self._update_remaining_pill()
         self._refresh_review_canvas(self._last_snapshot)
 
+    def hideEvent(self, event: QtGui.QHideEvent) -> None:
+        if getattr(self, "_playing", False):
+            self._set_playing(False)
+        super().hideEvent(event)
+
     def _on_follow_live_toggled(self, checked: bool) -> None:
+        if checked and self._loaded_replay is not None:
+            self._exit_loaded_replay()
+            return
         self._follow_live = bool(checked)
         if self._follow_live:
             self._set_playing(False)
@@ -2348,7 +2362,12 @@ class RoomToolsPage(QtWidgets.QWidget):
             title = str(raw_titles.get(str(slide_num)) or "") if isinstance(raw_titles, dict) else ""
             raw_thumbs = rep.get("slide_thumbnails") or {}
             b64 = raw_thumbs.get(str(slide_num)) if isinstance(raw_thumbs, dict) else ""
-            thumb_bytes = base64.b64decode(b64) if isinstance(b64, str) and b64 else None
+            thumb_bytes: bytes | None = None
+            if isinstance(b64, str) and b64:
+                try:
+                    thumb_bytes = base64.b64decode(b64)
+                except (ValueError, TypeError):
+                    thumb_bytes = None
             ann_slides = len(raw_strokes) if isinstance(raw_strokes, dict) else 0
             raw_times = rep.get("slide_times") or {}
             sec = float(raw_times.get(str(slide_num)) or 0.0) if isinstance(raw_times, dict) else 0.0
@@ -2793,8 +2812,14 @@ class LiveStagePage(QtWidgets.QWidget):
                 by_author[ip] = (str(c.get("display_name") or ip), [])
 
         sig = (
+            self._live_slide,
             tuple(
-                (ip, nm, len(sts), any(str(c.get("ip") or "") == ip for c in blocked_clients))
+                (
+                    ip,
+                    nm,
+                    tuple(str(s.get("id") or "") for s in sts),
+                    any(str(c.get("ip") or "") == ip for c in blocked_clients),
+                )
                 for ip, (nm, sts) in sorted(by_author.items())
             ),
             len(strokes),

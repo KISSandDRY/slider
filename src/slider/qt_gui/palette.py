@@ -325,7 +325,6 @@ class CommandPaletteDialog(QtWidgets.QDialog):
         self.list_widget.setUniformItemSizes(True)
         self.list_widget.setSpacing(2)
         self.list_widget.currentRowChanged.connect(self._on_row_changed)
-        self.list_widget.itemActivated.connect(lambda _it: self._execute_current())
         self.list_widget.itemClicked.connect(lambda _it: self._execute_current())
         lay.addWidget(self.list_widget, 1)
 
@@ -489,6 +488,9 @@ class CommandPaletteDialog(QtWidgets.QDialog):
             return
         if key == QtCore.Qt.Key.Key_Up or (ctrl and key == QtCore.Qt.Key.Key_P):
             self._move_row(-1)
+            return
+        if key in (QtCore.Qt.Key.Key_Return, QtCore.Qt.Key.Key_Enter):
+            self._execute_current()
             return
         super().keyPressEvent(event)
 

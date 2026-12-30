@@ -234,7 +234,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         self._force_quit = False
         self._palette_dlg: CommandPaletteDialog | None = None
         self._backend_offline = False
-        self._was_standby = False
+        self._was_standby = bool(getattr(backend, "is_standby", False))
         self._local_standby_op = False
         self._dirty_theme_pages: set[str] = set()
         self._last_snapshot: dict[str, Any] = {}
@@ -249,7 +249,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         self._page_indices: dict[str, int] = {}
 
         self.setWindowTitle(f"Slider {format_version()}")
-        self.setWindowIcon(build_qt_tray_icon(64))
+        self.setWindowIcon(build_qt_tray_icon(64, status="none"))
         self.resize(1180, 760)
         self.setMinimumSize(580, 480)
         self._menu_bar = AnimatedMenuBar(self)
@@ -896,6 +896,11 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         return False
 
     def _setup_tray(self) -> None:
+        init_tray_status = (
+            "standby"
+            if getattr(self._backend, "is_standby", False)
+            else ("attached" if self._backend.is_daemon else "online")
+        )
         self._tray = QtTrayController(
             self,
             on_toggle_window=self._toggle_visibility,
@@ -904,6 +909,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             on_switch_mode=self._switch_mode_quick,
             on_panic_clear=self.page_home._panic_clear,
             on_quit=self.request_stop_and_quit,
+            initial_status=init_tray_status,
         )
 
     def _subscribe_event_bus(self) -> None:
@@ -984,6 +990,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             self._backend_offline = True
             self._poll_timer.stop()
             self.status_dot.set_state("offline")
+            self._tray.update_status(client_count=0, mode="offline", is_online=False, status="offline")
             self.hdr_status.setText("Disconnected")
             self.hdr_status.apply_tone("err", self._tokens)
             self.hdr_status.setVisible(True)
@@ -1185,6 +1192,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
         was_offline = self._backend_offline
         self._backend_offline = True
         self.status_dot.set_state("offline")
+        self._tray.update_status(client_count=0, mode="offline", is_online=False, status="offline")
         self.status_dot.setToolTip("Server Disconnected")
         self.hdr_status.setText("Disconnected")
         self.hdr_status.apply_tone("err", self._tokens)
@@ -1256,10 +1264,12 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             self.hdr_access.setText(f"Multi · {pol}")
             self.hdr_access.apply_tone("neutral", self._tokens)
         self._update_status_bar(snap, urls, is_standby=is_standby)
+        tray_status = "standby" if is_standby else ("attached" if self._backend.is_daemon else "online")
         self._tray.update_status(
             client_count=online,
             mode=mode,
             is_online=not is_standby,
+            status=tray_status,
         )
 
         self._notify_firewall_issue(snap)
@@ -1340,7 +1350,8 @@ class SliderMainWindow(QtWidgets.QMainWindow):
                 self.page_dev.tabs.setCurrentIndex(1)
         if key == "dev" and not self._prefs.dev_mode:
             self._prefs.dev_mode = True
-            self.nav_rail.set_item_visible("dev", True)
+            self._sync_dev_mode_visibility(True)
+            save_gui_preferences(self._prefs, ephemeral=self._backend.is_ephemeral)
             self.page_config.sync_preferences_from_app()
         idx = self._page_indices.get(key)
         if idx is None:
@@ -2237,6 +2248,12 @@ class SliderMainWindow(QtWidgets.QMainWindow):
 
     def _stop_window_timers(self) -> None:
         self._poll_timer.stop()
+        if hasattr(self, "_coalesce_timer"):
+            with contextlib.suppress(RuntimeError):
+                self._coalesce_timer.stop()
+        if hasattr(self, "page_room") and hasattr(self.page_room, "_play_timer"):
+            with contextlib.suppress(RuntimeError):
+                self.page_room._play_timer.stop()
         with contextlib.suppress(RuntimeError):
             self.status_dot.set_state("offline")
         with contextlib.suppress(RuntimeError):
@@ -2258,6 +2275,7 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             self._disconnect_color_scheme()
             self._tray.hide()
             event.accept()
+            self._app.quit()
             return
         if not self._force_quit and self._prefs.close_to_tray and self._tray.available:
             event.ignore()
@@ -2279,3 +2297,4 @@ class SliderMainWindow(QtWidgets.QMainWindow):
             with contextlib.suppress(Exception):
                 self._backend.stop_server()
         event.accept()
+        self._app.quit()

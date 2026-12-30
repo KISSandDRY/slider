@@ -261,7 +261,7 @@ class AboutDialog(QtWidgets.QDialog):
         hdr = QtWidgets.QHBoxLayout()
         hdr.setSpacing(14)
         self.icon_lbl = QtWidgets.QLabel(container)
-        self.icon_lbl.setPixmap(build_qt_tray_icon(64, client_count=0, is_online=True).pixmap(48, 48))
+        self.icon_lbl.setPixmap(build_qt_tray_icon(64, status="none").pixmap(48, 48))
         self.icon_lbl.setFixedSize(48, 48)
         hdr.addWidget(self.icon_lbl)
         col = QtWidgets.QVBoxLayout()
@@ -668,8 +668,13 @@ class OneUseInviteDialog(QtWidgets.QDialog):
         lay.addLayout(btns)
 
     def showEvent(self, event: Any) -> None:
+        self._closed = False
         super().showEvent(event)
         animate_dialog_entrance(self, self._motion)
+
+    def closeEvent(self, event: Any) -> None:
+        self._closed = True
+        super().closeEvent(event)
 
     def _mint_now(self) -> None:
         role = str(self.role_combo.currentData() or "presenter")
@@ -677,21 +682,31 @@ class OneUseInviteDialog(QtWidgets.QDialog):
         self.mint_btn.setEnabled(False)
 
         def _apply(res: dict[str, Any]) -> None:
-            self.mint_btn.setEnabled(True)
-            url = str(res.get("url") or "")
-            self._current_url = url
-            if url:
-                self.url_lbl.setText(url)
-                self.qr_lbl.setPixmap(self._render_qr(url, size_px=216))
-                ttl_lbl = self.ttl_combo.currentText()
-                role_lbl = self.role_combo.currentText()
-                self.meta_lbl.setText(f"1 use · {role_lbl} · expires in {ttl_lbl}")
-            else:
-                self.meta_lbl.setText("Could not generate invite URL.")
+            if getattr(self, "_closed", False):
+                return
+            try:
+                self.mint_btn.setEnabled(True)
+                url = str(res.get("url") or "")
+                self._current_url = url
+                if url:
+                    self.url_lbl.setText(url)
+                    self.qr_lbl.setPixmap(self._render_qr(url, size_px=216))
+                    ttl_lbl = self.ttl_combo.currentText()
+                    role_lbl = self.role_combo.currentText()
+                    self.meta_lbl.setText(f"1 use · {role_lbl} · expires in {ttl_lbl}")
+                else:
+                    self.meta_lbl.setText("Could not generate invite URL.")
+            except RuntimeError:
+                pass
 
         def _err(msg: str) -> None:
-            self.mint_btn.setEnabled(True)
-            self.meta_lbl.setText(f"Error: {msg}")
+            if getattr(self, "_closed", False):
+                return
+            try:
+                self.mint_btn.setEnabled(True)
+                self.meta_lbl.setText(f"Error: {msg}")
+            except RuntimeError:
+                pass
 
         if self._runner is not None:
             self._runner.submit(lambda: self._on_mint(role, ttl_s), on_done=_apply, on_error=_err)
@@ -705,4 +720,4 @@ class OneUseInviteDialog(QtWidgets.QDialog):
         if self._current_url:
             QtWidgets.QApplication.clipboard().setText(self._current_url)
             self.copy_btn.setText("Copied")
-            QtCore.QTimer.singleShot(1400, lambda: self.copy_btn.setText("Copy"))
+            QtCore.QTimer.singleShot(1400, self, lambda: self.copy_btn.setText("Copy"))

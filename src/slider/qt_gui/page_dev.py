@@ -384,7 +384,10 @@ class DevWorkbenchPage(QtWidgets.QWidget):
 
     def _populate_doctor_cards(self, report: dict[str, Any]) -> None:
         self._last_report = dict(report)
-        snap = as_dict(self._get_backend().snapshot())
+        try:
+            snap = as_dict(self._get_backend().snapshot())
+        except Exception:
+            snap = {}
 
         py_raw = report.get("python")
         if isinstance(py_raw, dict):
@@ -474,7 +477,7 @@ class DevWorkbenchPage(QtWidgets.QWidget):
 
         ov = as_dict(report.get("overlay"))
         ov_ready = bool(ov.get("ready") or ov.get("available"))
-        audio_live = as_dict(snap.get("audio"))
+        audio_live = as_dict(snap.get("remote_audio") or snap.get("audio"))
         audio_state = "Streaming" if audio_live.get("enabled") else "Off"
         self._set_diag_card(
             "overlay",
@@ -611,31 +614,15 @@ class DevWorkbenchPage(QtWidgets.QWidget):
             parent_item.setExpanded(True)
 
     def refresh_state_json(self) -> None:
-        snap = dict(self._get_backend().snapshot())
-        snap.pop("token", None)
-        if snap.get("invite_url"):
-            snap["invite_url"] = "<redacted-url>"
-        if snap.get("mdns_url"):
-            snap["mdns_url"] = "<redacted-mdns-url>"
-        if isinstance(snap.get("role_links"), dict):
-            snap["role_links"] = {k: "<redacted-role-link>" for k in snap["role_links"]}
-        sec = snap.get("security")
-        if isinstance(sec, dict):
-            sec = dict(sec)
-            if isinstance(sec.get("pin"), dict):
-                pin_copy = dict(sec["pin"])
-                if pin_copy.get("pin"):
-                    pin_copy["pin"] = "****"
-                sec["pin"] = pin_copy
-            if sec.get("join_pin"):
-                sec["join_pin"] = "****"
-            if isinstance(sec.get("invites"), list):
-                sec["invites"] = [
-                    {"id": i.get("id", ""), "role": i.get("role", "")}
-                    for i in sec["invites"]
-                    if isinstance(i, dict)
-                ]
-            snap["security"] = sec
+        from .bridge import sanitize_snapshot_for_export
+
+        try:
+            raw_snap = self._get_backend().snapshot()
+        except Exception as exc:
+            self._last_state_json = json.dumps({"error": str(exc)}, indent=2)
+            self._refresh_raw_drawer()
+            return
+        snap = sanitize_snapshot_for_export(raw_snap)
         self._last_redacted_snap = snap
         rendered = json.dumps(snap, indent=2, sort_keys=True, default=str)
         backend = self._get_backend()

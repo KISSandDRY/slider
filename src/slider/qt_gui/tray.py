@@ -25,15 +25,25 @@ class QtTrayController:
         on_switch_mode: Callable[[str], None],
         on_panic_clear: Callable[[], None],
         on_quit: Callable[[], None],
+        initial_status: str = "online",
     ) -> None:
         self._window = window
         self._tray: QtWidgets.QSystemTrayIcon | None = None
-        self._last_badge: tuple[int, bool] = (-1, True)
+        init_st = (initial_status or "online").strip().lower()
+        self._last_badge: tuple[int, str] = (0, init_st)
         self._actions: dict[str, QtWidgets.QWidget | object] = {}
         if not QtWidgets.QSystemTrayIcon.isSystemTrayAvailable():
             return
 
-        tray = QtWidgets.QSystemTrayIcon(build_qt_tray_icon(64, client_count=0, is_online=True), window)
+        tray = QtWidgets.QSystemTrayIcon(
+            build_qt_tray_icon(
+                64,
+                client_count=0,
+                is_online=(init_st in ("online", "attached")),
+                status=init_st,
+            ),
+            window,
+        )
         tray.setToolTip("Slider")
         menu = QtWidgets.QMenu(window)
         self._act_toggle = menu.addAction(tr("tray_show_hide", "Show / Hide Slider"), on_toggle_window)
@@ -75,14 +85,34 @@ class QtTrayController:
         self._act_panic.setText(tr("tray_panic_clear", "Panic Clear Overlay"))
         self._act_quit.setText(tr("tray_quit", "Stop Server & Quit"))
 
-    def update_status(self, *, client_count: int, mode: str, is_online: bool = True) -> None:
+    def update_status(
+        self,
+        *,
+        client_count: int,
+        mode: str,
+        is_online: bool = True,
+        status: str | None = None,
+    ) -> None:
         if self._tray is None:
             return
-        key = (client_count, is_online)
+        eff_status = (status or ("online" if is_online else "offline")).strip().lower()
+        key = (client_count, eff_status)
         if key != self._last_badge:
             self._last_badge = key
-            self._tray.setIcon(build_qt_tray_icon(64, client_count=client_count, is_online=is_online))
-        self._tray.setToolTip(f"Slider · {mode} · {client_count} connected")
+            self._tray.setIcon(
+                build_qt_tray_icon(
+                    64,
+                    client_count=client_count,
+                    is_online=(eff_status in ("online", "attached")),
+                    status=eff_status,
+                )
+            )
+        if eff_status == "standby":
+            self._tray.setToolTip("Slider · Standby")
+        elif eff_status == "offline":
+            self._tray.setToolTip("Slider · Disconnected")
+        else:
+            self._tray.setToolTip(f"Slider · {mode} · {client_count} connected")
 
     def notify(self, title: str, message: str) -> None:
         if self._tray is not None:

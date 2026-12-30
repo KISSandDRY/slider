@@ -664,8 +664,10 @@ class _AnimatedMenuOverlay(QtWidgets.QWidget):
     def _on_action_clicked(self, act: QtGui.QAction) -> None:
         if act is None or not act.isEnabled():
             return
-        self.actionExecuted.emit()
+        # Close this menu with callback BEFORE notifying parent menus so parent teardown
+        # does not mark _closing=True first and silently drop act.trigger on submenus.
         self.close_animated(animate=True, callback=act.trigger)
+        self.actionExecuted.emit()
 
     def _on_submenu_hovered(self, act: QtGui.QAction | None, row_y: int) -> None:
         self._pending_sub = (act, row_y)
@@ -1466,7 +1468,7 @@ class _AnimatedDropdownPopup(QtWidgets.QFrame):
             self._anim_group.stop()
         self._opacity.setOpacity(0.0)
         start_y = 6 if open_up else -6
-        end_pos = self._card.pos()
+        end_pos = QtCore.QPoint(0, 6)
         start_pos = QtCore.QPoint(end_pos.x(), end_pos.y() + start_y)
         self._card.move(start_pos)
 
@@ -1790,9 +1792,9 @@ class _ActionMenuList(QtWidgets.QWidget):
         w = self.width()
 
         if self._pill_opacity > 0.01 and self._pill_y >= 0.0:
-            hov_col = QtGui.QColor(tk.accent)
+            hov_col = parse_qcolor(tk.accent, QtGui)
             hov_col.setAlpha(round((42 if tk.is_dark else 26) * self._pill_opacity))
-            bd_col = QtGui.QColor(tk.accent)
+            bd_col = parse_qcolor(tk.accent, QtGui)
             bd_col.setAlpha(round(95 * self._pill_opacity))
             pill_r = QtCore.QRectF(6.0, self._pill_y, max(20.0, w - 12.0), self._ROW_H - 4.0)
             p.setPen(QtGui.QPen(bd_col, 1.0))
@@ -1805,7 +1807,7 @@ class _ActionMenuList(QtWidgets.QWidget):
                 6.0, float(self._rects[idx].top()), max(20.0, w - 12.0), float(self._rects[idx].height())
             )
             if tone == "sep":
-                sep_col = QtGui.QColor(tk.border)
+                sep_col = parse_qcolor(tk.border, QtGui)
                 p.setPen(QtGui.QPen(sep_col, 1.0))
                 my = r.center().y()
                 p.drawLine(QtCore.QPointF(14.0, my), QtCore.QPointF(w - 14.0, my))
@@ -1931,7 +1933,7 @@ class _AnimatedActionPopup(QtWidgets.QFrame):
             self._anim_group.stop()
         self._opacity.setOpacity(0.0)
         start_y = 6 if open_up else -6
-        end_pos = self._card.pos()
+        end_pos = QtCore.QPoint(0, 6)
         start_pos = QtCore.QPoint(end_pos.x(), end_pos.y() + start_y)
         self._card.move(start_pos)
 
@@ -3006,6 +3008,11 @@ class AnimatedCollapsibleSection(QtWidgets.QWidget):
 
     def is_expanded(self) -> bool:
         return self._expanded
+
+    def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
+        super().resizeEvent(event)
+        if self._expanded and not self._drawer_wrap._animating:
+            self.refresh_open_height()
 
     def refresh_open_height(self) -> None:
         """Re-sync fixed viewport height if inner visibility changes while open (e.g. Simple <-> Advanced)."""

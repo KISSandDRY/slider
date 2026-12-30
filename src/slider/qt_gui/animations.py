@@ -536,17 +536,17 @@ class PulseStatusDot(QtWidgets.QWidget):
     def showEvent(self, event: QtGui.QShowEvent) -> None:
         super().showEvent(event)
         self._phase = 0.0
-        if not self._motion.reduce_motion and self._state in ("online", "attached", "connecting"):
+        if not self._motion.is_reduced and self._state in ("online", "attached", "connecting"):
             self._anim.stop()
             self._anim.start()
         self.update()
-        QtCore.QTimer.singleShot(0, self.update)
+        QtCore.QTimer.singleShot(0, self, self.update)
 
     def paintEvent(self, event: QtGui.QPaintEvent) -> None:
         painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
         cx, cy = self.width() / 2.0, self.height() / 2.0
-        if not self._motion.reduce_motion and self._state in ("online", "attached", "connecting"):
+        if not self._motion.is_reduced and self._state in ("online", "attached", "connecting"):
             halo = QtGui.QColor(self._color)
             halo.setAlphaF(max(0.0, 0.45 * (1.0 - self._phase)))
             painter.setPen(QtCore.Qt.PenStyle.NoPen)
@@ -907,6 +907,11 @@ class ToastManager(QtCore.QObject):
             elif frame.pos() != target:
                 if isinstance(frame, _DraggableToastFrame):
                     frame.set_anchor_pos(target, move_now=False)
+                for attr in ("_slider_toast_in", "_slider_toast_reflow"):
+                    prev_a = getattr(frame, attr, None)
+                    if prev_a is not None:
+                        with contextlib.suppress(RuntimeError):
+                            prev_a.stop()
                 anim = QtCore.QPropertyAnimation(frame, b"pos", frame)
                 anim.setDuration(dur)
                 anim.setStartValue(frame.pos())
@@ -924,6 +929,11 @@ class ToastManager(QtCore.QObject):
             return
         self._toasts.remove(frame)
         self._toast_parts.pop(id(frame), None)
+        for attr in ("_slider_toast_in", "_slider_toast_reflow"):
+            prev_a = getattr(frame, attr, None)
+            if prev_a is not None:
+                with contextlib.suppress(RuntimeError):
+                    prev_a.stop()
         # Immediately glide remaining lower notifications upward while this toast fades out
         self._reposition(animate=True)
         dur = self._motion.duration(150)
@@ -1681,6 +1691,7 @@ class SmoothHoverFilter(QtCore.QObject):
             QtCore.QEvent.Type.Resize,
             QtCore.QEvent.Type.Move,
             QtCore.QEvent.Type.Hide,
+            QtCore.QEvent.Type.EnabledChange,
             QtCore.QEvent.Type.Destroy,
         }
     )
@@ -2508,7 +2519,7 @@ def apply_primary_glow(
     motion: MotionConfig,
 ) -> None:
     """Attach a subtle compositor-friendly glow shadow to a primary CTA button."""
-    if motion.reduce_motion:
+    if motion.is_reduced:
         _clear_effect(button)
         return
     shadow = QtWidgets.QGraphicsDropShadowEffect(button)

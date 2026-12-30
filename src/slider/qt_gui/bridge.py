@@ -880,6 +880,36 @@ def build_sanitized_debug_summary(
     return json.dumps(payload, indent=2, sort_keys=True)
 
 
+def sanitize_snapshot_for_export(raw_snap: dict[str, Any]) -> dict[str, Any]:
+    """Return a shallow-sanitized copy of an admin snapshot with tokens/PINs/invites redacted."""
+    snap = dict(raw_snap)
+    snap.pop("token", None)
+    if snap.get("invite_url"):
+        snap["invite_url"] = "<redacted-url>"
+    if snap.get("mdns_url"):
+        snap["mdns_url"] = "<redacted-mdns-url>"
+    if isinstance(snap.get("role_links"), dict):
+        snap["role_links"] = {k: "<redacted-role-link>" for k in snap["role_links"]}
+    sec = snap.get("security")
+    if isinstance(sec, dict):
+        sec = dict(sec)
+        if isinstance(sec.get("pin"), dict):
+            pin_copy = dict(sec["pin"])
+            if pin_copy.get("pin"):
+                pin_copy["pin"] = "****"
+            sec["pin"] = pin_copy
+        if sec.get("join_pin"):
+            sec["join_pin"] = "****"
+        if isinstance(sec.get("invites"), list):
+            sec["invites"] = [
+                {"id": i.get("id", ""), "role": i.get("role", "")}
+                for i in sec["invites"]
+                if isinstance(i, dict)
+            ]
+        snap["security"] = sec
+    return snap
+
+
 def build_config_from_gui_options(options: dict[str, Any] | None = None, **kwargs: Any) -> RemoteConfig:
     """Validate (with plain-English errors) and construct a ``RemoteConfig`` from GUI options."""
     from ..config import MODE_ALIASES, MODES
@@ -901,9 +931,9 @@ def build_config_from_gui_options(options: dict[str, Any] | None = None, **kwarg
 
     pin_val = merged.get("join_pin")
     if pin_val not in (None, ""):
-        p_str = str(pin_val).strip()
-        if not (p_str.isdigit() and 4 <= len(p_str) <= 8):
-            raise ValueError("Join PIN must be 4 to 8 digits (e.g. 123456).")
+        from ..join_security import validate_join_pin
+
+        validate_join_pin(str(pin_val).strip())
 
     admin_mode_val = str(merged.get("admin_mode") or "first").strip().lower()
     admin_pass_val = merged.get("admin_password")
