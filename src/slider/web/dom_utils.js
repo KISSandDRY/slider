@@ -163,6 +163,12 @@ export function safeStorageRemove(storage, key) {
 
 let activePortalSelectClose = null;
 
+export function closeActivePortalSelect() {
+  if (typeof activePortalSelectClose === "function") {
+    activePortalSelectClose();
+  }
+}
+
 function buildChevronSpan() {
   const chevronSpan = document.createElement("span");
   chevronSpan.className = "custom-select-chevron";
@@ -213,6 +219,10 @@ export function createAnimatedDropdownMenu({ label, btnClass = "", items = [], a
 
   function positionMenu() {
     if (!isOpen || typeof trigger.getBoundingClientRect !== "function") {
+      return;
+    }
+    if (trigger.isConnected === false) {
+      close();
       return;
     }
     const rect = trigger.getBoundingClientRect();
@@ -409,6 +419,10 @@ export function enhanceSelectDropdown(selectEl) {
 
   function positionMenu() {
     if (!isOpen || typeof trigger.getBoundingClientRect !== "function") {
+      return;
+    }
+    if (trigger.isConnected === false) {
+      close();
       return;
     }
     const rect = trigger.getBoundingClientRect();

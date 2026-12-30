@@ -331,6 +331,9 @@ export function createPresenterController({
         latestState[key] = data[key];
       }
     }
+    if (data.annotation_slide_key === undefined && latestState.current_slide !== undefined) {
+      latestState.annotation_slide_key = `${latestState.deck_id || 0}:${latestState.current_slide || 1}`;
+    }
     // Never replay stale initial rehearsal/qa snapshots on compact slide-change state events
     if (data.rehearsal === undefined) {
       delete latestState.rehearsal;
@@ -409,6 +412,10 @@ export function createPresenterController({
       if (onBlackChange) {
         onBlackChange(false);
       }
+      if (wasPresenting && onPresentingChange) {
+        onPresentingChange(false);
+      }
+      drawer.closeIfOpen();
       presenterBar.hidden = true;
       slidesOpenBtn.hidden = true;
       drawer.syncNotesUi(data);
@@ -421,6 +428,9 @@ export function createPresenterController({
       }
     } else if (!pointerMode && presentationHud && data.is_presenting === true) {
       isPresenting = true;
+      if (!wasPresenting && onPresentingChange) {
+        onPresentingChange(true);
+      }
       presenterBar.hidden = false;
       slidesOpenBtn.hidden = false;
       mergeCompactStateUpdate(data);

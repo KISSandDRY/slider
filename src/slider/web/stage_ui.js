@@ -908,6 +908,8 @@ export function createStageUiController({
     });
   }
 
+  let allowAudioInMode = false;
+
   return {
     applyConfig(config) {
       if (config && config.reactions_enabled !== undefined) {
@@ -915,8 +917,8 @@ export function createStageUiController({
       }
       isHostClient = Boolean(config && config.is_host_client);
       reactionsAllowedInMode = Boolean(config && config.presentation_hud && !config.pointer_mode);
-      const allowAudio = Boolean(config && (config.pointer_mode || config.mode === "media"));
-      syncRemoteAudioUi(config && config.remote_audio, allowAudio);
+      allowAudioInMode = Boolean(config && (config.pointer_mode || config.mode === "media"));
+      syncRemoteAudioUi(config && config.remote_audio, allowAudioInMode);
       applyViewMode(activeView);
       renderReactions(null);
       if (latestHandoff) {
@@ -927,14 +929,26 @@ export function createStageUiController({
       updateNetworkIndicator();
     },
     syncFromState(state) {
-      latestState = state;
+      if (!state || typeof state !== "object") {
+        return;
+      }
+      const isPartialAudioOnly =
+        state.mode === undefined &&
+        state.pointer_mode === undefined &&
+        state.current_slide === undefined &&
+        state.remote_audio !== undefined;
+      if (state.mode !== undefined || state.pointer_mode !== undefined) {
+        allowAudioInMode = Boolean(state.pointer_mode || state.mode === "media");
+      }
+      latestState = latestState ? { ...latestState, ...state } : { ...state };
       if (state.reactions) renderReactions(state.reactions);
       if (state.stage_handoff) renderHandoff(state.stage_handoff);
       if (state.remote_audio) {
-        const allowAudio = Boolean(state.pointer_mode || state.mode === "media");
-        syncRemoteAudioUi(state.remote_audio, allowAudio);
+        syncRemoteAudioUi(state.remote_audio, allowAudioInMode);
       }
-      renderConfidenceAndCaptions(state);
+      if (!isPartialAudioOnly) {
+        renderConfidenceAndCaptions(latestState);
+      }
     },
     renderReactions,
     renderHandoff,
@@ -961,6 +975,7 @@ export function createStageUiController({
       }
     },
     hideForAdmin() {
+      stopRemoteAudio();
       applyViewMode(activeView);
       if (handoffPill) handoffPill.hidden = true;
       if (handoffBanner) handoffBanner.hidden = true;

@@ -20,6 +20,12 @@ export function formatPaceSummary(rehearsal, liveTotalSeconds = null) {
   if (!rehearsal || !rehearsal.enabled) {
     return { text: "Idle", status: "idle" };
   }
+  if (rehearsal.paused) {
+    return { text: "Paused", status: "idle" };
+  }
+  if (rehearsal.running === false) {
+    return { text: "Ready", status: "idle" };
+  }
   const hasLive = typeof liveTotalSeconds === "number" && Number.isFinite(liveTotalSeconds);
   const targetS = typeof rehearsal.target_s === "number" ? rehearsal.target_s : null;
   const totalSlides = Number(rehearsal.total_slides) || 0;

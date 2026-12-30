@@ -282,7 +282,13 @@ export function clampAnnotatePan(panX, panY, scale, stageW, stageH) {
   };
 }
 
-export function transformViewportPoint(clientX, clientY, stageRect, viewport = null) {
+export function transformViewportPoint(
+  clientX,
+  clientY,
+  stageRect,
+  viewport = null,
+  { rejectOutside = false } = {}
+) {
   if (!stageRect || stageRect.width <= 0 || stageRect.height <= 0) {
     return null;
   }
@@ -291,6 +297,19 @@ export function transformViewportPoint(clientX, clientY, stageRect, viewport = n
   const panY = viewport ? Number(viewport.panY) || 0 : 0;
   const localX = (clientX - stageRect.left - panX) / scale;
   const localY = (clientY - stageRect.top - panY) / scale;
+  if (
+    rejectOutside &&
+    (clientX < stageRect.left ||
+      clientX > stageRect.left + stageRect.width ||
+      clientY < stageRect.top ||
+      clientY > stageRect.top + stageRect.height ||
+      localX < 0 ||
+      localX > stageRect.width ||
+      localY < 0 ||
+      localY > stageRect.height)
+  ) {
+    return null;
+  }
   const x = Math.min(1, Math.max(0, localX / stageRect.width));
   const y = Math.min(1, Math.max(0, localY / stageRect.height));
   return [Number(x.toFixed(5)), Number(y.toFixed(5))];
@@ -419,6 +438,8 @@ export function createAnnotateController({
   let pinchState = null;
   let pinchCooldownUntil = 0;
   let hasSyncedSlideKey = false;
+  let lastSyncedPresenterKey = "";
+  let lastStageAr = 0;
   let moderationMode = false;
   let selectedStrokeId = null;
   let selectedAuthorIp = "";
@@ -504,6 +525,29 @@ export function createAnnotateController({
         ? target.getBoundingClientRect()
         : null;
     return cachedStageRect;
+  }
+
+  function syncStageAspectFromImg(imgEl) {
+    if (!stageEl || !stageEl.style || !imgEl) {
+      return;
+    }
+    const nw = Number(imgEl.naturalWidth) || 0;
+    const nh = Number(imgEl.naturalHeight) || 0;
+    if (nw <= 0 || nh <= 0) {
+      return;
+    }
+    const ar = Math.max(0.4, Math.min(3.0, nw / nh));
+    if (Math.abs(ar - lastStageAr) > 0.002) {
+      lastStageAr = ar;
+      stageEl.style.setProperty("--stage-ar", ar.toFixed(6));
+      refreshStageRect();
+      if (vpScale > 1.001) {
+        setViewport(vpScale, vpPanX, vpPanY);
+      } else {
+        applyViewportTransform();
+      }
+      scheduleDraw();
+    }
   }
 
   function applyViewportTransform() {
@@ -777,8 +821,15 @@ export function createAnnotateController({
     if (!stageInkCanvas || typeof stageInkCanvas.getContext !== "function") {
       return;
     }
+    const hostLiveHasBakedInk = Boolean(
+      latestPresenterState &&
+        latestPresenterState.overlay_status &&
+        latestPresenterState.overlay_status.active &&
+        !(latestPresenterState.preview_source === "deck" && latestPresenterState.thumbs_ready)
+    );
     const hasContent =
-      strokes.length > 0 || Boolean(laserState.active) || activeDrawers.length > 0;
+      !hostLiveHasBakedInk &&
+      (strokes.length > 0 || Boolean(laserState.active) || activeDrawers.length > 0);
     stageInkCanvas.hidden = !hasContent;
     if (!hasContent) {
       return;
@@ -1364,7 +1415,22 @@ export function createAnnotateController({
   function undo() {
     haptic();
     if (strokes.length > 0) {
-      strokes = strokes.slice(0, -1);
+      if (checkAdmin()) {
+        strokes = strokes.slice(0, -1);
+      } else {
+        const selfIp = String(getSelfIp() || "").trim();
+        let removeIdx = -1;
+        for (let i = strokes.length - 1; i >= 0; i -= 1) {
+          const auth = String(strokes[i].author || "").trim();
+          if (!auth || (selfIp && auth === selfIp)) {
+            removeIdx = i;
+            break;
+          }
+        }
+        if (removeIdx >= 0) {
+          strokes = strokes.filter((_s, idx) => idx !== removeIdx);
+        }
+      }
       invalidateCommittedLayer();
       drawCanvas();
       renderStageInkOverlay();
@@ -1374,7 +1440,15 @@ export function createAnnotateController({
 
   function clearSlide() {
     haptic();
-    strokes = [];
+    if (checkAdmin()) {
+      strokes = [];
+    } else {
+      const selfIp = String(getSelfIp() || "").trim();
+      strokes = strokes.filter((s) => {
+        const auth = String(s.author || "").trim();
+        return Boolean(auth && selfIp && auth !== selfIp);
+      });
+    }
     invalidateCommittedLayer();
     drawCanvas();
     renderStageInkOverlay();
@@ -1541,22 +1615,17 @@ export function createAnnotateController({
     const cur = state.current_slide || 1;
     const rect = cachedStageRect || refreshStageRect();
     const tier = computeClientPreviewTier(rect ? rect.width : 0, vpScale);
-    const wantZoomedLive = vpScale > 1.35 && Boolean(state.preview_available);
     let nextSrc = "";
-    if (
-      !wantZoomedLive &&
-      presFocused &&
-      state.preview_source === "deck" &&
-      state.thumbs_ready &&
-      deckId > 0
-    ) {
+    // Always prefer the clean deck slide thumbnail in Slide Paint (even when zoomed in) so
+    // host-rendered overlay strokes in /api/preview are never duplicated over our vector canvas.
+    if (presFocused && state.thumbs_ready && deckId > 0) {
       nextSrc = `${basePath}/api/slides/${cur}/thumb?d=${deckId}`;
     } else if (state.preview_available) {
       const ver = state.preview_version || 0;
       nextSrc = `${basePath}/api/preview?v=${ver}&tier=${encodeURIComponent(tier)}`;
     }
     if (nextSrc) {
-      if (nextSrc !== lastBgSrc || tier !== lastBgTier) {
+      if (nextSrc !== lastBgSrc) {
         lastBgSrc = nextSrc;
         lastBgTier = tier;
         const seq = ++bgLoadSeq;
@@ -1569,6 +1638,7 @@ export function createAnnotateController({
             }
             bgImg.src = nextSrc;
             bgImg.hidden = false;
+            syncStageAspectFromImg(pre);
           };
           pre.onerror = () => {
             if (seq !== bgLoadSeq || !bgImg) {
@@ -1580,9 +1650,11 @@ export function createAnnotateController({
         } else {
           bgImg.src = nextSrc;
           bgImg.hidden = false;
+          syncStageAspectFromImg(bgImg);
         }
       } else {
         bgImg.hidden = false;
+        syncStageAspectFromImg(bgImg);
       }
     } else {
       bgLoadSeq += 1;
@@ -1605,17 +1677,35 @@ export function createAnnotateController({
         overlayWarnEl.textContent = `Host overlay unavailable (${ov.fallback_reason}) — browser-only ink active.`;
       }
     }
-    if (state.annotation_slide_key && state.annotation_slide_key !== currentSlideKey) {
-      const shouldReset = hasSyncedSlideKey && !pinchState && activeTouches.size < 2;
-      currentSlideKey = state.annotation_slide_key;
+    const incomingSlideKey =
+      state.annotation_slide_key ||
+      (state.current_slide !== undefined
+        ? `${state.deck_id || 0}:${state.current_slide || 1}`
+        : "");
+    if (incomingSlideKey && incomingSlideKey !== lastSyncedPresenterKey) {
+      const slideActuallyChanged =
+        hasSyncedSlideKey &&
+        Boolean(lastSyncedPresenterKey) &&
+        incomingSlideKey !== lastSyncedPresenterKey;
+      const shouldReset =
+        slideActuallyChanged &&
+        activePointerId === null &&
+        !pinchState &&
+        activeTouches.size === 0;
+      lastSyncedPresenterKey = incomingSlideKey;
+      const needFetch = incomingSlideKey !== currentSlideKey;
+      currentSlideKey = incomingSlideKey;
       hasSyncedSlideKey = true;
       if (shouldReset) {
         resetZoom();
       }
-      fetchAnnotations();
+      if (needFetch) {
+        fetchAnnotations();
+      }
     } else {
-      if (state.annotation_slide_key) {
+      if (incomingSlideKey) {
         hasSyncedSlideKey = true;
+        lastSyncedPresenterKey = incomingSlideKey;
       }
       if (!initialFetched) {
         initialFetched = true;
@@ -1719,11 +1809,17 @@ export function createAnnotateController({
     if (onEnsureWs) {
       onEnsureWs();
     }
-    const pt = transformViewportPoint(e.clientX, e.clientY, refreshStageRect(), {
-      scale: vpScale,
-      panX: vpPanX,
-      panY: vpPanY,
-    });
+    const pt = transformViewportPoint(
+      e.clientX,
+      e.clientY,
+      refreshStageRect(),
+      {
+        scale: vpScale,
+        panX: vpPanX,
+        panY: vpPanY,
+      },
+      { rejectOutside: true }
+    );
     if (!pt) {
       return;
     }
@@ -2317,6 +2413,9 @@ export function createAnnotateController({
     bindSwipeCloseZone(annotateHeader);
   }
   if (bgImg && typeof bgImg.addEventListener === "function") {
+    bgImg.addEventListener("load", () => {
+      syncStageAspectFromImg(bgImg);
+    });
     bgImg.addEventListener("error", () => {
       bgImg.hidden = true;
     });

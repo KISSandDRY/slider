@@ -1,6 +1,11 @@
 // Client list filtering/rendering, connected-device trust picker, and Trusted MAC store UI
 
-import { createAnimatedDropdownMenu, el, enhanceSelectDropdown } from "./dom_utils.js";
+import {
+  closeActivePortalSelect,
+  createAnimatedDropdownMenu,
+  el,
+  enhanceSelectDropdown,
+} from "./dom_utils.js";
 import { t } from "./i18n.js";
 import { matchesSearchQuery } from "./search_utils.js";
 
@@ -853,6 +858,12 @@ export function renderFilteredClients({
   const desiredSet = new Set(desiredNodes);
   for (const child of Array.from(listEl.childNodes)) {
     if (!desiredSet.has(child)) {
+      if (
+        typeof child.querySelector === "function" &&
+        child.querySelector('[aria-expanded="true"]')
+      ) {
+        closeActivePortalSelect();
+      }
       child.remove();
     }
   }

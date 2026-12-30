@@ -39,6 +39,7 @@ export function createAdminController({
   controlsEl,
   hideRemoteUi,
   onAdminAuthChange,
+  onAdminAccepted,
   onServerStatus,
 }) {
   const checkAdminRoute =
@@ -288,7 +289,12 @@ export function createAdminController({
     closeModal,
     showToast,
     postAdmin,
-    onAdminAccepted: () => setAdminStatus(true),
+    onAdminAccepted: () => {
+      setAdminStatus(true);
+      if (typeof onAdminAccepted === "function") {
+        onAdminAccepted();
+      }
+    },
     getMyClientIp: () => myClientIp,
   });
 
@@ -1194,6 +1200,14 @@ export function createAdminController({
       if (!qualityDragActive) return;
       qualityDragActive = false;
       adminQualityBarEl.classList.remove("is-dragging");
+      if (ev && ev.type === "pointercancel") {
+        syncPreviewQualityUi({
+          auto: currentQualityAuto,
+          quality: currentQualityValue,
+          effective_quality: currentQualityValue,
+        });
+        return;
+      }
       if (ev && typeof ev.clientX === "number") {
         _commitManualQuality(_clientXToQuality(ev.clientX), { snap: true, immediatePost: true });
       }

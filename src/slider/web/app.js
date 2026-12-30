@@ -156,10 +156,16 @@ function setBlackScreenState(active) {
   blankBtnEl.classList.toggle("is-blacked", isBlackScreen);
   blankBtnEl.setAttribute("aria-pressed", String(isBlackScreen));
   if (isBlackScreen) {
-    if (iconEl) iconEl.textContent = "☀";
+    if (iconEl) {
+      iconEl.replaceChildren();
+      appendActionIcon(iconEl, "sun");
+    }
     if (labelEl) labelEl.textContent = t("unblack", "Unblack");
   } else {
-    if (iconEl) iconEl.textContent = "■";
+    if (iconEl) {
+      iconEl.replaceChildren();
+      appendActionIcon(iconEl, "blank");
+    }
     if (labelEl) labelEl.textContent = t("black_screen", "Black");
     blankBtnEl.style.backgroundColor = blankBaseColor;
   }
@@ -271,9 +277,7 @@ function setMutedState(muted, role = "", muteRemainingS = 0) {
         muteCountdownTimer = null;
         muteCountdownUntilMs = 0;
         renderMutedBanner();
-        if (typeof fetchConfig === "function") {
-          fetchConfig().catch(() => {});
-        }
+        reloadRemoteConfig().catch(() => {});
         return;
       }
       renderMutedBanner();
@@ -418,8 +422,14 @@ function startOfflinePoll() {
         stopOfflinePoll();
         setStatus("connected");
         notifyConnectionTransition("connected", t("reconnected_to_server", "Reconnected to server"));
-        if (currentRouteIsAdmin && adminCtrl) {
-          adminCtrl.refreshIfOpen();
+        if (!lastRenderedConfig && !currentRouteIsAdmin) {
+          init();
+        } else if (currentRouteIsAdmin && adminCtrl) {
+          if (!lastRenderedConfig) {
+            init();
+          } else {
+            adminCtrl.refreshIfOpen();
+          }
         } else {
           presenterCtrl.connectEvents();
           presenterCtrl.fetchState();
@@ -449,7 +459,9 @@ function startStandbyPoll() {
         stopStandbyPoll();
         setStatus("connected");
         notifyConnectionTransition("connected", t("reconnected_to_server", "Reconnected to server"));
-        if (currentRouteIsAdmin && adminCtrl) {
+        if (!lastRenderedConfig) {
+          init();
+        } else if (currentRouteIsAdmin && adminCtrl) {
           adminCtrl.refreshIfOpen();
         } else {
           presenterCtrl.connectEvents();
@@ -1183,13 +1195,29 @@ const presenterCtrl = createPresenterController({
     if (activeMediaDeck) {
       activeMediaDeck.syncAudioStream();
     }
+    const curSlideNum = Number((state && state.current_slide) || 0);
+    const matchedSlideObj =
+      state && Array.isArray(state.slides)
+        ? state.slides.find((s) => s && Number(s.number) === curSlideNum)
+        : null;
+    const resolvedSlideTitle =
+      (state && (state.current_slide_title || state.slide_title)) ||
+      (matchedSlideObj && matchedSlideObj.title) ||
+      "";
+    const qaSummary = state && state.qa_summary && typeof state.qa_summary === "object" ? state.qa_summary : null;
+    const qaBadgeCount = qaSummary
+      ? Number(qaSummary.pending_count) > 0
+        ? Number(qaSummary.pending_count)
+        : Number(qaSummary.open_count) || 0
+      : undefined;
     tabMetaCtrl.update({
       isAdminRoute: currentRouteIsAdmin,
       deckName: (state && state.deck_name) || "",
-      slideTitle: (state && state.current_slide_title) || (state && state.slide_title) || "",
-      currentSlide: Number((state && state.current_slide) || 0),
+      slideTitle: resolvedSlideTitle,
+      currentSlide: curSlideNum,
       totalSlides: Number((state && state.total_slides) || 0),
       isPresenting: Boolean(state && state.is_presenting),
+      ...(qaBadgeCount !== undefined ? { qaCount: qaBadgeCount } : {}),
       handoffPending: Boolean(
         state &&
           state.stage_handoff &&
@@ -1208,10 +1236,20 @@ const presenterCtrl = createPresenterController({
       qaRehearsalCtrl.applyQaState(snap);
     }
     if (snap && typeof snap === "object") {
-      const pending = Array.isArray(snap.pending) ? snap.pending.length : 0;
-      const openQ = Array.isArray(snap.questions)
-        ? snap.questions.filter((q) => q && !q.answered).length
-        : 0;
+      const pending =
+        typeof snap.pending_count === "number"
+          ? snap.pending_count
+          : Array.isArray(snap.pending)
+            ? snap.pending.length
+            : 0;
+      const openQ =
+        typeof snap.open_count === "number"
+          ? snap.open_count
+          : Array.isArray(snap.items)
+            ? snap.items.filter((q) => q && !q.answered).length
+            : Array.isArray(snap.questions)
+              ? snap.questions.filter((q) => q && !q.answered).length
+              : 0;
       tabMetaCtrl.update({ qaCount: pending > 0 ? pending : openQ });
     }
   },
@@ -1655,6 +1693,19 @@ adminCtrl = createAdminController({
       presenterCtrl.disconnectEvents();
     }
   },
+  onAdminAccepted() {
+    if (lastRenderedConfig) {
+      lastRenderedConfig.is_admin = true;
+      lastRenderedConfig.client_role = "admin";
+    }
+    if (qaRehearsalCtrl && typeof qaRehearsalCtrl.setAdminStatus === "function") {
+      qaRehearsalCtrl.setAdminStatus(true);
+    }
+    if (annotateCtrl && typeof annotateCtrl.syncSettingsUi === "function") {
+      annotateCtrl.syncSettingsUi();
+    }
+    reloadRemoteConfig().catch(() => {});
+  },
 });
 
 function connectControlSocket() {
@@ -1899,6 +1950,17 @@ const VECTOR_ACTION_ICONS = {
     "M14.5 5h2A1.5 1.5 0 0 1 18 6.5v11a1.5 1.5 0 0 1-1.5 1.5h-2a1.5 1.5 0 0 1-1.5-1.5v-11A1.5 1.5 0 0 1 14.5 5z",
   ],
   blank: ["M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z", "M8 12h8"],
+  sun: [
+    "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z",
+    "M12 2v2",
+    "M12 20v2",
+    "M4.93 4.93l1.41 1.41",
+    "M17.66 17.66l1.41 1.41",
+    "M2 12h2",
+    "M20 12h2",
+    "M6.34 17.66l-1.41 1.41",
+    "M19.07 4.93l-1.41 1.41",
+  ],
   exit: ["M18 6L6 18", "M6 6l12 12"],
   enter: ["M9 10l-5 5 5 5", "M20 5v7a3 3 0 0 1-3 3H4"],
   space: ["M4 13v2.5A1.5 1.5 0 0 0 5.5 17h13a1.5 1.5 0 0 0 1.5-1.5V13"],
@@ -2404,7 +2466,7 @@ function renderControls(config) {
   );
 
   // Prevent OBS-like mirror recursion on host loopback even in remote test mode.
-  const effectiveConfig = isHost ? { ...config, preview_enabled: false } : config;
+  const effectiveConfig = isHost ? { ...config, enable_preview: false } : config;
 
   presenterCtrl.applyConfig(effectiveConfig);
   pointerCtrl.applyConfig(effectiveConfig);
@@ -2598,8 +2660,19 @@ async function releaseWakeLock() {
 
 async function refreshHealth() {
   try {
-    const resp = await fetch(`${basePath}/api/health`);
-    setStatus(resp.ok ? "connected" : "error");
+    const resp = await fetch(`${basePath}/api/health`, { cache: "no-store" });
+    if (resp.ok) {
+      stopStandbyPoll();
+      stopOfflinePoll();
+      setStatus("connected");
+      return;
+    }
+    const data = await resp.json().catch(() => ({}));
+    if (resp.status === 503 && data && data.error_code === "server_standby") {
+      handleServerStatusEvent({ status: "standby" });
+      return;
+    }
+    setStatus("error");
   } catch (_) {
     setStatus("error");
   }
@@ -3021,6 +3094,7 @@ async function init() {
         : err.message || "Server is offline or unreachable — retrying…";
     setStatus("error", msg);
     showToast(msg);
+    startOfflinePoll();
   }
 }
 

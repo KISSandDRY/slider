@@ -433,15 +433,17 @@ export function createPresenterDrawerController({
       renderViewerNotes();
     });
   }
+  let vnExportRestoreTimer = null;
   if (vnExportBtn) {
     vnExportBtn.addEventListener("click", async () => {
       haptic();
       const md = formatViewerNotesMarkdown(vnNotes, lastDeckName || "Presentation Notes");
       await copyTextWithFallback(md);
-      const prevTxt = vnExportBtn.textContent;
+      clearTimeout(vnExportRestoreTimer);
       vnExportBtn.textContent = t("copied", "Copied");
-      setTimeout(() => {
-        vnExportBtn.textContent = prevTxt;
+      vnExportRestoreTimer = setTimeout(() => {
+        vnExportRestoreTimer = null;
+        vnExportBtn.textContent = t("vn_copy_md", "Copy .md");
       }, 1400);
     });
   }
@@ -541,13 +543,23 @@ export function createPresenterDrawerController({
     });
   }
 
+  function isModeratorRoleActive() {
+    return Boolean(
+      typeof document !== "undefined" &&
+        document.body &&
+        document.body.classList &&
+        document.body.classList.contains("is-moderator-role")
+    );
+  }
+
   function resolveActiveNotesPane() {
     return isViewerRoleActive() ? "viewer-notes" : "notes";
   }
 
   function setDrawerPane(pane) {
     const isViewer = isViewerRoleActive();
-    if (pane === "notes" || pane === "viewer-notes") {
+    const isMod = isModeratorRoleActive();
+    if (!isMod && (pane === "notes" || pane === "viewer-notes")) {
       activeDrawerPane = isViewer ? "viewer-notes" : "notes";
     } else {
       activeDrawerPane = "slides";
@@ -654,10 +666,13 @@ export function createPresenterDrawerController({
     const cur = state.current_slide || 1;
     const deckId = state.deck_id || 0;
     const deckName = state.deck_name || "";
+    const thumbsReady = Boolean(state.thumbs_ready);
     const thumbsLoading = Boolean(state.thumbs_loading);
     const isDeckOpenOnly = state.presentation_phase === "deck_open";
+    const viewerMode = isViewerRoleActive();
+    const disableCard = isDeckOpenOnly && !viewerMode;
     const deckSig =
-      `${deckId}|${deckName}|${thumbsLoading ? 1 : 0}|${isDeckOpenOnly ? 1 : 0}|` +
+      `${deckId}|${deckName}|${thumbsReady ? 1 : 0}|${thumbsLoading ? 1 : 0}|${disableCard ? 1 : 0}|` +
       slides
         .map(
           (s) =>
@@ -670,8 +685,8 @@ export function createPresenterDrawerController({
         const num = slides[idx] ? slides[idx].number : idx + 1;
         const isCurrent = num === cur;
         card.classList.toggle("current", isCurrent);
-        card.classList.toggle("is-editor-disabled", isDeckOpenOnly);
-        card.disabled = isDeckOpenOnly;
+        card.classList.toggle("is-editor-disabled", disableCard);
+        card.disabled = disableCard;
         if (isCurrent) {
           card.setAttribute("aria-current", "true");
         } else if (typeof card.removeAttribute === "function") {
@@ -689,9 +704,9 @@ export function createPresenterDrawerController({
       card.type = "button";
       const isCurrent = slide.number === cur;
       const diffCls = slide.added ? " is-added" : slide.changed ? " is-changed" : "";
-      card.className = `slide-card${isCurrent ? " current" : ""}${isDeckOpenOnly ? " is-editor-disabled" : ""}${diffCls}`;
-      card.disabled = isDeckOpenOnly;
-      if (isDeckOpenOnly) {
+      card.className = `slide-card${isCurrent ? " current" : ""}${disableCard ? " is-editor-disabled" : ""}${diffCls}`;
+      card.disabled = disableCard;
+      if (disableCard) {
         card.title = "Start slideshow on host to jump slides";
       }
       if (isCurrent) {
@@ -705,10 +720,11 @@ export function createPresenterDrawerController({
         card.appendChild(diffPill);
       }
 
-      if (slide.has_thumbnail || thumbsLoading) {
+      const hasThumb = Boolean(slide.has_thumbnail || (thumbsReady && deckId));
+      if (hasThumb || thumbsLoading) {
         const wrap = document.createElement("div");
         wrap.className = "slide-thumb-wrap is-loading";
-        if (slide.has_thumbnail) {
+        if (hasThumb) {
           const img = document.createElement("img");
           img.className = "slide-thumb";
           img.loading = "lazy";
@@ -815,6 +831,13 @@ export function createPresenterDrawerController({
     setDrawerPane(targetPane);
     syncNotesUi(latestState);
     openModal(slidesModal, triggerEl);
+    if (
+      slidesGrid &&
+      typeof slidesGrid.querySelector === "function" &&
+      slidesGrid.querySelector(".slide-thumb-wrap[hidden]")
+    ) {
+      slidesGrid.dataset.deckSig = "";
+    }
     if (latestState) {
       const doRender = () => {
         renderSlidesGrid(latestState);
@@ -872,12 +895,12 @@ export function createPresenterDrawerController({
     }
     return Boolean(
       target.closest(
-        "input, select, textarea, .modal-close, .jump-bar button, .drawer-tabs button, .notes-cue-chip, .vn-composer button, .vn-toolbar button"
+        "input, select, textarea, .modal-close, .jump-bar button, .drawer-tabs button, .notes-cue-chip, .vn-composer button, .vn-toolbar button, .vn-card button"
       )
     );
   };
 
-  const resetDrawerGestures = () => {
+  const resetDrawerGestures = ({ restorePane = false } = {}) => {
     startX = null;
     startY = null;
     dragAxis = null;
@@ -888,7 +911,9 @@ export function createPresenterDrawerController({
       slidesSheet.style.transform = "";
       slidesSheet.style.transition = "";
     }
-    setDrawerPane(activeDrawerPane);
+    if (restorePane) {
+      setDrawerPane(activeDrawerPane);
+    }
   };
 
   const beginDrawerDrag = (clientX, clientY, target, { allowHorizontal = true } = {}) => {
@@ -915,7 +940,7 @@ export function createPresenterDrawerController({
     const dx = clientX - startX;
     const dy = clientY - startY;
     if (dragAxis === null && Math.hypot(dx, dy) >= 8) {
-      if (allowHorizontal && Math.abs(dx) > Math.abs(dy) * 1.15) {
+      if (allowHorizontal && !isModeratorRoleActive() && Math.abs(dx) > Math.abs(dy) * 1.15) {
         dragAxis = "x";
       } else if (dy > 0 && allowVerticalDrag) {
         dragAxis = "y";
@@ -982,7 +1007,7 @@ export function createPresenterDrawerController({
       haptic();
       closeModal(slidesModal, { fromDrag: true });
     } else {
-      resetDrawerGestures();
+      resetDrawerGestures({ restorePane: axis === "x" });
     }
   };
 

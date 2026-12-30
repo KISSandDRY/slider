@@ -182,12 +182,15 @@ export function createMediaDeckView({
   // 2. Main Play / Pause hero & Prev / Next buttons (or single compact bar in Remote mode)
   const large = actions.filter((a) => a.size === "large");
   const normal = actions.filter((a) => !a.size || a.size === "normal");
-  const volBtns = actions.filter((a) => a.size === "compact");
+  const playAction = compactBar
+    ? actions.find((a) => a.id === "play_pause") || large[0] || normal[0] || null
+    : null;
+  const volBtns = actions.filter(
+    (a) => a.size === "compact" && (!compactBar || !playAction || a.id !== playAction.id)
+  );
 
   let compactPlayBtn = null;
   if (compactBar) {
-    const playAction =
-      actions.find((a) => a.id === "play_pause") || large[0] || normal[0] || null;
     if (playAction) {
       compactPlayBtn = makeButton({ ...playAction, size: "compact" });
       compactPlayBtn.classList.add("media-compact-play-btn");
@@ -377,7 +380,7 @@ export function createMediaDeckView({
       volValEl.textContent = `${SAFE_VOLUME_LIMIT}%`;
       if (!pendingConfirm) {
         pendingConfirm = true;
-        draggingSlider = false;
+        cancelSliderDrag();
         const ok =
           typeof openConfirm === "function"
             ? await openConfirm({
@@ -428,6 +431,20 @@ export function createMediaDeckView({
   }
 
   let activeSliderPointerId = null;
+
+  function cancelSliderDrag() {
+    if (
+      activeSliderPointerId !== null &&
+      typeof sliderWrap.releasePointerCapture === "function"
+    ) {
+      try {
+        sliderWrap.releasePointerCapture(activeSliderPointerId);
+      } catch (_) {}
+    }
+    draggingSlider = false;
+    activeSliderPointerId = null;
+    sliderWrap.classList.remove("is-scrubbing");
+  }
 
   function valueFromClientX(clientX) {
     if (typeof rangeEl.getBoundingClientRect !== "function") {
