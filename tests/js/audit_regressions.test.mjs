@@ -150,3 +150,15 @@ test("Web audit: all 16 newly added i18n keys exist across all 7 locales", () =>
   setLocale("en");
   assert.equal(typeof t("play", "Play"), "string");
 });
+
+test("Web audit: admin.js updates myClientIp from polled admin state after Wi-Fi IP roam", async () => {
+  const fs = await import("node:fs");
+  const adminSrc = fs.readFileSync(
+    new URL("../../src/slider/web/admin.js", import.meta.url),
+    "utf8"
+  );
+  assert.match(
+    adminSrc,
+    /function renderAdminState\(data\)\s*\{[\s\S]{0,160}if\s*\(data && data\.client_ip\)\s*\{\s*myClientIp\s*=\s*String\(data\.client_ip\);/
+  );
+});

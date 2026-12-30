@@ -278,6 +278,105 @@ class BackendAuditRegressionTests(unittest.TestCase):
         assert win is not None
         self.assertEqual(win.output_name, "HDMI-A-1")
 
+    def test_roaming_with_active_sse_does_not_create_ghost_client_and_updates_caller_ip(self) -> None:
+        cfg = RemoteConfig(token="roam-ghost-tok", lock_ip=True, enable_preview=False, ephemeral=True)
+        state = ServerState(cfg, MockBackend())
+        try:
+            self.assertTrue(state.authorize("roam-ghost-tok", "192.168.0.112", user_agent="Chrome"))
+            orig_name = state.get_client_display_name("192.168.0.112")
+            cookie = state.get_client_cookie_for_ip("192.168.0.112")
+            self.assertTrue(cookie)
+
+            # Simulate an active SSE stream on the old IP before Wi-Fi/DHCP roam.
+            sub = state.event_bus.subscribe()
+            state.register_sse(sub, "192.168.0.112")
+
+            # Client roams to new IP carrying its HttpOnly cookie.
+            self.assertTrue(
+                state.authorize(
+                    "roam-ghost-tok",
+                    "192.168.0.124",
+                    user_agent="Chrome",
+                    cookie_header=f"slider_client={cookie}",
+                )
+            )
+            # Delayed cleanup on the old SSE thread must NOT resurrect 192.168.0.112 as a ghost client!
+            state.unregister_sse(sub)
+
+            snap = state.get_admin_snapshot(caller_ip="192.168.0.124")
+            self.assertEqual(snap.get("client_ip"), "192.168.0.124")
+            ips = [c["ip"] for c in snap["clients"]]
+            self.assertEqual(ips, ["192.168.0.124"])
+            self.assertEqual(snap["clients"][0]["display_name"], orig_name)
+            self.assertEqual(snap["clients"][0]["role"], "admin")
+        finally:
+            state.close()
+
+    def test_letterboxed_slideshow_visual_match_ignores_editor_crops_and_similar_slide_hijack(
+        self,
+    ) -> None:
+        from pathlib import Path
+        import tempfile
+
+        from slider.deck_parsers import PresentationDeck, SlideInfo
+        from slider.preview import compute_capture_signatures, encode_rgb24_bmp
+
+        def _make_slide_bmp(w: int, h: int, dark_box: tuple[int, int, int, int]) -> bytes:
+            # Bottom-up BGR rows for encode_rgb24_bmp
+            x0, y0, x1, y1 = dark_box
+            row_bytes = bytearray()
+            for y_bottom in range(h):
+                y_top = h - 1 - y_bottom
+                for x in range(w):
+                    v = 30 if (x0 <= x < x1 and y0 <= y_top < y1) else 235
+                    row_bytes.extend((v, v, v))
+            return encode_rgb24_bmp(w, h, bytes(row_bytes))
+
+        # Two 16:9 slides (64x36) with distinct dark quadrants.
+        s1_bmp = _make_slide_bmp(64, 36, (4, 4, 28, 16))
+        s2_bmp = _make_slide_bmp(64, 36, (34, 18, 60, 32))
+
+        # Letterboxed 5:4 (64x52) capture of Slide 2 with 8px solid black bars top & bottom.
+        cap_rows = bytearray()
+        for y_bottom in range(52):
+            y_top = 51 - y_bottom
+            in_bar = y_top < 8 or y_top >= 44
+            for x in range(64):
+                if in_bar:
+                    v = 0
+                else:
+                    sy = y_top - 8
+                    v = 30 if (34 <= x < 60 and 18 <= sy < 32) else 235
+                cap_rows.extend((v, v, v))
+        cap_bmp = encode_rgb24_bmp(64, 52, bytes(cap_rows))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = Path(tmp) / "s1.bmp"
+            p2 = Path(tmp) / "s2.bmp"
+            p1.write_bytes(s1_bmp)
+            p2.write_bytes(s2_bmp)
+            deck = PresentationDeck(
+                source_path=Path(tmp) / "Demo.odp",
+                deck_type="odp",
+                slides=[
+                    SlideInfo(number=1, title="One", thumbnail_path=p1),
+                    SlideInfo(number=2, title="Two", thumbnail_path=p2),
+                ],
+                thumbs_ready=True,
+            )
+            pres = PresentationState(deck=deck, auto_discover=False)
+            pres.current_slide = 1
+            pres.mark_visual_sync_needed()
+
+            cap_sigs = compute_capture_signatures(cap_bmp, "image/bmp", content_aspect=64.0 / 36.0)
+            assert cap_sigs is not None
+            self.assertIsNotNone(cap_sigs.fitted_full)
+            matched = pres.identify_slide_from_image(
+                cap_bmp, "image/bmp", capture_sigs=cap_sigs, is_slideshow=True
+            )
+            self.assertEqual(matched, 2)
+            self.assertEqual(pres.current_slide, 2)
+
 
 @unittest.skipUnless(_HAS_PYSIDE6, "PySide6 is not installed")
 class QtGuiAuditRegressionTests(unittest.TestCase):
