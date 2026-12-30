@@ -314,8 +314,8 @@ class BackendProtocolsAndAnnotationsTests(unittest.TestCase):
         self.assertEqual(ident.device_hint, "Android/Chrome")
         self.assertEqual(ident.device_type, "mobile")
 
-    def test_auto_title_mode_defaults_off_and_works_across_cli_api_and_tui(self) -> None:
-        self.assertEqual(build_config().auto_title_mode, "off")
+    def test_auto_title_mode_defaults_auto_and_works_across_cli_api_and_tui(self) -> None:
+        self.assertEqual(build_config().auto_title_mode, "auto")
         self.assertEqual(build_parser().parse_args(["--auto-title", "slide"]).auto_title_mode, "slide")
 
         srv = create_server(

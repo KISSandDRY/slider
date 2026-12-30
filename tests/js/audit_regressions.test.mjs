@@ -162,3 +162,48 @@ test("Web audit: admin.js updates myClientIp from polled admin state after Wi-Fi
     /function renderAdminState\(data\)\s*\{[\s\S]{0,160}if\s*\(data && data\.client_ip\)\s*\{\s*myClientIp\s*=\s*String\(data\.client_ip\);/
   );
 });
+
+test("Web audit: custom/auto tab title modes, logs lock-to-latest forceScrollBottom, and 4xx non-red status", async () => {
+  const { computeBrowserTabTitle } = await import("../../src/slider/web/tab_meta.js");
+  const { renderFilteredLogs } = await import("../../src/slider/web/admin_logs.js");
+  const fs = await import("node:fs");
+
+  assert.equal(
+    computeBrowserTabTitle({ baseTitle: "Q3 Keynote", autoTitleMode: "custom", deckName: "Deck.pptx", slideTitle: "Intro" }),
+    "Q3 Keynote"
+  );
+  assert.equal(
+    computeBrowserTabTitle({ baseTitle: "Presentation Remote", autoTitleMode: "deck", deckName: "Deck.pptx", slideTitle: "Intro" }),
+    "Deck.pptx — Slider"
+  );
+  assert.equal(
+    computeBrowserTabTitle({ baseTitle: "Presentation Remote", autoTitleMode: "slide", deckName: "Deck.pptx", slideTitle: "Intro" }),
+    "Intro — Slider"
+  );
+  assert.equal(
+    computeBrowserTabTitle({ baseTitle: "Presentation Remote", autoTitleMode: "auto", deckName: "Deck.pptx", slideTitle: "Intro" }),
+    "Intro · Deck.pptx"
+  );
+
+  // Initial Logs tab render with forceScrollBottom=true snaps to bottom even from scrollTop=0
+  installDomEnv();
+  const feedEl = new FakeNode("div", "admin-logs-feed");
+  Object.defineProperty(feedEl, "scrollHeight", { value: 1200, configurable: true });
+  Object.defineProperty(feedEl, "clientHeight", { value: 300, configurable: true });
+  feedEl.scrollTop = 0;
+  const searchEl = new FakeNode("input", "admin-log-search");
+  searchEl.value = "";
+  renderFilteredLogs({
+    feedEl,
+    searchEl,
+    logs: [{ seq: 1, ts: "12:00:00", level: "INFO", logger: "slider", message: "Booted" }],
+    autoScroll: true,
+    forceScrollBottom: true,
+  });
+  assert.equal(feedEl.scrollTop, 1200);
+
+  const appSrc = fs.readFileSync(new URL("../../src/slider/web/app.js", import.meta.url), "utf8");
+  assert.match(appSrc, /else if \(resp\.status >= 500\)\s*\{\s*setStatus\("error"\);/);
+  const presCss = fs.readFileSync(new URL("../../src/slider/web/presenter.css", import.meta.url), "utf8");
+  assert.match(presCss, /body:has\(\.presenter-stage\.is-tablet-stage\) \.controls\s*\{\s*flex:\s*0 0 auto;/);
+});

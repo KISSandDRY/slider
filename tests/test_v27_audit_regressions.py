@@ -377,6 +377,61 @@ class BackendAuditRegressionTests(unittest.TestCase):
             self.assertEqual(matched, 2)
             self.assertEqual(pres.current_slide, 2)
 
+    def test_qa_declined_question_cannot_be_marked_answered_or_pinned(self) -> None:
+        from slider.qa import QaInbox
+
+        inbox = QaInbox(enabled=True, moderation_required=True)
+        q = inbox.submit("Can we ship early?", author="Bob", client_id="10.0.0.5")
+        qid = str(q["id"])
+        declined = inbox.moderate(qid, action="decline")
+        assert declined is not None
+        self.assertEqual(declined["status"], "declined")
+        self.assertFalse(declined["answered"])
+        with self.assertRaises(ValueError):
+            inbox.moderate(qid, action="answer")
+        with self.assertRaises(ValueError):
+            inbox.moderate(qid, action="star")
+        # Approving re-enables answering cleanly
+        approved = inbox.moderate(qid, action="approve")
+        assert approved is not None
+        self.assertEqual(approved["status"], "approved")
+        answered = inbox.moderate(qid, action="answer")
+        assert answered is not None
+        self.assertTrue(answered["answered"])
+
+    def test_custom_and_auto_tab_title_update_live_snapshot_and_sse(self) -> None:
+        cfg = RemoteConfig(token="title-tok", enable_preview=False, ephemeral=True)
+        state = ServerState(cfg, MockBackend())
+        sub = state.event_bus.subscribe()
+        try:
+            state.set_auto_title_mode("custom", custom_title="Q3 Keynote")
+            pub = state.get_public_config()
+            self.assertEqual(pub["auto_title_mode"], "custom")
+            self.assertEqual(pub["title"], "Q3 Keynote")
+            snap = state.get_admin_snapshot()
+            self.assertEqual(snap["auto_title_mode"], "custom")
+            self.assertEqual(snap["title"], "Q3 Keynote")
+
+            events = []
+            while True:
+                try:
+                    events.append(sub.get(timeout=0.05))
+                except Exception:
+                    break
+            cfg_events = [e for e in events if e is not None and e.event == "config"]
+            self.assertTrue(
+                any(
+                    e.data.get("auto_title_mode") == "custom" and e.data.get("title") == "Q3 Keynote"
+                    for e in cfg_events
+                )
+            )
+            state.set_auto_title_mode("deck")
+            self.assertEqual(state.get_public_config()["auto_title_mode"], "deck")
+            self.assertEqual(state.get_public_config()["title"], "Presentation Remote")
+        finally:
+            sub.close()
+            state.close()
+
 
 @unittest.skipUnless(_HAS_PYSIDE6, "PySide6 is not installed")
 class QtGuiAuditRegressionTests(unittest.TestCase):
@@ -439,6 +494,24 @@ class QtGuiAuditRegressionTests(unittest.TestCase):
         # 3. Alphanumeric Join PIN is accepted by Settings config builder
         cfg = build_config_from_gui_options(join_pin="DEMO12", mode="presentation")
         self.assertEqual(cfg.join_pin, "DEMO12")
+
+        # 4. Solid green tray icon client badge renders bright green fill + crisp dark numerals
+        from slider.qt_gui.icons import build_qt_tray_icon
+
+        icon = build_qt_tray_icon(64, client_count=3, is_online=True, status="online")
+        img = icon.pixmap(64, 64).toImage()
+        self.assertFalse(icon.isNull())
+        bright_green = 0
+        dark_numeral = 0
+        for x in range(32, 62):
+            for y in range(32, 62):
+                c = img.pixelColor(x, y)
+                if c.green() > 160 and c.red() < 80 and c.blue() < 120:
+                    bright_green += 1
+                elif c.red() < 35 and c.green() < 35 and c.blue() < 45:
+                    dark_numeral += 1
+        self.assertGreater(bright_green, 200, "expected solid vivid green badge fill")
+        self.assertGreater(dark_numeral, 25, "expected crisp dark numeral pixels on green badge")
 
 
 if __name__ == "__main__":
