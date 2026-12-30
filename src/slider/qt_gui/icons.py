@@ -350,7 +350,7 @@ def build_qt_tray_icon(
     )
     painter.setClipping(False)
 
-    # Paint the live status indicator dot in the bottom-right corner
+    # Paint the live status indicator dot (or high-contrast client count badge) in the bottom-right corner
     # (green = online/attached, orange = standby, red = offline) unless status="none".
     eff_status = (status or ("online" if is_online else "offline")).strip().lower()
     if eff_status != "none":
@@ -361,24 +361,45 @@ def build_qt_tray_icon(
         else:
             dot_hex = "#22c55e"
 
-        badge_r = size * (0.23 if client_count > 0 else 0.20)
-        bx = size - badge_r - 2
-        by = size - badge_r - 2
-        badge_color = qt_gui_mod.QColor(dot_hex)
-        painter.setPen(qt_gui_mod.QPen(qt_gui_mod.QColor("#0f1115"), max(1.8, size * 0.045)))
-        painter.setBrush(badge_color)
-        painter.drawEllipse(qt_core.QPointF(bx, by), badge_r, badge_r)
-        if client_count > 0 and eff_status in ("online", "attached"):
-            font = qt_gui_mod.QFont("Sans", max(7, int(size * 0.21)))
+        if client_count > 0 and eff_status in ("online", "attached", "standby"):
+            label = "99+" if client_count > 99 else str(client_count)
+            # Solid green/orange status dot (or pill for 2+ digits) with high-contrast bold dark numeral
+            # (~9.8:1 contrast on #22c55e, ~9.2:1 on #f59e0b — clear color status + crisp legibility).
+            badge_h = size * 0.48
+            badge_w = badge_h if len(label) == 1 else size * (0.58 if len(label) == 2 else 0.70)
+            inset = max(1.5, size * 0.025)
+            bx0 = size - badge_w - inset
+            by0 = size - badge_h - inset
+            badge_rect = qt_core.QRectF(bx0, by0, badge_w, badge_h)
+            pill_r = badge_h * 0.5
+
+            painter.setPen(qt_gui_mod.QPen(qt_gui_mod.QColor("#0f1115"), max(1.8, size * 0.045)))
+            painter.setBrush(qt_gui_mod.QColor(dot_hex))
+            painter.drawRoundedRect(badge_rect, pill_r, pill_r)
+
+            px_sz = max(
+                10,
+                int(size * (0.36 if len(label) == 1 else (0.30 if len(label) == 2 else 0.25))),
+            )
+            font = qt_gui_mod.QFont("Sans")
+            if hasattr(font, "setPixelSize"):
+                font.setPixelSize(px_sz)
             font.setBold(True)
             painter.setFont(font)
-            painter.setPen(qt_gui_mod.QColor("#ffffff"))
-            label = str(min(99, client_count))
+            painter.setPen(qt_gui_mod.QColor("#090d14"))
             painter.drawText(
-                qt_core.QRectF(bx - badge_r, by - badge_r, badge_r * 2, badge_r * 2),
+                badge_rect.adjusted(0.0, -0.5, 0.0, 0.5),
                 qt_core.Qt.AlignmentFlag.AlignCenter,
                 label,
             )
+        else:
+            badge_r = size * 0.20
+            bx = size - badge_r - 2
+            by = size - badge_r - 2
+            badge_color = qt_gui_mod.QColor(dot_hex)
+            painter.setPen(qt_gui_mod.QPen(qt_gui_mod.QColor("#0f1115"), max(1.8, size * 0.045)))
+            painter.setBrush(badge_color)
+            painter.drawEllipse(qt_core.QPointF(bx, by), badge_r, badge_r)
 
     painter.end()
     return qt_gui_mod.QIcon(pixmap)

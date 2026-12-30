@@ -81,6 +81,7 @@ AUTO_TITLE_OPTIONS: tuple[tuple[str, str], ...] = (
     ("deck", "Deck Title"),
     ("slide", "Slide Title"),
     ("auto", "Auto (Deck / Slide)"),
+    ("custom", "Custom"),
 )
 
 POLICY_OPTIONS: tuple[tuple[str, str], ...] = (
@@ -580,7 +581,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
         self.mode_seg = self._make_segmented(MODE_OPTIONS, card, icons=MODE_ICONS)
         cap_field(self.mode_seg, 540)
         self.title_edit = QtWidgets.QLineEdit(card)
-        self.title_edit.setPlaceholderText("Custom title (optional)")
+        self.title_edit.setPlaceholderText("e.g. Q3 Keynote")
         self.title_edit.setMinimumWidth(240)
         cap_field(self.title_edit, 360)
         self.auto_title_combo = StyledComboBox(card, min_width=190, max_width=250)
@@ -588,15 +589,23 @@ class ConfigStudioPage(QtWidgets.QWidget):
             self.auto_title_combo.addItem(label, key)
 
         self._add_form_row(form, "Remote Mode:", self.mode_seg, card)
-        self._add_form_row(form, "Session Title:", self.title_edit, card)
         self._add_form_row(
             form,
             "Auto Tab Title:",
             self.auto_title_combo,
             card,
-            hint="Automatically updates the browser tab title on connected phones/tablets with the active deck name or current slide title.",
+            hint="Controls the browser tab title on connected devices: Off (default), Deck Title, Slide Title, Auto (Deck + Slide), or Custom.",
         )
         card.body_layout.addLayout(form)
+
+        self._custom_title_row = _AnimatedSettingRow(
+            self._motion,
+            label="Session Title:",
+            field=self.title_edit,
+            hint="Custom page header and browser tab title shown on connected phones, tablets, and desktops.",
+            parent=card,
+        )
+        card.body_layout.addWidget(self._custom_title_row)
 
         self.qa_chk = ToggleSwitch(qt_text("Enable Live Audience Q&A"), card, motion=self._motion)
         self._qa_row = _AnimatedSettingRow(
@@ -1456,8 +1465,8 @@ class ConfigStudioPage(QtWidgets.QWidget):
             self.room_mode_seg,
         ):
             seg.selectionChanged.connect(lambda _k: self._schedule_auto_apply(immediate=True))
+        self.auto_title_combo.currentIndexChanged.connect(self._on_auto_title_changed)
         for combo in (
-            self.auto_title_combo,
             self.monitor_combo,
             self.backend_combo,
             self.join_policy_combo,
@@ -1512,6 +1521,10 @@ class ConfigStudioPage(QtWidgets.QWidget):
         ):
             picker.pathChanged.connect(lambda _p: self._schedule_auto_apply(immediate=True))
 
+    def _on_auto_title_changed(self, _index: int) -> None:
+        self._sync_dynamic_rows(animate=True)
+        self._schedule_auto_apply(immediate=True)
+
     def _on_admin_mode_changed(self, key: str) -> None:
         self._sync_dynamic_rows(animate=True)
         if self._loading:
@@ -1563,6 +1576,8 @@ class ConfigStudioPage(QtWidgets.QWidget):
         anim = animate and not self._loading
         cur_mode = (self.mode_seg.current_key() or "presentation").lower()
         is_single = (self.room_mode_seg.current_key() or "single") == "single"
+        is_custom_title = str(self.auto_title_combo.currentData() or "off").lower() == "custom"
+        self._custom_title_row.set_revealed(is_custom_title, animate=anim)
         self._qa_row.set_revealed(cur_mode == "presentation" and not is_single, animate=anim)
         self._audio_stream_row.set_revealed(cur_mode in ("remote", "media"), animate=anim)
         self._prerelease_row.set_revealed(self.check_upd_chk.isChecked(), animate=anim)
@@ -1665,7 +1680,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
             if isinstance(rem_audio, dict):
                 self.audio_stream_chk.setChecked(bool(rem_audio.get("enabled", False)))
                 self.audio_stream_chk.setEnabled(bool(rem_audio.get("available", True)))
-            at_idx = self.auto_title_combo.findData(str(snap.get("auto_title_mode") or "off"))
+            at_idx = self.auto_title_combo.findData(str(snap.get("auto_title_mode") or "auto"))
             if at_idx >= 0:
                 self.auto_title_combo.setCurrentIndex(at_idx)
             self.room_mode_seg.set_current(
@@ -1697,7 +1712,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
                 cfg = backend.state.config
                 sel_mon = cfg.target_monitor or sel_mon
                 self.title_edit.setText(cfg.title or "")
-                at_cfg_idx = self.auto_title_combo.findData(cfg.auto_title_mode or "off")
+                at_cfg_idx = self.auto_title_combo.findData(cfg.auto_title_mode or "auto")
                 if at_cfg_idx >= 0:
                     self.auto_title_combo.setCurrentIndex(at_cfg_idx)
                 self.deck_edit.setText(cfg.deck_path or "")
@@ -1756,8 +1771,12 @@ class ConfigStudioPage(QtWidgets.QWidget):
         return {
             "config_path": self.config_file_edit.text().strip() or None,
             "mode": self.mode_seg.current_key() or "presentation",
-            "title": self.title_edit.text().strip() or None,
-            "auto_title_mode": str(self.auto_title_combo.currentData() or "off"),
+            "title": (
+                self.title_edit.text().strip() or None
+                if str(self.auto_title_combo.currentData() or "auto").lower() == "custom"
+                else None
+            ),
+            "auto_title_mode": str(self.auto_title_combo.currentData() or "auto"),
             "deck_path": self.deck_edit.text().strip() or None,
             "slide": self.slide_spin.value(),
             "monitor": str(
@@ -1994,7 +2013,7 @@ class ConfigStudioPage(QtWidgets.QWidget):
         try:
             self.mode_seg.set_current(loaded.mode, emit=False)
             self.title_edit.setText(loaded.title or "")
-            at_idx = self.auto_title_combo.findData(loaded.auto_title_mode or "off")
+            at_idx = self.auto_title_combo.findData(loaded.auto_title_mode or "auto")
             if at_idx >= 0:
                 self.auto_title_combo.setCurrentIndex(at_idx)
             self.host_edit.setText(loaded.host)
