@@ -230,7 +230,8 @@ export function createStageUiController({
       captionsNotesBody.classList.toggle("is-empty", !notesText);
     }
     if (confidenceCurImg) {
-      const hasCur = Boolean(state.preview_available || (state.deck_id && state.thumbs_ready));
+      const inShow = state.presentation_phase !== "deck_open" && state.in_slideshow !== false;
+      const hasCur = Boolean(inShow && (state.preview_available || (state.deck_id && state.thumbs_ready)));
       confidenceCurImg.hidden = !hasCur;
       if (confidenceCurEmpty) confidenceCurEmpty.hidden = hasCur;
       if (hasCur) {

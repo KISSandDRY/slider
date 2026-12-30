@@ -66,6 +66,17 @@ class RehearsalClockContinuityTests(unittest.TestCase):
         )
         srv = create_server(cfg, MockBackend())
         try:
+            from slider.window_info import WindowInfo
+
+            show_win = WindowInfo(
+                title="Presenting: Talk.pptx",
+                app_id="impress",
+                icon_key="impress",
+                is_fullscreen=True,
+                source="sway",
+                window_role="audience_slideshow",
+            )
+            srv.state.window_inspector.get_active_window = lambda force_refresh=False: show_win  # type: ignore[method-assign]
             srv.state.rehearsal.start(current_slide=1)
             srv.state.jump_to_slide(3, client_ip="127.0.0.1")
             snap = srv.state.rehearsal.snapshot()

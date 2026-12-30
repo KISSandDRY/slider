@@ -214,7 +214,15 @@ class PresentationState:
         if window is None or window.source == "unavailable":
             return False
         phase = self.presentation_phase(window)
-        return phase == "deck_open"
+        return phase != "presenting"
+
+    def should_suppress_slideshow_action(self, action_id: str, window: WindowInfo | None) -> bool:
+        """Return True in Presentation mode when *action_id* should be a no-op outside a live slideshow."""
+        if action_id not in ("next", "prev", "blank", "exit"):
+            return False
+        if window is None or window.source == "unavailable":
+            return False
+        return self.presentation_phase(window) != "presenting"
 
     def check_deck_reload_if_needed(self) -> bool:
         """Schedule a debounced reload if the active deck file changed on disk."""
@@ -1150,7 +1158,7 @@ class PresentationState:
                 "thumbs_ready": thumbs_ready,
                 "thumbs_loading": thumbs_loading,
                 "current_notes": current_notes,
-                "preview_available": preview_available and (always_preview or is_presenting),
+                "preview_available": preview_available and (always_preview or in_slideshow),
                 "preview_source": preview_source,
                 "slides": slides,
                 "window": window.to_public_dict()

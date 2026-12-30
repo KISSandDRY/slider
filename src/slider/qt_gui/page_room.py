@@ -2926,15 +2926,20 @@ class LiveStagePage(QtWidgets.QWidget):
             self._total_slides = total
         deck_obj = as_dict(pres.get("deck"))
         raw_deck_name = str(deck_obj.get("title") or pres.get("deck_name") or "").strip()
-        has_presentation = (
-            phase in ("presenting", "deck_open")
-            or bool(pres.get("is_presenting"))
-            or bool(pres.get("in_slideshow"))
-            or bool(raw_deck_name)
-            or total > 0
-        )
-        if not has_presentation:
-            self.deck_lbl.setText("No presentation open")
+        in_live_slideshow = phase == "presenting" or bool(pres.get("in_slideshow"))
+        if not in_live_slideshow:
+            if phase == "deck_open":
+                self.deck_lbl.setText(f"{raw_deck_name or 'Presentation'} · Deck Open (start slideshow)")
+                self.live_empty_card.title_lbl.setText("Deck open — not presenting")
+                self.live_empty_card.sub_lbl.setText(
+                    "Start fullscreen slideshow (F5) in your presentation app to show the live preview and enable slide controls."
+                )
+            else:
+                self.deck_lbl.setText("No presentation open")
+                self.live_empty_card.title_lbl.setText("No presentation open")
+                self.live_empty_card.sub_lbl.setText(
+                    "Open PowerPoint, LibreOffice Impress, Keynote, or a PDF slideshow to view the live preview and moderate client drawings."
+                )
             self.preview_canvas.setVisible(False)
             self.live_empty_card.setVisible(True)
             self._refresh_moderation_rows([], snapshot, multi_pres=multi_pres)

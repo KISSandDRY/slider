@@ -318,6 +318,50 @@ class PresentationConsoleAndFocusTests(unittest.TestCase):
         finally:
             state.close()
 
+    def test_deck_open_hides_preview_and_suppresses_presentation_keys_while_simple_mode_passes_through(
+        self,
+    ) -> None:
+        editor_win = WindowInfo(
+            title="ElectroHub — LibreOffice Impress",
+            app_id="libreoffice-impress",
+            icon_key="impress",
+            source="sway",
+            is_fullscreen=False,
+            window_role="deck_editor",
+        )
+        pres_cfg = RemoteConfig(
+            mode="presentation", token="deck-open-tok", enable_preview=True, ephemeral=True
+        )
+        pres_backend = MockBackend()
+        pres_state = ServerState(pres_cfg, pres_backend)
+        try:
+            pres_state.window_inspector.get_active_window = lambda force_refresh=False: editor_win  # type: ignore[method-assign]
+            pres_state.window_inspector.find_presentation_window = (  # type: ignore[method-assign]
+                lambda target_monitor="auto", force_refresh=False, allow_unfocused=True: editor_win
+            )
+            snap = pres_state.get_presentation_snapshot()
+            self.assertEqual(snap["presentation_phase"], "deck_open")
+            self.assertFalse(snap["in_slideshow"])
+            self.assertFalse(snap["preview_available"])
+
+            next_action = ActionConfig(id="next", label="Next", keys=("right",))
+            prev_action = ActionConfig(id="prev", label="Prev", keys=("left",))
+            pres_state.trigger_action(next_action, client_ip="192.168.1.50")
+            pres_state.trigger_action(prev_action, client_ip="192.168.1.50")
+            self.assertEqual(pres_backend.history, [])
+            assert pres_state.presentation is not None
+            self.assertEqual(pres_state.presentation.current_slide, 1)
+            self.assertEqual(pres_state.jump_to_slide(4, client_ip="192.168.1.50"), 1)
+            self.assertEqual(pres_backend.history, [])
+
+            # Switching to Simple mode sends raw Left/Right arrow keys unconditionally!
+            pres_state.set_mode("simple")
+            pres_state.trigger_action(next_action, client_ip="192.168.1.50")
+            pres_state.trigger_action(prev_action, client_ip="192.168.1.50")
+            self.assertEqual(pres_backend.history, [["right"], ["left"]])
+        finally:
+            pres_state.close()
+
 
 @unittest.skipUnless(_HAS_PYSIDE6, "PySide6 is not installed")
 class QtGuiQrAndStageLiveEmptyTests(unittest.TestCase):

@@ -1796,7 +1796,9 @@ async function triggerAction(actionId, buttonEl) {
     return false;
   }
   if (data.suppressed) {
-    showToast(data.reason || "Black screen only works in fullscreen slideshow mode");
+    if (data.reason) {
+      showToast(data.reason);
+    }
     return false;
   }
   if (typeof data.is_blacked === "boolean") {

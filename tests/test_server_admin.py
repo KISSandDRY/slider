@@ -303,8 +303,13 @@ class ServerAdminTests(ServerTestBase):
             preview_cache=PreviewCache(enabled=True, capturer=lambda _w: (b"JPG", "image/jpeg")),
         )
         srv.state.window_inspector.get_active_window = lambda force_refresh=False: WindowInfo(
-            title="Deck.pptx — Impress", icon_key="impress", source="test"
+            title="Presenting: Deck.pptx — Impress",
+            icon_key="impress",
+            is_fullscreen=True,
+            source="test",
+            window_role="audience_slideshow",
         )
+        srv.state.window_inspector._probe_presentation_uncached = lambda _mon: None
         port = srv.server_address[1]
         thread = start_http_server(srv)
 

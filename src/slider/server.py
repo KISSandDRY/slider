@@ -939,10 +939,10 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             else self.server.state.get_presentation_window()
         )
         pres = self.server.state.presentation
-        if not is_remote and pres is not None and not pres.is_active_presentation(window):
+        if not is_remote and pres is not None and not pres.is_in_slideshow(window):
             self._send_json(
                 HTTPStatus.NOT_FOUND,
-                {"ok": False, "error": "No presentation in focus"},
+                {"ok": False, "error": "Slideshow not active"},
                 send_body=send_body,
             )
             return
@@ -1918,13 +1918,15 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             response_payload["current_slide"] = self.server.state.presentation.current_slide
             response_payload["total_slides"] = self.server.state.presentation.total_slides
             response_payload["is_blacked"] = self.server.state.presentation.is_blacked
-            if action_id == "blank" and self.server.state.presentation.should_suppress_blank_action(
-                self.server.state.window_inspector.get_active_window()
-            ):
+            pres_win = self.server.state.get_presentation_window()
+            if self.server.state.presentation.should_suppress_slideshow_action(action_id, pres_win):
                 response_payload["suppressed"] = True
-                response_payload["reason"] = (
-                    "Black screen (B) only works in fullscreen slideshow mode (press F5 first)"
-                )
+                if action_id == "blank":
+                    response_payload["reason"] = (
+                        "Black screen (B) only works in fullscreen slideshow mode (press F5 first)"
+                    )
+                else:
+                    response_payload["reason"] = ""
         self._send_json(HTTPStatus.OK, response_payload)
 
     def _handle_reactions_post(self, client_ip: str) -> None:

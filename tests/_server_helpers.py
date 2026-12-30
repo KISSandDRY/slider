@@ -110,11 +110,14 @@ class ServerTestBase(unittest.TestCase):
             preview_cache=PreviewCache(enabled=True, capturer=_fake_capture),
         )
         self.server.state.window_inspector.get_active_window = lambda force_refresh=False: WindowInfo(
-            title="Demo.pptx — LibreOffice Impress",
+            title="Presenting: Demo.pptx — LibreOffice Impress",
             app_id="impress",
             icon_key="impress",
+            is_fullscreen=True,
             source="test",
+            window_role="audience_slideshow",
         )
+        self.server.state.window_inspector._probe_presentation_uncached = lambda _mon: None
         self.port = self.server.server_address[1]
         self.thread = start_http_server(self.server)
 

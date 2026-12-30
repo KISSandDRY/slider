@@ -236,13 +236,33 @@ export function createPresenterStageController({ basePath, getFlags, onRequestKe
 
   function canShowPreview() {
     const f = getFlags();
-    return Boolean(f.previewEnabled && (f.pointerMode || (f.presentationHud && f.isPresenting)));
+    if (!f.previewEnabled) {
+      return false;
+    }
+    if (f.pointerMode) {
+      return true;
+    }
+    if (!f.presentationHud || !f.isPresenting) {
+      return false;
+    }
+    const st = f.latestState;
+    if (st && (st.presentation_phase === "deck_open" || st.in_slideshow === false)) {
+      return false;
+    }
+    return true;
   }
 
   function wantsTabletStage() {
     const f = getFlags();
+    const st = f.latestState;
+    const inShow = !st || (st.presentation_phase !== "deck_open" && st.in_slideshow !== false);
     return Boolean(
-      tabletStageMq && tabletStageMq.matches && f.presentationHud && !f.pointerMode && f.isPresenting
+      tabletStageMq &&
+        tabletStageMq.matches &&
+        f.presentationHud &&
+        !f.pointerMode &&
+        f.isPresenting &&
+        inShow
     );
   }
 

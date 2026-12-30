@@ -1573,9 +1573,13 @@ class ServerState:
         if snap.presentation_hud and self.presentation is not None:
             win = self.get_presentation_window()
             suppressed = self.presentation.should_suppress_boundary_key(action.id, win)
-            if action.id == "blank" and self.presentation.should_suppress_blank_action(win):
+            if not suppressed and self.presentation.should_suppress_slideshow_action(action.id, win):
                 suppressed = True
-                logger.info("Suppressed 'blank' outside slideshow mode (editor focused)")
+                logger.info(
+                    "Suppressed presentation action %r outside active slideshow (phase=%s)",
+                    action.id,
+                    self.presentation.presentation_phase(win),
+                )
         if not suppressed:
             with self._input_lock:
                 if snap.presentation_hud and win is not None:
@@ -1597,17 +1601,14 @@ class ServerState:
             if win is None:
                 win = self.get_presentation_window()
             is_presenting = self.presentation.is_active_presentation(win)
-            if is_presenting and self.presentation.should_track_action(win):
-                if not (suppressed and action.id == "blank"):
-                    cur = self.presentation.apply_action(action.id)
-                else:
-                    cur = self.presentation.current_slide
+            if is_presenting and not suppressed and self.presentation.should_track_action(win):
+                cur = self.presentation.apply_action(action.id)
                 tot = self.presentation.total_slides
                 slide_tag = f" [slide={cur}/{tot}]" if tot else f" [slide={cur}]"
             else:
                 if action.id in ("blank", "exit") and is_presenting and not suppressed:
                     self.presentation.apply_action(action.id)
-                slide_tag = " [outside presentation]"
+                slide_tag = " [outside slideshow]" if suppressed else " [outside presentation]"
             if self.presentation.current_slide != prev_slide:
                 new_s = self.presentation.current_slide
                 deck = self.presentation.deck
@@ -1739,6 +1740,13 @@ class ServerState:
         start = time.perf_counter()
         prev_slide = self.presentation.current_slide
         target_win = self.get_presentation_window()
+        if self.presentation.should_suppress_slideshow_action("next", target_win):
+            logger.info(
+                "Suppressed jump to slide %s outside active slideshow (phase=%s)",
+                target,
+                self.presentation.presentation_phase(target_win),
+            )
+            return prev_slide
         with self._input_lock:
             new_slide = int(
                 self._run_with_presentation_focus(

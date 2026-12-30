@@ -69,9 +69,10 @@ class ServerPresentationTests(ServerTestBase):
                 current_win
             )
 
-            status, _, _ = self._request("POST", f"/{self.token}/api/trigger/next")
+            status, _, raw_out = self._request("POST", f"/{self.token}/api/trigger/next")
             self.assertEqual(status, 200)
-            self.assertEqual(self.backend.history, [["right"]])
+            self.assertTrue(json.loads(raw_out).get("suppressed"))
+            self.assertEqual(self.backend.history, [])
             self.assertEqual(self.server.state.presentation.current_slide, 1)
 
             status, _, raw = self._request("GET", f"/{self.token}/api/state")
@@ -81,10 +82,15 @@ class ServerPresentationTests(ServerTestBase):
             self.assertFalse(out_state["is_presenting"])
 
             current_win = WindowInfo(
-                title="Talk.pptx — LibreOffice Impress", icon_key="impress", source="sway"
+                title="Presenting: Talk.pptx — LibreOffice Impress",
+                icon_key="impress",
+                is_fullscreen=True,
+                source="sway",
+                window_role="audience_slideshow",
             )
             status, _, _ = self._request("POST", f"/{self.token}/api/trigger/next")
             self.assertEqual(status, 200)
+            self.assertEqual(self.backend.history, [["right"]])
             self.assertEqual(self.server.state.presentation.current_slide, 2)
             status, _, raw = self._request("GET", f"/{self.token}/api/state")
             in_state = json.loads(raw)
@@ -111,9 +117,10 @@ class ServerPresentationTests(ServerTestBase):
         self.assertEqual(status, 404)
         self.assertEqual(self.capture_calls, 0)
 
-        status, _, _ = self._request("POST", f"/{self.token}/api/trigger/next")
+        status, _, raw_trig = self._request("POST", f"/{self.token}/api/trigger/next")
         self.assertEqual(status, 200)
-        self.assertEqual(self.backend.history, [["right"]])
+        self.assertTrue(json.loads(raw_trig).get("suppressed"))
+        self.assertEqual(self.backend.history, [])
         assert self.server.state.presentation is not None
         self.assertEqual(self.server.state.presentation.current_slide, 1)
         self.assertEqual(self.capture_calls, 0)
@@ -122,12 +129,14 @@ class ServerPresentationTests(ServerTestBase):
             title="Q4 Roadmap - Google Slides — Google Chrome",
             app_id="google-chrome",
             icon_key="browser",
+            is_fullscreen=True,
             source="sway",
         )
         status, _, raw = self._request("GET", f"/{self.token}/api/state")
         self.assertEqual(status, 200)
         active_state = json.loads(raw)
         self.assertTrue(active_state["is_presenting"])
+        self.assertTrue(active_state["in_slideshow"])
         self.assertTrue(active_state["preview_available"])
         self.assertGreater(len(active_state["slides"]), 0)
 
@@ -192,6 +201,13 @@ class ServerPresentationTests(ServerTestBase):
 
     def test_black_screen_state_syncs_across_clients_and_resets_on_exit(self) -> None:
         # In editor mode (is_fullscreen=False), blank is suppressed so 'b' is not typed into slides.
+        self.server.state.window_inspector.get_active_window = lambda force_refresh=False: WindowInfo(
+            title="Demo.pptx — LibreOffice Impress",
+            app_id="impress",
+            icon_key="impress",
+            source="test",
+            is_fullscreen=False,
+        )
         status, _, raw = self._request("POST", f"/{self.token}/api/trigger/blank")
         self.assertEqual(status, 200)
         payload = json.loads(raw)
