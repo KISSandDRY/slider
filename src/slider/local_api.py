@@ -96,13 +96,12 @@ def _authenticate_local_request(
 def _build_local_status(state: Any) -> dict[str, Any]:
     pres = state.presentation
     clients_all = state.client_resolver.snapshot_all()
-    online_ips = state.presence.online_ips() if hasattr(state.presence, "online_ips") else set()
+    _ws_c, _ws_ips, online_ips, _left = state.presence.snapshot()
     online_cnt = sum(
         1 for c in clients_all if isinstance(c, dict) and str(c.get("ip") or "") in online_ips
     )
     qa_snap = state.qa.snapshot(include_pending=True, is_admin=True)
-    qa_items = qa_snap.get("questions") or []
-    qa_pending = sum(1 for q in qa_items if isinstance(q, dict) and q.get("status") == "pending")
+    qa_pending = int(qa_snap.get("pending_count") or 0)
     reh = state.rehearsal.snapshot()
     return {
         "ok": True,

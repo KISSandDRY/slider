@@ -1089,7 +1089,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             pres = self.server.state.presentation
             qs_deck = parse_qs(query).get("d", [""])[0]
             req_deck_id = int(qs_deck) if qs_deck.isdigit() else None
-            window = self.server.state.window_inspector.get_active_window()
+            window = self.server.state.get_presentation_window()
             thumb_res = (
                 pres.get_thumbnail_for_window(
                     slide_num,
@@ -1763,6 +1763,7 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
     def _handle_media_post(self, client_ip: str, user_agent: str) -> None:
         payload = self._read_json_body()
         if payload is None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON payload"})
             return
         media_action = str(payload.get("action") or "").strip().lower()
         try:
@@ -1795,14 +1796,19 @@ class RemoteRequestHandler(BaseHTTPRequestHandler):
             return
         payload = self._read_json_body()
         if payload is None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON payload"})
             return
         vol_val: int | None = None
         if "volume" in payload and payload["volume"] is not None:
             raw_v = payload["volume"]
-            if isinstance(raw_v, bool) or not isinstance(raw_v, int | float):
+            if (
+                isinstance(raw_v, bool)
+                or not isinstance(raw_v, int | float)
+                or not math.isfinite(float(raw_v))
+            ):
                 self._send_json(
                     HTTPStatus.BAD_REQUEST,
-                    {"ok": False, "error": "'volume' must be a number between 0 and 100"},
+                    {"ok": False, "error": "'volume' must be a finite number between 0 and 100"},
                 )
                 return
             vol_val = max(0, min(100, round(float(raw_v))))

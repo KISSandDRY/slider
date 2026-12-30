@@ -65,6 +65,7 @@ class DesktopWatcher:
         get_allow_unfocused_presentation: Callable[[], bool] | None = None,
         get_host_audio_status: Callable[..., dict[str, Any]] | None = None,
         on_presentation_window: Callable[[WindowInfo], None] | None = None,
+        has_active_annotations: Callable[[], bool] | None = None,
     ) -> None:
         self._get_mode_snapshot = get_mode_snapshot
         self._is_preview_enabled = is_preview_enabled
@@ -87,6 +88,7 @@ class DesktopWatcher:
         self._get_allow_unfocused_presentation = get_allow_unfocused_presentation
         self._get_host_audio_status = get_host_audio_status
         self._on_presentation_window = on_presentation_window
+        self._has_active_annotations = has_active_annotations
 
         self._timer_lock = threading.Lock()
         self._watcher_lock = threading.Lock()
@@ -190,7 +192,7 @@ class DesktopWatcher:
             return True
         if snap.presentation_hud and self._presentation is not None:
             effective_deck = use_deck_thumb and not self.should_prefer_live_preview(win)
-            return self._presentation.is_active_presentation(win) and not effective_deck
+            return self._presentation.is_in_slideshow(win) and not effective_deck
         return False
 
     def reset_for_mode_switch(self) -> None:
@@ -571,8 +573,10 @@ class DesktopWatcher:
         if self._preview_cache is None or not self._preview_cache.enabled:
             return
         is_remote = self._get_mode_snapshot().pointer_mode
+        ink_active = bool(self._has_active_annotations is not None and self._has_active_annotations())
         can_sync = bool(
             now_presenting
+            and not ink_active
             and self._presentation is not None
             and self.can_visual_sync(win, allow_blacked=True)
         )
@@ -639,8 +643,10 @@ class DesktopWatcher:
     def _handle_unchanged_window_tick(self, win: WindowInfo) -> None:
         snap = self._get_mode_snapshot()
         now_presenting = False
+        in_slideshow = False
         if self._presentation is not None and snap.presentation_hud:
             now_presenting = self._presentation.is_active_presentation(win)
+            in_slideshow = self._presentation.is_in_slideshow(win)
             if now_presenting:
                 self._presentation.sync_from_window(win)
             else:
@@ -652,7 +658,7 @@ class DesktopWatcher:
                 (snap.pointer_mode and not self._presence.has_ws_clients())
                 or (
                     snap.presentation_hud
-                    and now_presenting
+                    and in_slideshow
                     and self._presentation is not None
                     and not self._presentation.is_blacked
                     and win.parsed_slide is None
@@ -664,7 +670,7 @@ class DesktopWatcher:
             )
         )
         if wants_visual_poll:
-            self.poll_host_visual_update(win, now_presenting=now_presenting)
+            self.poll_host_visual_update(win, now_presenting=in_slideshow)
 
     def _handle_changed_window_tick(self, win: WindowInfo) -> None:
         snap = self._get_mode_snapshot()
@@ -673,10 +679,13 @@ class DesktopWatcher:
             now_presenting = self._presentation.is_active_presentation(win)
             if now_presenting or win.icon_key == "browser":
                 self._presentation.sync_from_window(win)
-            now_presenting = self._presentation.is_active_presentation(win)
-            if now_presenting:
+            in_slideshow = self._presentation.is_in_slideshow(win)
+            if in_slideshow:
                 now_matched = self._presentation.matches_active_window(win)
-                if now_matched and self.can_visual_sync(win, allow_blacked=True):
+                ink_active = bool(
+                    self._has_active_annotations is not None and self._has_active_annotations()
+                )
+                if now_matched and not ink_active and self.can_visual_sync(win, allow_blacked=True):
                     self.resync_slide_from_capture(win)
             else:
                 self._presentation.is_blacked = False
@@ -780,7 +789,7 @@ class DesktopWatcher:
             slide_title = ""
             if matched_deck is not None and 1 <= cur_slide <= len(matched_deck.slides):
                 slide_title = matched_deck.slides[cur_slide - 1].title
-            self._on_slide_observed(deck_id, cur_slide, slide_title, is_presenting)
+            self._on_slide_observed(deck_id, cur_slide, slide_title, in_slideshow)
         return {
             "protocol_version": 2,
             "mode": snap.mode,
@@ -799,6 +808,7 @@ class DesktopWatcher:
             "preview_source": preview_source,
             "deck_id": deck_id,
             "deck_name": matched_deck.source_path.name if matched_deck is not None else None,
+            "annotation_slide_key": f"{deck_id}:{cur_slide}",
             "current_notes": (
                 ""
                 if self._get_has_muted_clients()

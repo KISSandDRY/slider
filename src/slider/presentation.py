@@ -302,6 +302,9 @@ class PresentationState:
                 self._pending_same_count = 0
                 self._is_animating = True
                 return True
+            if in_grace:
+                # Ignore transient/misidentified slide frames while an explicit slide transition is settling.
+                return False
             self._clear_advance_pending_locked()
         changed = observed != self.current_slide or self._needs_visual_sync
         self.current_slide = observed

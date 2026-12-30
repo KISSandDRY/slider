@@ -296,9 +296,13 @@ class ClientAccessManager:
         return banned
 
     def _bind_client_cookie_locked(self, client_ip: str, existing_cookie: str | None = None) -> str:
-        tok = existing_cookie or self._ip_to_cookie.get(client_ip)
+        prev_tok = self._ip_to_cookie.get(client_ip)
+        tok = existing_cookie or prev_tok
         if not tok:
             tok = secrets.token_urlsafe(24)
+        # Evict any stale cookie previously bound to client_ip so DHCP IP reuse cannot hijack it.
+        if prev_tok and prev_tok != tok and self._client_cookies.get(prev_tok) == client_ip:
+            self._client_cookies.pop(prev_tok, None)
         self._client_cookies[tok] = client_ip
         self._client_cookies.move_to_end(tok)
         self._ip_to_cookie[client_ip] = tok
@@ -344,6 +348,9 @@ class ClientAccessManager:
         Returns ``(roamed_from_ip, roam_reason, migrated_lock, migrated_admin, carried_cookie, rejected)``.
         """
         prev_ip = self._client_cookies.get(matched_cookie) if matched_cookie is not None else None
+        # Reject stale cookies whose previous IP has since been bound to a different session cookie.
+        if prev_ip is not None and self._ip_to_cookie.get(prev_ip) not in (None, matched_cookie):
+            prev_ip = None
         matches_auth_cookie = bool(
             matched_cookie is not None
             and self._authorized_client_cookie is not None
@@ -378,6 +385,15 @@ class ClientAccessManager:
         if roamed_from_ip in self._banned_ips:
             return None, "", False, False, matched_cookie, True
 
+        # Clear any stale flags left on client_ip by a previous DHCP tenant before migrating.
+        self._muted_ips.discard(client_ip)
+        self._mute_until.pop(client_ip, None)
+        self._unmuted_ips.discard(client_ip)
+        self._viewer_ips.discard(client_ip)
+        self._moderator_ips.discard(client_ip)
+        self._paint_blocked_ips.discard(client_ip)
+        self._ban_until.pop(client_ip, None)
+
         if roamed_from_ip in self._muted_ips:
             self._muted_ips.discard(roamed_from_ip)
             self._muted_ips.add(client_ip)
@@ -400,19 +416,15 @@ class ClientAccessManager:
         self._admitted_ips.pop(roamed_from_ip, None)
 
         migrated_lock = False
-        if matches_auth_cookie or matches_auth_mac or self.authorized_ip == roamed_from_ip:
+        if matches_auth_cookie or matches_auth_mac:
             self.authorized_ip = client_ip
             if candidate_mac:
                 self._authorized_mac = candidate_mac
             migrated_lock = True
 
-        # Admin role migration requires the HttpOnly session cookie (never MAC-only).
+        # Admin role migration strictly requires the HttpOnly admin session cookie.
         migrated_admin = False
-        if (
-            matched_cookie is not None
-            and self._config.admin_mode == "first"
-            and (matches_admin_cookie or self._admin_policy.admin_ip == roamed_from_ip)
-        ):
+        if matched_cookie is not None and self._config.admin_mode == "first" and matches_admin_cookie:
             self._admin_policy.admin_ip = client_ip
             self._muted_ips.discard(client_ip)
             if candidate_mac:
@@ -964,9 +976,13 @@ class ClientAccessManager:
         self._on_notify()
         return False
 
-    def set_client_viewer(self, target_ip: str, is_viewer: bool) -> None:
+    def set_client_viewer(
+        self, target_ip: str, is_viewer: bool, *, caller_is_host: bool = False
+    ) -> None:
         """Toggle the read-only Viewer role for *target_ip*."""
-        self.set_client_role(target_ip, "viewer" if is_viewer else "presenter")
+        self.set_client_role(
+            target_ip, "viewer" if is_viewer else "presenter", caller_is_host=caller_is_host
+        )
 
     def set_auto_viewer(self, enabled: bool) -> bool:
         """Toggle automatic Viewer assignment for newly connected non-admin clients."""

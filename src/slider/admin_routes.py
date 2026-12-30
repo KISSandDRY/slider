@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from datetime import datetime
 from http import HTTPStatus
+import math
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs
 
@@ -680,7 +681,11 @@ def _post_clients_admin(
         if body is not None:
             target_ip = str(body["ip"])
             is_viewer = bool(body["viewer"])
-            _send_admin_mutation(handler, lambda: state.set_client_viewer(target_ip, is_viewer))
+            caller_is_host = is_local_host_ip(handler.client_address[0])
+            _send_admin_mutation(
+                handler,
+                lambda: state.set_client_viewer(target_ip, is_viewer, caller_is_host=caller_is_host),
+            )
         return
     if sub_action == "paint-block":
         _post_client_paint_block(handler, is_admin=is_admin)
@@ -874,9 +879,13 @@ def _post_simple_admin_route(
         raw_q = body.get("quality")
         q_val: int | None = None
         if raw_q is not None:
-            if isinstance(raw_q, bool) or not isinstance(raw_q, int | float):
+            if (
+                isinstance(raw_q, bool)
+                or not isinstance(raw_q, int | float)
+                or not math.isfinite(float(raw_q))
+            ):
                 handler._send_json(
-                    HTTPStatus.BAD_REQUEST, {"ok": False, "error": "'quality' must be numeric"}
+                    HTTPStatus.BAD_REQUEST, {"ok": False, "error": "'quality' must be a finite number"}
                 )
                 return True
             q_val = round(float(raw_q))

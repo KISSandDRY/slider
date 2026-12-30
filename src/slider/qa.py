@@ -299,6 +299,8 @@ class QaInbox:
         if not qid:
             raise ValueError("Question ID is required.")
         with self._lock:
+            if not self._enabled:
+                raise PermissionError("Live Q&A is currently disabled.")
             item = self._items.get(qid)
             if item is None:
                 raise KeyError(f"Question not found: {qid}")

@@ -206,6 +206,8 @@ class ServerState:
     _media_playing: bool = field(default=False, init=False)
     _media_state_probed_at: float = field(default=0.0, init=False)
     _auto_overlay_monitor: str = field(default="auto", init=False)
+    _auto_overlay_rect: tuple[int, int, int, int] | None = field(default=None, init=False)
+    _cached_deck_ar: tuple[int, float | None] = field(default=(0, None), init=False)
     _initial_authorized_ip: str | None = field(default=None, repr=False)
     started_at: float = field(default_factory=time.time)
     boot_epoch: int = field(default_factory=lambda: int(time.time() * 1000))
@@ -365,6 +367,7 @@ class ServerState:
             get_allow_unfocused_presentation=self.allows_unfocused_presentation,
             get_host_audio_status=self.get_host_audio_status,
             on_presentation_window=self._sync_auto_overlay_monitor,
+            has_active_annotations=self.annotations.has_active_content,
         )
         self.presentation.on_change = self.watcher.on_presentation_async_update
         self.presentation.on_deck_reloaded = self._on_deck_reloaded
@@ -1010,6 +1013,10 @@ class ServerState:
         return self.client_resolver.get_display_name(client_ip)
 
     def can_client_paint(self, client_ip: str, cookie_header: str = "") -> bool:
+        if is_local_host_ip(client_ip):
+            return True
+        if self.access.is_client_paint_blocked(client_ip, cookie_header):
+            return False
         if self.is_admin_request(client_ip, cookie_header):
             return True
         if self.is_client_muted(client_ip, cookie_header):
@@ -1314,13 +1321,80 @@ class ServerState:
         return monitors
 
     def physical_monitor_count(self) -> int:
-        """Return the number of detected physical displays (excluding synthetic auto/primary)."""
-        return sum(
-            1
-            for m in self.list_monitors()
-            if isinstance(m, dict)
-            and str(m.get("id") or "").strip().lower() not in ("", "auto", "primary")
-        )
+        """Return the number of detected physical displays (excluding synthetic placeholders)."""
+        count = 0
+        for m in self.list_monitors():
+            if not isinstance(m, dict):
+                continue
+            mid = str(m.get("id") or "").strip().lower()
+            if mid in ("", "auto"):
+                continue
+            if mid == "primary" and int(m.get("width") or 0) <= 0:
+                continue
+            count += 1
+        return count
+
+    @staticmethod
+    def _probe_jpeg_aspect(raw: bytes) -> float | None:
+        """Parse JPEG SOF marker dimensions without Pillow to get slide aspect ratio."""
+        if not raw or len(raw) < 4 or raw[0] != 0xFF or raw[1] != 0xD8:
+            return None
+        i = 2
+        n = len(raw)
+        while i + 9 < n:
+            if raw[i] != 0xFF:
+                i += 1
+                continue
+            while i < n and raw[i] == 0xFF:
+                i += 1
+            if i >= n:
+                break
+            marker = raw[i]
+            i += 1
+            if marker in (0xD8, 0xD9, 0x01) or 0xD0 <= marker <= 0xD7:
+                continue
+            if i + 2 > n:
+                break
+            seg_len = (raw[i] << 8) | raw[i + 1]
+            if seg_len < 2 or i + seg_len > n:
+                break
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                if i + 7 <= n:
+                    h = (raw[i + 3] << 8) | raw[i + 4]
+                    w = (raw[i + 5] << 8) | raw[i + 6]
+                    if w > 0 and h > 0:
+                        return float(w) / float(h)
+                return None
+            i += seg_len
+        return None
+
+    def _sync_overlay_content_aspect(self, win: WindowInfo | None) -> None:
+        """Align host overlay coordinates to the fitted deck slide rect when using deck thumbnails."""
+        if self.overlay is None:
+            return
+        setter = getattr(self.overlay, "set_content_aspect", None)
+        if not callable(setter):
+            return
+        pres = self.presentation
+        snap = self._mode_snapshot
+        if (
+            not snap.presentation_hud
+            or pres is None
+            or pres.deck is None
+            or not pres.deck.thumbs_ready
+            or not pres.is_active_presentation(win)
+        ):
+            setter(None)
+            return
+        deck = pres.deck
+        cached_id, cached_ar = self._cached_deck_ar
+        if cached_id == deck.deck_id and cached_ar is not None:
+            setter(cached_ar)
+            return
+        thumb = deck.get_thumbnail_bytes(pres.current_slide) or deck.get_thumbnail_bytes(1)
+        ar = self._probe_jpeg_aspect(thumb) if thumb else None
+        self._cached_deck_ar = (deck.deck_id, ar)
+        setter(ar)
 
     def allows_unfocused_presentation(self) -> bool:
         """Allow unfocused presentation discovery only on multi-monitor setups (prevents single-screen leaks)."""
@@ -1328,17 +1402,28 @@ class ServerState:
 
     def _sync_auto_overlay_monitor(self, win: WindowInfo | None) -> None:
         """Route click-through overlays to the audience slideshow display when monitor is ``auto``."""
-        if self.selected_monitor != "auto" or self.overlay is None or win is None:
+        if self.overlay is None:
+            return
+        self._sync_overlay_content_aspect(win)
+        if self.selected_monitor != "auto" or win is None:
+            return
+        if win.window_role != "audience_slideshow":
             return
         out = (win.output_name or "").strip()
-        if not out:
+        rect = win.rect
+        if not out and rect is None:
             return
-        role = win.window_role
-        if role != "audience_slideshow":
-            return
-        if out != self._auto_overlay_monitor:
-            self._auto_overlay_monitor = out
-            self.overlay.set_target_monitor(out)
+        eff_mon = out or "auto"
+        if eff_mon != self._auto_overlay_monitor or rect != self._auto_overlay_rect:
+            self._auto_overlay_monitor = eff_mon
+            self._auto_overlay_rect = rect
+            if rect is not None:
+                try:
+                    self.overlay.set_target_monitor(eff_mon, rect=rect)
+                except TypeError:
+                    self.overlay.set_target_monitor(eff_mon)
+            else:
+                self.overlay.set_target_monitor(eff_mon)
 
     def get_presentation_window(self, *, force_refresh: bool = False) -> WindowInfo:
         """Inspect the active presentation window, guarding single-monitor hosts when unfocused."""
@@ -1360,6 +1445,7 @@ class ServerState:
         clean = (monitor_id or "auto").strip()[:64] or "auto"
         self.selected_monitor = clean
         self._auto_overlay_monitor = clean
+        self._auto_overlay_rect = None
         self._monitors_cache = None
         self._monitors_cache_at = 0.0
         if self.preview_cache is not None:
@@ -1370,8 +1456,10 @@ class ServerState:
         self.notify_state_changed(invalidate_preview=True, delay_preview_s=0.05)
         return clean
 
-    def set_client_viewer(self, target_ip: str, is_viewer: bool) -> None:
-        self.access.set_client_viewer(target_ip, is_viewer)
+    def set_client_viewer(
+        self, target_ip: str, is_viewer: bool, *, caller_is_host: bool = False
+    ) -> None:
+        self.access.set_client_viewer(target_ip, is_viewer, caller_is_host=caller_is_host)
 
     def set_auto_viewer(self, enabled: bool) -> bool:
         val = self.access.set_auto_viewer(enabled)
@@ -1541,8 +1629,10 @@ class ServerState:
         focus_fn = getattr(self.window_inspector, "focus_window", None)
         if not callable(focus_fn):
             return action_fn()
+        attempted_suppress = False
         try:
             focused = bool(focus_fn(target_win, suppress_warp=True))
+            attempted_suppress = target_win.source in ("sway", "hyprland")
         except TypeError:
             focused = bool(focus_fn(target_win))
         if focused:
@@ -1550,12 +1640,13 @@ class ServerState:
         try:
             return action_fn()
         finally:
-            if focused:
-                time.sleep(0.015)
+            if focused or attempted_suppress:
+                if focused:
+                    time.sleep(0.015)
                 restore_fn = getattr(self.window_inspector, "restore_window_focus", None)
                 if callable(restore_fn) and "focus_window" not in vars(self.window_inspector):
-                    restore_fn(active, target_win=target_win)
-                elif active.con_id or active.wid or active.app_id:
+                    restore_fn(active if focused else None, target_win=target_win)
+                elif focused and (active.con_id or active.wid or active.app_id):
                     focus_fn(active)
 
     def trigger_action(
@@ -1805,7 +1896,8 @@ class ServerState:
         return self.access.is_admin_request(client_ip, cookie_header, ctl_header)
 
     def request_shutdown(self) -> None:
-        self._stop_event.set()
+        if not self.shutdown_enters_standby:
+            self._stop_event.set()
         cb = self.on_shutdown_requested
         if cb is not None:
             threading.Thread(target=cb, name="slider-ctl-shutdown", daemon=True).start()
@@ -1904,7 +1996,7 @@ class ServerState:
             if self.watcher.wants_desktop_watcher():
                 self.ensure_desktop_watcher()
             if next_snapshot.presentation_hud and self.presentation is not None:
-                win = self.window_inspector.get_active_window(force_refresh=True)
+                win = self.get_presentation_window(force_refresh=True)
                 self.presentation.sync_from_window(win)
 
         logger.info(
@@ -2315,6 +2407,8 @@ class ServerState:
             client_id="" if client_ip == "unknown" else client_ip,
         )
         if self.overlay is not None and self.overlay.can_render:
+            if self.selected_monitor == "auto":
+                self._sync_auto_overlay_monitor(self.get_presentation_window())
             self.overlay.push_laser(laser, strokes_version=self.annotations.strokes_version)
         return laser
 
@@ -2350,9 +2444,15 @@ class ServerState:
                 "active_drawers": self.annotations.active_drawers_snapshot(),
             }, True
         if op == "append":
+            from .annotations import MAX_BATCH_POINTS, sanitize_points
+
             raw_pts = payload.get("points") or ()
+            clean_pts = sanitize_points(
+                raw_pts if isinstance(raw_pts, list | tuple) else (),
+                limit=MAX_BATCH_POINTS,
+            )
             sid = str(payload.get("id", ""))
-            appended = self.annotations.append_points(stroke_id=sid, points=raw_pts, slide_key=key_str)
+            appended = self.annotations.append_points(stroke_id=sid, points=clean_pts, slide_key=key_str)
             if not appended:
                 return None, False
             now_ap = time.monotonic()
@@ -2366,7 +2466,7 @@ class ServerState:
                 "active_slide_key": self.annotations.active_slide_key,
                 "strokes_version": self.annotations.strokes_version,
                 "id": sid,
-                "points": list(raw_pts) if isinstance(raw_pts, list | tuple) else [],
+                "points": clean_pts,
                 "active_drawers": self.annotations.active_drawers_snapshot(),
             }, bcast
         if op == "erase":
@@ -2388,7 +2488,9 @@ class ServerState:
             if is_admin:
                 self.annotations.clear_slide(slide_key=key_str)
             else:
-                self.annotations.clear_client(client_ip)
+                self.annotations.clear_client(
+                    client_ip, slide_key=key_str or self.annotations.active_slide_key
+                )
             return None, True
         if op == "clear_all":
             if is_admin:
@@ -2425,9 +2527,9 @@ class ServerState:
                 client_ip=client_ip,
             )
             return self.annotations.snapshot(key_str) if need_snapshot else {}
-        if not is_admin and (
-            not self.client_paint_enabled
-            or self.access.is_client_paint_blocked(client_ip, cookie_header)
+        if not is_local_host_ip(client_ip) and (
+            self.access.is_client_paint_blocked(client_ip, cookie_header)
+            or (not is_admin and not self.client_paint_enabled)
         ):
             self.telemetry.record_dropped_stroke("disabled")
             raise PermissionError("Drawing is currently disabled for your device by the admin.")
@@ -2464,6 +2566,8 @@ class ServerState:
             and self.overlay.can_render
             and (targets_active or op == "clear_all")
         )
+        if wants_overlay and self.selected_monitor == "auto":
+            self._sync_auto_overlay_monitor(self.get_presentation_window())
         if delta_payload is not None:
             if wants_overlay and targets_active and self.overlay is not None:
                 self.overlay.push_delta(delta_payload)
@@ -2510,7 +2614,7 @@ class ServerState:
                 slides_meta = getattr(deck, "slides", None) or ()
                 if target_slide - 1 < len(slides_meta):
                     title = str(getattr(slides_meta[target_slide - 1], "title", "") or "")
-        deck_id = int(getattr(pres, "deck_id", 0) or 0) if pres is not None else 0
+        deck_id = int(deck.deck_id) if deck is not None else 0
         live_strokes, ann_count = self.annotations.strokes_for_slide(
             target_slide, preferred_deck_id=deck_id
         )
@@ -3206,7 +3310,9 @@ class ServerState:
             payload["overlay"] = self.overlay.status_dict()
         payload["firewall"] = dict(self.firewall_status)
         payload["rehearsal"] = self.get_rehearsal_snapshot()
-        payload["qa"] = self.get_qa_snapshot(include_client_ids=True, include_pending=True)
+        payload["qa"] = self.get_qa_snapshot(
+            include_client_ids=True, include_pending=True, is_admin=True
+        )
         mod_events = self.moderation_log.snapshot()
         payload["moderation_count"] = len(mod_events)
         payload["moderation_events"] = list(reversed(mod_events))[:200]

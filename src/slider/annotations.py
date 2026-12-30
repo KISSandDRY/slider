@@ -543,15 +543,23 @@ class AnnotationState:
             self._strokes_version += 1
             return True, affected
 
-    def clear_client(self, client_id: str) -> int:
-        """Wipe all strokes authored by *client_id* across every slide; return removed count."""
+    def clear_client(self, client_id: str, *, slide_key: str | None = None) -> int:
+        """Wipe strokes authored by *client_id* (all slides, or scoped to *slide_key*)."""
         cid = client_id.strip()
         if not cid:
             return 0
         removed_count = 0
         with self._lock:
+            target_keys = (
+                [self._resolve_slide_key(slide_key)]
+                if slide_key is not None
+                else list(self._slides.keys())
+            )
             empty_keys: list[str] = []
-            for key, strokes in self._slides.items():
+            for key in target_keys:
+                strokes = self._slides.get(key)
+                if not strokes:
+                    continue
                 kept: list[dict[str, Any]] = []
                 for s in strokes:
                     if s.get("client_id") == cid:
@@ -565,7 +573,8 @@ class AnnotationState:
                     empty_keys.append(key)
             for key in empty_keys:
                 self._slides.pop(key, None)
-            self._active_drawers.pop(cid, None)
+            if slide_key is None or self._resolve_slide_key(slide_key) == self._active_slide_key:
+                self._active_drawers.pop(cid, None)
             if removed_count > 0:
                 self._version += 1
                 self._strokes_version += 1

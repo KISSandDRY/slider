@@ -310,12 +310,20 @@ def _process_ws_text_payload(
         "an",
         "lz",
         "med",
-    ) and state.is_client_muted(client_ip, cookie_header):
-        now = time.monotonic()
-        if now - last_mute_warn > 2.0 or kind in ("c", "md", "z", "kt", "kk", "an", "med"):
-            last_mute_warn = now
-            send_json({"t": "err", "error": "Input muted by admin"})
-        return last_mute_warn
+    ):
+        if state.is_client_muted(client_ip, cookie_header):
+            now = time.monotonic()
+            if now - last_mute_warn > 2.0 or kind in ("c", "md", "z", "kt", "kk", "an", "med"):
+                last_mute_warn = now
+                send_json({"t": "err", "error": "Input muted by admin"})
+            return last_mute_warn
+        holder = state.stage_handoff_blocker(client_ip, cookie_header)
+        if holder is not None:
+            now = time.monotonic()
+            if now - last_mute_warn > 2.0 or kind in ("c", "md", "z", "kt", "kk", "an", "med"):
+                last_mute_warn = now
+                send_json({"t": "err", "error": f"Stage control is currently held by {holder}"})
+            return last_mute_warn
     dispatch_ws_message(state, msg, client_ip, user_agent, send_json, cookie_header=cookie_header)
     return last_mute_warn
 

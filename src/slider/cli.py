@@ -894,7 +894,7 @@ class _LiveRuntimeController:
             except Exception:
                 state.is_standby = True
                 with contextlib.suppress(Exception):
-                    new_srv.server_close()
+                    new_srv.close_socket_only()
                 with contextlib.suppress(Exception):
                     new_backend.stop()
                 raise
@@ -1016,11 +1016,23 @@ class _LiveRuntimeController:
         self._rebound_threads.append(t)
         old_srv = self.server
         old_tls = self.tls_session
+        old_port = self.actual_port
         self.server = new_srv
         self.tls_session = new_tls_session
         self.actual_port = new_actual_port
         self.display_ip = new_display_ip
         state.invite_url = new_url
+        if new_actual_port != old_port:
+            if self.fw_session is not None:
+                with contextlib.suppress(Exception):
+                    self.fw_session.close()
+                self.fw_session = None
+            candidate_fw = (
+                None if self.no_firewall_check else TemporaryFirewallPort(new_host, new_actual_port)
+            )
+            if configure_server_firewall(candidate_fw, new_actual_port, skip=self.no_firewall_check):
+                self.fw_session = candidate_fw
+            _record_firewall_status(state, candidate_fw, new_actual_port, skipped=self.no_firewall_check)
         if not cfg.ephemeral:
             _persist_runtime_session(
                 server=new_srv,

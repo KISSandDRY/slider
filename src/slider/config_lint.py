@@ -45,6 +45,7 @@ KNOWN_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
         "token",
         "mode",
         "title",
+        "auto_title_mode",
         "backend",
         "lock_ip",
         "admin_mode",
