@@ -75,7 +75,7 @@ describe("UI controls and touch utilities", () => {
     api.close();
   });
 
-  it("attaches centralized swipe-to-close with velocity/distance threshold", () => {
+  it("attaches centralized swipe-to-close with velocity/distance threshold (touch & mouse)", () => {
     const { doc } = installDomEnv();
     const modal = doc.createElement("div");
     modal.hidden = false;
@@ -83,23 +83,62 @@ describe("UI controls and touch utilities", () => {
     backdrop.className = "modal-backdrop";
     const sheet = doc.createElement("div");
     sheet.className = "modal-sheet";
+    const handle = doc.createElement("div");
+    handle.className = "drawer-handle";
+    sheet.append(handle);
     modal.append(backdrop, sheet);
 
-    let closedFromDrag = false;
+    let closeCount = 0;
+    let lastFromDrag = false;
     attachSheetSwipeToClose(modal, {
       direction: "down",
       onClose(_m, opts) {
-        closedFromDrag = Boolean(opts && opts.fromDrag);
+        closeCount += 1;
+        lastFromDrag = Boolean(opts && opts.fromDrag);
       },
     });
-    sheet.dispatchEvent({ type: "touchstart", touches: [{ clientX: 100, clientY: 100 }], target: sheet });
+    // Touch swipe anywhere on sheet
     sheet.dispatchEvent({
-      type: "touchmove",
-      touches: [{ clientX: 100, clientY: 195 }],
+      type: "pointerdown",
+      pointerId: 1,
+      pointerType: "touch",
+      clientX: 100,
+      clientY: 100,
+      target: sheet,
+    });
+    sheet.dispatchEvent({
+      type: "pointermove",
+      pointerId: 1,
+      pointerType: "touch",
+      clientX: 100,
+      clientY: 195,
       cancelable: true,
       preventDefault() {},
     });
-    sheet.dispatchEvent({ type: "touchend", touches: [] });
-    assert.equal(closedFromDrag, true);
+    sheet.dispatchEvent({ type: "pointerup", pointerId: 1, pointerType: "touch" });
+    assert.equal(closeCount, 1);
+    assert.equal(lastFromDrag, true);
+
+    // Mouse drag on .drawer-handle
+    sheet.dispatchEvent({
+      type: "pointerdown",
+      pointerId: 2,
+      pointerType: "mouse",
+      button: 0,
+      clientX: 100,
+      clientY: 100,
+      target: handle,
+    });
+    sheet.dispatchEvent({
+      type: "pointermove",
+      pointerId: 2,
+      pointerType: "mouse",
+      clientX: 100,
+      clientY: 195,
+      cancelable: true,
+      preventDefault() {},
+    });
+    sheet.dispatchEvent({ type: "pointerup", pointerId: 2, pointerType: "mouse" });
+    assert.equal(closeCount, 2);
   });
 });

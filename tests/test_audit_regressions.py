@@ -23,7 +23,7 @@ from slider.annotations import (
 )
 from slider.backends.base import InputBackend
 from slider.backends.mock import MockBackend
-from slider.cli_doctor import _sanitize_debug_state, _scrub_debug_log_text, create_debug_bundle
+from slider.cli_doctor import _sanitize_debug_state, _scrub_debug_log_text
 from slider.client_info import ClientResolver
 from slider.config import RemoteConfig
 from slider.deck_parsers import DeckError, load_deck
@@ -250,7 +250,7 @@ class AuditSecurityAndLogicTests(unittest.TestCase):
             self.assertTrue(resp._allow_unicast_reply("192.168.1.99", 20.0))
         self.assertFalse(resp._allow_unicast_reply("192.168.1.99", 20.1))
 
-    def test_debug_bundle_scrubs_secrets_when_server_stopped_and_strips_qa_client_id(self) -> None:
+    def test_debug_scrub_strips_secrets_and_qa_client_id(self) -> None:
         raw_log = (
             "Open this URL on your phone:\n"
             "  https://192.168.1.5:41458/SuperSecretToken99/\n"
@@ -278,20 +278,6 @@ class AuditSecurityAndLogicTests(unittest.TestCase):
         self.assertNotIn("MyTok1234", sanitized["invite_url"])
         self.assertNotIn("ctl_secret", sanitized)
         self.assertNotIn("client_id", sanitized["qa"]["items"][0])
-
-        with tempfile.TemporaryDirectory() as tmp:
-            fake_daemon_log = Path(tmp) / "daemon.log"
-            fake_daemon_log.write_text(raw_log, encoding="utf-8")
-            out_zip = Path(tmp) / "bundle.zip"
-            with (
-                patch("slider.cli_doctor.default_daemon_log_path", return_value=fake_daemon_log),
-                patch("slider.cli_doctor.collect_doctor_report", return_value={"version": "1.3.0"}),
-            ):
-                create_debug_bundle(out_zip, session_path=Path(tmp) / "missing.json")
-            with zipfile.ZipFile(out_zip, "r") as zf:
-                dlog = zf.read("daemon_server.log").decode("utf-8")
-                self.assertNotIn("SuperSecretToken99", dlog)
-                self.assertNotIn("MyWifiPassword123", dlog)
 
     def test_pptx_notes_respect_cumulative_xml_budget(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

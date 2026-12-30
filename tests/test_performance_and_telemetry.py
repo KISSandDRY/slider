@@ -3,21 +3,19 @@
 from __future__ import annotations
 
 import importlib.util
-import io
 import json
 import logging
 from pathlib import Path
 import sys
 import time
 import unittest
-import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from _server_helpers import ServerTestBase, start_http_server, stop_http_server
 from slider.audio_stream import HostAudioStreamer, detect_audio_capture_command
 from slider.backends.mock import MockBackend
-from slider.cli_doctor import create_debug_bundle_bytes
+from slider.cli_doctor import _sanitize_debug_state
 from slider.client_info import ClientResolver
 from slider.config import RemoteConfig
 from slider.log_buffer import LogBufferHandler
@@ -331,21 +329,15 @@ class CrossSubsystemIntegrationTests(ServerTestBase):
             self.assertNotIn(b"198.51.100.55", raw_r)
             self.assertIn(b"Viewer-55", raw_r)
 
-        # 6. Sanitized debug bundle ZIP strips token, PIN, invites, and client IPs from telemetry
-        raw_zip = create_debug_bundle_bytes(
-            live_state=self.server.state, host="127.0.0.1", port=self.port
-        )
-        with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
-            names = set(zf.namelist())
-            self.assertTrue({"doctor.json", "server_state.json", "logs.txt", "RECOVERY.txt"} <= names)
-            state_txt = zf.read("server_state.json").decode("utf-8")
-            self.assertNotIn(self.token, state_txt)
-            self.assertNotIn("2468", state_txt)
-            self.assertNotIn("admin-pass-integ", state_txt)
-            parsed_state = json.loads(state_txt)
-            snap_tel = (parsed_state.get("state") or parsed_state)["telemetry"]
-            self.assertNotIn("127.0.0.1", snap_tel["per_client_rtt"])
-            self.assertIn("client-1", snap_tel["per_client_rtt"])
+        # 6. Sanitized debug state strips token, PIN, invites, and client IPs from telemetry
+        sanitized = _sanitize_debug_state(self.server.state.get_admin_snapshot(), self.token)
+        state_txt = json.dumps(sanitized)
+        self.assertNotIn(self.token, state_txt)
+        self.assertNotIn("2468", state_txt)
+        self.assertNotIn("admin-pass-integ", state_txt)
+        snap_tel = sanitized["telemetry"]
+        self.assertNotIn("127.0.0.1", snap_tel["per_client_rtt"])
+        self.assertIn("client-1", snap_tel["per_client_rtt"])
 
 
 class AudioStreamAndTuiUxTests(unittest.TestCase):
@@ -483,7 +475,6 @@ class AudioStreamAndTuiUxTests(unittest.TestCase):
 
     def test_tui_controls_tab_and_daemon_admin_parity(self) -> None:
         import os
-        import tempfile
 
         from slider.ctl import HttpDaemonSource, LoopbackControlClient
         from slider.session_file import LocalSessionInfo
@@ -547,10 +538,7 @@ class AudioStreamAndTuiUxTests(unittest.TestCase):
             self.assertFalse(server.state.qa.enabled)
             pin_res = daemon_src.toggle_join_pin()
             self.assertTrue(pin_res.get("enabled"))
-            with tempfile.TemporaryDirectory() as tmp:
-                bundle_path = daemon_src.export_debug_bundle(str(Path(tmp) / "diag.zip"))
-                self.assertTrue(bundle_path.is_file())
-                self.assertGreater(bundle_path.stat().st_size, 100)
+            self.assertFalse(hasattr(daemon_src, "export_debug_bundle"))
         finally:
             stop_http_server(server, thread)
 

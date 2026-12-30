@@ -675,7 +675,8 @@ class CrossPlatformAndCtlHardeningTests(unittest.TestCase):
             self.assertEqual(resp.status, 200)
             self.assertIn("slider_client=", set_cookie)
             self.assertIn("HttpOnly", set_cookie)
-            self.assertIn("Path=/ck-tok", set_cookie)
+            self.assertIn("Path=/", set_cookie)
+            self.assertIn("Max-Age=604800", set_cookie)
         finally:
             srv.shutdown()
             srv.server_close()

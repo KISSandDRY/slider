@@ -39,6 +39,7 @@ from slider.updates import (
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _qt_test_helpers import close_qt_window, stub_fast_window_inspector
 from _server_helpers import start_http_server, stop_http_server
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -161,6 +162,7 @@ class QtGuiOffscreenCockpitTests(unittest.TestCase):
             client_resolver=ClientResolver(enable_dns=False),
             preview_cache=PreviewCache(enabled=False),
         )
+        stub_fast_window_inspector(self.srv.state)
         self.thread = start_http_server(self.srv)
         self.url = f"http://127.0.0.1:{self.srv.server_address[1]}/offscreen-secret-tok-999/"
         self.srv.state.invite_url = self.url
@@ -647,15 +649,21 @@ class QtGuiOffscreenCockpitTests(unittest.TestCase):
             win.page_reports.refresh(snap)
             win.page_reports._preview_report()
 
-            # ConfigStudioPage live apply and config lint/migrate
+            # ConfigStudioPage live apply and Save/Load config with automatic validation
             win.page_config.load_from_backend()
             win.page_config._apply_live()
             with tempfile.TemporaryDirectory() as tmp:
                 toml_path = Path(tmp) / "slider.toml"
                 toml_path.write_text('schema_version = 2\nmode = "presentation"\n', encoding="utf-8")
-                win.page_config.config_file_edit.setText(str(toml_path))
-                win.page_config._run_lint()
-                win.page_config._run_migrate(dry_run=True)
+                win.page_config._config_file_picker.set_path(str(toml_path), emit=False)
+                win.page_config._auto_lint_loaded_config(toml_path)
+                self.assertEqual(win.page_config.config_file_edit.text(), str(toml_path))
+                self.assertTrue(win.page_config.config_banner.isHidden())
+
+                bad_toml = Path(tmp) / "bad.toml"
+                bad_toml.write_text("schema_version = 999\nport = -1\n", encoding="utf-8")
+                win.page_config._auto_lint_loaded_config(bad_toml)
+                self.assertFalse(win.page_config.config_banner.isHidden())
 
             # Verify Clients multi-tag filtering + fuzzy search mode
             win.page_clients.model.set_clients(
@@ -733,7 +741,7 @@ class QtGuiOffscreenCockpitTests(unittest.TestCase):
             single_amp = re.compile(r"(?<!&)&(?!&)")
             self.assertEqual(
                 [win.nav_rail._labels[k] for k in ("home", "room", "clients", "config", "dev")],
-                ["Home", "Stage", "Clients", "Settings", "Dev"],
+                ["Setup", "Stage", "Clients", "Settings", "Dev"],
             )
             for btn in win.nav_rail._buttons.values():
                 self.assertIsNone(single_amp.search(btn.text()), f"Unescaped & in nav: {btn.text()!r}")
@@ -756,19 +764,26 @@ class QtGuiOffscreenCockpitTests(unittest.TestCase):
             win._apply_responsive_layout(900)
             self.assertEqual(win._layout_mode, "compact")
             self.assertTrue(win.nav_rail.is_collapsed)
-            self.assertEqual(win.page_home.role_seg._orientation, "horizontal")
+            self.assertEqual(win.page_home._qr_px, 224)
             win._apply_responsive_layout(1080)
             self.assertEqual(win._layout_mode, "tiled")
             self.assertFalse(win.nav_rail.is_collapsed)
-            self.assertEqual(win.page_home.role_seg._orientation, "horizontal")
+            self.assertEqual(win.page_home._qr_px, 252)
             win._apply_responsive_layout(1360)
             self.assertEqual(win._layout_mode, "wide")
+            self.assertEqual(win.page_home._qr_px, 296)
             self.assertFalse(win.hdr_status.isVisible())  # No redundant Online pill
             self.assertIn("Up ", win.sb_uptime.text())
             self.assertIn("Input:", win.sb_backend.text())
-            # TLS info row removed below QR; icon-only lock sits on TopBar right end; disabled mDNS hidden
+            # TLS info row & Open/Monitor/PIN/mDNS removed from Home; icon-only lock sits on TopBar
             self.assertFalse(hasattr(win.page_home, "tls_badge"))
             self.assertFalse(hasattr(win.page_home, "enable_tls_btn"))
+            self.assertFalse(hasattr(win.page_home, "open_url_btn"))
+            self.assertFalse(hasattr(win.page_home, "monitor_combo"))
+            self.assertFalse(hasattr(win.page_home, "pin_btn"))
+            self.assertFalse(hasattr(win.page_home, "quick_mdns_chk"))
+            self.assertFalse(hasattr(win.page_home, "tile_latency"))
+            self.assertFalse(hasattr(win.page_home, "tile_audience"))
             self.assertEqual(win.tls_lock_btn.text(), "")
             self.assertTrue(win.page_home._mdns_row_widget.isHidden())
             self.assertTrue(win.page_reports.stage_seg._fit_content)
@@ -799,7 +814,8 @@ class QtGuiOffscreenCockpitTests(unittest.TestCase):
             self.assertEqual(win.stack.currentIndex(), win._page_indices["config"])
             win.page_config.theme_seg.set_current("light", emit=True)
             self.assertEqual(win._tokens.name, "light")
-            self.assertIn(light_tokens.accent_text, win.hdr_ver.styleSheet())
+            self.assertFalse(hasattr(win, "hdr_ver"))
+            self.assertIn(light_tokens.muted, win.hdr_mode.styleSheet())
             win.page_config.search_mode_seg.set_current("fuzzy", emit=True)
             self.assertEqual(win._prefs.default_search_mode, "fuzzy")
             self.assertEqual(win.page_clients.search_mode_seg.current_key(), "fuzzy")
@@ -850,11 +866,125 @@ class QtGuiOffscreenCockpitTests(unittest.TestCase):
             hdlg.close()
             QtWidgets.QApplication.processEvents()
         finally:
-            win._force_quit = True
-            win._poll_timer.stop()
-            win._unsubscribe_event_bus()
-            win._tray.hide()
-            win.close()
+            close_qt_window(win, self._app)
+
+    def test_ui_layout_profiles_single_client_qr_and_session_actions_drawer(self) -> None:
+        from PySide6 import QtWidgets
+
+        from slider.qt_gui.window import SliderMainWindow
+
+        backend = InProcessBackend(self.srv, remote_url=self.url)
+        win = SliderMainWindow(backend, app=self._app)  # type: ignore[arg-type]
+        try:
+            win.show()
+            QtWidgets.QApplication.processEvents()
+
+            # 1. Default profile is Simple: HTTPS/TLS hidden, Session Actions visible (core only), friendly Quick Setup title
+            self.assertEqual(win._prefs.ui_profile, "simple")
+            self.assertEqual(win.page_home.ui_profile, "simple")
+            self.assertTrue(win.page_home._security_features_card.isHidden())
+            self.assertFalse(win.page_home.session_actions_drawer.isHidden())
+            self.assertTrue(win.page_home._adv_actions_box.isHidden())
+            self.assertEqual(win.page_home.setup_title_lbl.text(), "Quick Setup")
+            self.assertFalse(hasattr(win, "hdr_ver"))
+
+            # 1b. Dynamic Live Features adapt cleanly across modes
+            self.assertFalse(win.page_home._pres_features_w.isHidden())
+            self.assertTrue(win.page_home._remote_features_w.isHidden())
+            self.srv.state.set_mode("remote")
+            win.refresh_now()
+            QtWidgets.QApplication.processEvents()
+            self.assertTrue(win.page_home._pres_features_w.isHidden())
+            self.assertFalse(win.page_home._remote_features_w.isHidden())
+            self.srv.state.set_mode("media")
+            win.refresh_now()
+            QtWidgets.QApplication.processEvents()
+            self.assertFalse(win.page_home._media_features_w.isHidden())
+            self.srv.state.set_mode("simple")
+            win.refresh_now()
+            QtWidgets.QApplication.processEvents()
+            self.assertFalse(win.page_home._minimal_features_w.isHidden())
+            self.srv.state.set_mode("presentation")
+            win.refresh_now()
+            QtWidgets.QApplication.processEvents()
+
+            # 1c. Mode hover previews render cleanly for all 5 modes
+            for mode_key in ("presentation", "remote", "media", "navigation", "simple"):
+                btn = win.page_home.mode_seg._buttons[mode_key]
+                self.assertFalse(btn.icon().isNull())
+                win.page_home._on_mode_segment_hovered(mode_key, btn.geometry())
+                win.page_home._show_pending_mode_preview()
+                QtWidgets.QApplication.processEvents()
+                self.assertIsNotNone(win.page_home._mode_preview_popup)
+            win.page_home._on_mode_segment_hover_left()
+
+            # 2. Single-Client mode hides the multi-role QR dropdown and resets active role to 'remote'
+            self.assertTrue(win.page_home._lock_ip_active)
+            self.assertTrue(win.page_home._role_row_widget.isHidden())
+            self.assertEqual(win.page_home.active_qr_role(), "remote")
+
+            # 3. Switching to Multi-Client reveals compact Role QR dropdown & New Joiners Policy
+            self.srv.state.set_lock_ip(False)
+            win.refresh_now()
+            QtWidgets.QApplication.processEvents()
+            self.assertTrue(win.page_home._role_reveal.is_revealed())
+            self.assertTrue(win.page_home._policy_reveal.is_revealed())
+            self.assertFalse(win.page_home._role_reveal.isHidden())
+            self.assertFalse(win.page_home._policy_reveal.isHidden())
+            win.page_home.select_qr_role("moderator")
+            self.assertEqual(win.page_home.active_qr_role(), "moderator")
+
+            # Switching back to Single-Client hides role dropdown and resets active role to 'remote'
+            self.srv.state.set_lock_ip(True)
+            win.refresh_now()
+            QtWidgets.QApplication.processEvents()
+            self.assertFalse(win.page_home._role_reveal.is_revealed())
+            self.assertFalse(win.page_home._policy_reveal.is_revealed())
+            self.assertEqual(win.page_home.active_qr_role(), "remote")
+
+            # 4. Switching to Advanced profile reveals Security (HTTPS/TLS) + expanded Session Actions organizer tools
+            win._set_ui_profile_direct("advanced")
+            QtWidgets.QApplication.processEvents()
+            self.assertEqual(win.page_home.ui_profile, "advanced")
+            self.assertFalse(win.page_home._security_features_card.isHidden())
+            self.assertFalse(win.page_home.session_actions_drawer.is_expanded())
+            win.page_home.session_actions_drawer.set_expanded(True, animate=False)
+            QtWidgets.QApplication.processEvents()
+            self.assertTrue(win.page_home.session_actions_drawer.is_expanded())
+            self.assertFalse(win.page_home._adv_actions_box.isHidden())
+            self.assertIn("clients", win.page_home.kick_chk.text().lower())
+
+            # Switching back to Simple hides Security & Advanced Organizer controls while keeping Session Actions
+            win.page_config.ui_profile_seg.set_current("simple", emit=True)
+            QtWidgets.QApplication.processEvents()
+            self.assertEqual(win._prefs.ui_profile, "simple")
+            self.assertTrue(win.page_home._security_features_card.isHidden())
+            self.assertTrue(win.page_home._adv_actions_box.isHidden())
+            self.assertFalse(win.page_home.session_actions_drawer.isHidden())
+
+            # 5. All GUI search inputs carry a leading search icon & Dev Logs support text selection
+            for search_edit in (
+                win.page_config.settings_search_edit,
+                win.page_clients.search_edit,
+                win.page_reports.qa_search_edit,
+                win.page_reports.mod_search_edit,
+                win.page_logs.log_search,
+                win.page_dev.state_filter,
+            ):
+                self.assertIsNotNone(getattr(search_edit, "_slider_search_action", None))
+            self.assertIsInstance(win.page_logs.logs_view, QtWidgets.QPlainTextEdit)
+            self.assertTrue(win.page_logs.logs_view.isReadOnly())
+
+            # 6. Settings -> Security Join PIN Random & Disable buttons work cleanly
+            win.page_config._generate_random_pin()
+            self.assertGreaterEqual(len(win.page_config.join_pin_edit.text()), 4)
+            win.page_config._clear_join_pin()
+            self.assertEqual(win.page_config.join_pin_edit.text(), "")
+            # Debug bundle .zip export removed from Settings & Home
+            self.assertFalse(hasattr(win.page_config, "export_bundle_btn"))
+            self.assertFalse(hasattr(win.page_home, "_export_debug_bundle"))
+        finally:
+            close_qt_window(win, self._app)
 
     def test_refinements_wayland_opacity_attach_font_size_commits_and_controls(self) -> None:
         # 1. Zero setWindowOpacity calls anywhere under src/slider/qt_gui (fixes Wayland spam)
@@ -1006,6 +1136,32 @@ class QtGuiOffscreenCockpitTests(unittest.TestCase):
         udlg.dev_commits_toggle.setChecked(True)
         self.assertFalse(udlg.dev_commits_view.isHidden())
         self.assertIn("abc1234", udlg.dev_commits_view.toPlainText())
+
+        # Local version ahead of GitHub Releases skips /compare and shows a clean status message
+        called_urls: list[str] = []
+
+        def _fake_local_ahead(url: str, _timeout: float) -> dict[str, object]:
+            called_urls.append(url)
+            if "/compare/" in url:
+                raise TimeoutError("should not compare when local version is ahead")
+            return {
+                "tag_name": "v2.0.1",
+                "html_url": "https://github.com/KISSandDRY/slider/releases/tag/v2.0.1",
+                "body": "Published release",
+                "assets": [],
+            }
+
+        res_ahead = check_github_releases(
+            current_version="2.6.0",
+            installed_commit="8d37f7f",
+            fetch_json=_fake_local_ahead,
+        )
+        self.assertEqual(res_ahead.error, "")
+        self.assertFalse(res_ahead.update_available)
+        self.assertTrue(res_ahead.local_ahead)
+        self.assertFalse(any("/compare/" in u for u in called_urls))
+        udlg._render_result(res_ahead)
+        self.assertIn("ahead", udlg.status_lbl.text().lower())
         udlg.close()
 
         # 6. Font size scaling, StyledComboBox, AnimatedCheckBox, SegmentedControl wrap & adaptive Palette
@@ -1146,7 +1302,7 @@ class QtGuiOffscreenCockpitTests(unittest.TestCase):
             about_items = [a.text() for a in about_menu.actions() if not a.isSeparator()]
             self.assertIn("Local HTML Docs", about_items)
             self.assertIn("GitHub Documentation", about_items)
-            self.assertIn("Check for Updates…", about_items)
+            self.assertIn("Check for Updates", about_items)
 
             # Toggling Dev Mode reveals Diagnostics menu and View->Dev dynamically
             win._prefs.dev_mode = True
@@ -1159,7 +1315,7 @@ class QtGuiOffscreenCockpitTests(unittest.TestCase):
             # and has no Refresh Diagnostics / Export Debug Bundle buttons
             self.assertEqual(
                 win.page_dev._tab_labels,
-                ["Live Telemetry", "Logs", "Host Diagnostics", "Live Session State"],
+                ["Live Telemetry", "Logs", "Moderation Log", "Host Diagnostics", "Live Session State"],
             )
             self.assertIs(win.page_dev.trace_chk, win.page_logs.trace_chk)
             win.page_dev._populate_doctor_cards(
@@ -1361,7 +1517,7 @@ class QtGuiOffscreenCockpitTests(unittest.TestCase):
             bar_bottom = mb.y() + mb.height()
             card_top = ov.y() + ov._card.y()
             self.assertEqual(card_top - bar_bottom, mb.MENU_GAP_PX)
-            self.assertEqual(len(ov._list._rows), 3)
+            self.assertEqual(len(ov._list._rows), 2)
             self.assertGreaterEqual(ov._card.height(), ov._list.height())
             self.assertGreaterEqual(ov._card.width(), ov._list.content_width)
 

@@ -285,7 +285,8 @@ class LaunchModeAndSchemaGuardTests(unittest.TestCase):
         guide = format_recovery_guide_text()
         self.assertGreaterEqual(len(RECOVERY_STEPS), 4)
         self.assertIn("slider --doctor", guide)
-        self.assertIn("slider debug-bundle", guide)
+        self.assertIn("slider --doctor --json", guide)
+        self.assertNotIn("debug-bundle", guide)
 
         msg = format_user_error(RuntimeError("boom"))
         self.assertIn("RuntimeError", msg)
@@ -524,7 +525,7 @@ class PackagingAndSbomTests(unittest.TestCase):
 
 
 class ReleaseHardeningHttpIntegrationTests(ServerTestBase):
-    def test_admin_retention_and_debug_bundle_endpoints(self) -> None:
+    def test_admin_retention_endpoints_and_debug_bundle_removed(self) -> None:
         self.server.state.set_qa_enabled(True)
         self.server.state.set_join_pin(enabled=True, pin="654321")
         self.server.state.submit_qa_question("Will this be purged?", client_id="198.51.100.55")
@@ -537,16 +538,9 @@ class ReleaseHardeningHttpIntegrationTests(ServerTestBase):
             client_id="127.0.0.1",
         )
 
-        # GET /api/admin/debug-bundle (sanitized ZIP with RECOVERY.txt and scrubbed PIN/token)
-        st_zip, zip_hdrs, zip_raw = self._request("GET", f"/{self.token}/api/admin/debug-bundle")
-        self.assertEqual(st_zip, 200)
-        self.assertEqual(zip_hdrs.get("content-type"), "application/zip")
-        with zipfile.ZipFile(io.BytesIO(zip_raw), "r") as zf:
-            names = set(zf.namelist())
-            self.assertTrue({"doctor.json", "server_state.json", "logs.txt", "RECOVERY.txt"} <= names)
-            state_txt = zf.read("server_state.json").decode("utf-8")
-            self.assertNotIn("654321", state_txt)
-            self.assertNotIn(self.token, state_txt)
+        # GET /api/admin/debug-bundle is removed (404)
+        st_zip, _, _ = self._request("GET", f"/{self.token}/api/admin/debug-bundle")
+        self.assertEqual(st_zip, 404)
 
         # POST /api/admin/retention & /api/admin/retention/purge
         st_ret, _, ret_body = self._request(

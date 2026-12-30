@@ -61,16 +61,13 @@ describe("presenter_annotate.js", () => {
     assert.equal(ctrl.getState().color, "#38bdf8");
     assert.equal(ctrl.getState().size, "L");
 
-    // Top grab handle swipe-down closes fullscreen Slide Paint modal
+    // Top grab handle swipe-down closes fullscreen Slide Paint modal (Pointer Events: touch & mouse)
     const modal = doc.getElementById("annotate-modal");
     const dragHandle = doc.getElementById("annotate-drag-handle");
     modal.hidden = false;
-    dragHandle.dispatchEvent("touchstart", { touches: [{ clientX: 100, clientY: 20 }] });
-    dragHandle.dispatchEvent("touchmove", { touches: [{ clientX: 104, clientY: 110 }] });
-    dragHandle.dispatchEvent("touchend", {
-      touches: [],
-      changedTouches: [{ clientX: 104, clientY: 110 }],
-    });
+    dragHandle.dispatchEvent("pointerdown", { pointerId: 1, pointerType: "touch", clientX: 100, clientY: 20 });
+    dragHandle.dispatchEvent("pointermove", { pointerId: 1, pointerType: "touch", clientX: 104, clientY: 110 });
+    dragHandle.dispatchEvent("pointerup", { pointerId: 1, pointerType: "touch", clientX: 104, clientY: 110 });
     assert.equal(modal.hidden, true);
 
     ctrl.applySnapshot({

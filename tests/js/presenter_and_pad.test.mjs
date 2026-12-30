@@ -92,7 +92,7 @@ describe("presenter_stage.js & presenter_drawer.js", () => {
       total_slides: 5,
       current_notes: "Highlight latency drop",
     });
-    assert.equal(doc.getElementById("notes-slide-badge").textContent, "Slide 2 / 5");
+    assert.equal(doc.getElementById("notes-slide-badge").textContent, "2 / 5");
     assert.equal(doc.getElementById("speaker-notes-body").textContent, "Highlight latency drop");
     assert.equal(doc.getElementById("notes-tab-dot").hidden, false);
   });

@@ -563,12 +563,12 @@ class ServerAdminTests(ServerTestBase):
         html = html_raw.decode("utf-8")
         for elem_id in (
             "admin-logs-count",
-            "admin-logs-older-btn",
             "admin-logs-top-btn",
-            "admin-logs-newer-btn",
             "admin-logs-live-btn",
         ):
             self.assertIn(f'id="{elem_id}"', html)
+        self.assertNotIn('id="admin-logs-older-btn"', html)
+        self.assertNotIn('id="admin-logs-newer-btn"', html)
 
 
 if __name__ == "__main__":

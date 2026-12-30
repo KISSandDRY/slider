@@ -134,19 +134,14 @@ test("renderFilteredClients displays decoded MAC OUI vendor alongside MAC and se
   assert.ok(text.includes("3c:22:fb:01:02:03 (Apple)"), `Expected vendor in: ${text}`);
 });
 
-test("showCustomInvite populates TLS SHA-256 fingerprint box for 1-use HTTPS invites", () => {
+test("showCustomInvite populates 1-use HTTPS invite URL and QR without exposing raw TLS fingerprint", () => {
   const { doc } = installDomEnv();
   const inviteModal = doc.registerElement("invite-modal", new FakeNode("div"));
   const inviteUrlInput = doc.registerElement("invite-url-input", new FakeNode("input"));
   const inviteMdnsRow = doc.registerElement("invite-mdns-row", new FakeNode("div"));
-  const inviteTlsBox = doc.registerElement("invite-tls-box", new FakeNode("div"));
-  inviteTlsBox.hidden = true;
-  const inviteTlsInput = doc.registerElement("invite-tls-input", new FakeNode("input"));
   const inviteQrFrame = doc.registerElement("invite-qr-frame", new FakeNode("div"));
   void inviteModal;
-  void inviteUrlInput;
   void inviteMdnsRow;
-  void inviteQrFrame;
   const modals = createAdminModalsController({
     basePath: "/tok",
     checkIsAdmin: () => true,
@@ -159,8 +154,8 @@ test("showCustomInvite populates TLS SHA-256 fingerprint box for 1-use HTTPS inv
     tlsSha256: "AA:BB:CC",
     isTls: true,
   });
-  assert.equal(inviteTlsBox.hidden, false);
-  assert.equal(inviteTlsInput.value, "AA:BB:CC");
+  assert.equal(inviteUrlInput.value, "https://192.168.1.10:41458/invite/abc");
+  assert.ok(inviteQrFrame.children.length > 0 || String(inviteQrFrame.innerHTML || "").includes("svg"));
 });
 
 test("non-admin Moderator sees Q&A moderation toolbar in presenter_qa_rehearsal", () => {
