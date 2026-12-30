@@ -1619,12 +1619,11 @@ class QtGuiOffscreenCockpitTests(unittest.TestCase):
             self.assertFalse(cfg_page._admin_pass_row.isHidden())
             self.assertTrue(cfg_page._transfer_pass_row.isHidden())
 
-            cfg_page.enable_mdns_chk.setChecked(False)
+            # mDNS defaults off and stays hidden in Settings UI
+            self.assertFalse(cfg_page.enable_mdns_chk.isChecked())
+            self.assertTrue(cfg_page.enable_mdns_chk.isHidden())
             cfg_page._sync_dynamic_rows(animate=False)
             self.assertTrue(cfg_page._mdns_name_row.isHidden())
-            cfg_page.enable_mdns_chk.setChecked(True)
-            cfg_page._sync_dynamic_rows(animate=False)
-            self.assertFalse(cfg_page._mdns_name_row.isHidden())
 
             # Timed mute countdown rendered on Qt ClientCardWidget
             win.page_clients.refresh(

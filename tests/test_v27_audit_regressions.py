@@ -432,6 +432,142 @@ class BackendAuditRegressionTests(unittest.TestCase):
             sub.close()
             state.close()
 
+    def test_role_links_and_one_use_invites_never_downgrade_higher_or_peer_roles(self) -> None:
+        cfg = RemoteConfig(token="role-mono-tok", lock_ip=False, enable_preview=False, ephemeral=True)
+        state = ServerState(cfg, MockBackend())
+        try:
+            codes = state.get_role_invite_codes()
+            # 1. Admin joins first, then opens moderator/presenter/viewer role links AND a viewer 1-use invite
+            self.assertTrue(state.authorize("role-mono-tok", "10.0.1.1"))
+            self.assertEqual(state.get_client_role("10.0.1.1"), "admin")
+            for role_name in ("moderator", "presenter", "viewer"):
+                self.assertTrue(
+                    state.authorize("role-mono-tok", "10.0.1.1", role_invite_code=codes[role_name])
+                )
+                self.assertEqual(state.get_client_role("10.0.1.1"), "admin")
+                self.assertTrue(state.is_admin_request("10.0.1.1"))
+
+            inv_v = state.create_short_lived_invite(role="viewer", max_uses=2)
+            state.redeem_short_lived_invite(inv_v.token, "10.0.1.1")
+            self.assertEqual(state.get_client_role("10.0.1.1"), "admin")
+
+            # 2. Presenter and Moderator stay in their role when visiting lower/peer role links
+            self.assertTrue(
+                state.authorize("role-mono-tok", "10.0.1.2", role_invite_code=codes["presenter"])
+            )
+            self.assertEqual(state.get_client_role("10.0.1.2"), "presenter")
+            self.assertTrue(
+                state.authorize("role-mono-tok", "10.0.1.2", role_invite_code=codes["viewer"])
+            )
+            self.assertEqual(state.get_client_role("10.0.1.2"), "presenter")
+            self.assertTrue(
+                state.authorize("role-mono-tok", "10.0.1.2", role_invite_code=codes["moderator"])
+            )
+            self.assertEqual(state.get_client_role("10.0.1.2"), "presenter")
+
+            self.assertTrue(
+                state.authorize("role-mono-tok", "10.0.1.3", role_invite_code=codes["moderator"])
+            )
+            self.assertEqual(state.get_client_role("10.0.1.3"), "moderator")
+            self.assertTrue(
+                state.authorize("role-mono-tok", "10.0.1.3", role_invite_code=codes["viewer"])
+            )
+            self.assertEqual(state.get_client_role("10.0.1.3"), "moderator")
+            self.assertTrue(
+                state.authorize("role-mono-tok", "10.0.1.3", role_invite_code=codes["presenter"])
+            )
+            self.assertEqual(state.get_client_role("10.0.1.3"), "moderator")
+
+            # 3. Viewer can still upgrade via a Moderator link, and Host can still demote explicitly
+            self.assertTrue(
+                state.authorize("role-mono-tok", "10.0.1.4", role_invite_code=codes["viewer"])
+            )
+            self.assertEqual(state.get_client_role("10.0.1.4"), "viewer")
+            self.assertTrue(
+                state.authorize("role-mono-tok", "10.0.1.4", role_invite_code=codes["moderator"])
+            )
+            self.assertEqual(state.get_client_role("10.0.1.4"), "moderator")
+            state.set_client_role("10.0.1.4", "viewer", caller_is_host=True)
+            self.assertEqual(state.get_client_role("10.0.1.4"), "viewer")
+
+            # 4. Banned cookie cannot redeem a 1-use invite from a new IP (and does not burn it)
+            bad_cookie = state.get_client_cookie_for_ip("10.0.1.4")
+            self.assertTrue(bad_cookie)
+            state.set_client_banned("10.0.1.4", True)
+            fresh_inv = state.create_short_lived_invite(role="presenter", max_uses=1)
+            with self.assertRaises(PermissionError):
+                state.redeem_short_lived_invite(
+                    fresh_inv.token, "10.0.1.99", cookie_header=f"slider_client={bad_cookie}"
+                )
+            # Clean device can still redeem that unburned 1-use invite
+            state.redeem_short_lived_invite(fresh_inv.token, "10.0.1.50")
+            self.assertEqual(state.get_client_role("10.0.1.50"), "presenter")
+        finally:
+            state.close()
+
+    def test_token_rotation_grace_kick_reset_admin_and_clear_session_data(self) -> None:
+        clock_now = [1000.0]
+        cfg = RemoteConfig(
+            token="init-rot-tok", lock_ip=False, enable_preview=False, ephemeral=True, join_pin="1234"
+        )
+        state = ServerState(cfg, MockBackend())
+        state.join_security._clock = lambda: clock_now[0]
+        try:
+            state.verify_join_pin("10.0.2.1", "1234")
+            state.verify_join_pin("10.0.2.2", "1234")
+            self.assertTrue(state.authorize("init-rot-tok", "10.0.2.1"))
+            self.assertTrue(state.authorize("init-rot-tok", "10.0.2.2"))
+            self.assertEqual(state.get_client_role("10.0.2.1"), "admin")
+
+            # 1. Rotate with 60s grace: old token valid at +10s, invalid at +61s, new token valid
+            rot1 = state.rotate_session_token(
+                grace_seconds=60.0, kick_guests=False, caller_ip="10.0.2.1"
+            )
+            new_tok1 = rot1["new_base_path"].lstrip("/")
+            self.assertEqual(rot1["grace_seconds"], 60)
+            clock_now[0] += 10.0
+            self.assertEqual(state.join_security.validate_url_token("init-rot-tok")[0], "grace")
+            self.assertEqual(state.join_security.validate_url_token(new_tok1)[0], "current")
+            clock_now[0] += 55.0
+            self.assertEqual(state.join_security.validate_url_token("init-rot-tok")[0], "invalid")
+
+            # 2. Rotate with kick_guests=True: grace=0, non-admin kicked & PIN-revoked, Admin stays
+            rot2 = state.rotate_session_token(grace_seconds=60.0, kick_guests=True, caller_ip="10.0.2.1")
+            new_tok2 = rot2["new_base_path"].lstrip("/")
+            self.assertEqual(rot2["grace_seconds"], 0)
+            self.assertEqual(rot2["kicked_guests"], 1)
+            self.assertEqual(state.join_security.validate_url_token(new_tok1)[0], "invalid")
+            self.assertTrue(state.is_pin_verified("10.0.2.1"))
+            self.assertFalse(state.is_pin_verified("10.0.2.2"))
+
+            # 3. Reset Admin: previous Admin loses claim, old admin code invalidated, new device claims Admin
+            old_admin_code = state.get_role_invite_codes()["admin"]
+            prev = state.reset_admin_claim()
+            self.assertEqual(prev, "10.0.2.1")
+            self.assertFalse(state.is_admin_request("10.0.2.1"))
+            self.assertIsNone(state.resolve_role_invite_code(old_admin_code))
+            new_admin_code = state.get_role_invite_codes()["admin"]
+            state.verify_join_pin("10.0.2.3", "1234")
+            self.assertTrue(state.authorize(new_tok2, "10.0.2.3", role_invite_code=new_admin_code))
+            self.assertTrue(state.is_admin_request("10.0.2.3"))
+
+            # 4. Clear Session Data wipes Q&A, strokes, logs, moderation log but keeps clients & URL
+            state.set_qa_enabled(True)
+            state.submit_qa_question("Keep clients?", author="Host", client_id="10.0.2.3")
+            state.handle_annotation_action(
+                {"op": "begin", "id": "s1", "slide_key": "1:1", "points": [[0.2, 0.2]]},
+                client_ip="10.0.2.3",
+            )
+            res = state.purge_session_data(reason="test-clear")
+            self.assertEqual(res["qa"], 1)
+            self.assertEqual(res["strokes"], 1)
+            self.assertEqual(len(state.qa.snapshot(include_pending=True)["items"]), 0)
+            self.assertEqual(len(state.annotations.snapshot("1:1")["strokes"]), 0)
+            self.assertEqual(state.config.token, new_tok2)
+            self.assertTrue(state.is_admin_request("10.0.2.3"))
+        finally:
+            state.close()
+
 
 @unittest.skipUnless(_HAS_PYSIDE6, "PySide6 is not installed")
 class QtGuiAuditRegressionTests(unittest.TestCase):
@@ -512,6 +648,28 @@ class QtGuiAuditRegressionTests(unittest.TestCase):
                     dark_numeral += 1
         self.assertGreater(bright_green, 200, "expected solid vivid green badge fill")
         self.assertGreater(dark_numeral, 25, "expected crisp dark numeral pixels on green badge")
+
+        # 5. ClientsTrustPage hides Trusted MACs in Simple layout and shows it only in Advanced layout
+        from slider.qt_gui.animations import MotionConfig
+        from slider.qt_gui.page_clients import ClientsTrustPage
+
+        page = ClientsTrustPage(
+            lambda: None,  # type: ignore[arg-type,return-value]
+            MotionConfig(reduce_motion=True),
+            dark_theme,
+            None,
+            lambda _m, _t="info": None,
+            lambda: None,
+            ui_profile="simple",
+        )
+        self.assertTrue(page._trusted_card.isHidden())
+        self.assertTrue(page._filter_buttons["trusted"].isHidden())
+        page.set_ui_profile("advanced")
+        self.assertFalse(page._trusted_card.isHidden())
+        self.assertFalse(page._filter_buttons["trusted"].isHidden())
+        page.set_ui_profile("simple")
+        self.assertTrue(page._trusted_card.isHidden())
+        self.assertTrue(page._filter_buttons["trusted"].isHidden())
 
 
 if __name__ == "__main__":
